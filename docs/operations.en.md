@@ -20,7 +20,7 @@ U() { sudo -u qrdesk bash -c 'cd /home/QRDServer/data && exec /home/QRDServer/bi
 | Logs | `/home/QRDServer/logs/QRDeskServer.log`, `QRDeskRelay.log` (rotated daily by logrotate, kept for 14 days) |
 | Reload certificate | `systemctl reload QRDeskServer` |
 | Restart | `systemctl restart QRDeskServer` (ongoing sessions are not affected: sessions go peer-to-peer or through the relay; restarting the relay `QRDeskRelay` drops all relayed sessions) |
-| Self-check | `U doctor --domain rd.example.com`; to check ports from outside: `U doctor rd.example.com` |
+| Self-check | `U doctor --host rd.example.com` (`--host` takes a domain or an IP; the old `--domain` still works); to check ports from outside: `U doctor rd.example.com` |
 
 Before restarting the relay, make sure there are no ongoing relayed sessions (look at recent pairing entries in `QRDeskRelay.log`, or at today's connections under "Overview" in the web admin console).
 
@@ -176,7 +176,7 @@ We recommend a restore drill once a quarter: restore on a temporary machine foll
 1. Build the new version ([build.en.md](build.en.md)) and run `cargo test` on a test machine first.
 2. Copy the new binaries to `/home/QRDServer/bin/` (back up the old ones first).
 3. `systemctl restart QRDeskServer`; if the relay has changed, `systemctl restart QRDeskRelay` after confirming there are no relayed sessions.
-4. Run `U doctor --domain rd.example.com` and check the logs for `ERROR`.
+4. Run `U doctor --host rd.example.com` and check the logs for `ERROR`.
 
 If you installed with `install.sh`, running the same `install.sh` command again from `server/` does steps 2 and 3 (the old programs are kept as `.prev`; add `--restart-relay` when the relay has to be restarted).
 
@@ -192,6 +192,8 @@ When the database schema changes, the service migrates it automatically on start
 ## 8. Web admin console
 
 Add `QRD_ADMIN_WEB=Y` in a drop-in (by default only localhost may reach it; for LAN access add `QRD_ADMIN_WEB_ALLOW=192.168.1.0/24,...`), restart the service, then visit `https://rd.example.com:21120/admin/` and log in with an administrator account. Pages: Overview, Devices, Access records (exportable to CSV), Accounts, Releases, Self-check.
+
+Opened by IP address (e.g. `https://192.168.1.10:21120/admin/`), the server presents its key-bound certificate and the browser warns that the connection is not secure. Compare the SHA-256 fingerprint in the browser's certificate details with the "Key-bound TLS certificate" section of `U doctor` or the server's start-up log (`key-bound TLS certificate SHA-256 …`), and proceed only if they match. To get rid of the warning, give the server a domain and a CA certificate and open the console by domain.
 
 Changes you can make in the console (everything else is still done with `U`):
 
@@ -209,8 +211,8 @@ Every change asks for the current administrator's password again in a dialog (fa
 | Symptom | Check |
 |---|---|
 | The client wizard reports "Key is incorrect" | Is the Key exactly the contents of `id_ed25519.pub`; was the service started with `-k _` |
-| The wizard reports a certificate problem | Does the certificate cover the domain entered, has it expired; clients built from public source trust only public CAs |
-| The wizard reports "An IP address cannot be used for the account API" | The account API needs a domain (for certificate verification); signaling can use an IP, but account features will be unavailable |
+| The wizard reports a certificate problem | With a domain: does the certificate cover it, has it expired; clients built from public source trust only public CAs. With an IP address: is the Key filled in (required with an IP); has the server turned the key-bound certificate off (`QRD_TLS_PINNED=N`) — see the "Key-bound TLS certificate" section of `U doctor` |
+| The wizard reports "The server's certificate is bound to a different Key" | The Key entered in the client differs from this server's `id_ed25519.pub`, or this is not your server |
 | UDP relay unreachable (warning) | Does the firewall / router allow UDP on the relay port; when unreachable it falls back to the TCP relay automatically |
 | A device shows as offline | Does the device log show it registering; is the server's 21116/udp reachable |
 | Same account still asks for a password | Are both devices logged in and bound to the same account (`U user devices`); is the account enabled; with `QRD_RDV_P1=N` on the server the connecting side must run a version that sends the new proof; a device whose key was replaced loses its binding (alarm 2005) — sign in again on that device |

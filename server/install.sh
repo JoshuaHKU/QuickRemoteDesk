@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # QRDeskServer one-shot installer (Linux, systemd). Run as root from server/:
 #
-#   sudo ./install.sh --domain rd.example.com [--port 21116] [--bin target/release]
+#   sudo ./install.sh --host rd.example.com|192.168.1.10 [--port 21116] [--bin target/release]
 #                     [--cert fullchain.pem --key key.pem] [--no-start] [--dry-run]
 #                     [--restart-relay]
 #
@@ -24,7 +24,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 while [ $# -gt 0 ]; do
   case "$1" in
-    --domain) DOMAIN="$2"; shift 2 ;;
+    --host|--domain) DOMAIN="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --bin) BIN="$2"; shift 2 ;;
     --cert) CERT="$2"; shift 2 ;;
@@ -37,11 +37,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$DOMAIN" ] || { echo "--domain is required" >&2; usage 1; }
+[ -n "$DOMAIN" ] || { echo "--host is required (domain name or IP address)" >&2; usage 1; }
 case "$PORT" in ''|*[!0-9]*) echo "--port must be a number" >&2; exit 1 ;; esac
 [ "$PORT" -ge 1026 ] && [ "$PORT" -le 65531 ] || { echo "--port out of range" >&2; exit 1; }
-if ! printf '%s' "$DOMAIN" | grep -Eq '^[A-Za-z0-9.-]+$'; then
-  echo "--domain: letters, digits, dots and dashes only" >&2; exit 1
+# b47 (doc 22): a domain, an IPv4 address or an IPv6 address (brackets optional).
+DOMAIN="${DOMAIN#[}"; DOMAIN="${DOMAIN%]}"
+if printf '%s' "$DOMAIN" | grep -Eq '^[0-9A-Fa-f:.]+$' && printf '%s' "$DOMAIN" | grep -q ':'; then
+  RHOST="[$DOMAIN]"          # IPv6: bracketed in host:port
+elif printf '%s' "$DOMAIN" | grep -Eq '^[A-Za-z0-9.-]+$'; then
+  RHOST="$DOMAIN"
+else
+  echo "--host: a domain name, IPv4 or IPv6 address" >&2; exit 1
 fi
 if { [ -n "$CERT" ] && [ -z "$KEY" ]; } || { [ -z "$CERT" ] && [ -n "$KEY" ]; }; then
   echo "--cert and --key go together" >&2; exit 1
@@ -64,7 +70,7 @@ render() {
     s="${s//$((21114 + i))/@P$i@}"
   done
   for i in 0 1 2 3 4 5 6; do s="${s//@P$i@/$((PORT - 2 + i))}"; done
-  printf '%s\n' "${s//rd.example.com/$DOMAIN}"
+  printf '%s\n' "${s//rd.example.com/$RHOST}"
 }
 
 echo "== account and directories"
@@ -104,7 +110,9 @@ if [ -n "$CERT" ]; then
   run install -o root -g "$USER_NAME" -m 0644 "$CERT" "$ROOT/tls/fullchain.pem"
   run install -o root -g "$USER_NAME" -m 0640 "$KEY" "$ROOT/tls/key.pem"
 elif [ ! -f "$ROOT/tls/fullchain.pem" ]; then
-  echo "note: no certificate yet -- put fullchain.pem and key.pem in $ROOT/tls/ (account API needs HTTPS)"
+  echo "note: no CA certificate -- the account API serves the server's key-bound certificate (doc 22):"
+  echo "      QRDesk clients connect by IP or name with the Key; browsers warn (compare the fingerprint from doctor)."
+  echo "      For a domain with a public certificate, put fullchain.pem and key.pem in $ROOT/tls/ later."
 fi
 
 echo "== systemd units"
@@ -139,7 +147,7 @@ Done. Next:
   Key for clients:     sudo cat $ROOT/data/id_ed25519.pub
   First admin password: sudo cat $ROOT/data/initial-admin-password
   Change it:           sudo -u $USER_NAME bash -c 'cd $ROOT/data && $ROOT/bin/QRDesk-utils user passwd admin'
-  Self-check:          sudo -u $USER_NAME bash -c 'cd $ROOT/data && $ROOT/bin/QRDesk-utils doctor --domain $DOMAIN'
+  Self-check:          sudo -u $USER_NAME bash -c 'cd $ROOT/data && $ROOT/bin/QRDesk-utils doctor --host $DOMAIN'
   Firewall:            TCP $((PORT - 1))-$((PORT + 1)) and $((PORT + 4)) (+$((PORT - 2)) if the plain API is on), UDP $PORT-$((PORT + 1))
                        Do NOT open the WebSocket ports $((PORT + 2))/$((PORT + 3)) to the internet: they
                        are for a reverse proxy (WSS) on this host or LAN only, and its

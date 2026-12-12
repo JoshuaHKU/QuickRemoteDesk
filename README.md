@@ -212,9 +212,9 @@ RustDesk 在 macOS 上没有虚拟显示屏。QRDesk 用系统自带的 CGVirtua
 
 ## 快速开始
 
-1. **部署服务端**：按 [docs/install-server.md](docs/install-server.md) 在 Linux 服务器上安装 QRDeskServer 和 QRDeskRelay。账号 API 走 HTTPS，需要一个域名和公共 CA 签发的证书。
+1. **部署服务端**：按 [docs/install-server.md](docs/install-server.md) 在 Linux 服务器上安装 QRDeskServer 和 QRDeskRelay。账号 API 走 HTTPS：有域名时可用公共 CA 签发的证书；没有域名也行，服务器会自动生成一张由服务器 Key 认证的证书，客户端填 IP 和 Key 即可。
 2. **安装客户端**：从 [Releases](https://github.com/JoshuaHKU/QuickRemoteDesk/releases) 下载 Windows 安装包或 macOS 压缩包，按 [docs/install-client.md](docs/install-client.md) 安装。Mac 上要授予“屏幕录制”和“辅助功能”权限。
-3. **首次启动**：在向导里填服务器域名和 Key，逐项测试连通。然后登录账号，同账号的设备就会出现在“我的设备”里。
+3. **首次启动**：在向导里填服务器域名或 IP 和 Key，逐项测试连通。然后登录账号，同账号的设备就会出现在“我的设备”里。
 
 ## 目录
 

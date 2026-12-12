@@ -256,9 +256,10 @@ Write `Y` or `N` for these; a wrong value is not warned about.
 | Variable | Default | Description |
 |---|---|---|
 | `API_BIND` | all interfaces | Local IP both API listeners bind to. |
-| `QRD_TLS_PORT` | `PORT+4` | HTTPS API port (TLS terminated in-process with rustls). `0` disables TLS. If the certificate cannot be loaded the TLS listener waits and retries; the plain listener is unaffected. |
+| `QRD_TLS_PORT` | `PORT+4` | HTTPS API port (TLS terminated in-process with rustls). `0` disables TLS. If the CA certificate cannot be loaded, the TLS listener starts with the key-bound certificate alone (see `QRD_TLS_PINNED`) and keeps retrying the CA certificate; with `QRD_TLS_PINNED=N` (or no server key) it waits and retries as before. The plain listener is unaffected. |
 | `QRD_TLS_CERT` | `/home/QRDServer/tls/fullchain.pem` | PEM certificate chain, leaf first. |
 | `QRD_TLS_KEY` | `/home/QRDServer/tls/key.pem` | PEM private key: PKCS#8, RSA (PKCS#1) or SEC1 EC (`openssl ecparam` / acme.sh output) all work. |
+| `QRD_TLS_PINNED` | `Y` | Also serve the **key-bound certificate**, so clients can reach the HTTPS API by IP address. `N` / `NO` / `0` / `OFF` / `FALSE` (any case): off, only the CA certificate is served. See below. |
 | `QRD_PLAIN_API` | `off` | What the plain port (`PORT-2`) serves; default `off` (every QRDesk client uses HTTPS; an unrecognised value is also `off`). `full`: everything. `updates`: only `GET /api/qrd/caps`, `POST /api/heartbeat`, `POST /api/sysinfo`, `POST /api/sysinfo_ver`, `POST /api/qrd/update/check`, `GET /api/qrd/update/file/:platform/:build`, `POST /api/qrd/update/report`, `GET /api/health`; anything else answers HTTP 426 `{"error":"https_required"}`. `off`: no plain listener. |
 
 The certificate is reloaded on `SIGHUP` (`systemctl reload QRDeskServer`) and
@@ -268,6 +269,26 @@ expiry date; with fewer than 20 days left it writes alarm `2001`
 (`tls_expiring`, device `""`, info `{"days_left": n}`) and pushes it to every
 enabled admin's notification channels. Both listeners close connections whose
 request headers (or TLS handshake) take longer than 10 seconds.
+
+**Key-bound certificate.** At start the server creates (or reuses)
+`qrd-tls-pinned.crt` / `qrd-tls-pinned.key` in its working directory
+(`/home/QRDServer/data` with the shipped unit; key mode 600): a self-signed
+ECDSA P-256 certificate valid for 365 days, with a non-critical private
+extension (OID `2.25.22889926539105073`) holding an ed25519 signature by the
+server key `id_ed25519` over the certificate's public key and the binding's
+expiry. A QRDesk client configured with the server's Key accepts it whatever
+address it used (IP, LAN name); the TLS handshake still proves possession of
+the certificate's private key. The server checks it once a day and replaces it
+when fewer than 30 days are left or when it no longer matches the server key.
+Which certificate a client gets depends on the TLS SNI: a client that names a
+host covered by the CA certificate gets the CA certificate (browsers and
+domain setups, unchanged); a client connecting by IP address (no SNI) or naming
+another host gets the key-bound one. The SHA-256 fingerprint is logged at start
+(`key-bound TLS certificate SHA-256 …`), shown by `QRDesk-utils doctor`, and
+reported in the signed `GET /api/qrd/caps` answer as `tls_fp` (feature
+`tls_pinned`). Browsers do not trust this certificate: when opening the web
+console by IP, compare the fingerprint before accepting the warning. A server
+without a key (`-k` empty) cannot bind a certificate and logs a warning.
 
 ### Web console
 
@@ -438,15 +459,30 @@ it logs a warning at startup -- set `-r`.
 | `QRD_RELAY_UDP` | `Y` | `QRDeskRelay` also accepts KCP over UDP on the same port number as its TCP relay port (e.g. 21117/udp). `N`: TCP only; clients fall back to TCP relay. |
 | `QRD_RELAY_UDP_FEC` | `Y` | Accept UDP relay sessions that ask for XOR forward error correction (the client decides; the relay mirrors it). |
 
+### Relay registration (relay)
+
+A `QRDeskRelay` on another host can report to its main server (token from the
+web console's relay page).
+
+| Variable | Default | Description |
+|---|---|---|
+| `QRD_RELAY_REGISTER` | *(empty)* | `https://<main server>:<PORT+4>` (no path). Empty: the relay does not report. |
+| `QRD_RELAY_TOKEN` | *(empty)* | Relay token from the console; required with `QRD_RELAY_REGISTER`. |
+| `QRD_RELAY_CA` | *(empty)* | Path of a private CA certificate (PEM) trusted in addition to the system roots. |
+| `QRD_RELAY_SERVER_KEY` | *(empty)* | The main server's public key (base64, the same value as the clients' Key). With it the relay also accepts the main server's key-bound certificate, so `QRD_RELAY_REGISTER` may name an IP address, e.g. `https://192.168.1.10:21120`. Linux only. The console's relay-token dialog prints this line; opened by IP, it omits `QRD_RELAY_CA`. |
+
 `QRD_REEXEC` is internal: `QRDesk-utils` sets it when it re-runs itself as the service user through `sudo`. Do not set it by hand.
 
 ### Rollout check
 
-`QRDesk-utils doctor --domain <domain> --ca <ca.pem>` checks that the
-TLS certificate (`QRD_TLS_CERT`, or `--cert`) loads with its key
+`QRDesk-utils doctor --host <host> --ca <ca.pem>` (`--domain` is an alias)
+checks that the TLS certificate (`QRD_TLS_CERT`, or `--cert`) loads with its key
 (`QRD_TLS_KEY`, or `--key`, when readable), is not expired or within 20 days
-of expiry, covers `<domain>`, and chains to `<ca.pem>` -- run it before clients
-are pointed at the server. `QRDesk-utils doctor <server-address> [--port P]`
+of expiry, covers `<host>`, and chains to `<ca.pem>` -- run it before clients
+are pointed at the server. `<host>` may be an IP address; then the name check
+is skipped, since clients using an IP verify the key-bound certificate. Run
+from the data directory, it also reports whether the key-bound certificate is
+bound to this server's key, the days left, and its SHA-256 fingerprint. `QRDesk-utils doctor <server-address> [--port P]`
 checks from another machine that the TCP ports P-2 ... P+4 answer (default
 P = 21116; UDP is not checked).
 

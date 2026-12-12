@@ -30,8 +30,15 @@ class QrdTestItem {
 
   /// API row only (b45): the server's relays as this device reaches them.
   final List<QrdRelayRow> relays;
+
+  /// API row only (b47): "ca" or "key" (the server's certificate, accepted
+  /// because it is bound to the Key: a server reached by IP address).
+  final String tls;
   QrdTestItem(this.name, this.state, this.reason, this.detail,
-      {this.serverVersion = '', this.certDays, this.relays = const []});
+      {this.serverVersion = '',
+      this.certDays,
+      this.relays = const [],
+      this.tls = ''});
 
   /// "QRDeskServer 1.0.0 · certificate: 68 days left" for an OK API row.
   String get apiExtra {
@@ -41,6 +48,7 @@ class QrdTestItem {
       parts.add(translate('qrd_test_cert_days')
           .replaceAll('{v}', certDays.toString()));
     }
+    if (tls == 'key') parts.add(translate('qrd_test_tls_key'));
     return parts.join(' · ');
   }
 
@@ -106,6 +114,7 @@ class QrdTestResult {
                 serverVersion: (e['server_version'] ?? '').toString(),
                 certDays: e['cert_days'] is int ? e['cert_days'] as int : null,
                 relays: QrdRelayRow.parseList(e['relays']),
+                tls: (e['tls'] ?? '').toString(),
               ))
           .toList();
       return QrdTestResult(m['ok'] == true, items);
@@ -413,7 +422,7 @@ void showQrdFirstRunWizard() async {
         Text(translate('qrd_wizard_server_intro')),
         const SizedBox(height: 12),
         field('qrd_wizard_host', hostCtrl,
-            hint: 'rs.example.com:21116', err: 0, autofocus: true),
+            hint: translate('qrd_wizard_host_hint'), err: 0, autofocus: true),
         field('Key', keyCtrl),
         Row(children: [
           TextButton.icon(

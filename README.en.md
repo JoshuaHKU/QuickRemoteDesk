@@ -212,9 +212,9 @@ Many home broadband lines have public IPv6, while IPv4 often sits behind the car
 
 ## Quick start
 
-1. **Deploy the server:** follow [docs/install-server.en.md](docs/install-server.en.md) to install QRDeskServer and QRDeskRelay on a Linux server. The account API uses HTTPS, so you need a domain name and a certificate from a public CA.
+1. **Deploy the server:** follow [docs/install-server.en.md](docs/install-server.en.md) to install QRDeskServer and QRDeskRelay on a Linux server. The account API uses HTTPS: with a domain you can use a certificate from a public CA; without one, the server generates a certificate authenticated by its Key, and clients just enter the IP address and the Key.
 2. **Install the client:** download the Windows installer or the macOS zip from [Releases](https://github.com/JoshuaHKU/QuickRemoteDesk/releases), then follow [docs/install-client.en.md](docs/install-client.en.md). On a Mac, grant Screen Recording and Accessibility permissions.
-3. **First launch:** enter the server's domain name and Key in the wizard and test connectivity item by item. Then sign in, and the devices on your account appear in "My devices".
+3. **First launch:** enter the server's domain name or IP address and the Key in the wizard and test connectivity item by item. Then sign in, and the devices on your account appear in "My devices".
 
 ## Layout
 

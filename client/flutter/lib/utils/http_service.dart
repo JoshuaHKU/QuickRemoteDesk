@@ -4,7 +4,6 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:http/http.dart' as http;
 import '../models/platform_model.dart';
 import 'package:flutter_hbb/common.dart';
-import 'api_client_stub.dart' if (dart.library.io) 'api_client_io.dart';
 export 'package:http/http.dart' show Response;
 
 enum HttpMethod { get, post, put, delete }
@@ -25,8 +24,12 @@ class HttpService {
           mainGetLocalBoolOptionSync(kOptionEnableFlutterHttpOnRust);
       // Use flutter http if:
       // Not `enableFlutterHttpOnRust` and no proxy is set
+      // and (QRDesk b47) not the account API: that always goes through
+      // Rust, which verifies the server's certificate with the Key too, so
+      // a server addressed by IP works (doc 22).
       useFlutterHttp =
-          !(enableFlutterHttpOnRust || await bind.mainGetProxyStatus());
+          !(enableFlutterHttpOnRust || await bind.mainGetProxyStatus()) &&
+              !await _isApiUrl(url);
     }
 
     if (useFlutterHttp) {
@@ -92,24 +95,17 @@ class HttpService {
     }
   }
 
-  /// legacy 1.8 (HTTPS API): requests to the API base trust only the private CA
-  /// when one is compiled in. Never a global HttpOverrides: that would break
-  /// every other HTTPS host.
-  Future<http.Client> _clientFor(Uri url) async {
-    if (!(isWeb || kIsWeb)) {
-      final pem = bind.mainGetApiCa();
-      if (pem.isNotEmpty) {
-        final base = Uri.tryParse(await bind.mainGetApiServer());
-        if (base != null &&
-            base.scheme == url.scheme &&
-            base.host.toLowerCase() == url.host.toLowerCase() &&
-            base.port == url.port) {
-          return createApiClient(pem);
-        }
-      }
-    }
-    return http.Client();
+  /// Is [url] on the account API's origin? (Rust re-checks the path.)
+  Future<bool> _isApiUrl(Uri url) async {
+    final base = Uri.tryParse(await bind.mainGetApiServer());
+    return base != null &&
+        base.host.isNotEmpty &&
+        base.scheme == url.scheme &&
+        base.host.toLowerCase() == url.host.toLowerCase() &&
+        base.port == url.port;
   }
+
+  Future<http.Client> _clientFor(Uri url) async => http.Client();
 
   Future<String> _pollForResponse(String url) async {
     String? responseJson = " ";

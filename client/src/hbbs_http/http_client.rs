@@ -422,7 +422,7 @@ fn api_proxy(conf: &Socks5Server) -> ResultType<reqwest::Proxy> {
 // no probe, no cached TLS type, no invalid-cert or native-tls retry, and errors
 // are returned instead of falling back to a default client.
 macro_rules! build_api_client {
-    ($builder:expr, $url:expr, $ca:expr) => {{
+    ($builder:expr, $url:expr, $ca:expr, $key:expr) => {{
         let https = url::Url::parse($url)?.scheme() == "https";
         let ca: &str = $ca;
         // QRDesk b33: an internal build pins the private CA, so its
@@ -432,22 +432,11 @@ macro_rules! build_api_client {
         if !https && !ca.is_empty() {
             hbb_common::bail!("the API server must use https: {}", $url);
         }
-        let mut b = $builder.no_proxy().https_only(https);
-        if !ca.is_empty() {
-            b = b
-                .use_rustls_tls()
-                .tls_built_in_root_certs(false)
-                .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes())?);
-        } else {
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            {
-                b = b.use_preconfigured_tls(hbb_common::verifier::client_config(false)?);
-            }
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            {
-                b = b.use_rustls_tls();
-            }
-        }
+        let mut b = $builder.no_proxy().https_only(https).tls_info(true);
+        // QRDesk b47 (doc 22): the usual chain (the compiled-in CA alone when
+        // there is one), or the server's certificate bound to the Key -- what
+        // makes an API addressed by IP verifiable.
+        b = b.use_preconfigured_tls(hbb_common::verifier::api_client_config(ca, $key)?);
         if let Some(conf) = Config::get_socks() {
             b = b.proxy(api_proxy(&conf)?);
         }
@@ -455,13 +444,40 @@ macro_rules! build_api_client {
     }};
 }
 
+/// QRDesk b47: the configured server key (the `key` option, else the
+/// built-in one), decoded; `None` when there is none.
+pub fn api_server_key() -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
+        if !lic.key.is_empty() {
+            return decode_server_key(&lic.key);
+        }
+    }
+    let mut key = hbb_common::config::Config::get_option("key");
+    if key.is_empty() {
+        key = hbb_common::config::RS_PUB_KEY.to_owned();
+    }
+    decode_server_key(&key)
+}
+
+/// A Key as users enter it (base64 of 32 bytes).
+pub fn decode_server_key(key: &str) -> Option<Vec<u8>> {
+    crate::common::get_rs_pk(key.trim()).map(|pk| pk.0.to_vec())
+}
+
 /// Client for a URL under the account API base (see `crate::common::is_api_url`).
 pub fn create_api_client_async(url: &str) -> ResultType<AsyncClient> {
-    Ok(build_api_client!(AsyncClient::builder(), url, api_ca_pem()))
+    Ok(build_api_client!(AsyncClient::builder(), url, api_ca_pem(), api_server_key()))
+}
+
+/// Same, verifying a key-bound certificate against `key` rather than the
+/// saved one (the connection test runs before anything is saved).
+pub fn create_api_client_async_with_key(url: &str, key: &str) -> ResultType<AsyncClient> {
+    Ok(build_api_client!(AsyncClient::builder(), url, api_ca_pem(), decode_server_key(key)))
 }
 
 pub fn create_api_client(url: &str) -> ResultType<SyncClient> {
-    Ok(build_api_client!(SyncClient::builder(), url, api_ca_pem()))
+    Ok(build_api_client!(SyncClient::builder(), url, api_ca_pem(), api_server_key()))
 }
 
 #[cfg(test)]
@@ -482,7 +498,7 @@ dC0dZq7MHzxzIwIgXd8mSYATJ19Ap0W3iXQ087KMMN1T1bPt3BLi71+njV4=
 ";
 
     fn build(url: &str, ca: &str) -> ResultType<AsyncClient> {
-        Ok(build_api_client!(AsyncClient::builder(), url, ca))
+        Ok(build_api_client!(AsyncClient::builder(), url, ca, None))
     }
 
     #[test]

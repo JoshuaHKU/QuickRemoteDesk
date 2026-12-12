@@ -260,6 +260,14 @@ impl QrdState {
         self.sk.is_some()
     }
 
+    /// b47: the server's public key in the clients' `key` form (base64), if
+    /// it runs with one.
+    pub(crate) fn public_key_b64(&self) -> Option<String> {
+        self.sk
+            .as_ref()
+            .map(|sk| base64::encode(crate::tls_pinned::public_key(sk)))
+    }
+
     /// Console device list: online now, and how long ago the device
     /// last registered, if it has since this process started.
     pub(crate) async fn last_reg(&self, id: &str) -> (bool, Option<Duration>) {
@@ -1011,6 +1019,15 @@ pub async fn caps(Extension(state): Extension<QrdState>, uri: Uri) -> Response {
     let days = CERT_DAYS_LEFT.load(std::sync::atomic::Ordering::Relaxed);
     if tls_port != 0 && days >= 0 {
         body["cert_days"] = json!(days);
+    }
+    // b47 (doc 22): the key-bound certificate clients accept by server key,
+    // with its fingerprint for people checking a browser warning.
+    let fp = crate::tls_pinned::fingerprint();
+    if tls_port != 0 && !fp.is_empty() {
+        if let Some(a) = body["features"].as_array_mut() {
+            a.push(json!("tls_pinned"));
+        }
+        body["tls_fp"] = json!(fp);
     }
     signed(&state, uri.path(), body.to_string(), None)
 }

@@ -383,3 +383,85 @@ async fn chunked_smuggling_refused_on_the_wire() {
     assert!(String::from_utf8_lossy(&buf).ends_with("\r\n\r\n2"));
     handle.shutdown();
 }
+
+/// b47 (doc 22): a verifier that accepts anything and keeps the leaf, to see
+/// which certificate the server picked.
+struct Capture(std::sync::Mutex<Vec<u8>>);
+
+impl rustls::client::ServerCertVerifier for Capture {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::Certificate,
+        _: &[rustls::Certificate],
+        _: &rustls::ServerName,
+        _: &mut dyn Iterator<Item = &[u8]>,
+        _: &[u8],
+        _: std::time::SystemTime,
+    ) -> Result<rustls::client::ServerCertVerified, rustls::Error> {
+        *self.0.lock().unwrap() = end_entity.0.clone();
+        Ok(rustls::client::ServerCertVerified::assertion())
+    }
+}
+
+#[tokio::test]
+async fn sni_picks_ca_certificate_else_key_bound() {
+    use hbb_common::{qrd_tlspin, sodiumoxide::crypto::sign};
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki((2049, 1, 1));
+    let (c, k) = write_pki(dir.path(), &pki);
+    let (pk, sk) = sign::gen_keypair();
+    let pinned = crate::tls_pinned::generate(&sk, 1_800_000_000).unwrap();
+
+    let set = Arc::new(listener::CertSet::default());
+    // Key-bound only (no CA certificate yet): served to everyone.
+    set.set_pinned(pinned.cert.clone(), pinned.key.clone()).unwrap();
+    assert!(set.pick(Some("localhost")).is_some());
+    let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(
+        listener::resolver_config(set.clone()),
+    ));
+    let handle = axum_server::Handle::new();
+    let h2 = handle.clone();
+    tokio::spawn(async move {
+        listener::serve_tls("127.0.0.1:0".parse().unwrap(), test_app(), tls, Some(h2))
+            .await
+            .unwrap();
+    });
+    let addr = handle.listening().await.unwrap();
+    let leaf = |name: &'static str| {
+        // A fresh config each time: a resumed session sends no certificate.
+        let cap = Arc::new(Capture(Default::default()));
+        let cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_safe_defaults()
+                .with_custom_certificate_verifier(cap.clone())
+                .with_no_client_auth(),
+        );
+        async move {
+            let r = https_get(addr, cfg, name, "/api/health").await.unwrap();
+            assert!(r.ends_with("ok"), "{r}");
+            cap.0.lock().unwrap().clone()
+        }
+    };
+    assert_eq!(leaf("localhost").await, pinned.cert);
+
+    // CA certificate added (covers "localhost"): it wins for its own name.
+    let mut w = CertWatcher::new(c, k);
+    assert!(matches!(w.poll_set(&set), Some(Ok(()))));
+    let ca_leaf = leaf("localhost").await;
+    assert_ne!(ca_leaf, pinned.cert);
+    assert_eq!(
+        qrd_tlspin::verify(&ca_leaf, &pk.0, 1_800_000_000),
+        Err(qrd_tlspin::PinError::NoBinding)
+    );
+    // Any other name (or none, as with an IP address): the key-bound one.
+    let other = leaf("rd-other.example").await;
+    assert_eq!(other, pinned.cert);
+    assert!(qrd_tlspin::verify(&other, &pk.0, 1_800_000_000).is_ok());
+    // No SNI at all picks the key-bound certificate too.
+    assert!(Arc::ptr_eq(
+        &set.pick(None).unwrap(),
+        &set.pick(Some("rd-other.example")).unwrap()
+    ));
+    handle.shutdown();
+}
+

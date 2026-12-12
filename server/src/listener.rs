@@ -396,6 +396,101 @@ pub fn server_config(cert: &Path, key: &Path) -> Result<rustls::ServerConfig, St
     Ok(cfg)
 }
 
+/// A certificate chain and key as rustls serves them.
+pub fn certified_key(certs: Vec<Vec<u8>>, key: Vec<u8>) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+    let signer = rustls::sign::any_supported_type(&rustls::PrivateKey(key))
+        .map_err(|e| format!("private key rejected: {e}"))?;
+    Ok(Arc::new(rustls::sign::CertifiedKey::new(
+        certs.into_iter().map(rustls::Certificate).collect(),
+        signer,
+    )))
+}
+
+/// b47 (doc 22 §3.2): which certificate a TLS client gets.
+///
+/// * The CA certificate when the client names a host (SNI) it covers --
+///   browsers, legacy clients, every domain-based setup, unchanged.
+/// * Otherwise the key-bound certificate: a client connecting by IP address
+///   sends no SNI, and a key-bound certificate is accepted by QRDesk clients
+///   whatever name they used.
+/// * With only one of the two loaded, that one.
+#[derive(Default)]
+pub struct CertSet {
+    ca: std::sync::RwLock<Option<(Arc<rustls::sign::CertifiedKey>, Vec<u8>)>>,
+    pinned: std::sync::RwLock<Option<Arc<rustls::sign::CertifiedKey>>>,
+}
+
+impl CertSet {
+    pub fn set_ca(&self, certs: Vec<Vec<u8>>, key: Vec<u8>) -> Result<(), String> {
+        let leaf = certs.first().cloned().ok_or("no certificate")?;
+        let ck = certified_key(certs, key)?;
+        if let Ok(mut g) = self.ca.write() {
+            *g = Some((ck, leaf));
+        }
+        Ok(())
+    }
+
+    pub fn set_pinned(&self, cert: Vec<u8>, key: Vec<u8>) -> Result<(), String> {
+        let ck = certified_key(vec![cert], key)?;
+        if let Ok(mut g) = self.pinned.write() {
+            *g = Some(ck);
+        }
+        Ok(())
+    }
+
+    pub fn has_ca(&self) -> bool {
+        self.ca.read().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub fn has_pinned(&self) -> bool {
+        self.pinned.read().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    /// The choice described on the type, for a client that sent `sni`.
+    pub fn pick(&self, sni: Option<&str>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let ca = self.ca.read().ok().and_then(|g| g.clone());
+        let pinned = self.pinned.read().ok().and_then(|g| g.clone());
+        match (ca, pinned) {
+            (Some((ca, _)), None) => Some(ca),
+            (None, p) => p,
+            (Some((ca, leaf)), Some(p)) => {
+                let covers = sni.map_or(false, |n| {
+                    match (
+                        webpki::DnsNameRef::try_from_ascii_str(n),
+                        webpki::EndEntityCert::try_from(leaf.as_slice()),
+                    ) {
+                        (Ok(name), Ok(ee)) => ee.verify_is_valid_for_dns_name(name).is_ok(),
+                        // A certificate we cannot read here: serve it to
+                        // every named host, as before b47.
+                        (Ok(_), Err(_)) => true,
+                        (Err(_), _) => false,
+                    }
+                });
+                Some(if covers { ca } else { p })
+            }
+        }
+    }
+}
+
+impl rustls::server::ResolvesServerCert for CertSet {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.pick(hello.server_name())
+    }
+}
+
+/// A rustls server config that serves whatever `set` holds at handshake time.
+pub fn resolver_config(set: Arc<CertSet>) -> rustls::ServerConfig {
+    let mut cfg = rustls::ServerConfig::builder()
+        .with_safe_defaults()
+        .with_no_client_auth()
+        .with_cert_resolver(set);
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg
+}
+
 /// Modification time and size of cert and key: what "the files changed" means.
 pub type FileStamp = Option<((SystemTime, u64), (SystemTime, u64))>;
 
@@ -450,6 +545,29 @@ impl CertWatcher {
                 self.loaded = now;
                 self.forced = false;
                 Some(Ok(c))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Like [`poll`](Self::poll), but installs the loaded certificate as the
+    /// CA certificate of `set` (b47).
+    pub fn poll_set(&mut self, set: &CertSet) -> Option<Result<(), String>> {
+        let now = self.stamp();
+        if !self.forced && now == self.loaded {
+            return None;
+        }
+        // server_config also checks that key and certificate belong together.
+        let r = server_config(&self.cert, &self.key).and_then(|_| {
+            let certs = load_certs(&self.cert)?;
+            let key = load_key(&self.key)?;
+            set.set_ca(certs, key)
+        });
+        match r {
+            Ok(()) => {
+                self.loaded = now;
+                self.forced = false;
+                Some(Ok(()))
             }
             Err(e) => Some(Err(e)),
         }
@@ -913,22 +1031,66 @@ lazy_static::lazy_static! {
     pub static ref RELOAD: tokio::sync::Notify = tokio::sync::Notify::new();
 }
 
-/// Run the TLS listener: wait until the certificate loads, then serve and keep
-/// reloading it. Never returns while the process lives (errors are logged).
-pub async fn run_tls(addr: SocketAddr, app: Router, cert: PathBuf, key: PathBuf) {
+/// Run the TLS listener. Never returns while the process lives (errors are
+/// logged).
+///
+/// b47 (doc 22): with `sk` (the server key) and `QRD_TLS_PINNED` not off, a
+/// key-bound certificate is made at once and the listener starts with it; the
+/// CA certificate at `cert`/`key` is added whenever it loads and is served to
+/// clients that name a host it covers (see [`CertSet`]). Without `sk`, or with
+/// `QRD_TLS_PINNED=N`, the listener waits for the CA certificate as before.
+pub async fn run_tls(
+    addr: SocketAddr,
+    app: Router,
+    cert: PathBuf,
+    key: PathBuf,
+    sk: Option<hbb_common::sodiumoxide::crypto::sign::SecretKey>,
+) {
+    let set = Arc::new(CertSet::default());
+    let pinned_sk = sk.filter(|_| crate::tls_pinned::enabled());
+    let renew_pinned = |sk: &hbb_common::sodiumoxide::crypto::sign::SecretKey, set: &CertSet| {
+        match crate::tls_pinned::ensure(&crate::tls_pinned::dir(), sk) {
+            Ok(p) => match set.set_pinned(p.cert.clone(), p.key.clone()) {
+                Ok(()) => crate::tls_pinned::set_fingerprint(p.fingerprint()),
+                Err(e) => log::error!("key-bound TLS certificate rejected: {e}"),
+            },
+            Err(e) => log::error!("key-bound TLS certificate: {e}"),
+        }
+    };
+    match &pinned_sk {
+        Some(sk) => {
+            renew_pinned(sk, &set);
+            log::info!(
+                "key-bound TLS certificate SHA-256 {}",
+                crate::tls_pinned::fingerprint()
+            );
+        }
+        None if sk_missing_note() => {}
+        None => log::info!("key-bound TLS certificate off (QRD_TLS_PINNED=N)"),
+    }
     let mut w = CertWatcher::new(cert, key);
     let mut complained = false;
-    let tls = loop {
-        match w.poll() {
-            Some(Ok(c)) => break RustlsConfig::from_config(Arc::new(c)),
+    loop {
+        match w.poll_set(&set) {
+            Some(Ok(())) => break,
             Some(Err(e)) => {
                 if !complained {
-                    log::error!(
-                        "TLS API not started yet: {e} (retrying; QRD_TLS_PORT=0 disables TLS)"
-                    );
+                    if set.has_pinned() {
+                        log::warn!(
+                            "CA certificate not loaded ({e}): serving the key-bound certificate only; \
+                             browsers will warn, QRDesk clients connect normally (retrying)"
+                        );
+                    } else {
+                        log::error!(
+                            "TLS API not started yet: {e} (retrying; QRD_TLS_PORT=0 disables TLS)"
+                        );
+                    }
                     complained = true;
                 }
                 w.force();
+                if set.has_pinned() {
+                    break;
+                }
             }
             None => {}
         }
@@ -941,33 +1103,52 @@ pub async fn run_tls(addr: SocketAddr, app: Router, cert: PathBuf, key: PathBuf)
             _ = tokio::time::sleep(wait) => {}
             _ = RELOAD.notified() => {}
         }
-    };
+    }
     log::info!("HTTPS API listening on {addr}");
-    let reload_cfg = tls.clone();
+    let set2 = set.clone();
     tokio::spawn(async move {
-        let mut next = CERT_POLL;
+        let mut next = if set2.has_ca() { CERT_POLL } else { CERT_RETRY };
+        let mut last_pinned_check = std::time::Instant::now();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(next) => {}
                 _ = RELOAD.notified() => w.force(),
             }
-            next = match w.poll() {
+            if let Some(sk) = &pinned_sk {
+                if last_pinned_check.elapsed() >= crate::tls_pinned::CHECK_EVERY {
+                    last_pinned_check = std::time::Instant::now();
+                    renew_pinned(sk, &set2);
+                }
+            }
+            next = match w.poll_set(&set2) {
                 None => CERT_POLL,
-                Some(Ok(c)) => {
-                    reload_cfg.reload_from_config(Arc::new(c));
-                    log::info!("TLS certificate reloaded");
+                Some(Ok(())) => {
+                    log::info!("TLS certificate (re)loaded");
                     CERT_POLL
                 }
                 Some(Err(e)) => {
-                    log::error!("TLS certificate reload failed, keeping the old one: {e}");
+                    if set2.has_ca() {
+                        log::error!("TLS certificate reload failed, keeping the old one: {e}");
+                    }
                     w.force();
-                    CERT_RETRY
+                    if set2.has_ca() { CERT_RETRY } else { CERT_POLL }
                 }
             };
         }
     });
+    let tls = RustlsConfig::from_config(Arc::new(resolver_config(set)));
     if let Err(e) = serve_tls(addr, app, tls, None).await {
         log::error!("HTTPS API stopped: {e}");
+    }
+}
+
+/// Keyless servers (no `id_ed25519`) cannot bind a certificate; say so once.
+fn sk_missing_note() -> bool {
+    if crate::tls_pinned::enabled() {
+        log::warn!("no server key: the key-bound TLS certificate is not available (clients must use a domain)");
+        true
+    } else {
+        false
     }
 }
 

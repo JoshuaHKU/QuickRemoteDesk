@@ -1052,17 +1052,20 @@
       if (r.tcp_ok === false) return tag(t('relay_down'), 'warn');
       return tag(t('relay_unchecked'), 'off');
     };
-    const showToken = (name, tok) => {
+    const showToken = (name, tok, serverKey) => {
       testOut.textContent = '';
       testOut.appendChild(el('h3', null, t('relay_token_title').replace('{name}', name)));
       testOut.appendChild(el('p', 'sub', t('relay_token_note')));
       const pre = el('pre', 'mono token-box');
-      // The relay checks the certificate's name, so an IP address in the URL would fail.
+      // b47 (doc 22): with QRD_RELAY_SERVER_KEY the relay also accepts this
+      // server's key-bound certificate, so the address may be an IP.
       const ipHost = /^[\d.]+$|^\[/.test(location.hostname);
-      const origin = ipHost ? 'https://' + t('relay_token_domain') + (location.port ? ':' + location.port : '') : location.origin;
-      if (ipHost) testOut.appendChild(el('p', 'error', t('relay_token_ip_note')));
-      pre.textContent = '[Service]\nEnvironment=QRD_RELAY_REGISTER=' + origin +
-        '\nEnvironment=QRD_RELAY_TOKEN=' + tok + '\nEnvironment=QRD_RELAY_CA=/home/QRDServer/tls/fullchain.pem';
+      if (ipHost) testOut.appendChild(el('p', 'sub', t('relay_token_ip_note')));
+      let lines = '[Service]\nEnvironment=QRD_RELAY_REGISTER=' + location.origin +
+        '\nEnvironment=QRD_RELAY_TOKEN=' + tok;
+      if (serverKey) lines += '\nEnvironment=QRD_RELAY_SERVER_KEY=' + serverKey;
+      if (!ipHost) lines += '\nEnvironment=QRD_RELAY_CA=/home/QRDServer/tls/fullchain.pem';
+      pre.textContent = lines;
       testOut.appendChild(pre);
     };
     const reg = r => {
@@ -1098,7 +1101,7 @@
             smallBtn(t('relay_test'), () => actionDialog('relay_test', 'relay_test', r.name, [], { id: r.id }, resp => showTest(r.name, resp))),
             smallBtn(t('relay_edit'), () => actionDialog('relay_edit', 'relay_edit', r.name,
               [{ name: 'name', label: 'relay_name', value: r.name }, { name: 'addr', label: 'relay_addr', value: r.addr }], { id: r.id })),
-            smallBtn(t(r.has_token ? 'relay_token_new' : 'relay_token'), () => actionDialog('relay_token', r.has_token ? 'relay_token_new' : 'relay_token', r.name, [], { id: r.id }, resp => showToken(r.name, resp.token))),
+            smallBtn(t(r.has_token ? 'relay_token_new' : 'relay_token'), () => actionDialog('relay_token', r.has_token ? 'relay_token_new' : 'relay_token', r.name, [], { id: r.id }, resp => showToken(r.name, resp.token, resp.server_key))),
             smallBtn(t(r.enabled ? 'relay_disable' : 'relay_enable'), () => actionDialog(r.enabled ? 'relay_disable' : 'relay_enable', r.enabled ? 'relay_disable' : 'relay_enable', r.name, [], { id: r.id })),
             smallBtn(t('relay_remove'), () => actionDialog('relay_remove', 'relay_remove', r.name, [], { id: r.id })),
           ];

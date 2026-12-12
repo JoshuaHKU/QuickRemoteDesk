@@ -162,6 +162,118 @@ impl ServerCertVerifier for FallbackPlatformVerifier {
     }
 }
 
+/// QRDesk b47 (doc 22): accepts what `inner` accepts, and otherwise a
+/// certificate bound to the server key `pk` (see `crate::qrd_tlspin`) whatever
+/// name or address was used to reach it. The handshake signature is still
+/// checked against the certificate's public key by `inner`, so only the
+/// holder of that certificate's private key gets through.
+#[derive(Debug)]
+pub struct KeyBoundVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+    pk: Vec<u8>,
+}
+
+impl KeyBoundVerifier {
+    pub fn new(inner: Arc<dyn ServerCertVerifier>, pk: Vec<u8>) -> Self {
+        Self { inner, pk }
+    }
+}
+
+impl ServerCertVerifier for KeyBoundVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls_pki_types::CertificateDer<'_>,
+        intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TLSError> {
+        match self
+            .inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        {
+            Ok(v) => Ok(v),
+            Err(e) => match crate::qrd_tlspin::verify(end_entity.as_ref(), &self.pk, now.as_secs()) {
+                Ok(_) => Ok(ServerCertVerified::assertion()),
+                // An ordinary certificate: report why it failed normally.
+                Err(crate::qrd_tlspin::PinError::NoBinding) => Err(e),
+                Err(p) => Err(TLSError::General(p.to_string())),
+            },
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TLSError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TLSError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// QRDesk b47: the client config for the account API. Trusts `ca_pem` alone
+/// when given (an internal build's private CA), else the usual roots (plus
+/// the platform verifier on Android/iOS); and, with the server key `pk`, the
+/// server's key-bound certificate too.
+pub fn api_client_config(ca_pem: &str, pk: Option<Vec<u8>>) -> ResultType<ClientConfig> {
+    let builder = rustls::ClientConfig::builder();
+    let provider = builder.crypto_provider().clone();
+    let inner: Arc<dyn ServerCertVerifier> = if !ca_pem.is_empty() {
+        let mut roots = rustls::RootCertStore::empty();
+        use rustls_pki_types::pem::PemObject;
+        let mut n = 0;
+        for c in rustls_pki_types::CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+            roots.add(c.map_err(|e| anyhow::anyhow!("API CA: {e:?}"))?)?;
+            n += 1;
+        }
+        if n == 0 {
+            crate::bail!("the compiled-in API CA holds no certificate");
+        }
+        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .allow_unknown_revocation_status()
+            .build()
+            .map_err(|e| anyhow::anyhow!(e))?
+    } else {
+        let webpki = webpki_server_verifier(provider.clone())?;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            match FallbackPlatformVerifier::with_platform_fallback(webpki.clone(), provider) {
+                Ok(f) => Arc::new(f),
+                Err(e) => {
+                    log::error!("Failed to create fallback verifier: {:?}", e);
+                    webpki
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            webpki
+        }
+    };
+    let verifier: Arc<dyn ServerCertVerifier> = match pk {
+        Some(pk) if pk.len() == 32 => Arc::new(KeyBoundVerifier::new(inner, pk)),
+        _ => inner,
+    };
+    Ok(builder
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth())
+}
+
 fn webpki_server_verifier(
     provider: Arc<rustls::crypto::CryptoProvider>,
 ) -> ResultType<Arc<WebPkiServerVerifier>> {
@@ -254,4 +366,65 @@ pub fn client_config_danger() -> ResultType<ClientConfig> {
         .with_custom_certificate_verifier(Arc::new(NoVerifier))
         .with_no_client_auth();
     Ok(config)
+}
+
+#[cfg(test)]
+mod key_bound_tests {
+    use super::*;
+    use std::convert::TryFrom;
+
+    // Made by QRDeskServer's tls_pinned::generate with a throwaway test key
+    // (seed [7; 32]) at unix time 1_800_000_000; valid one year.
+    const PK: &str = "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=";
+    const CERT: &str = "MIIBuzCCAWGgAwIBAgIURjtFaZ04nrO10psrYbSZt32x++4wCgYIKoZIzj0EAwIwIzEhMB8GA1UEAwwYUVJEZXNrU2VydmVyIChrZXktYm91bmQpMB4XDTI3MDExNDAwMDAwMFoXDTI4MDExNTAwMDAwMFowIzEhMB8GA1UEAwwYUVJEZXNrU2VydmVyIChrZXktYm91bmQpMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEiPLQPrFFnZl/iNmm1hZVY+5gHLqLPVa+UB90EfVnEmRm8Kjn3XqSdDjIXzpMTDQEAhej7qw6wRR35suxxb77nKNzMHEwFAYDVR0RBA0wC4IJbG9jYWxob3N0MFkGCWmo1MjForGmMQRMUVJEMQAAAABtKwWAr3vuZZ7dtKgSK0wBqWL9DmpuEteHGQJgZf4p2FgO52g9HkDG64Zq91kQn4tHnoVpAEeZD1mMTKlC1q1FKmyOAjAKBggqhkjOPQQDAgNIADBFAiEAwZn6UZbuLO8Bw7wtzdbfTRMyIFUTfL7o4SFjtCpIsJ4CIAFqrO3M2KoE/WCM9EP6HUTq/xNNzeeNfmDrlp9ykU0u";
+    const NOW: u64 = 1_800_000_000;
+
+    fn b64(s: &str) -> Vec<u8> {
+        crate::base64::Engine::decode(&crate::base64::engine::general_purpose::STANDARD, s).unwrap()
+    }
+
+    #[test]
+    fn server_made_certificate_verifies() {
+        let cert = b64(CERT);
+        let pk = b64(PK);
+        assert_eq!(crate::qrd_tlspin::verify(&cert, &pk, NOW), Ok(NOW + 365 * 86400));
+        let mut other = pk.clone();
+        other[0] ^= 1;
+        assert!(crate::qrd_tlspin::verify(&cert, &other, NOW).is_err());
+    }
+
+    #[test]
+    fn key_bound_verifier_accepts_by_key_for_an_ip_address() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let provider = rustls::ClientConfig::builder().crypto_provider().clone();
+        let inner: Arc<dyn ServerCertVerifier> = webpki_server_verifier(provider).unwrap();
+        let cert = rustls_pki_types::CertificateDer::from(b64(CERT));
+        let name = ServerName::try_from("192.168.1.10").unwrap();
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(NOW));
+        // Public roots alone reject it ...
+        assert!(inner.verify_server_cert(&cert, &[], &name, &[], now).is_err());
+        // ... the server's Key accepts it, under any name.
+        let v = KeyBoundVerifier::new(inner.clone(), b64(PK));
+        assert!(v.verify_server_cert(&cert, &[], &name, &[], now).is_ok());
+        let dns = ServerName::try_from("anything.example").unwrap();
+        assert!(v.verify_server_cert(&cert, &[], &dns, &[], now).is_ok());
+        // A different Key: refused, saying so.
+        let mut other = b64(PK);
+        other[1] ^= 1;
+        let v = KeyBoundVerifier::new(inner.clone(), other);
+        let e = v.verify_server_cert(&cert, &[], &name, &[], now).unwrap_err();
+        assert!(e.to_string().contains("different server key"), "{e}");
+        // Past the binding's end: refused.
+        let v = KeyBoundVerifier::new(inner, b64(PK));
+        let late = UnixTime::since_unix_epoch(std::time::Duration::from_secs(NOW + 400 * 86400));
+        assert!(v.verify_server_cert(&cert, &[], &name, &[], late).is_err());
+    }
+
+    #[test]
+    fn api_client_config_builds() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        assert!(api_client_config("", None).is_ok());
+        assert!(api_client_config("", Some(b64(PK))).is_ok());
+        assert!(api_client_config("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", None).is_err());
+    }
 }

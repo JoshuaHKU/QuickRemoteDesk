@@ -81,6 +81,8 @@ libc = "0.2"
 hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
+# b47 (doc 22): the key-bound TLS certificate.
+rcgen = "0.13"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 # https://github.com/rustdesk/rustdesk-server-pro/issues/189, using native-tls for better tls support
@@ -88,9 +90,14 @@ reqwest = { git = "https://github.com/rustdesk-org/reqwest", features = ["blocki
 
 [target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
 reqwest = { git = "https://github.com/rustdesk-org/reqwest", features = ["blocking", "socks", "json", "rustls-tls", "rustls-tls-native-roots", "gzip"], default-features=false }
+# b47 (doc 22): the relay's verifier for the main server's key-bound
+# certificate plugs into reqwest's rustls (0.21 here).
+rustls021 = { package = "rustls", version = "0.21", features = ["dangerous_configuration"] }
+rustls-native-certs = "0.6"
 
 [dev-dependencies]
-rcgen = "0.13"
+# Tests look at the certificate a server sends (tls_tests: key-bound certificate).
+rustls = { version = "0.20", features = ["dangerous_configuration"] }
 tokio-rustls = "0.23"
 tempfile = "3"
 

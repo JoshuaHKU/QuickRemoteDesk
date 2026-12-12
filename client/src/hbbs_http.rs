@@ -15,6 +15,7 @@ pub mod record_upload;
 pub mod sync;
 pub use http_client::{
     api_ca_pem, api_url_is_secure, create_api_client, create_api_client_async,
+    create_api_client_async_with_key,
     create_http_client_async, create_http_client_async_with_url_strict,
     create_http_client_with_url, create_http_client_with_url_strict, get_url_for_tls,
 };

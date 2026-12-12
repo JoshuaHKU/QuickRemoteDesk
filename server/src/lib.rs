@@ -22,6 +22,7 @@ pub mod relays;
 pub mod rdvproof;
 pub mod secret;
 pub mod switches;
+pub mod tls_pinned;
 #[cfg(test)]
 mod tls_tests;
 mod version;

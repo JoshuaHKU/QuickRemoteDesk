@@ -60,8 +60,8 @@ A Mac with FileVault enabled stops at the pre-boot unlock screen after a restart
 
 ## 3. First-run wizard
 
-1. **Server**: enter the domain and Key (the contents of the server's `id_ed25519.pub`). You can also paste a configuration string. Under "Advanced" you can specify the port, relay and API address separately.
-2. **Test connection**: checks in turn the signaling port and Key, relay TCP, relay UDP (failure is only a warning; it falls back to the TCP relay), and the HTTPS API's certificate and server signature. Each failed item gives a reason, for example "An IP address cannot be used for the account API" or "The certificate does not cover this domain".
+1. **Server**: enter the domain or IP address (e.g. `rs.example.com` or `192.168.1.10`) and the Key (the contents of the server's `id_ed25519.pub`). With an IP address **the Key is required**: the account API's certificate is verified with it. You can also paste a configuration string. Under "Advanced" you can specify the port, relay and API address separately.
+2. **Test connection**: checks in turn the signaling port and Key, relay TCP, relay UDP (failure is only a warning; it falls back to the TCP relay), and the HTTPS API's certificate and server signature. Each failed item gives a reason, for example "The certificate does not cover this domain" or "The server's certificate is bound to a different Key" (the Key is wrong, or this is not your server). When the certificate was not issued by a public CA (or the private CA built into internal builds) but authenticated by the server key, the result says "certificate verified with the Key".
 3. **Log in** (can be skipped): after logging in, this device is bound to the account; devices of the same account connect to each other without a password and appear automatically in "My devices".
 
 Afterwards you can change the server and re-run the tests in Settings › Network.

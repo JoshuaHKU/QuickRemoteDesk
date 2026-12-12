@@ -68,6 +68,8 @@ pub use stream::Stream;
 pub use whoami;
 pub mod tls;
 pub mod verifier;
+// QRDesk b47 (doc 22): server-key-bound TLS certificates.
+pub mod qrd_tlspin;
 pub use async_recursion;
 #[cfg(target_os = "linux")]
 pub use users;

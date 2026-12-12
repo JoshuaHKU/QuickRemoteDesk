@@ -1753,7 +1753,7 @@ async fn action(
     } else if act == "relay_token" {
         let id = body["id"].as_i64().unwrap_or(0);
         match relays::new_token(&st.qrd.db, id).await {
-            Ok(tok) => extra = json!({"token": tok}),
+            Ok(tok) => extra = json!({"token": tok, "server_key": st.qrd.public_key_b64()}),
             Err(e) => return db_error(&e),
         }
         qrd::refresh_now(&st.qrd).await;

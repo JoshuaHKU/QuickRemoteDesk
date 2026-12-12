@@ -372,8 +372,7 @@
     "relay_token_new": "换新令牌",
     "relay_token_clear": "撤销令牌",
     "relay_token_title": "{name} 的报到设置",
-    "relay_token_domain": "<主服务器域名>",
-    "relay_token_ip_note": "你是用 IP 地址打开的管理台。中继会核对证书上的域名，请把第一行的 <主服务器域名> 换成证书上的域名（即客户端设置的服务器地址）。",
+    "relay_token_ip_note": "你是用 IP 地址打开的管理台：中继会凭 QRD_RELAY_SERVER_KEY（服务器公钥，即客户端的 Key）认证主服务器，地址用 IP 即可。",
     "relay_token_note": "令牌只显示这一次。把下面几行写进中继主机的 /etc/systemd/system/QRDeskRelay.service.d/qrd.conf，再执行 systemctl daemon-reload && systemctl restart QRDeskRelay。QRD_RELAY_CA 指向含私有 CA 证书的文件（用本系统安装脚本装的主机，它的 fullchain.pem 末尾就是 CA）。地址填 auto 的中继按报到的地址分配。"
   },
   "en": {
@@ -749,8 +748,7 @@
     "relay_token_new": "New token",
     "relay_token_clear": "Revoke token",
     "relay_token_title": "Reporting setup for {name}",
-    "relay_token_domain": "<server-domain>",
-    "relay_token_ip_note": "You opened the console by IP address. The relay checks the certificate's name: replace <server-domain> in the first line with the domain on the certificate (the one clients use).",
+    "relay_token_ip_note": "You opened the console by IP address: the relay authenticates the main server by QRD_RELAY_SERVER_KEY (the server's public key, the clients' Key), so an IP address works.",
     "relay_token_note": "The token is shown only now. Put these lines into /etc/systemd/system/QRDeskRelay.service.d/qrd.conf on the relay host, then run systemctl daemon-reload && systemctl restart QRDeskRelay. QRD_RELAY_CA points at a file holding the private CA certificate (on hosts set up with this system's installer, its fullchain.pem ends with the CA). Relays with the address auto are handed out at the address they report."
   }
 }

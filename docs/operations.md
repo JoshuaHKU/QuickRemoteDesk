@@ -20,7 +20,7 @@ U() { sudo -u qrdesk bash -c 'cd /home/QRDServer/data && exec /home/QRDServer/bi
 | 日志 | `/home/QRDServer/logs/QRDeskServer.log`、`QRDeskRelay.log`（logrotate 每天轮转，保留 14 天） |
 | 重新加载证书 | `systemctl reload QRDeskServer` |
 | 重启 | `systemctl restart QRDeskServer`（正在进行的会话不受影响：会话走点对点或中继；重启中继 `QRDeskRelay` 会断开所有中继会话） |
-| 自检 | `U doctor --domain rd.example.com`；从外部检查端口：`U doctor rd.example.com` |
+| 自检 | `U doctor --host rd.example.com`（`--host` 可填域名或 IP；旧写法 `--domain` 仍可用）；从外部检查端口：`U doctor rd.example.com` |
 
 重启中继前，先确认没有正在进行的中继会话（看 `QRDeskRelay.log` 最近的配对记录，或在网页管理台“概览”看今日连接）。
 
@@ -176,7 +176,7 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 1. 编译新版本（[build.md](build.md)），先在测试机上跑 `cargo test`。
 2. 拷贝新二进制到 `/home/QRDServer/bin/`（先备份旧的）。
 3. `systemctl restart QRDeskServer`；中继有改动时，确认没有中继会话后再 `systemctl restart QRDeskRelay`。
-4. `U doctor --domain rd.example.com`，并看日志里有没有 `ERROR`。
+4. `U doctor --host rd.example.com`，并看日志里有没有 `ERROR`。
 
 用 `install.sh` 安装的，在 `server/` 下重新运行同样的 `install.sh` 命令即可完成第 2、3 步（旧程序留一份 `.prev`；中继要重启时加 `--restart-relay`）。
 
@@ -192,6 +192,8 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 ## 8. 网页管理台
 
 在 drop-in 里加 `QRD_ADMIN_WEB=Y`（默认只允许本机访问；内网访问加 `QRD_ADMIN_WEB_ALLOW=192.168.1.0/24,...`），重启服务后访问 `https://rd.example.com:21120/admin/`，用管理员账号登录。页面：概览、设备、访问记录（可导出 CSV）、账号、版本、自检。
+
+用 IP 打开（如 `https://192.168.1.10:21120/admin/`）时，服务器给出的是 Key 绑定证书，浏览器会提示连接不安全。在浏览器的证书详情里核对 SHA-256 指纹，与 `U doctor` 的“Key-bound TLS certificate”一节或服务启动日志（`key-bound TLS certificate SHA-256 …`）一致后再继续。想彻底消除提示，就给服务器配域名和 CA 证书，用域名打开。
 
 可在页面上做的修改（其余仍用 `U`）：
 
@@ -209,8 +211,8 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 | 现象 | 检查 |
 |---|---|
 | 客户端向导报“Key 不正确” | Key 是否就是 `id_ed25519.pub` 的内容；服务是否用 `-k _` 启动 |
-| 向导报证书问题 | 证书是否覆盖填写的域名、是否过期；公开编译的客户端只认公共 CA |
-| 向导报“IP 地址不能用于账号接口” | 账号接口需要域名（证书校验），信令可以用 IP，但账号功能不可用 |
+| 向导报证书问题 | 填的是域名时：证书是否覆盖该域名、是否过期；公开编译的客户端只认公共 CA。填的是 IP 时：是否填了 Key（用 IP 必须填）；服务端是否关了 Key 绑定证书（`QRD_TLS_PINNED=N`），用 `U doctor` 看“Key-bound TLS certificate”一节 |
+| 向导报“服务器证书绑定的是另一个 Key” | 客户端填的 Key 与这台服务器的 `id_ed25519.pub` 不一致，或者连到的不是你的服务器 |
 | UDP 中继不通（警告） | 防火墙 / 路由器是否放行中继端口的 UDP；不通时自动退回 TCP 中继 |
 | 设备显示离线 | 设备日志里是否在注册；服务器 21116/udp 是否可达 |
 | 同账号仍要密码 | 两台设备是否都登录并绑定了同一账号（`U user devices`）；账号是否启用；服务器设了 `QRD_RDV_P1=N` 时，发起连接的一端必须是支持新式证明的版本；设备换过公钥会被解除绑定（告警 2005），在那台设备上重新登录即可 |

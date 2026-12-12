@@ -1405,7 +1405,7 @@ mod qrd_self_id_tests {
         assert!(super::is_self_id("265 489 011", "265489011"));
         assert!(super::is_self_id("265489011@example.org", "265489011"));
         assert!(super::is_self_id("265489011/r", "265489011"));
-        assert!(!super::is_self_id("1813814395", "265489011"));
+        assert!(!super::is_self_id("123456789", "265489011"));
         assert!(!super::is_self_id("", ""));
         assert!(!super::is_self_id("265489011", ""));
     }

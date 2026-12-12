@@ -678,7 +678,7 @@ pub(crate) async fn serve(
         Ok(_) => {}
         Err(e) => log::warn!("default password check failed: {e}"),
     }
-    let state = ApiState::new(db, sk, limits);
+    let state = ApiState::new(db, sk.clone(), limits);
     let ip = api_bind_ip();
     let mut tasks = Vec::new();
 
@@ -722,7 +722,7 @@ pub(crate) async fn serve(
         );
         let app = router(state, qrd.with_scheme("https")).merge(crate::admin::router(admin));
         let addr = SocketAddr::new(ip, tport);
-        tasks.push(tokio::spawn(listener::run_tls(addr, app, cert, key)));
+        tasks.push(tokio::spawn(listener::run_tls(addr, app, cert, key, sk.clone())));
     }
     for t in tasks {
         let _ = t.await;

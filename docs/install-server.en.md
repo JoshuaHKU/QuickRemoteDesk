@@ -2,14 +2,14 @@
 
 # Server installation
 
-Using Ubuntu 22.04 / 24.04 (x86_64, systemd) as an example. Replace `rd.example.com` below with your domain; ports are computed from the default base port 21116. To change ports, use `install.sh --port` (section 2.1); for a manual install edit both systemd units: `-p` (base port P) and `-r` (relay address, port P+1) in `QRDeskServer.service`, and `-p` (P+1) in `QRDeskRelay.service`. The other ports are derived from the base port, see section 2 of [architecture.en.md](architecture.en.md). When the base port is not 21116, clients must enter the server address with the port (`rd.example.com:P`).
+Using Ubuntu 22.04 / 24.04 (x86_64, systemd) as an example. Replace `rd.example.com` below with your domain or the server's IP address (e.g. `192.168.1.10`); ports are computed from the default base port 21116. To change ports, use `install.sh --port` (section 2.1); for a manual install edit both systemd units: `-p` (base port P) and `-r` (relay address, port P+1) in `QRDeskServer.service`, and `-p` (P+1) in `QRDeskRelay.service`. The other ports are derived from the base port, see section 2 of [architecture.en.md](architecture.en.md). When the base port is not 21116, clients must enter the server address with the port (`rd.example.com:P`, `192.168.1.10:P`).
 
 ## 1. Preparation
 
 | Item | Requirement |
 |---|---|
-| Domain | A domain that resolves to the server's public address. The account API uses HTTPS and the client verifies the certificate against the domain, so **an IP alone is not enough** |
-| TLS certificate | A certificate covering that domain. Clients built from the public source trust only the system root certificates, so use a certificate issued by a public CA such as Let's Encrypt; with your own private CA, the client must be built with `QRD_API_CA` (see [build.en.md](build.en.md)) |
+| Server address | A domain or an IP address. With an IP address only, the account API (HTTPS) uses the "key-bound certificate" the server generates itself; clients verify it with the Key, so **the Key is required** (section 4) |
+| TLS certificate | Optional. If you use a domain and want browsers to open the admin console without a warning, get a certificate covering that domain. Clients built from the public source trust only the system root certificates, so use a certificate issued by a public CA such as Let's Encrypt; with your own private CA, the client must be built with `QRD_API_CA` (see [build.en.md](build.en.md)). Without a CA certificate only the key-bound certificate is used |
 | Ports | Open TCP 21115–21117 and 21120, UDP 21116–21117 (plus TCP 21114 only if the plain API is on); set up port forwarding when behind a home router. Do **not** expose the WebSocket ports 21118/21119 (see section 8) |
 | Software | `age` (for encrypted backups, optional), `logrotate` |
 
@@ -27,15 +27,17 @@ At compile time sqlx checks the SQL against `server/db_v2.sqlite3` in the reposi
 
 ## 2.1 One-step installation (optional)
 
-After building, you can use `server/install.sh` to perform all the steps of sections 3 and 5 (account, directories and permissions, programs, systemd units, logrotate, backup units); it rewrites the unit files for your domain and base port:
+After building, you can use `server/install.sh` to perform all the steps of sections 3 and 5 (account, directories and permissions, programs, systemd units, logrotate, backup units); it rewrites the unit files for your address and base port:
 
 ```bash
 cd server
-sudo ./install.sh --domain rd.example.com --port 21116 \
+sudo ./install.sh --host rd.example.com --port 21116 \
      --cert /path/fullchain.pem --key /path/key.pem
+# IP address only, no CA certificate:
+sudo ./install.sh --host 192.168.1.10 --port 21116
 ```
 
-- `--port` is the base port (default 21116); the other ports are derived as in section 2 of [architecture.en.md](architecture.en.md). `--bin` is the directory holding the programs (default `target/release`). `--cert` / `--key` go together; without them, put the certificate into `tls/` yourself (section 4).
+- `--port` is the base port (default 21116); the other ports are derived as in section 2 of [architecture.en.md](architecture.en.md). `--bin` is the directory holding the programs (default `target/release`). `--host` takes a domain, an IPv4 or an IPv6 address (an IPv6 address is written bracketed in the relay address `-r`, e.g. `[2001:db8::10]:21117`); the old name `--domain` still works. `--cert` / `--key` are optional and go together; without them and with no certificate in `tls/`, the script notes that the account API will use the key-bound certificate; to switch to a CA certificate later, put it into `tls/` yourself (section 4).
 - `--dry-run` only prints the commands that would be run; `--no-start` installs without starting.
 - The backup units are installed but the timer is left disabled: put `backup-recipients.txt` in place first (section 6 of [operations.en.md](operations.en.md)), then enable it.
 - Running it again performs an upgrade: the data directory, certificates and drop-ins are not overwritten, and a `.prev` copy of the old programs is kept; a running relay is not restarted by default (that would drop relayed sessions); add `--restart-relay` when needed.
@@ -57,14 +59,21 @@ sudo chown root:qrdesk /home/QRDServer/tls && sudo chmod 750 /home/QRDServer/tls
 | Directory | Contents |
 |---|---|
 | `bin/` | The three programs (owned by root, read-only for the service account) |
-| `data/` | Working directory: database, server key `id_ed25519`, release files `releases/`, `.env` |
-| `tls/` | `fullchain.pem`, `key.pem` (private key 0640, group qrdesk) |
+| `data/` | Working directory: database, server key `id_ed25519`, key-bound certificate `qrd-tls-pinned.crt` / `qrd-tls-pinned.key` (generated automatically), release files `releases/`, `.env` |
+| `tls/` | CA certificate `fullchain.pem`, `key.pem` (optional; private key 0640, group qrdesk) |
 | `logs/` | Service logs |
 | `backup/` | Encrypted backups |
 
 ## 4. TLS certificate
 
-Put the certificate chain (leaf certificate first) at `/home/QRDServer/tls/fullchain.pem` and the private key at `key.pem`. PKCS#8, RSA (PKCS#1) and SEC1 EC private keys are supported.
+The account API (base port + 4, default 21120) has two certificates; the server picks one by the host name the client sends in the TLS handshake (SNI):
+
+- **Key-bound certificate** (on by default, `QRD_TLS_PINNED=N` turns it off): at start the server creates `qrd-tls-pinned.crt` / `qrd-tls-pinned.key` (key mode 600) in the data directory, a self-signed ECDSA P-256 certificate valid for 365 days, renewed automatically when fewer than 30 days are left or when it no longer matches the server key. It carries a signature made with the server key `id_ed25519`, so a QRDesk client with the right Key accepts it whether it connects by IP, LAN name or domain. Clients connecting by IP (no SNI), or naming a host the CA certificate does not cover, get this one.
+- **CA certificate** (optional): kept in `tls/`, served to clients that name a domain it covers; browsers and domain-based clients behave as before.
+
+Without a CA certificate the HTTPS API starts right away with the key-bound certificate. Browsers opening the admin console by IP warn about the certificate; see section 7.
+
+To use a CA certificate, put the certificate chain (leaf certificate first) at `/home/QRDServer/tls/fullchain.pem` and the private key at `key.pem`. PKCS#8, RSA (PKCS#1) and SEC1 EC private keys are supported.
 
 When renewing with acme.sh, set reloadcmd to `systemctl reload QRDeskServer`: on SIGHUP the service reloads the certificate without dropping existing connections. Leaving it unset also works: the service checks every 10 minutes whether the certificate files have changed. When the certificate expires within 20 days, the server sends an alert to the administrators.
 
@@ -80,6 +89,7 @@ sudo systemctl enable --now QRDeskServer QRDeskRelay
 ```
 
 - `-k _`: use `id_ed25519` in the working directory (generated automatically on first start), and require clients to hold the matching public key.
+- With an IP address only, write `-r 192.168.1.10:21117`; an IPv6 address needs brackets, e.g. `[2001:db8::10]:21117`.
 - Other settings go in `/home/QRDServer/data/.env` or a systemd drop-in (`Environment=` in `/etc/systemd/system/QRDeskServer.service.d/*.conf`); for all options see [environment-variables.md](../server/docs/environment-variables.md).
 
 ## 6. After the first start
@@ -91,9 +101,11 @@ sudo cat /home/QRDServer/data/id_ed25519.pub; echo
 sudo cat /home/QRDServer/data/initial-admin-password; echo
 # Change the admin password (interactive, at least 10 characters)
 sudo -u qrdesk bash -c 'cd /home/QRDServer/data && /home/QRDServer/bin/QRDesk-utils user passwd admin'
-# Self-check: file permissions, default password, certificate and domain
-sudo -u qrdesk bash -c 'cd /home/QRDServer/data && /home/QRDServer/bin/QRDesk-utils doctor --domain rd.example.com'
+# Self-check: file permissions, default password, certificate and address (--host takes a domain or an IP)
+sudo -u qrdesk bash -c 'cd /home/QRDServer/data && /home/QRDServer/bin/QRDesk-utils doctor --host rd.example.com'
 ```
+
+The "Key-bound TLS certificate" section of `doctor` shows whether the key-bound certificate matches this server's key, how many days are left, and its SHA-256 fingerprint. The server also logs the fingerprint at start (`key-bound TLS certificate SHA-256 …`).
 
 `QRDesk-utils` must be run in the data directory as `qrdesk`. The data directory is mode 750 and owned by `qrdesk`, so an ordinary admin account cannot `cd` into it: put the `cd` inside `sudo -u qrdesk bash -c '…'`. Written as `cd /home/QRDServer/data && sudo -u qrdesk …`, the `cd` fails and the command after it never runs.
 
@@ -112,7 +124,7 @@ Same-account access accepting only the new proof bound to the requesting device 
 
 Optional:
 
-- Web admin console: `QRD_ADMIN_WEB=Y`; by default only the server itself may reach it; for LAN access set `QRD_ADMIN_WEB_ALLOW` to the source subnets (e.g. `192.168.1.0/24`); then visit `https://rd.example.com:21120/admin/`.
+- Web admin console: `QRD_ADMIN_WEB=Y`; by default only the server itself may reach it; for LAN access set `QRD_ADMIN_WEB_ALLOW` to the source subnets (e.g. `192.168.1.0/24`); then visit `https://rd.example.com:21120/admin/`. With an IP address only, visit `https://192.168.1.10:21120/admin/`: browsers do not trust the key-bound certificate and warn that the connection is not secure; compare the SHA-256 fingerprint in the browser's certificate details with the one from `doctor` (section 6) or the server log, then proceed.
 - Encrypted backups: see section 6 of [operations.en.md](operations.en.md).
 - P2P helpers: `UDP_PUNCH` (UDP hole punching) and `QRD_IPV6_PUNCH` (forward both peers' public IPv6 addresses so they can connect directly over IPv6) are both on by default and rarely need changing; the server itself needs no IPv6. Set to `N`, clients use only IPv4 punching or the relay.
 

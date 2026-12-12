@@ -26,6 +26,10 @@ pub struct Config {
     pub token: String,
     /// PEM of the CA to trust in addition to the system roots.
     pub ca_pem: Option<Vec<u8>>,
+    /// b47 (doc 22): the main server's public key (`QRD_RELAY_SERVER_KEY`,
+    /// the clients' Key). With it, the main server's key-bound certificate
+    /// is accepted too, so `QRD_RELAY_REGISTER` may name an IP address.
+    pub server_key: Option<Vec<u8>>,
     pub port: u16,
     pub udp: bool,
     pub version: String,
@@ -57,10 +61,20 @@ pub fn config_from(
     } else {
         Some(std::fs::read(&ca).map_err(|e| format!("QRD_RELAY_CA {ca}: {e}"))?)
     };
+    let sk = get("QRD_RELAY_SERVER_KEY").trim().to_owned();
+    let server_key = if sk.is_empty() {
+        None
+    } else {
+        match base64::decode(&sk) {
+            Ok(k) if k.len() == 32 => Some(k),
+            _ => return Err("QRD_RELAY_SERVER_KEY must be the server's public key (base64, as in the clients' Key)".to_owned()),
+        }
+    };
     Ok(Some(Config {
         server,
         token,
         ca_pem,
+        server_key,
         port,
         udp,
         version: version.to_owned(),
@@ -121,6 +135,9 @@ fn client(cfg: &Config) -> Result<reqwest::Client, String> {
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5))
         .no_proxy();
+    if let Some(pk) = &cfg.server_key {
+        return pinned::client(b, cfg.ca_pem.as_deref(), pk);
+    }
     if let Some(pem) = &cfg.ca_pem {
         let certs = pem_certs(pem);
         if certs.is_empty() {
@@ -132,6 +149,95 @@ fn client(cfg: &Config) -> Result<reqwest::Client, String> {
         }
     }
     b.build().map_err(|e| e.to_string())
+}
+
+/// b47 (doc 22): a reqwest client that accepts the usual chain (system roots
+/// plus `QRD_RELAY_CA`) or, failing that, the main server's key-bound
+/// certificate. reqwest here is the rustls 0.21 build on Linux, which is the
+/// only platform the relay is deployed on.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod pinned {
+    use rustls021 as rustls;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct Verifier {
+        webpki: rustls::client::WebPkiVerifier,
+        pk: Vec<u8>,
+    }
+
+    impl rustls::client::ServerCertVerifier for Verifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &rustls::Certificate,
+            intermediates: &[rustls::Certificate],
+            server_name: &rustls::ServerName,
+            scts: &mut dyn Iterator<Item = &[u8]>,
+            ocsp: &[u8],
+            now: std::time::SystemTime,
+        ) -> Result<rustls::client::ServerCertVerified, rustls::Error> {
+            match self
+                .webpki
+                .verify_server_cert(end_entity, intermediates, server_name, scts, ocsp, now)
+            {
+                Ok(v) => Ok(v),
+                Err(e) => {
+                    let secs = now
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    match hbb_common::qrd_tlspin::verify(&end_entity.0, &self.pk, secs) {
+                        Ok(_) => Ok(rustls::client::ServerCertVerified::assertion()),
+                        Err(hbb_common::qrd_tlspin::PinError::NoBinding) => Err(e),
+                        Err(p) => Err(rustls::Error::General(format!("{e}; {p}"))),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn client(
+        b: reqwest::ClientBuilder,
+        ca_pem: Option<&[u8]>,
+        pk: &[u8],
+    ) -> Result<reqwest::Client, String> {
+        let mut roots = rustls::RootCertStore::empty();
+        if let Ok(native) = rustls_native_certs::load_native_certs() {
+            for c in native {
+                let _ = roots.add(&rustls::Certificate(c.0));
+            }
+        }
+        if let Some(pem) = ca_pem {
+            let mut rd = std::io::BufReader::new(pem);
+            for c in rustls_pemfile::certs(&mut rd).map_err(|e| format!("QRD_RELAY_CA: {e}"))? {
+                roots
+                    .add(&rustls::Certificate(c))
+                    .map_err(|e| format!("QRD_RELAY_CA: {e}"))?;
+            }
+        }
+        let cfg = rustls::ClientConfig::builder()
+            .with_safe_defaults()
+            .with_custom_certificate_verifier(Arc::new(Verifier {
+                webpki: rustls::client::WebPkiVerifier::new(roots, None),
+                pk: pk.to_vec(),
+            }))
+            .with_no_client_auth();
+        b.use_preconfigured_tls(cfg)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod pinned {
+    pub fn client(
+        _b: reqwest::ClientBuilder,
+        _ca_pem: Option<&[u8]>,
+        _pk: &[u8],
+    ) -> Result<reqwest::Client, String> {
+        Err("QRD_RELAY_SERVER_KEY is supported on Linux only".to_owned())
+    }
 }
 
 /// One heartbeat; `Ok((addr, interval))` from the server's answer.

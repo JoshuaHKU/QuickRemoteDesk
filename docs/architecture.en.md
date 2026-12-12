@@ -122,6 +122,8 @@ All extensions are optional new fields: older versions simply ignore them, exist
 
 ## 5. Account and device API
 
+The API is HTTPS (PORT+4). The server can hold two certificates and picks one by the host name the client sends in the TLS handshake (SNI): a domain covered by the CA certificate in `tls/` gets the CA certificate (browsers, clients connecting by domain); a client connecting by IP (no SNI) or naming another host gets the **key-bound certificate**. That is a self-signed ECDSA P-256 certificate the server creates in its data directory at start (`qrd-tls-pinned.crt`, 365 days, renewed automatically when fewer than 30 are left, `QRD_TLS_PINNED=N` turns it off), carrying a private extension (OID `2.25.22889926539105073`) with an Ed25519 signature by the server key `id_ed25519` over the certificate's public key and expiry. The client first verifies the certificate normally (system roots, or the private CA built into internal builds); if that fails it checks this signature with the Key in its configuration and, if valid, accepts the certificate without looking at host names. The TLS handshake still proves the peer holds the certificate's private key. So a server address given as an IP gets all account features, but the Key is required.
+
 ### 5.1 Two identities
 
 | Identity | Usage | Proof |
@@ -135,7 +137,7 @@ The server's responses are signed with the server private key (`QRD1R\n<path>\n<
 
 | Endpoint | Identity | Purpose |
 |---|---|---|
-| `GET /api/qrd/caps` | none | Server capability list (signed); the client hides unsupported features accordingly |
+| `GET /api/qrd/caps` | none | Server capability list (signed); the client hides unsupported features accordingly. With the key-bound certificate in service it lists feature `tls_pinned` and the certificate fingerprint `tls_fp` |
 | `POST /api/sysinfo`, `/api/sysinfo_ver` | Device | Report platform, version, NICs, device name |
 | `POST /api/heartbeat` | Device | Heartbeat; also delivers queued commands (pushed upgrades, disconnects, wake results) and account binding changes |
 | `POST /api/audit/conn`, `/file`, `/alarm` | Device | Access records: connections, file transfers, security alarms |
@@ -229,7 +231,7 @@ Devices report their NIC MAC addresses (virtual adapters, VPN taps and randomize
 
 | Threat | Measures |
 |---|---|
-| Server impersonation | The client verifies signaling with the server Key (connection refused if the Key does not match) and the signature of every API response; the HTTPS certificate is verified separately |
+| Server impersonation | The client verifies signaling with the server Key (connection refused if the Key does not match) and the signature of every API response; the HTTPS certificate is verified separately: a CA certificate by host name, the key-bound certificate by the Key (it cannot be made without the server private key; without a Key it is always refused) |
 | Session eavesdropping | Sessions are end-to-end encrypted; the server and relay see only ciphertext |
 | Device impersonation | Device requests are signed with the device private key, and the server verifies them against the registered public key; the signature covers a nonce and replays are refused (only this format with `QRD_SIG_NONCE=Y`); a device whose key is replaced loses its account binding and raises an alarm |
 | Token theft / captured proofs | Only token hashes are stored; signaling uses only one-time proofs, never raw tokens; proofs are bound to the requesting device, and the controlled side also checks the requester's device-key signature before skipping the password (only this kind with `QRD_RDV_P1=N`); rate-limited per token per minute; the client sends token-carrying API requests over HTTPS only |

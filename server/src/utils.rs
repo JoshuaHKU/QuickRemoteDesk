@@ -90,11 +90,13 @@ Available Commands:
     admin-allow rm <address|range>
 
   Diagnostics:
-    doctor [--domain D] [--ca CA.pem] [--cert P] [--key P]
+    doctor [--host H] [--ca CA.pem] [--cert P] [--key P]
                                                  Local checks: file ownership, default admin
-                                                 password, outbound connections, and the TLS
-                                                 certificate: loads with its key, not expired,
-                                                 covers D, chains to CA.pem
+                                                 password, outbound connections, the TLS
+                                                 certificate (loads with its key, not expired,
+                                                 covers domain H, chains to CA.pem) and the
+                                                 key-bound certificate (H may be an IP address;
+                                                 --domain is an alias of --host)
     doctor devices [--port P]                    Which scheme/Host each device uses for the API
     doctor <server-address> [--port P]           Check a server's TCP ports P-2 ... P+4 from
                                                  here (P = base port, default 21116)
@@ -906,9 +908,21 @@ async fn doctor_local(args: &[String]) {
             qrdeskserver::listener::DEFAULT_TLS_KEY.to_owned(),
         )
     });
-    let domain = flag("--domain");
+    // b47: --host takes a domain or an IP address (--domain kept as an alias).
+    let host = flag("--host").or_else(|| flag("--domain"));
+    let host_is_ip = host
+        .as_deref()
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok())
+        .unwrap_or(false);
+    let domain = if host_is_ip { None } else { host.clone() };
     let ca = flag("--ca");
     println!("TLS certificate:");
+    if host_is_ip {
+        println!(
+            "  NOTE   {} is an IP address: QRDesk clients verify the key-bound certificate (below), not this one",
+            host.as_deref().unwrap_or_default()
+        );
+    }
     let key_path = std::path::Path::new(&key);
     let checks = qrdeskserver::listener::check_cert(
         std::path::Path::new(&cert),
@@ -920,9 +934,50 @@ async fn doctor_local(args: &[String]) {
     for (ok, line) in checks {
         println!("  {}  {line}", if ok { "OK   " } else { "WRONG" });
     }
+    doctor_pinned();
 
     // Nothing here should talk to the upstream vendor.
     doctor_outbound();
+}
+
+/// b47 (doc 22): the key-bound certificate in the data directory.
+fn doctor_pinned() {
+    use hbb_common::qrd_tlspin;
+    println!("Key-bound TLS certificate (for clients that connect by IP):");
+    if !qrdeskserver::tls_pinned::enabled() {
+        println!("  OK     off (QRD_TLS_PINNED=N): only the CA certificate is served");
+        return;
+    }
+    let path = std::path::Path::new(qrdeskserver::tls_pinned::CERT_FILE);
+    let cert = match qrdeskserver::listener::load_certs(path) {
+        Ok(c) => c.into_iter().next().unwrap_or_default(),
+        Err(_) => {
+            println!(
+                "  NOTE   {} not found here (run doctor from the data directory; the server creates it at start)",
+                path.display()
+            );
+            return;
+        }
+    };
+    let pk = std::fs::read_to_string("id_ed25519.pub")
+        .ok()
+        .and_then(|s| base64::decode(s.trim()).ok());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match pk {
+        None => println!("  WRONG  id_ed25519.pub not readable: cannot check the binding"),
+        Some(pk) => match qrd_tlspin::verify(&cert, &pk, now) {
+            Ok(na) => println!(
+                "  OK     bound to this server's key, valid {} more days (renewed automatically)",
+                na.saturating_sub(now) / 86400
+            ),
+            Err(e) => println!("  WRONG  {e} (restart the server to make a new one)"),
+        },
+    }
+    println!("  OK     SHA-256 fingerprint {}", qrd_tlspin::fingerprint(&cert));
+    println!("         (compare with the browser's certificate details when opening the console by IP)");
 }
 
 fn doctor_outbound() {

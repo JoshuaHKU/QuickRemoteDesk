@@ -55,6 +55,9 @@ pub struct Item {
     /// API item only (b45): the server's relays as this device reaches them
     /// (`qrd_relay_probe::list_json`); null when the server lists none.
     pub relays: Value,
+    /// API item only (b47): "ca" (a CA-issued certificate) or "key" (the
+    /// server's certificate, accepted because it is bound to the Key).
+    pub tls: &'static str,
 }
 
 impl Item {
@@ -72,6 +75,7 @@ impl Item {
             server_version: String::new(),
             cert_days: None,
             relays: Value::Null,
+            tls: "",
         }
     }
     fn to_json(&self) -> Value {
@@ -83,6 +87,7 @@ impl Item {
             "server_version": self.server_version,
             "cert_days": self.cert_days,
             "relays": self.relays,
+            "tls": self.tls,
         })
     }
 }
@@ -225,6 +230,10 @@ fn now_secs() -> i64 {
 /// Classify a TLS / connect error from reqwest into a reason code.
 pub fn classify_http_error(e: &str) -> &'static str {
     let l = e.to_lowercase();
+    // b47: hbb_common::qrd_tlspin::PinError texts.
+    if l.contains("bound to a different server key") {
+        return "cert_key_mismatch";
+    }
     if l.contains("notvalidforname")
         || l.contains("not valid for")
         || l.contains("hostname mismatch")
@@ -268,12 +277,10 @@ async fn test_api(api: &str, host: &str, key: &str) -> Item {
         return Item::new("api", State::Fail, "api_unreachable", "");
     }
     let _ = host;
-    if api_host_is_ip(api) {
-        // The private CA certificate names a domain; an IP never matches it.
-        return Item::new("api", State::Fail, "api_ip", api);
-    }
+    // b47 (doc 22): an address by IP is fine -- the server's key-bound
+    // certificate is checked against the Key being tested.
     let url = format!("{}/api/qrd/caps", api.trim_end_matches('/'));
-    let client = match crate::hbbs_http::create_api_client_async(&url) {
+    let client = match crate::hbbs_http::create_api_client_async_with_key(&url, key) {
         Ok(c) => c,
         Err(e) => return Item::new("api", State::Fail, "api_unreachable", e.to_string()),
     };
@@ -312,6 +319,13 @@ async fn test_api(api: &str, host: &str, key: &str) -> Item {
             .to_owned()
     };
     let (ts, sig) = (header("x-qrd-ts"), header("x-qrd-sig"));
+    // b47: which kind of certificate was accepted ("ca" / "key").
+    let tls = resp
+        .extensions()
+        .get::<reqwest::tls::TlsInfo>()
+        .and_then(|i| i.peer_certificate())
+        .map(tls_kind)
+        .unwrap_or("");
     let body = match resp.bytes().await {
         Ok(b) => b,
         Err(e) => return Item::new("api", State::Fail, "api_unreachable", e.to_string()),
@@ -320,6 +334,11 @@ async fn test_api(api: &str, host: &str, key: &str) -> Item {
         Ok(()) => {
             let mut it = Item::new("api", State::Ok, "", api);
             (it.server_version, it.cert_days) = caps_extras(&body);
+            it.tls = tls;
+            if tls == "key" {
+                // The CA certificate's days do not apply to this connection.
+                it.cert_days = None;
+            }
             // b45: each relay the server lists, measured from here.
             #[cfg(not(target_os = "ios"))]
             {
@@ -333,6 +352,14 @@ async fn test_api(api: &str, host: &str, key: &str) -> Item {
             it
         }
         Err(r) => Item::new("api", State::Fail, r, api),
+    }
+}
+
+/// b47: "key" for a certificate bound to a server key, else "ca".
+pub fn tls_kind(cert_der: &[u8]) -> &'static str {
+    match hbb_common::qrd_tlspin::parse(cert_der) {
+        Some(p) if p.ext.is_some() => "key",
+        _ => "ca",
     }
 }
 
@@ -389,6 +416,17 @@ pub async fn run_blocking(host: String, key: String, relay: String, api: String)
 mod tests {
     use super::*;
     use hbb_common::sodiumoxide::crypto::{hash::sha256, sign};
+
+    #[test]
+    fn key_bound_errors_and_kind() {
+        // hbb_common::qrd_tlspin::PinError::WrongKey as reqwest reports it.
+        assert_eq!(
+            classify_http_error("error sending request: client error (Connect): certificate is bound to a different server key"),
+            "cert_key_mismatch"
+        );
+        assert_eq!(classify_http_error("invalid peer certificate: UnknownIssuer"), "cert_invalid");
+        assert_eq!(tls_kind(b"not a certificate"), "ca");
+    }
 
     #[test]
     fn caps_extras_read_version_and_cert_days() {
