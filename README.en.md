@@ -2,40 +2,228 @@
 
 # QuickRemoteDesk
 
-Self-hosted remote desktop for Windows / macOS. The client is **QRDesk**; the server side consists of **QRDeskServer** (signaling) and **QRDeskRelay** (relay), plus the command-line tool **QRDesk-utils**.
+**QRDesk** is a fast remote desktop tool for Windows and macOS. It is a deep rework of the open-source [RustDesk](https://github.com/rustdesk/rustdesk) and its server [rustdesk-server](https://github.com/rustdesk/rustdesk-server), released under **AGPL-3.0**.
 
-QuickRemoteDesk is a modified version of the open-source [RustDesk](https://github.com/rustdesk/rustdesk) and its server [rustdesk-server](https://github.com/rustdesk/rustdesk-server), released under **AGPL-3.0**. It does not include any built-in public server: you must deploy your own server before using it.
+It is built for low-bandwidth environments and heavily optimized for controlling a Mac from Windows. Key features:
 
-## Main differences from upstream
+1. **Windows ⇄ macOS:** Windows and Macs connect to and control each other in both directions.
+2. **About 80% less CPU on a macOS host:** one fifth of what upstream uses.
+3. **Built for low bandwidth:** deep optimization for cross-border and very long-distance connections. Even very low bandwidth is enough to connect, and the picture stays smooth and usable on poor links.
+4. **Self-hosted server, passwordless access between devices on the same account:** you run your own server and relays. This suits companies and teams where one person manages many devices at once, especially a mix of Windows PCs and Macs.
+5. **macOS virtual display and privacy screen:** a Mac mini or other small Mac with no monitor attached can be controlled remotely in high definition.
+6. **Optimized for IPv6 direct connections:** even with only a public IPv6 address you can self-host the server and manage your devices. IPv6 direct connections use UDP (KCP); direct connections over a LAN or VPN support both TCP and UDP.
 
-| Area | QuickRemoteDesk |
+QRDesk has **no built-in public server**: deploy your own before using it. The server side has three programs:
+
+- **QRDeskServer**: signaling;
+- **QRDeskRelay**: relay;
+- **QRDesk-utils**: command-line tool.
+
+---
+
+## Compared with RustDesk
+
+| Area | RustDesk 1.4 (open source) | QRDesk 1.0 |
+|---|---|---|
+| macOS host capture and encoding | Captures BGRA frames and converts colour on the CPU before encoding | ScreenCaptureKit captures NV12 directly; the IOSurface goes zero-copy into VideoToolbox hardware encoding, and the CPU never touches the pixels |
+| macOS host CPU (5K screen, moving content) | 45.6% | **9.0%** |
+| Detecting whether the screen changed | Compares the whole screen byte by byte every frame | ScreenCaptureKit reports it; unchanged frames are dropped in the capture callback |
+| Video frame delivery acknowledgement | Native clients don't send one. The host treats "handed to the local network stack" as "delivered", so on poor links frames queue for seconds | Every frame is acknowledged; bitrate follows real goodput and queueing delay |
+| Bitrate control | Average bitrate only; VideoToolbox was measured overshooting by about 2.5× | Hard bitrate ceiling, plus send pacing |
+| When bandwidth runs short | Picture quality is lowered | Frame rate drops first (30→20→15→10→5); resolution drops only at the last rung; optional "keep resolution" |
+| Encoded size | The host screen's native size | No larger than the pixels the viewer's window actually shows |
+| Relay | TCP | TCP and UDP (KCP), optional XOR FEC |
+| Connection path | Hole punching, falling back to the relay; one path for the whole session | Adds direct IPv6 and direct private (VPN / LAN) paths; searches for a better path in the background and switches mid-session without interruption |
+| macOS virtual display | None | Up to 4, matched to the controlling side's screen size and scale (HiDPI, up to 6144×3840 pixels), can act as a second screen |
+| Server | Built-in public server | None built in; a first-run wizard sets up your own server and tests connectivity item by item |
+| Accounts and devices | The open-source server has no accounts | The server has its own accounts; devices on the same account connect without a password and appear in "My devices" automatically |
+| Dynamic DNS for the server | None | Built-in DDNS (IPv4 / IPv6) for Alibaba Cloud, Tencent Cloud DNSPod, Huawei Cloud and Cloudflare |
+
+> How the CPU figures were measured:
+> - one Mac with a 5120×2880 screen and continuously moving content;
+> - one binary, switching A/B between the old and new capture/encode paths;
+> - numbers are the host process's CPU as shown by `top`.
+>
+> A static screen costs close to 0 in both, so an idle session shows no difference.
+
+---
+
+## 1. Windows ⇄ macOS
+
+- **Both directions:** Windows controls a Mac, a Mac controls Windows, and same-platform control works too. Packages are a Windows installer and a macOS zip.
+- **Mac hosts:**
+  - a FileVault-encrypted Mac can be restarted remotely with an authenticated restart, which reboots with the unlock credentials so nobody has to type the password on site;
+  - remote log-out;
+  - the first launch walks you through granting Screen Recording and Accessibility permissions.
+- **Windows hosts:** run as a system service, so the lock screen, the sign-in screen and UAC prompts can all be controlled.
+- **Controlled-side prompt window:**
+  - cannot be closed while a connection is open, and is shown for same-account connections too, so the person at the computer always knows who is using it;
+  - can be collapsed into a small edge strip, and gets out of the way after authorization;
+  - shows the remote account, the device name, the authentication method and the input types in use (keyboard, mouse, clipboard, files).
+
+## 2. macOS host: CPU cut to one fifth of upstream
+
+When RustDesk is controlled on a Mac, most of the CPU goes into moving pixels around, not into encoding. A 5K frame is about 59 MB. QRDesk removes these costs one by one:
+
+| Change | Effect |
 |---|---|
-| Server | No built-in public server; on first launch a wizard asks for the domain and Key and tests connectivity item by item |
-| Accounts | The server has its own account and device API (HTTPS); devices of the same account connect to each other without a password (on a one-time proof bound to the device plus a device signature), an account's devices appear automatically in "My devices", and their names are shown under Recent / Favorites / LAN too; an optional local "app password" is asked for when the app opens |
-| UI | Left-hand navigation (Home / My devices / Recent / Favorites / LAN); device cards and list; the settings page is organized by purpose into General, This device, Remote control, Network, Account & security, Updates, About |
-| Sessions | Four toolbar menus (Display / Quality / Input / Session); quality badge and stats bar (latency, frame rate, bitrate, codec, transmitted resolution, path, encode/decode time); shows the reason for downgrading when bandwidth is insufficient (reported by the controlled side); a session starts on the fastest path to connect, then looks for a better one in the background (for example a direct path on the same LAN or VPN) and moves to it mid-session without interruption, moving back if it gets worse; after the local network changes (Wi-Fi switch, VPN down) sessions resume or reconnect by themselves; with several devices of your account open at once, the clipboard can be shared between them |
-| Controlled-side prompt window | Cannot be closed (also shown for same-account connections), can be collapsed into a small edge-docked strip or minimized, and gets out of the way after authorization (minimized to the Dock on macOS); shows the remote account, device name, authentication method and the input types "in use"; the privacy screen can be turned on right away from the controlled side; list of multiple connections |
-| Network | Hole punching, direct IPv6 (when both sides have public IPv6, even if IPv4 needs a relay), private-network (VPN) candidates, relay over TCP and UDP (KCP, optional FEC); remembers the route chosen for each peer; no third-party STUN servers |
-| macOS | Virtual display (as a secondary screen), ScreenCaptureKit capture, VideoToolbox zero-copy encoding, FileVault authenticated restart, remote log-out |
-| Operations | Access records and alert notifications, Wake-on-LAN (sent by this computer when it is on the same subnet, otherwise by an online device on that subnet chosen by the server), signed release distribution with staged channels (channel and signing time are part of the signed manifest; promotion means signing again), encrypted backups, web admin console (viewing, plus common account, device, release and alert actions), one-shot install script |
+| ScreenCaptureKit outputs NV12 (YUV) instead of BGRA | Hardware encoders want YUV anyway, so the full-screen colour conversion on the CPU is gone for every frame. This is the biggest single gain |
+| Zero-copy IOSurface into VideoToolbox | The captured GPU surface goes straight to the hardware encoder; the CPU no longer reads or writes pixels. This step alone takes CPU from 15.6% to 9.0% |
+| No more full-screen byte comparison | To see whether the screen changed, upstream compared 59 MB and copied another 59 MB every frame. ScreenCaptureKit now reports unchanged frames, and the callback drops them |
+| Capture buffers are no longer pre-zeroed | Removes one needless full-frame write |
+| Capture capped at 30 fps | Matches the session's frame-rate ceiling instead of capturing 60 fps for nothing |
+
+- **Result:** A/B on the same binary, CPU goes from 45.6% to 9.0%, about one fifth. The controlled Mac's fans stay quiet, and laptops use less power.
+- **Fallback switches:** if you hit a compatibility problem, an environment variable reverts the change without reinstalling:
+  - `RUSTDESK_VT_ZEROCOPY=0` returns to the ordinary hardware-encoding path;
+  - `RUSTDESK_SCK_BGRA=1` returns to BGRA capture.
+
+## 3. Low bandwidth, cross-border and long-distance connections
+
+Upstream works well on good networks. On cross-border links, phone hotspots or lossy VPNs, though, the picture tends to turn into a slideshow, or latency keeps building up to several seconds. There are three root causes:
+
+- the host never knows whether a frame arrived;
+- the actual bitrate exceeds what the link can carry;
+- TCP is the only transport.
+
+QRDesk addresses this in five ways.
+
+### 1. Measure what the link actually delivers
+
+- **Delivery acknowledgements:** the controlling side acknowledges every frame. From that, the host measures queueing delay and real goodput. As soon as a queue appears, the bitrate ceiling drops to 0.85× of goodput so the queue drains.
+- **Detect starved links:** under heavy loss, latency does not always rise. Instead, the sender spends most of its time waiting for acks while delivering far less than it sends. This case lowers the bitrate too.
+- **No false cuts:** stalls caused by loss and retransmission are told apart from real capacity shortages; stalls don't lower the bitrate.
+- **Remember the result:** each peer's settled ceiling is kept for 30 minutes, and the next session starts from it.
+
+### 2. Keep the bitrate under its target
+
+- **Hard ceiling:** with only an average bitrate set, VideoToolbox was measured turning a 3.3 Mbps target into 8.2 Mbps. QRDesk adds a hard ceiling of 1.5× the target over 1 second.
+- **Send pacing:** when more than 1.5× the target went out in the last second, the next capture waits instead of pushing more into a congested link.
+
+### 3. Frame rate first, sharpness last
+
+- **Frame-rate ladder:** when bandwidth runs short, the frame rate steps down: 30 → 20 → 15 → 10 → 5. Fewer frames means more bits per frame, so text stays sharp.
+- **Resolution last:** only if the lowest rung is still too much does the capture shrink to 2/3, then 1/2. Stepping back up needs measured bandwidth as evidence, so it does not flap.
+- **Keep resolution (optional):** lower only the frame rate and never the capture resolution. Good for reading documents and code.
+- **Encode at the viewer's window size:** when the viewer's window shows the remote screen scaled down, the host encodes at the window's actual pixel size instead of sending resolution nobody sees.
+- **Say why:** every time it steps down, the host tells the controlling side why (bandwidth, frame rate or resolution). The session stats bar shows the actual reason, not a vague "poor network".
+
+### 4. Better transport paths
+
+- **UDP relay:**
+  - the relay speaks KCP over UDP, and the controller-to-relay and relay-to-host legs each handle their own retransmission, with optional XOR FEC on top;
+  - in a local simulation with 15% loss, FEC cut median latency from 181 ms to 93 ms.
+- **Direct private paths:** when both sides are on the same LAN or VPN, the session uses the private address directly (TCP or KCP/UDP) instead of detouring through a public relay.
+- **Switch paths mid-session:**
+  - the session starts on whichever path connects first, keeps looking for a better one in the background, switches to it without interruption, and switches back if it gets worse;
+  - when the local network changes (Wi-Fi switch, VPN drop), the session resumes or reconnects by itself.
+- **Avoid VPN MTU black holes:** some VPNs silently drop large packets without sending ICMP. QRDesk limits TCP segments to 1240 bytes on direct private paths to stay clear of this.
+
+### 5. Visible
+
+The session stats bar shows:
+
+- latency, frame rate, bitrate and codec;
+- the resolution actually transmitted;
+- the current path (direct / VPN / IPv6 / TCP relay / UDP relay);
+- encode and decode time.
+
+## 4. Self-hosted server and passwordless access on one account
+
+You deploy the whole server side (QRDeskServer + QRDeskRelay) yourself; no data passes through any third party.
+
+- **Accounts and "My devices":**
+  - the server has its own account and device API (HTTPS);
+  - devices signed in to the same account appear in "My devices" automatically, so nobody has to note down IDs;
+  - their names also show under Recent / Favorites / LAN.
+- **Passwordless on one account:**
+  - devices on the same account connect to each other without a password;
+  - access rests on a one-time proof bound to the device plus a device signature, not on a shared password.
+- **One person, many devices:**
+  - open sessions to several devices at once and share the clipboard between those devices of your account;
+  - Wake-on-LAN: sent directly when you are on the same subnet, otherwise the server picks an online device on that subnet to send it.
+- **Team operations:**
+  - access records and alert notifications;
+  - signed release distribution with staged channels: clients update themselves, test channel first, then stable;
+  - encrypted backups;
+  - web admin console: view, plus common account, device, release and alert actions;
+  - one-shot install script.
+- **Multiple relays:** register several relays, and clients pick the best by measurement.
+- **Local protection:** an optional "app password" must be entered before QRDesk opens.
+
+## 5. macOS virtual display and privacy screen
+
+### Virtual display
+
+RustDesk has no virtual display on macOS. QRDesk implements one with the system's own CGVirtualDisplay, so **no driver and no HDMI dummy plug are needed**.
+
+- **Macs with no monitor:** a Mac mini or Mac Studio without a monitor can be controlled remotely in high definition, and its resolution can be set normally.
+- **Matches the controlling screen:**
+  - on connect, the controlling side tells the host its main screen's size and scale, and the host creates a virtual display with the same proportions;
+  - HiDPI (Retina) is supported, up to 6144×3840 pixels;
+  - whether you connect from a 4K monitor or a laptop, the picture fills the window exactly, with no black bars.
+- **Second screen:**
+  - during a session you can add a temporary second screen to the Mac, shown in its own window on the controlling side, and choose which side of the main screen it sits on;
+  - it is removed automatically when the session ends;
+  - if the app crashes, a leftover virtual display is cleaned up on the next start.
+- **Persistent or temporary:**
+  - up to 4 displays, each persistent (present from boot) or only for the duration of a session;
+  - manage them from the tray, the settings page or the command line (`QRDesk --vdisplay`).
+- **Stable identity:** each virtual display has a stable identity, so macOS remembers its arrangement and resolution.
+
+### Privacy screen
+
+- When on, the host's physical screens go black and local keyboard and mouse input is blocked, so nobody nearby can see what is being done remotely.
+- The controlling side can turn it on during a session, and the person at the host can turn it on with one click in the prompt window.
+
+## 6. IPv6 direct connections and self-hosting on IPv6
+
+Many home broadband lines have public IPv6, while IPv4 often sits behind the carrier's NAT. QRDesk is optimized for exactly this.
+
+- **Direct IPv6:**
+  - when both sides have public IPv6, they connect directly over IPv6 (KCP over UDP), even if IPv4 can only use the relay;
+  - only global unicast addresses are forwarded, and no third-party STUN server is used.
+- **Server on IPv6:**
+  - the signaling server and the relay can listen on IPv6;
+  - on hosts with several IPv6 addresses, the relay replies from the address each packet was sent to, so clients don't miss replies sent from the wrong source address.
+- **Built-in DDNS:**
+  - the server updates its own DNS records, both A (IPv4) and AAAA (IPv6);
+  - providers: Alibaba Cloud, Tencent Cloud DNSPod, Huawei Cloud and Cloudflare;
+  - configure it in the web admin console; records are updated when the address changes, and failures raise alerts;
+  - when the IPv6 prefix of a home line changes, the domain name follows.
+- **Troubleshooting:** both ends log lines starting with `IPv6`, so you can see at a glance which path a session used.
+
+## 7. User interface
+
+- Paid-feature entry points that don't work in upstream's open-source build are removed.
+- Left-hand navigation: Home / My devices / Recent / Favorites / LAN; devices shown as cards or a list.
+- Settings grouped by purpose: General, This device, Remote control, Network, Account & security, Updates, About.
+- First-run wizard.
+- The session toolbar is reduced to four menus: Display, Quality, Input, Session.
 
 ## Supported platforms
 
 | Platform | Status |
 |---|---|
 | Windows 10/11 x64 | Supported, tested |
-| macOS 12.3+ (Apple Silicon) | Supported, tested; Intel Macs not tested |
-| Linux, Android, iOS | **Not supported**. The upstream code is still in the repository, but whether it compiles or works has not been verified; the features added by this project (My devices, the prompt window, virtual display, release distribution, etc.) have not been implemented for these platforms. You are welcome to try on your own, but please do not file issues based on that |
-| Server | Linux x86_64 + systemd (tested on Ubuntu 22.04/24.04) |
+| macOS 12.3+ (Apple Silicon) | Supported, tested; Intel Macs untested |
+| Linux, Android, iOS | **Not supported.** The upstream code is still in the repository, but whether it builds or works has not been checked, and this project's new features were not implemented for these platforms. Feel free to try, but please don't file issues about them |
+| Server | Linux x86_64 + systemd (tested on Ubuntu 22.04 / 24.04) |
+
+## Quick start
+
+1. **Deploy the server:** follow [docs/install-server.en.md](docs/install-server.en.md) to install QRDeskServer and QRDeskRelay on a Linux server. The account API uses HTTPS, so you need a domain name and a certificate from a public CA.
+2. **Install the client:** download the Windows installer or the macOS zip from [Releases](https://github.com/JoshuaHKU/QuickRemoteDesk/releases), then follow [docs/install-client.en.md](docs/install-client.en.md). On a Mac, grant Screen Recording and Accessibility permissions.
+3. **First launch:** enter the server's domain name and Key in the wizard and test connectivity item by item. Then sign in, and the devices on your account appear in "My devices".
 
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `client/` | Client (Rust + Flutter) |
-| `server/` | Server (Rust): QRDeskServer, QRDeskRelay, QRDesk-utils, plus systemd units and the install script `install.sh` |
+| `server/` | Server (Rust): QRDeskServer, QRDeskRelay, QRDesk-utils, plus the systemd units and the install script `install.sh` |
 | `release-tools/` | Release signing tool `qrd-sign.py` (for automatic updates) |
-| `docs/` | Documentation, see the table below |
+| `docs/` | Documentation, see below |
 
 ## Documentation
 
@@ -46,10 +234,10 @@ QuickRemoteDesk is a modified version of the open-source [RustDesk](https://gith
 | [docs/install-client.en.md](docs/install-client.en.md) | Client installation: Windows, macOS, first-run wizard, installers with a preset server |
 | [docs/operations.en.md](docs/operations.en.md) | Operations: accounts, devices, access records, alerts, release distribution, backup and restore, upgrades, version compatibility, logs and troubleshooting |
 | [docs/build.en.md](docs/build.en.md) | Building the client and server from source |
-| [server/docs/environment-variables.md](server/docs/environment-variables.md) | All server configuration options and environment variables |
+| [server/docs/environment-variables.md](server/docs/environment-variables.md) | Every server option and environment variable |
 
 ## License
 
-This project is released under the [GNU AGPL-3.0](client/LICENCE). RustDesk's copyright belongs to its authors; the modifications in this repository are likewise provided under AGPL-3.0. If you modify it and offer it as a service to others, you must provide the corresponding source code to your users as required by the AGPL.
+This project is released under the [GNU AGPL-3.0](client/LICENCE). RustDesk's copyright belongs to its authors, and the modifications in this repository are likewise offered under AGPL-3.0. If you modify it and offer it as a service to others, the AGPL requires you to provide the corresponding source code to those users.
 
 "RustDesk" is the name of its owner. QuickRemoteDesk is not affiliated with the official RustDesk project.
