@@ -1,0 +1,18 @@
+# QRDeskServer / QRDeskRelay logs. Install as /etc/logrotate.d/qrdeskserver.
+# The units append to these files (StandardOutput=append:...), so the process
+# keeps its file descriptor: copytruncate instead of a rename + signal.
+/home/QRDServer/logs/*.log /home/QRDServer/logs/*.error {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    # Rotate as the service account. logs/ belongs to qrdesk,
+    # so as root a compromised service could swap a log for a symlink and have
+    # root copy or truncate any file. install.sh makes the log files qrdesk's
+    # (systemd would otherwise create them as root, and qrdesk could not
+    # truncate them).
+    su qrdesk qrdesk
+}

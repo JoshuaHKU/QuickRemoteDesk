@@ -1,0 +1,253 @@
+[中文](architecture.md)
+
+# QuickRemoteDesk detailed design
+
+This document describes the actual implementation of QuickRemoteDesk 1.0: components and processes, ports, connection setup, protocol extensions, the account and device API, release distribution, the web admin console, the security model and version compatibility. For the complete list of configuration options see [server/docs/environment-variables.md](../server/docs/environment-variables.md).
+
+## 1. Components
+
+| Component | Language | Role |
+|---|---|---|
+| QRDesk (client) | Rust core + Flutter UI | The same program is both the controlling and the controlled side |
+| QRDeskServer | Rust | Signaling (ID registration, hole punching, relay scheduling) + account and device API (HTTP/HTTPS) + web admin console |
+| QRDeskRelay | Rust | Relay: TCP, WebSocket, UDP (KCP) |
+| QRDesk-utils | Rust | Local administration commands on the server: accounts, tokens, access records, releases, backups, self-check |
+
+The only main languages are Rust and Dart. Platform glue (Objective-C, C++, Swift, Kotlin) only gets bug fixes, no new features. Scripts are written in Python. The web admin console is static pages plus vanilla JS compiled into the server binary, with no front-end build step.
+
+### 1.1 Client processes
+
+| Process | Arguments | Role |
+|---|---|---|
+| Main window | none | UI: navigation, devices, settings; session windows are also spawned from it |
+| Service | `--service` (Windows service / macOS root LaunchDaemon) | Supervises the controlled process; performs operations that need elevated privileges, such as installing updates, log-out and authenticated restart |
+| Controlled process | `--server` | Captures the screen and injects input in the user session; on Windows it is launched by the service as SYSTEM, on macOS by a LaunchAgent; restarted automatically after a crash |
+| Prompt window | `--cm` | The controlled side's connection manager window: shows who is connected, permission toggles, disconnect; cannot be closed while connected, can be collapsed or minimized |
+| Tray | `--tray` | Tray icon and menu |
+
+Processes communicate via local IPC (Unix sockets / Windows named pipes). The controlled process merges each connection's input activity into at most one message per connection per second and sends it to the prompt window (`Data::QrdInputActivity`), locally only.
+
+### 1.2 Local configuration
+
+- macOS: `~/Library/Preferences/com.quickremotedesk.QRDesk/`; Windows: `%APPDATA%\QRDesk\config\`. On Windows the service and the controlled process run as SYSTEM; their configuration and logs are under `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\`.
+- Configuration keys added by this project all start with `qrd-`; upstream key names are unchanged.
+- Server-related keys: `custom-rendezvous-server` (signaling address), `key` (server public key), `relay-server`, `api-server` (derived from the signaling address when empty).
+- Options for path selection and sessions: `enable-ipv6-punch` (Enable IPv6 P2P connection), `enable-udp-punch` (Enable UDP hole punching), `qrd-path-prefer` (Connection path: empty = automatic, `private`, `relay`), `qrd-path-migrate` (find a better path and switch during a session; on by default, `N` turns it off; section 3.3), `qrd-clipboard-relay` (share the clipboard only between remote devices of this account), `qrd-update-channel` (the update channel this device follows, recorded automatically at the first update check; section 6). `qrd-server-p2p` is maintained by the client: it records `udp` and `ipv6` from the server's caps and decides the default of "Enable IPv6 P2P connection" while it is unset (section 3.1).
+- Two separate files live in the same configuration directory: `qrd_pathmem.json` (path memory, section 3.3) and `QRDesk_applock.json` (app password, section 4.1).
+
+## 2. Ports
+
+The server derives the other ports from a base port `PORT` (default 21116):
+
+| Port | Protocol | Process | Purpose |
+|---|---|---|---|
+| PORT-2 (21114) | TCP | QRDeskServer | Plaintext HTTP port of the account and device API, off by default (`QRD_PLAIN_API=off`; set `updates` or `full` if needed) |
+| PORT-1 (21115) | TCP | QRDeskServer | NAT type detection |
+| PORT (21116) | TCP + UDP | QRDeskServer | ID registration, signaling, hole punching |
+| Relay port (21117) | TCP + UDP | QRDeskRelay | Relay; KCP over UDP |
+| PORT+2 (21118) | TCP | QRDeskServer | WebSocket signaling |
+| Relay port+2 (21119) | TCP | QRDeskRelay | WebSocket relay |
+| PORT+4 (21120) | TCP | QRDeskServer | Account and device API, HTTPS; the web admin console `/admin/` is also here |
+
+## 3. Connection setup
+
+1. Both sides register with QRDeskServer (UDP, carrying the device public key). After the controlling side enters the remote ID it sends a `PunchHoleRequest` carrying the server Key (rejected if it does not match) and a one-time account proof (used for same-account password-free access).
+2. The server determines both sides' NAT types and whether they are on the same LAN, and notifies the controlled side. Both sides try simultaneously: hole-punched direct connection (UDP/KCP or TCP), private-network candidates (direct connection to private addresses when both sides' network interfaces are on the same VPN subnet), and relay.
+3. The path that completes the encrypted handshake first wins, with no extra measuring before login: a private-network candidate that connects first is used at once; when the relay is ready first, it waits up to 0.5 s for a private-network candidate and up to 1.2 s for IPv6, and uses the direct path if it arrives in time -- unless the path memory says the relay won last time for this peer on the current network, in which case the relay is used straight away. When the server says both sides are on the same LAN, the controlling side tries the peer's internal address both bound to its local source address and without a source address (letting the OS routing pick the interface), so a multi-homed machine no longer falls back to the relay because the wrong interface was chosen. Whether the choice was right is left to the in-session path search (section 3.3). Settings › Network › Advanced › Connection path offers "Automatic", "Prefer direct (private network)" and "Always relay".
+4. Session content is end-to-end encrypted (session key negotiated from both sides' public keys); the relay and signaling servers only forward ciphertext.
+5. When the local network changes during a session (Wi-Fi switch, VPN up or down, cable pulled): if the session has a spare path it simply resumes on it (section 3.3); otherwise, once nothing has arrived from the peer for 2.5 s (6 s for a session with path migration), the controlling side reconnects at once and selects a path again, instead of waiting for the 8 s dead-peer timeout and a retry dialog. A session that is still exchanging data is left alone.
+
+### 3.1 Direct IPv6
+
+When both devices have public IPv6, they can connect directly over IPv6 (KCP over UDP) even if IPv4 needs a relay.
+
+- **Finding the address**: the client does a UDP `connect` route lookup towards the server (or towards any global address if the server has no IPv6) to learn its IPv6 source address. No packet is sent and no third-party STUN server is contacted. Home and office IPv6 is almost never translated, so the source address is the public address.
+- **Forwarding by the server**: the controlling side puts its address in `PunchHoleRequest.socket_addr_v6`; QRDeskServer passes it to the controlled side and passes the controlled side's address in `PunchHoleSent` / `LocalAddr` / `RelayResponse` back. Only global-unicast addresses are forwarded (2000::/3, excluding the documentation range 2001:db8::/32), so nobody can point a peer at link-local, loopback or private addresses. The server itself needs no IPv6. `QRD_IPV6_PUNCH=N` turns the forwarding off. Forced-relay and WebSocket connections carry no IPv6 address.
+- **Client option**: Settings › Network › Advanced › "Enable IPv6 P2P connection". While it is not set by hand, it follows whether the server's signed caps contain `ipv6` (QRDeskServer does by default, so it is on by default); with the connection path set to "Always relay" no IPv6 socket is created. "Enable UDP hole punching" (IPv4) keeps the upstream behavior: off by default for a self-hosted server, can be turned on by hand; on the server it is controlled by `UDP_PUNCH` (on by default, `udp` in caps).
+- **Path selection**: IPv6 races the relay and the private-network candidates; a relay that is ready first waits up to 1.2 s more for IPv6. Sessions over IPv6 show the path "direct (IPv6)" in Recent and in the stats bar.
+- **Logs**: both sides write the outcome of the IPv6 attempt to the release log, with lines starting with `IPv6`. Controlling side: `IPv6: offering …`, `IPv6: not offered (option off | always relay | no global IPv6 address)`, `IPv6: peer answered with …`, `… used to establish IPv6 connection`; controlled side: `IPv6: controller offered …`, `IPv6: KCP connection from …`. See [operations.en.md](operations.en.md) section 10 for how to search.
+
+### 3.2 Relay
+
+- The TCP relay is the same as upstream.
+- UDP relay: KCP on the same port number; each leg (controlling side ↔ relay, relay ↔ controlled side) does its own loss recovery and retransmission, with optional XOR FEC (decided by the client; the relay follows). When answering path probes, the relay includes the round-trip time of the other leg, from which the controlling side estimates end-to-end latency.
+- The relay accepts only pairing requests carrying the correct server Key, and rate-limits new sessions per IP.
+- The WebSocket relay believes `X-Real-IP` / `X-Forwarded-For` only when the TCP peer is listed in `TRUSTED_PROXIES`.
+
+### 3.3 Finding a better path during a session
+
+A session starts on whatever path connected first; the controlling side then looks for a better path in the background and, when it finds one, moves the session to it without interruption. This is enabled only when both clients support it (they exchange `qrd_path_v` at login); setting `qrd-path-migrate` to `N` on either side keeps the old behavior. The server and relay are not involved and need no upgrade. It covers remote desktop, camera and file transfer sessions; port forwarding and terminal sessions do not switch.
+
+- **When**: 3 s after the session starts; then every 10 minutes (not periodically once on a same-subnet direct path); after a local network change; when the session's round trip gets clearly worse.
+- **Candidates**: inside the encrypted session the controlling side asks the peer for its private addresses; the peer opens a short-lived listener and adds a random secret. A new connection must present the secret first, and everything on it is still encrypted with the session key, so the secret alone can neither read nor forge the session. For now the only candidates are the peer's private IPv4 addresses (no in-session hole punching, no IPv6 candidates).
+- **Measuring**: the current path is judged from the session itself (round trip, data received); a candidate first gets a burst of small packets for loss and round trip and, if it passes, a few back-to-back trains to estimate the bottleneck bandwidth. Measurement traffic is capped at 20 MB per session.
+- **Choosing**: paths rank same-subnet direct, routed private network, public direct, relay. A candidate must be no worse in loss and round trip and clearly better in round trip or bandwidth; when a direct path ties with the relay, direct wins (one hop fewer, and it saves relay bandwidth). Two voluntary switches are at least 2 minutes apart; "Always relay" and "Prefer direct (private network)" are still honored.
+- **Switching**: the session's encryption state does not depend on the transport, so the same key and counters carry on with no new handshake. The sender writes a switch marker as its last frame on the old path and continues on the new one; the receiver reads the new path only after the old path's marker, so message order is kept.
+- **Wrong choice**: after a switch the session is watched for 15 s; if it got clearly worse it switches back and avoids that address for 24 hours.
+- **Broken path**: the controlling side keeps one spare path warm, and senders keep the last few seconds of sent data. When the session path has carried nothing for 3 s, both sides exchange how far they got over the spare path, resend what is missing and carry on, without dropping the picture. Without a spare path it falls back to the automatic reconnect of step 5.
+- **Path memory**: the final path of each session is remembered per "peer ID + local network fingerprint" (a hash of the local private subnets, no addresses) in `qrd_pathmem.json` for 7 days, and decides next time whether a relay that connects first is used straight away. It stays on this computer and is never uploaded.
+- **Logs**: controlling-side lines start with `path:`, e.g. `path: migration on`, `path: looking for a better path`, `path: now on …`, `… switching back`, `path: resumed on …`. The stats bar shows the path type the session was established on.
+
+## 4. Protocol extensions
+
+All extensions are optional new fields: older versions simply ignore them, existing fields keep their meaning, and the numbers of upstream fields stay consistent with upstream RustDesk. The client and the server each have a copy of the `.proto`; the signaling part (`rendezvous.proto`) is identical in both, and for the session part (`message.proto`) the client's copy is authoritative.
+
+| Field | Direction | Purpose |
+|---|---|---|
+| `LoginRequest.qrd_client_display = 1001` | Controlling → controlled | Size and scale of the controlling side's main display; a macOS controlled side creates a matching virtual display from it (including "as a second screen" and its placement) |
+| `LoginRequest.qrd_device_name = 1002` | Controlling → controlled | The controlling side's device name, shown in the controlled side's prompt window |
+| `LoginRequest.qrd_path_v = 1003`, `PeerInfo.qrd_path_v = 1001` | Both | Version of in-session path switching (section 3.3); enabled only when both are ≥ 1 |
+| `LoginRequest.qrd_same_sig = 1004` | Controlling → controlled | For same-account access: the controlling device's signature, with its device private key, over this login's challenge (section 5.3) |
+| `OptionMessage.qrd_keep_resolution = 1001` | Controlling → controlled | "Keep resolution": on a slow link the controlled side lowers the frame rate instead of the capture resolution |
+| `OptionMessage.qrd_view_size = 1002` | Controlling → controlled | Physical pixels the controlling window gives the display; the controlled side encodes no larger |
+| `Misc.qrd_auth_restart = 1001`, `qrd_auth_restart_result = 1002` | Both | macOS FileVault authenticated restart (`fdesetup authrestart`); the credentials travel only inside the encrypted session and are not stored by the controlled side |
+| `Misc.qrd_quality_event = 1003` | Controlled → controlling | Why the controlled side changed the stream: `kind` is `bandwidth` (link starved, `cap_kbps` is the new bitrate cap), `fps` (frame-rate step changed) or `scale` (capture resolution changed); `reason` is `down` / `up`. The controlling side shows the exact reason in its downgrade hint; without it (older controlled side) it guesses from what it sees |
+| `Misc.qrd_encode_ms = 1004` | Controlled → controlling | Encode time once per second (average / maximum), shown in the stats bar |
+| `Misc.qrd_logout = 1005` | Controlling → controlled | Remote log-out (Windows `WTSLogoffSession`; on macOS the root service runs `launchctl bootout` on the current console user) |
+| `PeerBrief.build = 8`, `macs = 9` | Server → client | Build number and NIC MAC addresses in the device roster |
+| `PeerBrief.subnets = 10`, `wakeable = 11` | Server → client | IPv4 subnets of the NICs (`a.b.c.d/prefix`), and whether the server can wake the device right now through a proxy device (section 5.5) |
+| `qrd_candidates = 1001`, `qrd_candidate_secret = 1002` in `PunchHoleSent` / `PunchHoleResponse` / `RelayResponse` | Controlled → server → controlling | Private-network candidate addresses (at most 4) and their pairing secret |
+| `qrd_requester_id = 21`, `qrd_requester_pk = 22` in `PunchHole` / `FetchLocalAddr`; the same fields `= 22 / 23` in `RequestRelay` | Server → controlled | For a same-account connection, the requesting device's ID and its registered public key, against which the controlled side checks `qrd_same_sig` (section 5.3); in `RequestRelay` they are always filled in by the server |
+| `ListPeersResponse.account_scoped = 3` | Server → client | Whether the roster was filtered by the signed-in account (true with a valid credential); clipboard sharing uses it to know which devices are the account's |
+
+**Compatibility version**: upstream toggles features in many places based on the peer's version number (keyboard mapping, privacy mode, screenshots, etc.). QRDesk's own version is 1.0.0, lower than all those thresholds, so the protocol's `version` field sends a separate compatibility version `PROTOCOL_VERSION` (1.9.0), while the UI and updates use QRDesk's own version. A test scans all version thresholds in the Rust and Dart code and fails if any of them is higher than the compatibility version.
+
+### 4.1 Features without protocol changes
+
+- **Clipboard sharing between remote devices**: when one controlling device has sessions open to several controlled devices, a clipboard update received from one of them (text, images and other ordinary formats) is written to the local clipboard and also forwarded to the other local sessions, skipping the session it came from. Each target session's "Disable clipboard" and "View only" settings and the controlled side's clipboard permission still apply, and nothing loops back. **Forwarding happens only between devices of this account**: the controlling side must be signed in, and both the source and the target must be in the account-filtered roster from the server (`account_scoped`, tied to the current sign-in); with an older server that does not send this flag nothing is forwarded. Items over 8 MB are not forwarded. The reason for not forwarding is written to the controlling side's log (once per session and reason). Implemented on the controlling side only, so it works with controlled devices of any version. Controlled by the local option `qrd-clipboard-relay` (Settings › Remote control › Session windows › "Share the clipboard between remote devices of your account only"), on by default; turned off, the clipboard is only synchronized between the controlling side and each controlled device. Copying and pasting files is not included.
+- **"Privacy screen now" in the prompt window**: the person at the controlled device can turn the privacy screen on from the prompt window (the other side then cannot see this screen), independently of the "allow the other side to turn on the privacy screen" permission; shown only where this device supports a privacy screen. It uses the local IPC from the prompt window to the controlled process; no new network message.
+- **Prompt window behavior**: while a connection is open it cannot be closed (the close button is hidden, the macOS red button greyed out; a close event collapses it instead). It can be collapsed into a small bar docked at the screen edge (connection count and "in use" indicators; click to expand; its position is remembered locally) or minimized to the Dock / taskbar. Three seconds after a connection is authorized, or after clicking "Accept" / "Elevate", it gets out of the way by itself: minimized to the Dock on macOS, collapsed into the bar on Windows. A new connection, an incoming call or the last disconnect restores it.
+- **App password**: Settings › Account & security › "App password". Once set, QRDesk asks for this local password at every start before showing the main window or opening session windows; `qrdesk://` links and command-line connection requests that arrive while locked are held and run after unlocking. It protects only the local UI: the background service, other people connecting to this computer and the prompt window are unaffected. The password is stored as an argon2id hash in `QRDesk_applock.json` in the configuration directory and never sent to the server; 5 wrong attempts in a row lock it for 10 minutes (survives a restart); changing or turning it off needs the current password. It is **not encryption**: other settings are stored as before, and anyone who can modify this user's configuration directory can remove it by deleting the file. If you forget it, quit QRDesk and delete that file. Not available on mobile.
+- **Device card names**: device cards under Recent, Favorites and LAN, and the connection box suggestions, show the name the device reports in this account's roster when no alias is set, and the ID only when neither is known; search matches that name too.
+
+## 5. Account and device API
+
+### 5.1 Two identities
+
+| Identity | Usage | Proof |
+|---|---|---|
+| User | Bearer token after login (issued by `/api/login`), used for the address book, My devices, access records, alert settings, pushing upgrades, etc. | The server stores only the SHA-256 of tokens; the login request body can be encrypted with a sealed box (replay protection 240 s) |
+| Device | Requests signed by the device: `X-Qrd-Id`, `X-Qrd-Ts`, `X-Qrd-Nonce`, `X-Qrd-Sig2` headers; the signature covers `QRD2Q\n<method>\n<path>\n<timestamp>\n<nonce>\nsha256(<body>)`. For older servers the old-format `X-Qrd-Sig` is sent as well (`QRD1Q\n<method>\n<path>\n<timestamp>\nsha256(<body>)`, no nonce) | The Ed25519 public key the device registered at ID registration; timestamp skew at most 300 s; with `X-Qrd-Sig2` a nonce can be used only once within 600 s; with `QRD_SIG_NONCE=Y` the server accepts only the new format; rate-limited per device per minute |
+
+The server's responses are signed with the server private key (`QRD1R\n<path>\n<timestamp>\nsha256(<body>)`; when the request carries `X-Qrd-Nonce`, the device ID and nonce are bound as well), and the client verifies them with the Key in its configuration, so even a man in the middle holding a valid certificate cannot forge responses.
+
+### 5.2 Endpoints
+
+| Endpoint | Identity | Purpose |
+|---|---|---|
+| `GET /api/qrd/caps` | none | Server capability list (signed); the client hides unsupported features accordingly |
+| `POST /api/sysinfo`, `/api/sysinfo_ver` | Device | Report platform, version, NICs, device name |
+| `POST /api/heartbeat` | Device | Heartbeat; also delivers queued commands (pushed upgrades, disconnects, wake results) and account binding changes |
+| `POST /api/audit/conn`, `/file`, `/alarm` | Device | Access records: connections, file transfers, security alarms |
+| `POST /api/qrd/bind` | User | Bind this device to the logged-in account |
+| `POST /api/qrd/wake`, `GET /api/qrd/wake/:task` | User | Server half of Wake-on-LAN: the server picks an online device of the same account on the target's subnet (or behind the same public IP) to send the magic packet as a proxy (section 5.5) |
+| `GET /api/qrd/audit` | User | Access records of this account's devices |
+| `POST /api/qrd/disconnect` | User | Disconnect a connection on one of this account's devices |
+| `GET/POST /api/qrd/notify`, `/notify/test` | User | Alert notification channels (WeCom, Bark, generic Webhook; destinations are checked against private networks and loopback) |
+| `GET/POST /api/qrd/blacklist` | User | This account's ID / IP blacklist |
+| `POST /api/qrd/update/check`, `GET /api/qrd/update/file/...`, `POST /api/qrd/update/report` | Device | Release distribution (section 6) |
+| `GET /api/qrd/update/device`, `POST /api/qrd/update/push` | User | Query whether a device can be upgraded, push an upgrade |
+| `/api/login`, `/api/logout`, `/api/currentUser`, `/api/password`, `/api/ab` | Upstream-compatible | Login, address book (whole read/write) |
+
+### 5.3 Same-account password-free access
+
+After logging in, a device is bound to the account. When the controlling side connects to a device of the same account, it includes a one-time proof in the hole-punch request (bound to the target device, valid for 120 s, single use); after the server verifies that both devices belong to the same enabled account, it tells the controlled side "same account", and the controlled side accepts without a password. The prompt window still pops up, marked "same account".
+
+- **Proof bound to the requesting device**: when the server's caps contain `p2`, the client sends `p2:<kid>:<ts>:<nonce>:<from>:<mac>`, whose MAC also covers the requesting device's ID. After checking it the server requires `from` to be a device of the same account with a registered public key, and hands its ID and public key to the controlled side with the hole-punch or relay message.
+- **Device-signed login**: the controlling side adds its device private key's signature over this login's challenge to the login request (`LoginRequest.qrd_same_sig`). When the controlled side has the requester's public key and the signature is missing or wrong, it drops the password-free grant and asks for the password. A captured one-time proof is therefore useless without the device private key.
+- **Compatibility switch**: the old proof (`p1`) does not name the requesting device. By default the server does not grant same-account access for it (`QRD_RDV_P1=N`): only the new proof grants password-free access. `QRD_RDV_P1=Y` accepts the old proof too; it exists only for older clients that do not send the new proof, weakens security and is not recommended.
+- **Device key replaced**: when the same device (same uuid, same IP) registers a different public key, the server removes its account binding and raises alarm 2005; the genuine device binds again at its next heartbeat carrying its login token. A registration that changes the key together with the uuid or the IP is refused.
+
+### 5.4 Alarm types
+
+| Type | Meaning | Notification |
+|---|---|---|
+| 0–8 | Security alarms on the controlled side (rejected by IP whitelist, too many wrong passwords, etc., as in upstream) | Sent to the account that owns the device |
+| 1005 | Permissions changed in the controlled side's prompt window | Recorded only, not notified |
+| 1006 | The controlled device was logged out remotely | Sent to the account that owns the device |
+| 2001 | Server TLS certificate expires within 20 days | Sent to all administrators |
+| 2002 / 2003 | Web admin console login succeeded / failed | Sent to all administrators |
+| 2004 | A change made in the web admin console (who, action, target, IP) | Sent to all administrators (marking an alarm handled is recorded but not sent) |
+| 2005 | Device public key replaced, account binding removed (section 5.3) | Sent to the account it was bound to; since the device no longer belongs to the account it does not appear in the account's access records, but the admin console shows it |
+
+### 5.5 Wake-on-LAN
+
+Devices report their NIC MAC addresses (virtual adapters, VPN taps and randomized Wi-Fi addresses excluded) and subnets through `/api/sysinfo`, and the server puts them in the device roster. When a controlling device wakes an offline device:
+
+1. **Sent locally**: if this computer has interfaces on the target's subnet, it sends the magic packet only out of those interfaces, to that subnet's directed broadcast address (3 rounds per MAC); addresses found by LAN discovery are used as well. It never sends out of unrelated interfaces: across a router only a proxy can wake the device.
+2. **Sent by a proxy**: when this computer is not on the target's subnet, or the roster says the server can wake it (`wakeable`), the client calls `POST /api/qrd/wake`; the server picks an online device of the same account on that subnet and hands it the wake command through its heartbeat. The dialog shows "Queued", "Wake packet sent by …" and "Device is online"; if the device is not online after 3 minutes it suggests checking the cable, the wake-on-LAN setting and the power.
+3. When neither works (the server has no NIC details for the device, no online device of the account shares its subnet, and this computer is not on it either), the device card shows "Not wakeable" instead of a wake button.
+
+## 6. Release distribution
+
+- **Chain of trust**: each release comes with a manifest (product, platform, version, build, sha256, size, release notes), signed with an offline release private key (prefix `QRD1U`). The client has the release public key built in at compile time (`QRD_RELEASE_PUBKEY`) and installs only releases with a valid signature, product QRDesk and a higher build. The server is only storage: if compromised it can only withhold updates, not install anything. `QRDesk-utils release add` checks the signature with the same public key before storing.
+- **Channels**: each release belongs to `stable` or `test`, and the channel is part of the signed manifest; devices follow stable by default and can be moved to test with `release target`. Test devices also receive newer stable releases; downloads are filtered by the device's channel too. `release withdraw` withdraws a release.
+- **The client remembers its channel**: at the first verified update check the client stores the channel the server reports in the local option `qrd-update-channel` (stable when missing or invalid). From then on a stable device accepts only stable manifests, even if the server offers a test one; a test device accepts both. So to move a device that has already checked for updates from stable to test, set `qrd-update-channel` to `test` on that device as well as running `release target`; the other direction needs only the server change.
+- **Manifest age**: manifests carry their signing time `issued_at`; clients refuse a manifest older than 180 days or more than one day ahead of the local clock (manifests for build 35 and later must have it). This limits how long a withheld manifest can be replayed later; the price is that when the latest release is about 5 months old with nothing newer, it has to be signed again from the same installer and renewed with `release reissue`.
+- **Promoting a test release**: since the channel is signed, promotion means signing the same installer again with `--channel stable` and running `release reissue <manifest.json> <manifest.sig>`. `reissue` verifies the signature, requires the new manifest to describe the same installer (file name, size, sha256 and version unchanged), then replaces the manifest and signature; the channel follows the new manifest. For a test manifest that carries `issued_at`, `release promote` and the console's "Promote" refuse (the console answers `needs_resign`); older manifests without `issued_at` can still be promoted.
+- **Client behavior**: the server indicates the latest build in its response to the device heartbeat, and the client then fetches the signed manifest and verifies it; when a new version is found, "New version bN" appears in the navigation bar, and while being controlled it is also drawn above the overlay. The update dialog and Settings › Updates show the device's channel and the release date (`published_at`, sent next to the signed manifest). Devices with automatic updates enabled install automatically between 2 and 5 am local time when there is no session; at other times installation is triggered by the user clicking, or pushed by a controlling device of the same account from the device card / session menu.
+- **Installation and rollback**: the service process downloads and verifies the sha256 and signature (on macOS it also checks that the code-signing identity matches the current installation); after installation the new version must be confirmed healthy by the service process within 5 minutes, otherwise it rolls back to the old version, and the result is reported to the server (viewable with `release status`).
+- Builds without a built-in release public key (e.g. built directly from the public source) do not check for updates; the updates page only shows version information.
+
+### 6.1 Manifest and signature format
+
+`manifest.json` (UTF-8 JSON; the signature covers the file's raw bytes):
+
+| Field | Description |
+|---|---|
+| `product` | Always `QRDesk` |
+| `platform` | `macos-arm64`, `windows-x64`, etc. |
+| `version`, `build` | Version number and build number (build strictly increasing) |
+| `channel` | `stable` or `test` |
+| `min_from_build` | Devices below this build do not upgrade to this release automatically (a manual reinstall is needed) |
+| `file`, `size`, `sha256` | Installer file name, size in bytes, SHA-256 (hex) |
+| `notes_zh`, `notes_en` | Release notes |
+| `created_at` | Creation time |
+| `issued_at` | Signing time (Unix seconds). Clients refuse a manifest older than 180 days or more than a day ahead; required for build 35 and later |
+| `macos_requirement` | The macOS package's code-signing designated requirement; when non-empty, the new version's signing identity must match it |
+
+`manifest.sig`: an Ed25519 detached signature over `"QRD1U\n" + hex(sha256(bytes of manifest.json))`, base64-encoded. The release key pair is an ordinary Ed25519 (libsodium `crypto_sign`) key; the public key is compiled into the client in base64 (`QRD_RELEASE_PUBKEY`) and given to `release add`.
+
+## 7. Web admin console
+
+- Mounted under `/admin/` on the HTTPS listener; not served on the plaintext port. Enabled only with `QRD_ADMIN_WEB=Y`; `QRD_ADMIN_WEB_ALLOW` restricts source subnets (default: localhost only; set it explicitly for LAN access); anything not matching gets a 404.
+- Pages: Overview (online / total devices, today's connections, alarms in the last 24 hours, days left on the certificate, version distribution, self-check summary), Devices, Access records (filtering, paging, CSV export), Accounts, Releases, Self-check. Chinese or English according to the browser language.
+- Login accepts only enabled administrators and reuses the rate limiting of `/api/login`. Sessions are `web`-type tokens (only SHA-256 stored); the cookie is `HttpOnly; Secure; SameSite=Strict; Path=/admin`, expiring after 8 hours absolute or 30 minutes idle; changing the password, disabling the account or revoking admin rights invalidates it immediately.
+- Changes go through a single endpoint, `POST /admin/api/action` (`action` is one of `user_create`, `user_passwd`, `user_enable`, `user_disable`, `device_bind`, `device_unbind`, `device_channel`, `device_macs` (register NIC MACs for wake), `device_update_push` (push an upgrade), `release_promote`, `release_withdraw`, `alarm_handle`), plus `POST /admin/api/release/upload` for uploading a signed release (the installer as the body, manifest, signature and admin password in headers; the same checks as `release add`, with the public key from `QRD_RELEASE_PUBKEY` or `release.pub` in the data directory; without either the upload control is disabled). `release_promote` answers 409 `needs_resign` for a release that has to be signed again (section 6). Each request needs the `X-QRD-CSRF` header (derived from the session token, returned by login and `/admin/api/me`, compared in constant time; missing or wrong gives 403) and the administrator's password again in the body (checked like a login, sharing its rate limit and lockout). After a change the caches are refreshed at once, as with SIGUSR1, and the change is recorded as server alarm 2004 (who, action, target, IP) and pushed to administrators; `alarm_handle` is recorded but not pushed.
+- Alarms can be marked handled (`audit_alarm.handled_at` / `handled_by`, schema v2); the overview shows the number of unhandled alarms (excluding sign-in records 2002 and console actions 2004).
+- All other data endpoints are GET only; responses carry CSP, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, `no-store`, and `Strict-Transport-Security: max-age=0` (HSTS is not enforced because it would apply to every port of the host name); page data is written only via `textContent`; CSV cells are protected against formula injection. Tokens are shown only by their 8-character ID; password hashes, private keys and backup contents are never returned.
+
+## 8. Server data
+
+- SQLite database `db_v2.sqlite3` (in the working directory); the schema version is recorded in `schema_version`, starting from v1 (v2: the handled mark on alarms; v3: access records are de-duplicated by device + nonce) and migrated forward on start; a new database is created directly at the current schema. If the database is missing from a data directory that has already been used, the service refuses to start (to avoid silently starting from an empty database); the database is only created on first start or with `--init`.
+- A new database creates an `admin` account with a random 20-character initial password written to `initial-admin-password` in the data directory (0600), which is deleted automatically after the password is changed.
+- The server identity key `id_ed25519` / `id_ed25519.pub` is in the data directory; the public key is the Key clients must enter.
+- Release files are in `releases/<platform>/<build>/`.
+- Access records are kept for 180 days by default (`AUDIT_RETENTION_DAYS`). A nonce submitted by a device must be 1–64 bytes with no `:` or control characters; devices not bound to an account cannot write access records; text fields are cut at 4 KB; each device may write at most 20,000 records per day (UTC).
+
+## 9. Security model
+
+| Threat | Measures |
+|---|---|
+| Server impersonation | The client verifies signaling with the server Key (connection refused if the Key does not match) and the signature of every API response; the HTTPS certificate is verified separately |
+| Session eavesdropping | Sessions are end-to-end encrypted; the server and relay see only ciphertext |
+| Device impersonation | Device requests are signed with the device private key, and the server verifies them against the registered public key; the signature covers a nonce and replays are refused (only this format with `QRD_SIG_NONCE=Y`); a device whose key is replaced loses its account binding and raises an alarm |
+| Token theft / captured proofs | Only token hashes are stored; signaling uses only one-time proofs, never raw tokens; proofs are bound to the requesting device, and the controlled side also checks the requester's device-key signature before skipping the password (only this kind with `QRD_RDV_P1=N`); rate-limited per token per minute; the client sends token-carrying API requests over HTTPS only |
+| Brute force | Login is rate-limited at three levels: per (user name, IP), per IP (IPv6 per /64) and per user name; progressive per-account lockout (addresses that signed in successfully before are exempt); a wrong old password when changing the password counts too; hashing concurrency is capped |
+| Malicious updates | The release private key is offline; the client accepts only manifests signed with the built-in public key; the build must be higher; manifests older than 180 days are refused; stable devices refuse test manifests; automatic rollback if the post-install health check fails |
+| Alert notifications abused for SSRF | Notification destinations must not resolve to a private network, loopback or this server (can be allowed with `NOTIFY_ALLOW_HOSTS`) |
+| Admin console | Off by default, restricted source subnets, TLS only, strict cookie and CSP; changes need the CSRF token and the password again, and each one is recorded as an alarm |
+| Legacy credentials and plaintext login | Strictest by default: login must be encrypted (`QRD_LOGIN_PLAIN=N`), signaling accepts only the rdv credential issued at login (`QRD_RDV_ONLY=Y`) and only one-time proofs (`QRD_RDV_RAW=N`), the device roster needs a valid credential (`QRD_LISTPEERS_TOKEN=Y`) |
+| Abuse of IPv6 address forwarding | The server forwards only global-unicast addresses, so nobody can make a controlled device connect to link-local, loopback or private addresses |
+| Controlled side being taken over silently | The prompt window cannot be closed, also shown for the same account; shows the remote identity and the input types in use; permission changes are written to the access records |
+| A new in-session path being hijacked | The candidate secret is exchanged only inside the encrypted session, listeners are short-lived and rate-limited; data on the new path is still encrypted with the session key |
+| Clipboard forwarded to someone else's device | Forwarded between sessions only among the account's devices, 8 MB per item; nothing is forwarded when the server gives no account-roster flag |
+| Someone opening QRDesk on this computer | Optional app password (argon2id, 10-minute lock after 5 failures); guards the UI only, does not encrypt settings |
+
+## 10. Version compatibility
+
+- **Client and server**: the QRDesk client is designed for QRDeskServer. Accounts, My devices, access records, wake and release distribution all depend on the QRDeskServer API; the client reads the server's signed caps and hides features the server does not list, so an older QRDeskServer only makes those features disappear rather than fail. Build the server and the clients from the same version of the source where possible.
+- **Features that need a newer server**: direct IPv6 needs the server to forward IPv6 addresses (`ipv6` in caps); local wake and the "Not wakeable" decision on device cards need the `subnets` / `wakeable` roster fields; with an older server that lacks them, wake goes through the server's proxy only; proofs bound to the requesting device need `p2` in caps, otherwise the client falls back to the old proof; clipboard sharing between remote devices needs the roster's `account_scoped`, and forwards nothing on an older server. In-session path switching needs no server support.
+- **New proofs and nonce signatures**: `QRD_RDV_P1` defaults to `N` (same-account access accepts only the new proof) and `QRD_SIG_NONCE` to `Y` (device-signed requests must carry a nonce). Every QRDesk client meets both. For an older client that sends neither, device-signed requests (update checks, heartbeats, ...) are refused and same-account connections ask for a password; it can only be upgraded by installing by hand. Setting `QRD_RDV_P1=Y` / `QRD_SIG_NONCE=N` for such clients weakens security and is not recommended.
+- **Between clients**: protocol extensions are optional fields that older versions ignore. With an older controlled side the controlling side receives no `Misc.qrd_quality_event` and its downgrade hint falls back to guessing; clipboard sharing is implemented on the controlling side only and works with any controlled-side version; in-session path switching needs both sides to support it (`qrd_path_v`), otherwise the session stays on the path it started on; an older controlled side that does not know `qrd_same_sig` grants password-free access by the old rules. Both sides exchange the compatibility version `PROTOCOL_VERSION` in the protocol (section 4), not QRDesk's own version number.
+- **Upstream RustDesk clients**: not supported. With its default settings QRDeskServer requires encrypted login and accepts only one-time proofs, so upstream clients cannot log in, fetch the device roster or connect password-free. `QRD_LOGIN_PLAIN`, `QRD_RDV_ONLY`, `QRD_RDV_RAW` and `QRD_LISTPEERS_TOKEN` can relax this, at the cost of security; not recommended.

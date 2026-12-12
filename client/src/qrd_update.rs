@@ -1,0 +1,2196 @@
+//! legacy 1.7.0: updates distributed by the self-hosted QRDeskServer.
+//!
+//! Trust: every release carries a manifest signed with an offline *release
+//! key*. Its public half is compiled in (env `QRD_RELEASE_PUBKEY` at build
+//! time); without it this whole module is inert, which is how the public
+//! source ships. The server only stores files, so a compromised server or a
+//! man in the middle on the plain-HTTP API port can at worst withhold an
+//! update -- never install one. Before anything is installed:
+//!
+//! 1. the manifest signature checks out against the compiled-in key;
+//! 2. platform matches, build is strictly newer (no downgrade/replay), and our
+//!    build is at least `min_from_build`; since b35 also `issued_at` (180 days)
+//!    and the channel this device pinned (`OPT_CHANNEL`);
+//! 3. size and sha256 of the downloaded file match the manifest;
+//! 4. macOS: the bundle's version/build match, `codesign --verify --deep --strict`
+//!    passes, and its designated requirement equals the installed app's (a
+//!    different one would cost every device its TCC grants).
+//!
+//! The privileged half re-checks everything itself on a root-only copy of the
+//! file: on macOS the user `--server` downloads and asks the root service over the
+//! protected `_service` IPC (like 1.6.0's secure restart); on Windows the
+//! `--server` already runs as SYSTEM.
+//!
+//! Installation reuses upstream's transactional updaters (macOS
+//! `update_from_zip_as_root`, Windows `--update`), with one addition: a health
+//! check. The new build must complete a heartbeat with the server within
+//! `HEALTH_SECS`; it then writes a marker the installer (macOS) or a watchdog
+//! task (Windows) waits for, and without it the old build is put back.
+//!
+//! Triggers: the heartbeat answer's `update_hint` (shown as a banner in the main
+//! window), the GUI ("check" / "install"), a controller's push (`update` in the
+//! heartbeat answer, no prompt), and the opt-in unattended mode.
+
+use crate::hbbs_http::qrd_api;
+use hbb_common::{
+    bail,
+    config::{Config, LocalConfig},
+    log,
+    sodiumoxide::crypto::{hash::sha256, sign},
+    tokio, ResultType,
+};
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+const PUBKEY: Option<&str> = option_env!("QRD_RELEASE_PUBKEY");
+/// Seconds the new build has to reach the server before it is rolled back.
+pub const HEALTH_SECS: u32 = 300;
+
+/// Main-window banner and manual checks (default on).
+pub const OPT_CHECK: &str = "qrd-update-check";
+/// Install unattended between 02:00 and 05:00 when idle (default off).
+pub const OPT_AUTO: &str = "qrd-update-auto";
+/// `to|from|unix_ts`, written just before installing, read by the next start.
+const OPT_PENDING: &str = "qrd-update-pending";
+/// A build the user chose to skip; no banner for it.
+const OPT_SKIP: &str = "qrd-update-skip";
+/// `build|unix_ts` of the last failed attempt: no automatic retry for a day.
+const OPT_FAILED: &str = "qrd-update-failed";
+/// The channel this device accepts, `stable` or `test`. Pinned from
+/// the first verified check answer; afterwards only `--option` changes it, so a
+/// compromised server cannot move a stable device to test builds.
+pub const OPT_CHANNEL: &str = "qrd-update-channel";
+/// The last build whose manifests were signed without `issued_at`.
+const LAST_BUILD_WITHOUT_ISSUED_AT: i64 = 34;
+/// A manifest older than this, or issued more than a day ahead, is refused.
+const MANIFEST_MAX_AGE_SECS: i64 = 180 * 86400;
+const MANIFEST_MAX_AHEAD_SECS: i64 = 86400;
+
+/// The build number (the `+74` in pubspec `1.6.0+74`), set by build.rs.
+pub fn build() -> i64 {
+    env!("QRD_BUILD").parse().unwrap_or(0)
+}
+
+/// Release platform name of this build (`macos-arm64`, `windows-x64`, ...), or None.
+pub fn platform() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("macos-arm64")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("windows-x64")
+    } else {
+        None
+    }
+}
+
+/// The compiled-in release public key, or None when absent or malformed.
+fn release_pk() -> Option<sign::PublicKey> {
+    let raw = crate::decode64(PUBKEY?.trim()).ok()?;
+    sign::PublicKey::from_slice(&raw)
+}
+
+/// Built with a release key and for a platform we can update.
+pub fn compiled_in() -> bool {
+    platform().is_some() && release_pk().is_some()
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+// ------------------------------------------------------------------ manifest
+
+/// Signed release manifest describing one update package.
+#[derive(Debug, Clone, Default)]
+pub struct Manifest {
+    pub platform: String,
+    pub version: String,
+    pub build: i64,
+    pub min_from_build: i64,
+    pub file: String,
+    pub size: u64,
+    pub sha256: String,
+    pub notes_zh: String,
+    pub notes_en: String,
+    pub macos_requirement: String,
+    /// `stable` or `test` (set by the signing tool's `--channel`).
+    pub channel: String,
+    /// Unix seconds of signing; absent in manifests up to build 34.
+    pub issued_at: Option<i64>,
+}
+
+/// Same message as the server and the release signing tool.
+pub fn release_message(manifest: &[u8]) -> Vec<u8> {
+    let h: String = sha256::hash(manifest)
+        .0
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("QRD1U\n{h}").into_bytes()
+}
+
+/// Whether `sig_b64` is a valid release signature (`QRD1U`) of `manifest` under `pk`.
+pub fn verify_with(pk: &sign::PublicKey, manifest: &[u8], sig_b64: &str) -> bool {
+    let Ok(sig) = crate::decode64(sig_b64.trim()) else {
+        return false;
+    };
+    let Ok(sig) = sign::Signature::from_bytes(&sig) else {
+        return false;
+    };
+    sign::verify_detached(&sig, &release_message(manifest), pk)
+}
+
+/// A manifest's `file`: a plain name (no path, no leading dot, ASCII
+/// `[A-Za-z0-9._+-]`, at most 128 bytes), safe to join to a directory.
+fn valid_file_name(f: &str) -> bool {
+    !f.is_empty()
+        && f.len() <= 128
+        && !f.starts_with('.')
+        && f.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+}
+
+/// Parse and check a release manifest (product must be QRDesk).
+pub fn parse_manifest(raw: &[u8]) -> ResultType<Manifest> {
+    let v: Value = serde_json::from_slice(raw)?;
+    if v["product"].as_str() != Some("QRDesk") {
+        bail!("not a QRDesk manifest");
+    }
+    let s = |k: &str| v[k].as_str().unwrap_or("").to_owned();
+    let m = Manifest {
+        platform: s("platform"),
+        version: s("version"),
+        build: v["build"].as_i64().unwrap_or(0),
+        min_from_build: v["min_from_build"].as_i64().unwrap_or(0),
+        file: s("file"),
+        size: v["size"].as_u64().unwrap_or(0),
+        sha256: s("sha256").to_lowercase(),
+        notes_zh: s("notes_zh"),
+        notes_en: s("notes_en"),
+        macos_requirement: s("macos_requirement"),
+        channel: s("channel"),
+        issued_at: v["issued_at"].as_i64(),
+    };
+    if !v["issued_at"].is_null() && m.issued_at.is_none() {
+        bail!("malformed manifest");
+    }
+    if !valid_file_name(&m.file) || m.size == 0 || m.sha256.len() != 64 || m.version.is_empty() {
+        bail!("malformed manifest");
+    }
+    Ok(m)
+}
+
+/// Signature, platform and build rules (steps 1 and 2 above).
+pub fn verify_release(raw: &[u8], sig: &str, current_build: i64) -> ResultType<Manifest> {
+    let Some(pk) = release_pk() else {
+        bail!("no release key compiled in");
+    };
+    if !verify_with(&pk, raw, sig) {
+        bail!("release signature invalid");
+    }
+    let m = parse_manifest(raw)?;
+    check_rules(&m, platform().unwrap_or(""), current_build)?;
+    check_issued(&m, now())?;
+    check_channel(&m, effective_channel(&Config::get_option(OPT_CHANNEL)))?;
+    Ok(m)
+}
+
+/// The channel to check against. `check()` pins before it verifies, so the
+/// option is empty only on a side that has not seen the pin yet: the macOS
+/// root service, whose config the console user's `--server` pushes over
+/// `SyncConfig` every 0.3 s (on Windows the SYSTEM process both checks and
+/// installs, from one config). C2-15: an unseen pin counts as `stable`, the
+/// stricter channel, instead of skipping the check; a test device then has
+/// its first test build refused once, until the sync lands.
+fn effective_channel(pin: &str) -> &str {
+    if pin.is_empty() {
+        "stable"
+    } else {
+        pin
+    }
+}
+
+/// `issued_at` within 180 days back and a day ahead; only manifests of
+/// builds up to 34 may lack it (they are older than any b35+ device anyway).
+fn check_issued(m: &Manifest, now: i64) -> ResultType<()> {
+    match m.issued_at {
+        None if m.build <= LAST_BUILD_WITHOUT_ISSUED_AT => Ok(()),
+        None => bail!("release manifest has no issued_at"),
+        Some(t) if t > now + MANIFEST_MAX_AHEAD_SECS => {
+            bail!("release manifest is issued in the future (check this device's clock)")
+        }
+        Some(t) if t < now - MANIFEST_MAX_AGE_SECS => {
+            bail!("release manifest is older than 180 days")
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// A stable device takes only stable releases; a test device takes both.
+fn check_channel(m: &Manifest, device: &str) -> ResultType<()> {
+    match (device, m.channel.as_str()) {
+        (_, "stable") | ("test", "test") => Ok(()),
+        _ => bail!(
+            "release is for the {:?} channel; this device follows {:?} (option {OPT_CHANNEL})",
+            m.channel,
+            device
+        ),
+    }
+}
+
+/// The channel to pin when none is: the server's word for this device, or
+/// `stable` when it gives none that is valid.
+fn first_channel(server: Option<&str>) -> &'static str {
+    match server {
+        Some("test") => "test",
+        _ => "stable",
+    }
+}
+
+/// Pin the channel on the first verified check answer (see `OPT_CHANNEL`).
+fn pin_channel(answer: &Value) {
+    if !Config::get_option(OPT_CHANNEL).is_empty() {
+        return;
+    }
+    let ch = first_channel(answer["channel"].as_str());
+    log::info!("qrd_update: pinning update channel {ch}");
+    Config::set_option(OPT_CHANNEL.to_owned(), ch.to_owned());
+}
+
+/// Platform matches, the build is strictly newer (no downgrade or replay), and
+/// `current_build` is at least `min_from_build`.
+fn check_rules(m: &Manifest, platform: &str, current_build: i64) -> ResultType<()> {
+    if m.platform != platform {
+        bail!("release is for {}, not {}", m.platform, platform);
+    }
+    if m.build <= current_build {
+        bail!(
+            "release build {} is not newer than {}",
+            m.build,
+            current_build
+        );
+    }
+    if current_build < m.min_from_build {
+        bail!("this build is too old to update automatically");
+    }
+    Ok(())
+}
+
+/// Hex sha256 and size of the file at `p`, read in 1 MiB chunks.
+fn sha256_file(p: &Path) -> std::io::Result<(String, u64)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(p)?;
+    let mut st = sha256::State::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut n = 0u64;
+    loop {
+        let r = f.read(&mut buf)?;
+        if r == 0 {
+            break;
+        }
+        st.update(&buf[..r]);
+        n += r as u64;
+    }
+    Ok((
+        st.finalize().0.iter().map(|b| format!("{b:02x}")).collect(),
+        n,
+    ))
+}
+
+/// `p` is a regular file (not a link) whose size and sha256 match `m`.
+fn check_file(m: &Manifest, p: &Path) -> ResultType<()> {
+    let md = std::fs::symlink_metadata(p)?;
+    if !md.file_type().is_file() {
+        bail!("download is not a regular file");
+    }
+    let (h, n) = sha256_file(p)?;
+    if n != m.size || h != m.sha256 {
+        bail!("download does not match the manifest (size or sha256)");
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ state for the UI
+
+#[derive(Default, Clone)]
+struct Available {
+    version: String,
+    build: i64,
+    notes_zh: String,
+    notes_en: String,
+    /// From the verified manifest.
+    channel: String,
+    /// Unix seconds the server published this release, when it says so
+    /// (unsigned, display only).
+    published_at: Option<i64>,
+}
+
+#[derive(Clone)]
+struct State {
+    /// idle | checking | downloading | waiting | installing | failed | uptodate
+    phase: &'static str,
+    error: String,
+    done: u64,
+    total: u64,
+    available: Option<Available>,
+}
+
+lazy_static::lazy_static! {
+    // 1.8: parking_lot -- a panic elsewhere must not poison the update state.
+    static ref STATE: parking_lot::Mutex<State> = parking_lot::Mutex::new(State {
+        phase: "idle", error: String::new(), done: 0, total: 0, available: None,
+    });
+}
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Sets the phase and error shown by the UI.
+fn set_phase(phase: &'static str, error: &str) {
+    let mut s = STATE.lock();
+    s.phase = phase;
+    s.error = error.to_owned();
+}
+
+/// UI state as JSON: phase, progress, the available release and why updates
+/// cannot work here, if they cannot.
+fn state_json() -> String {
+    let s = STATE.lock().clone();
+    let skip = LocalConfig::get_option(OPT_SKIP)
+        .parse::<i64>()
+        .unwrap_or(0);
+    let avail = s.available.as_ref().map(|a| {
+        let mut v = json!({"version": a.version, "build": a.build, "notes_zh": a.notes_zh,
+               "notes_en": a.notes_en, "skipped": a.build == skip, "channel": a.channel});
+        if let Some(t) = a.published_at {
+            v["published_at"] = json!(t);
+        }
+        v
+    });
+    // Feature-unavailable reason: why updates cannot work here, so the settings card can say so
+    // instead of disappearing.
+    let reason = if !compiled_in() {
+        "no_pubkey"
+    } else {
+        qrd_api::unavailable_reason()
+    };
+    json!({
+        "enabled": compiled_in(),
+        "reason": reason,
+        "check": Config::get_option(OPT_CHECK) != "N",
+        "auto": Config::get_option(OPT_AUTO) == "Y",
+        "version": crate::VERSION,
+        "build": build(),
+        "installed": is_installed(),
+        "service": update_owner_ok(),
+        "phase": s.phase,
+        "error": s.error,
+        "done": s.done,
+        "total": s.total,
+        "available": avail,
+    })
+    .to_string()
+}
+
+/// 1.9 b106: Windows updates run only in the SYSTEM service's `--server`. With
+/// the service stopped ("stop service" deletes it), the main window runs the
+/// server in its own process, as the user, and the update cannot run there.
+fn update_owner_ok() -> bool {
+    #[cfg(windows)]
+    {
+        crate::platform::is_root()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+const NO_SERVICE: &str =
+    "service not running: start the service on this device, or install the update by hand";
+
+/// Windows: only an installed copy can update itself (not a portable one).
+fn is_installed() -> bool {
+    #[cfg(windows)]
+    {
+        crate::platform::is_installed()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+// ------------------------------------------------------------------ heartbeat glue
+
+/// Added to the heartbeat body as `qrd_update` when the server offers `update`.
+pub fn heartbeat_field() -> Option<Value> {
+    if !compiled_in() {
+        return None;
+    }
+    Some(json!({"platform": platform(), "build": build(), "version": crate::VERSION}))
+}
+
+/// Account API base URL of the configured server (empty without one).
+fn base() -> String {
+    qrd_api::base_url()
+}
+
+/// Called with every verified heartbeat answer from a QRDeskServer.
+pub fn on_heartbeat(hint: Option<Value>, push: Option<Value>) {
+    if !compiled_in() {
+        return;
+    }
+    #[cfg(windows)]
+    secure_once();
+    let healthy = mark_healthy();
+    after_start(healthy);
+    if let Some(h) = hint {
+        let b = h["build"].as_i64().unwrap_or(0);
+        if b > build() && is_installed() && !update_owner_ok() {
+            // 1.9 b106: say so once per offered build, so the server's status
+            // shows why this device stays behind before anyone clicks.
+            static TOLD: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+            if TOLD.swap(b, Ordering::SeqCst) != b {
+                log::warn!("qrd_update: build {b} offered, but {NO_SERVICE}");
+                let from = build();
+                std::thread::spawn(move || report_blocking(from, b, "failed", NO_SERVICE));
+            }
+        }
+        if b > build() {
+            let known = {
+                let mut s = STATE.lock();
+                match s.available.as_mut() {
+                    Some(a) if a.build == b => {
+                        // The hint may carry the date the check answer lacked.
+                        if a.published_at.is_none() {
+                            a.published_at = published_at(&h);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if !known {
+                // Fetch the signed manifest so the banner shows verified notes.
+                std::thread::spawn(|| {
+                    let _ = check_only();
+                });
+            } else if Config::get_option(OPT_AUTO) == "Y" && auto_window() && !recently_failed(b) {
+                spawn_run(Trigger::Auto);
+            }
+        }
+    }
+    if let Some(p) = push {
+        log::info!("qrd_update: update pushed by a controller: {p}");
+        spawn_run(Trigger::Push);
+    }
+}
+
+/// Inside the unattended install window (02:00-05:00 local time).
+fn auto_window() -> bool {
+    use chrono::Timelike;
+    let h = chrono::Local::now().hour();
+    (2..5).contains(&h)
+}
+
+/// Whether build `b` failed to install within the last day.
+fn recently_failed(b: i64) -> bool {
+    let v = LocalConfig::get_option(OPT_FAILED);
+    let mut it = v.split('|');
+    let fb = it.next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+    let ts = it.next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+    fb == b && now() - ts < 86400
+}
+
+/// Where the new build proves it reached the server (read by the installer).
+/// Windows only in practice: macOS installers trust `root_health_path()` only
+/// (safe update health marker); the per-user path below is just removed before an install.
+pub fn health_marker() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        // Same directory the root update script checks: /tmp/<app>-<uid>/.
+        let ipc = Config::ipc_path("");
+        Path::new(&ipc)
+            .parent()
+            .map(|p| p.join("qrd-health"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/qrd-health"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        update_dir().join("health")
+    }
+}
+
+/// 1.8 (update health marker, macOS): `/var/run/<app>`, root 0755. Only the root service writes
+/// here, and only its own build number, so no user process can fake health.
+#[cfg(target_os = "macos")]
+pub fn root_health_dir() -> PathBuf {
+    PathBuf::from(format!("/var/run/{}", crate::get_app_name()))
+}
+
+/// File where the root service records that the new build came up healthy.
+#[cfg(target_os = "macos")]
+pub fn root_health_path() -> PathBuf {
+    root_health_dir().join("health")
+}
+
+/// Root service side of `Data::QrdHealth`: the console user's `--server` (or a
+/// root `--server` at the login window, directly) reports that `build` reached
+/// the server. Accepted only for the root process's own build: a process of the
+/// old build still running during the install cannot vouch for the new one.
+#[cfg(target_os = "macos")]
+pub fn write_root_health(b: i64) -> Result<(), String> {
+    if !crate::platform::is_root() {
+        return Err("the health marker is written by the root service".into());
+    }
+    if b != build() {
+        return Err(format!("build {b} is not this service's build {}", build()));
+    }
+    write_health_in(&root_health_dir(), b, true)
+}
+
+/// Writes `<dir>/health` = `b`: the directory must be a real directory (not a
+/// symlink) of mode 0755, owned by root when `root_owner`; anything else at that
+/// path is removed and recreated. The file is written to a fresh temporary name
+/// and renamed into place, so a reader never sees a partial or foreign file.
+#[cfg(target_os = "macos")]
+fn write_health_in(dir: &Path, b: i64, root_owner: bool) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let trusted = |md: &std::fs::Metadata| {
+        md.file_type().is_dir() && (!root_owner || md.uid() == 0) && md.mode() & 0o022 == 0
+    };
+    match std::fs::symlink_metadata(dir) {
+        Ok(md) if trusted(&md) => {}
+        Ok(md) => {
+            log::warn!("qrd_update: replacing untrusted {}", dir.display());
+            if md.file_type().is_dir() {
+                std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+            } else {
+                std::fs::remove_file(dir).map_err(|e| e.to_string())?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    if std::fs::symlink_metadata(dir).is_err() {
+        std::fs::create_dir(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
+    let md = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if !trusted(&md) {
+        return Err(format!("{} is not a private directory", dir.display()));
+    }
+    let tmp = dir.join(format!(".health.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    f.write_all(b.to_string().as_bytes())
+        .and_then(|_| f.sync_all())
+        .map_err(|e| e.to_string())?;
+    drop(f);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join("health")).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+/// Console user's `--server` -> root service over the protected `_service`
+/// channel (same peer checks as `QrdUpdateInstall`).
+#[cfg(target_os = "macos")]
+#[tokio::main(flavor = "current_thread")]
+async fn send_root_health(b: i64) -> ResultType<()> {
+    let mut conn = crate::ipc::connect_service(3000).await?;
+    conn.send(&crate::ipc::Data::QrdHealth { build: b }).await?;
+    match conn.next_timeout(10_000).await? {
+        Some(crate::ipc::Data::QrdHealthResult { ok: true, .. }) => Ok(()),
+        Some(crate::ipc::Data::QrdHealthResult { error, .. }) => bail!(error),
+        _ => bail!("no answer from the root service"),
+    }
+}
+
+/// Writes the health marker once; true when it has been written.
+#[cfg(not(target_os = "macos"))]
+fn mark_healthy() -> bool {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    // Windows: only the SYSTEM service updates (and can write the marker).
+    #[cfg(windows)]
+    if !crate::platform::is_root() {
+        return false;
+    }
+    if DONE.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+    // Windows: SYSTEM writes only into the directory it has just
+    // secured (a planted junction is moved aside first), and never through a
+    // link planted as the marker itself.
+    #[cfg(windows)]
+    let written = secure_update_dir().and_then(|d| {
+        crate::platform::windows::qrd_secure_dir::write_no_follow(
+            &d.join("health"),
+            build().to_string().as_bytes(),
+        )
+    });
+    #[cfg(not(windows))]
+    let written = std::fs::write(health_marker(), build().to_string());
+    if let Err(e) = written {
+        log::warn!("qrd_update: cannot write health marker: {e}");
+        DONE.store(false, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+/// macOS: the root service writes the marker. A user `--server` asks it
+/// over IPC from a helper thread (this runs on the heartbeat task), so the first
+/// heartbeat returns false and a later one, once root has answered, true.
+#[cfg(target_os = "macos")]
+fn mark_healthy() -> bool {
+    use std::sync::atomic::AtomicU8;
+    const NO: u8 = 0;
+    const ASKING: u8 = 1;
+    const YES: u8 = 2;
+    static STATE: AtomicU8 = AtomicU8::new(NO);
+    if STATE
+        .compare_exchange(NO, ASKING, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return STATE.load(Ordering::SeqCst) == YES;
+    }
+    if crate::platform::is_root() {
+        return match write_root_health(build()) {
+            Ok(()) => {
+                STATE.store(YES, Ordering::SeqCst);
+                true
+            }
+            Err(e) => {
+                log::warn!("qrd_update: cannot write health marker: {e}");
+                STATE.store(NO, Ordering::SeqCst);
+                false
+            }
+        };
+    }
+    std::thread::spawn(|| match send_root_health(build()) {
+        Ok(()) => STATE.store(YES, Ordering::SeqCst),
+        Err(e) => {
+            log::warn!("qrd_update: root service did not record health: {e}");
+            STATE.store(NO, Ordering::SeqCst);
+        }
+    });
+    false
+}
+
+/// Called with every verified heartbeat: report how the last update went.
+///
+/// `qrd-update-pending` = `to|from|ts[|ok]`. The new build reports `ok` only
+/// once its health marker is written (that is what the installer waits for),
+/// and keeps the record for 30 minutes: if the installer still rolls back, the
+/// old build finds `to != build()` and reports `rolled_back`, overriding the
+/// `ok` (found in the 80->81 rollback test, where 81 had reported `ok` on its
+/// first heartbeat and the restored 80 had nothing left to report).
+fn after_start(healthy: bool) {
+    let p = LocalConfig::get_option(OPT_PENDING);
+    if p.is_empty() {
+        return;
+    }
+    let parts: Vec<&str> = p.split('|').collect();
+    let num = |i: usize| {
+        parts
+            .get(i)
+            .and_then(|x| x.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    let (to, from, ts) = (num(0), num(1), num(2));
+    let reported = parts.get(3) == Some(&"ok");
+    // The process that launched the install keeps running (and heartbeating)
+    // until the new bundle replaces it, so its own build always differs from
+    // `to`: only a process started after the install began may conclude that
+    // the update was rolled back. A pre-install process still alive long after
+    // the health window means the install never took effect at all.
+    if build() != to && !rollback_decidable(process_start(), ts, now()) {
+        return;
+    }
+    if build() != to {
+        LocalConfig::set_option_fresh(OPT_PENDING.to_owned(), "".to_owned());
+        LocalConfig::set_option_fresh(OPT_FAILED.to_owned(), format!("{to}|{}", now()));
+        let err = format!("still running build {}", build());
+        log::info!("qrd_update: update {from}->{to}: rolled_back");
+        std::thread::spawn(move || report_blocking(from, to, "rolled_back", &err));
+        return;
+    }
+    if !reported && healthy {
+        LocalConfig::set_option_fresh(OPT_PENDING.to_owned(), format!("{to}|{from}|{ts}|ok"));
+        // The installed package is no longer needed (23 MB left behind on win-1).
+        // Windows: done by secure_once, once the watchdog can no longer run.
+        #[cfg(not(windows))]
+        if let Ok(d) = download_dir() {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        log::info!("qrd_update: update {from}->{to}: ok");
+        std::thread::spawn(move || report_blocking(from, to, "ok", ""));
+    } else if reported && now() - ts > 1800 {
+        LocalConfig::set_option_fresh(OPT_PENDING.to_owned(), "".to_owned());
+    }
+}
+
+/// Seconds since the epoch when this process first looked at the update state.
+fn process_start() -> i64 {
+    static START: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *START.get_or_init(now)
+}
+
+/// Whether a build mismatch may be judged now (see `after_start`).
+fn rollback_decidable(started: i64, install_ts: i64, now: i64) -> bool {
+    started > install_ts || now - install_ts > HEALTH_SECS as i64 + 600
+}
+
+/// [`report`] for callers outside a runtime.
+#[tokio::main(flavor = "current_thread")]
+async fn report_blocking(from: i64, to: i64, st: &str, err: &str) {
+    report(from, to, st, err).await;
+}
+
+/// Tells the server how an update from `from` to `to` is going (`st`:
+/// downloading, installing, failed, ...). Best effort; errors are logged.
+async fn report(from: i64, to: i64, st: &str, err: &str) {
+    let url = format!("{}/api/qrd/update/report", base());
+    let body = json!({"from_build": from, "to_build": to, "state": st, "error": err}).to_string();
+    if let Err(e) = qrd_api::post_signed(&url, body).await {
+        log::debug!("qrd_update: report failed: {e}");
+    }
+}
+
+// ------------------------------------------------------------------ check / download
+
+/// A verified update offer: raw manifest, its signature, download URL and the
+/// parsed manifest.
+pub struct Release {
+    pub raw: String,
+    pub sig: String,
+    pub url: String,
+    pub m: Manifest,
+    /// `published_at` next to the manifest in the server's answer (unix
+    /// seconds; not covered by the signature, display only).
+    pub published_at: Option<i64>,
+}
+
+/// `published_at` (unix seconds) from a server answer, when present and sane.
+fn published_at(v: &Value) -> Option<i64> {
+    v.get("published_at")
+        .and_then(|t| t.as_i64())
+        .filter(|t| *t > 0)
+}
+
+/// Asks the server for an update and verifies the answer. Some only for a
+/// release that passes every manifest check for this device; errors when the
+/// server does not distribute updates.
+async fn check() -> ResultType<Option<Release>> {
+    let base = base();
+    let has = |c: Option<qrd_api::Caps>| c.map(|c| c.has("update")).unwrap_or(false);
+    if base.is_empty() {
+        bail!("server does not distribute updates");
+    }
+    if !has(qrd_api::caps_for(&base).await) {
+        // The cache may predate a server upgrade: ask once more before giving up.
+        qrd_api::forget_caps();
+        if !has(qrd_api::caps_for(&base).await) {
+            bail!("server does not distribute updates");
+        }
+    }
+    let url = format!("{base}/api/qrd/update/check");
+    let body = json!({"platform": platform(), "build": build()}).to_string();
+    let r = qrd_api::post_signed(&url, body).await?;
+    if r.status != 200 || !r.verified {
+        bail!("update check answer not verified (status {})", r.status);
+    }
+    let v: Value = serde_json::from_str(&r.body)?;
+    pin_channel(&v);
+    let (Some(raw), Some(sig), Some(path)) =
+        (v["manifest"].as_str(), v["sig"].as_str(), v["url"].as_str())
+    else {
+        return Ok(None);
+    };
+    if !path.starts_with("/api/qrd/update/file/") {
+        bail!("unexpected download path");
+    }
+    let m = verify_release(raw.as_bytes(), sig, build())?;
+    Ok(Some(Release {
+        raw: raw.to_owned(),
+        sig: sig.to_owned(),
+        url: format!("{base}{path}"),
+        m,
+        published_at: published_at(&v),
+    }))
+}
+
+/// Check without installing: records the offer for the banner (skipped while a
+/// run is busy).
+#[tokio::main(flavor = "current_thread")]
+async fn check_only() -> ResultType<()> {
+    if BUSY.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    set_phase("checking", "");
+    match check().await {
+        Ok(Some(rel)) => {
+            let mut s = STATE.lock();
+            // Once per new build, so "why was there no prompt" can be read
+            // from the log.
+            if s.available.as_ref().map(|a| a.build) != Some(rel.m.build) {
+                log::info!(
+                    "qrd_update: build {} available ({} {}), running {}",
+                    rel.m.build,
+                    rel.m.platform,
+                    rel.m.version,
+                    build()
+                );
+            }
+            s.available = Some(Available {
+                version: rel.m.version.clone(),
+                build: rel.m.build,
+                notes_zh: rel.m.notes_zh.clone(),
+                notes_en: rel.m.notes_en.clone(),
+                channel: rel.m.channel.clone(),
+                published_at: rel.published_at,
+            });
+            s.phase = "idle";
+            s.error.clear();
+        }
+        Ok(None) => {
+            let mut s = STATE.lock();
+            s.available = None;
+            s.phase = "uptodate";
+        }
+        Err(e) => {
+            log::warn!("qrd_update: check failed: {e}");
+            set_phase("failed", &e.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// A directory only we (and root/SYSTEM) can write, for the download.
+fn download_dir() -> ResultType<PathBuf> {
+    #[cfg(windows)]
+    {
+        use crate::platform::windows::qrd_secure_dir::secure_child_dir;
+        secure_child_dir(&secure_update_dir()?, "dl")
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // $TMPDIR is per-user and private on macOS; as root it is /var/folders/...
+        // of root. Either way we tighten the directory we create.
+        let d = std::env::temp_dir().join("qrdesk-update");
+        std::fs::create_dir_all(&d)?;
+        let md = std::fs::symlink_metadata(&d)?;
+        if !md.file_type().is_dir() {
+            bail!("download dir is not a directory");
+        }
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+        Ok(d)
+    }
+}
+
+/// `%ProgramData%`, falling back to `C:\ProgramData`.
+#[cfg(windows)]
+fn program_data() -> PathBuf {
+    PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_owned()))
+}
+
+/// 1.8: `%ProgramData%\<app>-update`, a top-level directory of its own, so
+/// `%ProgramData%\<app>` (service recordings, user-accessible) stays untouched.
+/// Only the path: anything written there goes through `secure_update_dir` first.
+#[cfg(windows)]
+pub fn update_dir() -> PathBuf {
+    program_data().join(format!("{}-update", crate::get_app_name()))
+}
+
+/// 1.8 (hardened update directory): `update_dir()` checked on a handle opened without following
+/// reparse points (refused), owned by SYSTEM with a protected DACL for SYSTEM +
+/// Administrators only. If untrusted it is renamed aside and recreated.
+#[cfg(windows)]
+pub fn secure_update_dir() -> ResultType<PathBuf> {
+    use crate::platform::windows::qrd_secure_dir::secure_child_dir;
+    if !crate::platform::is_root() {
+        bail!("the update directory is managed by the SYSTEM service only");
+    }
+    let name = update_dir()
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    secure_child_dir(&program_data(), &name)
+}
+
+/// QRDesk b33: `s` for a single-quoted PowerShell string (`'` -> `''`);
+/// an install path with an apostrophe broke the watchdog script, and with it
+/// the rollback.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ps_quote(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// Could a watchdog of the last install still be running? Its script and the
+/// health marker must stay put until it is done.
+#[cfg(any(windows, target_os = "macos"))]
+fn watchdog_may_run() -> bool {
+    let p = LocalConfig::get_option(OPT_PENDING);
+    let ts = p
+        .split('|')
+        .nth(2)
+        .and_then(|x| x.parse::<i64>().ok())
+        .unwrap_or(0);
+    !p.is_empty() && now() - ts < HEALTH_SECS as i64 + 600
+}
+
+/// Once per run: secure the directory (so the health marker can be written),
+/// and once no watchdog can still be running, clear old downloads and run dirs.
+#[cfg(windows)]
+fn secure_once() {
+    static SECURED: AtomicBool = AtomicBool::new(false);
+    static CLEANED: AtomicBool = AtomicBool::new(false);
+    if !crate::platform::is_root() {
+        return;
+    }
+    if !SECURED.swap(true, Ordering::SeqCst) {
+        if let Err(e) = secure_update_dir() {
+            log::error!("qrd_update: update directory not usable: {e}");
+        }
+    }
+    if CLEANED.load(Ordering::SeqCst) || watchdog_may_run() {
+        return;
+    }
+    CLEANED.store(true, Ordering::SeqCst);
+    let dir = match secure_update_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            log::error!("qrd_update: update directory not usable: {e}");
+            return;
+        }
+    };
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with("run-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    if let Ok(d) = download_dir() {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    // Directories moved aside as untrusted are kept a week for a look,
+    // then removed.
+    {
+        use crate::platform::windows::qrd_secure_dir::remove_stale_quarantine;
+        const WEEK: u64 = 7 * 86400;
+        let name = update_dir()
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        remove_stale_quarantine(&program_data(), &name, WEEK);
+        remove_stale_quarantine(&dir, "dl", WEEK);
+    }
+}
+/// Directory downloaded update packages are kept in.
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn update_dir() -> PathBuf {
+    std::env::temp_dir().join("qrdesk-update")
+}
+
+/// Failed rounds in a row (no new bytes) before a download is given up.
+const DOWNLOAD_TRIES: u64 = 5;
+/// Upper bound for a whole download, resumes included.
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(2 * 3600);
+
+/// The retry count after one download round: a round that grew the partial
+/// file resets it, anything else (an error, an empty 206, a truncated 200 that
+/// restarted the file) counts as one more failed try.
+fn next_tries(tries: u64, before: u64, after: u64) -> u64 {
+    if after > before {
+        0
+    } else {
+        tries + 1
+    }
+}
+
+/// Downloads `rel` into the update directory and checks it against the
+/// manifest; returns the file's path.
+async fn download(rel: &Release) -> ResultType<PathBuf> {
+    let url = rel.url.as_str();
+    download_to(&download_dir()?, &rel.m, |from| {
+        qrd_api::get_signed(url, from)
+    })
+    .await
+}
+
+/// Pause before the next try after `tries` failed rounds in a row.
+fn retry_delay(tries: u64) -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(10 * tries)
+    } else {
+        Duration::from_secs(5 * tries)
+    }
+}
+
+/// `download` with the directory and the ranged GET passed in (tests use a local server).
+async fn download_to<F, Fut>(dir: &Path, m: &Manifest, fetch: F) -> ResultType<PathBuf>
+where
+    F: Fn(u64) -> Fut,
+    Fut: std::future::Future<Output = ResultType<reqwest::Response>>,
+{
+    let dst = dir.join(&m.file);
+    if dst.exists() && check_file(m, &dst).is_ok() {
+        return Ok(dst);
+    }
+    let part = dir.join(format!("{}.part", m.file));
+    let tag = dir.join(format!("{}.part.sha256", m.file));
+    // 1.8 (hardened update directory): only resume what this service wrote.
+    #[cfg(windows)]
+    for f in [&part, &tag] {
+        use crate::platform::windows::qrd_secure_dir::file_owner_trusted;
+        if std::fs::symlink_metadata(f).is_ok() && !file_owner_trusted(f) {
+            log::warn!("qrd_update: discarding untrusted {}", f.display());
+            std::fs::remove_file(f)?;
+        }
+    }
+    // A partial file from another release is useless.
+    if std::fs::read_to_string(&tag).unwrap_or_default().trim() != m.sha256 {
+        let _ = std::fs::remove_file(&part);
+        std::fs::write(&tag, &m.sha256)?;
+    }
+    let mut tries = 0;
+    let started = Instant::now();
+    loop {
+        let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if have >= m.size {
+            break;
+        }
+        if started.elapsed() > DOWNLOAD_LIMIT {
+            bail!(
+                "download failed: no complete file after {} s",
+                DOWNLOAD_LIMIT.as_secs()
+            );
+        }
+        let r = match fetch(have).await {
+            Ok(resp) => download_range(m, &part, resp, have).await,
+            Err(e) => Err(e),
+        };
+        let after = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        tries = next_tries(tries, have, after);
+        if tries == 0 {
+            if let Err(e) = r {
+                log::info!("qrd_update: download interrupted at {after} bytes, resuming: {e}");
+            }
+            continue;
+        }
+        // An empty 206 or a truncated 200 "succeeds" without adding anything:
+        // that is a failed try too, or the loop would never end.
+        let e = r
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no new data".to_owned());
+        log::warn!("qrd_update: download made no progress at {have} bytes: {e}");
+        if tries >= DOWNLOAD_TRIES {
+            bail!("download failed: {e}");
+        }
+        tokio::time::sleep(retry_delay(tries)).await;
+    }
+    if let Err(e) = check_file(m, &part) {
+        // Full length but wrong bytes: resuming it again could never succeed,
+        // so the next run starts from 0.
+        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(&tag);
+        return Err(e);
+    }
+    std::fs::rename(&part, &dst)?;
+    let _ = std::fs::remove_file(&tag);
+    Ok(dst)
+}
+
+/// `bytes <from>-<end>/<total>` with exactly this start.
+fn range_starts_at(content_range: &str, from: u64) -> bool {
+    content_range
+        .trim()
+        .strip_prefix("bytes ")
+        .and_then(|r| r.split_once('-'))
+        .and_then(|(start, _)| start.trim().parse::<u64>().ok())
+        == Some(from)
+}
+
+/// Writes one response to `part`: appends on a 206 whose Content-Range starts
+/// at `from`, starts over on a 200, and refuses anything larger than the
+/// manifest's size.
+async fn download_range(
+    m: &Manifest,
+    part: &Path,
+    mut resp: reqwest::Response,
+    from: u64,
+) -> ResultType<()> {
+    use std::io::Write;
+    let status = resp.status().as_u16();
+    let mut f = if from > 0 && status == 206 {
+        // Appending bytes that start anywhere else would corrupt the file.
+        let range = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if !range_starts_at(range, from) {
+            bail!("HTTP 206 with Content-Range '{range}', asked for {from}-");
+        }
+        std::fs::OpenOptions::new().append(true).open(part)?
+    } else if status == 200 {
+        std::fs::File::create(part)?
+    } else {
+        bail!("HTTP {status}");
+    };
+    let mut done = if status == 206 { from } else { 0 };
+    {
+        let mut s = STATE.lock();
+        s.total = m.size;
+        s.done = done;
+    }
+    while let Some(chunk) = resp.chunk().await? {
+        f.write_all(&chunk)?;
+        done += chunk.len() as u64;
+        if done > m.size {
+            bail!("download larger than the manifest says");
+        }
+        STATE.lock().done = done;
+    }
+    f.sync_all()?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------ run
+
+/// What started an update run.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Trigger {
+    /// From the main window: the user is there and agreed.
+    Manual,
+    /// A controller pushed it; nobody needs to be asked.
+    Push,
+    /// Unattended mode in its night window.
+    Auto,
+}
+
+/// Start a check / download / install in the background (no-op while one runs).
+pub fn spawn_run(t: Trigger) {
+    process_start(); // before any install can write the pending record
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let r = run_blocking(t);
+        if let Err(e) = &r {
+            log::error!("qrd_update: {t:?} update failed: {e}");
+            set_phase("failed", &e.to_string());
+        }
+        BUSY.store(false, Ordering::SeqCst);
+    });
+}
+
+/// No session is connected.
+fn idle() -> bool {
+    crate::updater::has_no_active_conns()
+}
+
+/// One check / download / install run. Push and auto runs wait (up to a day)
+/// for sessions to end before installing; a failure is recorded so automatic
+/// runs skip that build for a day.
+#[tokio::main(flavor = "current_thread")]
+async fn run_blocking(t: Trigger) -> ResultType<()> {
+    set_phase("checking", "");
+    let Some(rel) = check().await? else {
+        set_phase("uptodate", "");
+        return Ok(());
+    };
+    if t == Trigger::Auto && recently_failed(rel.m.build) {
+        bail!(
+            "build {} failed within the last day; not retrying automatically",
+            rel.m.build
+        );
+    }
+    if !is_installed() {
+        bail!("portable copy: download the installer instead");
+    }
+    // 1.9 b106: fail here, before downloading, instead of in `download_dir`
+    // with "the update directory is managed by the SYSTEM service only".
+    if !update_owner_ok() {
+        LocalConfig::set_option_fresh(OPT_FAILED.to_owned(), format!("{}|{}", rel.m.build, now()));
+        report(build(), rel.m.build, "failed", NO_SERVICE).await;
+        bail!(NO_SERVICE);
+    }
+    // Manual = someone clicked "update now" after the warning that sessions will
+    // close; that may be the remote operator themselves, so don't wait for idle.
+    let from = build();
+    set_phase("downloading", "");
+    report(from, rel.m.build, "downloading", "").await;
+    let file = match download(&rel).await {
+        Ok(f) => f,
+        Err(e) => {
+            report(from, rel.m.build, "failed", &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    // Push / auto: wait for the sessions to end (at most a day).
+    let started = Instant::now();
+    while t != Trigger::Manual && !idle() {
+        set_phase("waiting", "");
+        if started.elapsed() > Duration::from_secs(86400) {
+            bail!("still busy after a day; giving up");
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+    set_phase("installing", "");
+    report(from, rel.m.build, "installing", "").await;
+    LocalConfig::set_option_fresh(
+        OPT_PENDING.to_owned(),
+        format!("{}|{}|{}", rel.m.build, from, now()),
+    );
+    let _ = std::fs::remove_file(health_marker());
+    let r = install(&rel, &file, t == Trigger::Manual).await;
+    if let Err(e) = &r {
+        LocalConfig::set_option_fresh(OPT_PENDING.to_owned(), "".to_owned());
+        LocalConfig::set_option_fresh(OPT_FAILED.to_owned(), format!("{}|{}", rel.m.build, now()));
+        report(from, rel.m.build, "failed", &e.to_string()).await;
+    }
+    // On success this process is about to be replaced.
+    r
+}
+
+/// Hands the verified download to the privileged installer: the root service
+/// on macOS (over the `_service` IPC, or directly when already root), the
+/// SYSTEM process on Windows. `interrupt` lets macOS install while sessions
+/// are active.
+async fn install(rel: &Release, file: &Path, interrupt: bool) -> ResultType<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let path = file.to_string_lossy().to_string();
+        if crate::platform::is_root() {
+            let (raw, sig) = (rel.raw.clone(), rel.sig.clone());
+            return tokio::task::spawn_blocking(move || {
+                install_as_root(&raw, &sig, &path, interrupt)
+            })
+            .await?
+            .map_err(|e| hbb_common::anyhow::anyhow!(e));
+        }
+        let mut conn = crate::ipc::connect_service(3000).await?;
+        conn.send(&crate::ipc::Data::QrdUpdateInstall {
+            manifest: rel.raw.clone(),
+            sig: rel.sig.clone(),
+            path,
+            interrupt,
+        })
+        .await?;
+        match conn.next_timeout(180_000).await? {
+            Some(crate::ipc::Data::QrdUpdateInstallResult { ok: true, .. }) => Ok(()),
+            Some(crate::ipc::Data::QrdUpdateInstallResult { error, .. }) => bail!(error),
+            _ => bail!("no answer from the root service"),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = interrupt; // Windows `--update` has no session guard.
+        let (raw, sig, path) = (rel.raw.clone(), rel.sig.clone(), file.to_path_buf());
+        tokio::task::spawn_blocking(move || install_windows(&raw, &sig, &path))
+            .await?
+            .map_err(|e| hbb_common::anyhow::anyhow!(e))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (rel, file, interrupt);
+        bail!("unsupported platform")
+    }
+}
+
+// ------------------------------------------------------------------ macOS, root side
+
+/// Runs `cmd`, returning stdout followed by stderr; the error carries stderr.
+#[cfg(target_os = "macos")]
+fn run_out(cmd: &str, args: &[&str]) -> Result<String, String> {
+    let o = std::process::Command::new(cmd)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{cmd}: {e}"))?;
+    if !o.status.success() {
+        return Err(format!(
+            "{cmd} failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr))
+}
+
+#[cfg(target_os = "macos")]
+fn designated_requirement(app: &str) -> Result<String, String> {
+    let out = run_out("/usr/bin/codesign", &["-dr", "-", app])?;
+    out.lines()
+        .find_map(|l| l.strip_prefix("designated => "))
+        .map(|s| s.trim().to_owned())
+        .ok_or_else(|| "no designated requirement".to_owned())
+}
+
+/// Root side (the `_service` handler, or the login-window agent itself). Trusts
+/// nothing it was handed: re-verifies the manifest, copies the file somewhere only
+/// root can write, re-hashes the copy, checks the bundle, then hands the copy to
+/// upstream's transactional installer with our health check enabled.
+#[cfg(target_os = "macos")]
+pub fn install_as_root(raw: &str, sig: &str, path: &str, interrupt: bool) -> Result<(), String> {
+    let m = verify_release(raw.as_bytes(), sig, build()).map_err(|e| e.to_string())?;
+    // Update health marker: the new build must vouch for itself again after this install.
+    let _ = std::fs::remove_file(root_health_path());
+    let src = Path::new(path);
+    let md = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if !md.file_type().is_file() {
+        return Err("not a regular file".into());
+    }
+    let tmp = run_out("/usr/bin/mktemp", &["-d", "/tmp/.qrdupdate-XXXXXX"])?
+        .trim()
+        .to_owned();
+    if tmp.is_empty() {
+        return Err("mktemp failed".into());
+    }
+    let r = (|| -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+        let zip = Path::new(&tmp).join(&m.file);
+        std::fs::copy(src, &zip).map_err(|e| format!("copy: {e}"))?;
+        check_file(&m, &zip).map_err(|e| e.to_string())?;
+        let x = format!("{tmp}/x");
+        run_out("/usr/bin/ditto", &["-x", "-k", &zip.to_string_lossy(), &x])?;
+        let app_name = crate::get_app_name();
+        let app = format!("{x}/{app_name}.app");
+        let plist = format!("{app}/Contents/Info.plist");
+        let pl = |k: &str| {
+            run_out(
+                "/usr/libexec/PlistBuddy",
+                &["-c", &format!("Print :{k}"), &plist],
+            )
+            .map(|s| s.trim().to_owned())
+        };
+        if pl("CFBundleVersion")? != m.build.to_string() {
+            return Err("bundle build differs from the manifest".into());
+        }
+        if pl("CFBundleShortVersionString")? != m.version {
+            return Err("bundle version differs from the manifest".into());
+        }
+        run_out(
+            "/usr/bin/codesign",
+            &["--verify", "--deep", "--strict", &app],
+        )?;
+        let new_req = designated_requirement(&app)?;
+        let cur_req = designated_requirement(&format!("/Applications/{app_name}.app"))?;
+        if new_req != cur_req || (!m.macos_requirement.is_empty() && new_req != m.macos_requirement)
+        {
+            return Err(format!("code signature identity differs ({new_req})"));
+        }
+        log::info!(
+            "qrd_update: verified {} build {}, installing",
+            m.version,
+            m.build
+        );
+        crate::platform::update_from_zip_as_root(
+            &zip.to_string_lossy(),
+            &m.version,
+            m.build,
+            interrupt,
+        )
+        .map_err(|e| e.to_string())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    r
+}
+
+// ------------------------------------------------------------------ Windows (SYSTEM)
+
+/// SYSTEM side on Windows: re-verifies manifest and file, then installs from a
+/// fresh secured run directory with a watchdog that restores the previous
+/// build unless the new one reports healthy in time.
+#[cfg(windows)]
+fn install_windows(raw: &str, sig: &str, file: &Path) -> Result<(), String> {
+    use std::process::Command;
+    let m = verify_release(raw.as_bytes(), sig, build()).map_err(|e| e.to_string())?;
+    check_file(&m, file).map_err(|e| e.to_string())?;
+    if !crate::platform::is_root() {
+        return Err("the Windows update must run in the service's SYSTEM process".into());
+    }
+    use crate::platform::windows::qrd_secure_dir::{
+        lock_for_execution, new_run_dir, secure_child_dir,
+    };
+    let (_, install_dir, _, _) = crate::platform::get_install_info();
+    let dir = secure_update_dir().map_err(|e| e.to_string())?;
+    let prev = secure_child_dir(&dir, "prev").map_err(|e| e.to_string())?;
+    // 1.8 (hardened update directory): run from a fresh directory holding only the installer and the
+    // watchdog (no DLL planting next to it), re-hashed while a read-only-share
+    // handle keeps it from being swapped until it has been launched.
+    let run = new_run_dir(&dir).map_err(|e| e.to_string())?;
+    let file_name = file
+        .file_name()
+        .ok_or_else(|| "bad installer path".to_owned())?;
+    let installer = run.join(file_name);
+    std::fs::copy(file, &installer).map_err(|e| format!("copy installer: {e}"))?;
+    let _lock = lock_for_execution(&installer).map_err(|e| e.to_string())?;
+    check_file(&m, &installer).map_err(|e| e.to_string())?;
+    // 1. Backup of the installed files, for the watchdog.
+    let st = Command::new("robocopy")
+        .arg(&install_dir)
+        .arg(&prev)
+        .args(["/MIR", "/R:1", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS"])
+        .status()
+        .map_err(|e| format!("robocopy: {e}"))?;
+    if st.code().unwrap_or(16) >= 8 {
+        return Err(format!("backup failed (robocopy {st})"));
+    }
+    // 2. Watchdog: a one-shot SYSTEM task that restores `prev` unless the new
+    //    build writes the health marker within HEALTH_SECS.
+    let health = health_marker();
+    let _ = std::fs::remove_file(&health);
+    let app = crate::get_app_name();
+    let ps = format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+$health = '{health}'
+$log = '{log}'
+$ok = $false
+for ($i = 0; $i -lt {loops}; $i++) {{
+  if ((Test-Path $health) -and ((Get-Content $health -Raw).Trim() -eq '{build}')) {{ $ok = $true; break }}
+  Start-Sleep -Seconds 5
+}}
+if ($ok) {{
+  Add-Content $log "$(Get-Date -Format s) build {build} healthy"
+}} else {{
+  Add-Content $log "$(Get-Date -Format s) build {build} not healthy, restoring previous files"
+  sc.exe stop {app} | Out-Null
+  Start-Sleep -Seconds 3
+  taskkill /F /IM {app}.exe | Out-Null
+  robocopy '{prev}' '{install}' /MIR /R:2 /W:2 | Out-Null
+  sc.exe start {app} | Out-Null
+  Add-Content $log "$(Get-Date -Format s) restored"
+}}
+Unregister-ScheduledTask -TaskName '{app}UpdateWatchdog' -Confirm:$false
+"#,
+        health = ps_quote(&health.display().to_string()),
+        log = ps_quote(&dir.join("watchdog.log").display().to_string()),
+        loops = HEALTH_SECS / 5 + 24, // + 2 minutes for the installer itself
+        build = m.build,
+        app = app,
+        prev = ps_quote(&prev.display().to_string()),
+        install = ps_quote(&install_dir.to_string()),
+    );
+    let script = run.join("watchdog.ps1");
+    std::fs::write(&script, ps).map_err(|e| e.to_string())?;
+    let reg = format!(
+        "$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File \"{s}\"'; \
+         $t = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(30); \
+         $p = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest; \
+         Register-ScheduledTask -TaskName '{app}UpdateWatchdog' -Action $a -Trigger $t -Principal $p -Force | Out-Null",
+        s = ps_quote(&script.display().to_string()),
+        app = app
+    );
+    let st = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &reg])
+        .status()
+        .map_err(|e| format!("powershell: {e}"))?;
+    if !st.success() {
+        return Err("could not register the watchdog task".into());
+    }
+    // 3. Upstream's `--update` (update_me): stops the service, copies itself over
+    //    the installation, restarts the service.
+    let session = crate::platform::get_current_process_session_id().unwrap_or(0);
+    let cmd = format!("\"{}\" --update", installer.display());
+    match crate::platform::launch_privileged_process(session, &cmd) {
+        Ok(h) if !h.is_null() => {
+            log::info!("qrd_update: launched {cmd}");
+            Ok(())
+        }
+        Ok(_) | Err(_) => {
+            let _ = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!(
+                        "Unregister-ScheduledTask -TaskName '{app}UpdateWatchdog' -Confirm:$false"
+                    ),
+                ])
+                .status();
+            Err("could not launch the installer".into())
+        }
+    }
+}
+
+// ------------------------------------------------------------------ GUI <-> server
+
+/// The `--server` side of `Data::QrdUpdate(cmd)` from the main window.
+pub fn ipc_command(cmd: &str) -> String {
+    match cmd {
+        "check" => {
+            if compiled_in() && !BUSY.load(Ordering::SeqCst) {
+                std::thread::spawn(|| {
+                    let _ = check_only();
+                });
+            }
+        }
+        "install" => {
+            if compiled_in() {
+                spawn_run(Trigger::Manual);
+            }
+        }
+        "skip" => {
+            if let Some(a) = STATE.lock().available.as_ref() {
+                LocalConfig::set_option_fresh(OPT_SKIP.to_owned(), a.build.to_string());
+            }
+        }
+        _ => {}
+    }
+    state_json()
+}
+
+/// GUI side: ask the `--server` process (which owns the device key and runs the
+/// heartbeat). Answers the state JSON, or `{"error":...}`.
+#[tokio::main(flavor = "current_thread")]
+pub async fn gui_command(cmd: &str) -> String {
+    let r: ResultType<String> = async {
+        let mut c = crate::ipc::connect(1000, "").await?;
+        c.send(&crate::ipc::Data::QrdUpdate(cmd.to_owned())).await?;
+        match c.next_timeout(2000).await? {
+            Some(crate::ipc::Data::QrdUpdateState(s)) => Ok(s),
+            _ => bail!("no answer"),
+        }
+    }
+    .await;
+    r.unwrap_or_else(|e| {
+        let reason = if compiled_in() {
+            "ipc_failed"
+        } else {
+            "no_pubkey"
+        };
+        json!({"error": e.to_string(), "enabled": compiled_in(), "reason": reason}).to_string()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn powershell_paths_with_apostrophes_are_quoted() {
+        assert_eq!(
+            ps_quote(r"C:\Program Files\QRDesk"),
+            r"C:\Program Files\QRDesk"
+        );
+        assert_eq!(ps_quote(r"D:\Joe's Apps\QRDesk"), r"D:\Joe''s Apps\QRDesk");
+    }
+
+    fn manifest(build: i64, min_from: i64, platform: &str) -> Vec<u8> {
+        json!({"product":"QRDesk","platform":platform,"version":"1.7.0","build":build,
+               "min_from_build":min_from,"channel":"stable","file":"QRDesk-1.7.0-macos-arm64.zip",
+               "size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"})
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn signature_and_rules() {
+        let (pk, sk) = sign::gen_keypair();
+        let raw = manifest(75, 74, "macos-arm64");
+        let sig = crate::encode64(sign::sign_detached(&release_message(&raw), &sk).to_bytes());
+        assert!(verify_with(&pk, &raw, &sig));
+        let mut bad = raw.clone();
+        bad[30] ^= 1;
+        assert!(!verify_with(&pk, &bad, &sig));
+        let (other, _) = sign::gen_keypair();
+        assert!(!verify_with(&other, &raw, &sig));
+        let m = parse_manifest(&raw).unwrap();
+        assert!(check_rules(&m, "macos-arm64", 74).is_ok());
+        assert!(check_rules(&m, "macos-arm64", 75).is_err(), "same build");
+        assert!(check_rules(&m, "macos-arm64", 80).is_err(), "downgrade");
+        assert!(check_rules(&m, "windows-x64", 74).is_err(), "platform");
+        assert!(
+            check_rules(&m, "macos-arm64", 73).is_err(),
+            "min_from_build"
+        );
+    }
+
+    fn with_issued(build: i64, channel: &str, issued_at: Option<i64>) -> Manifest {
+        let mut v: Value = serde_json::from_slice(&manifest(build, 0, "macos-arm64")).unwrap();
+        v["channel"] = json!(channel);
+        if let Some(t) = issued_at {
+            v["issued_at"] = json!(t);
+        }
+        parse_manifest(v.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn issued_at_window_and_legacy_builds() {
+        let now = 1_800_000_000;
+        let ok = |build, t| check_issued(&with_issued(build, "stable", t), now).is_ok();
+        // b17-b34 manifests were signed without it; anything newer needs it.
+        assert!(ok(34, None));
+        assert!(!ok(35, None));
+        assert!(ok(35, Some(now)));
+        assert!(ok(35, Some(now - MANIFEST_MAX_AGE_SECS)));
+        assert!(
+            !ok(35, Some(now - MANIFEST_MAX_AGE_SECS - 1)),
+            "older than 180 days"
+        );
+        assert!(ok(35, Some(now + MANIFEST_MAX_AHEAD_SECS)));
+        assert!(
+            !ok(35, Some(now + MANIFEST_MAX_AHEAD_SECS + 1)),
+            "too far ahead"
+        );
+        // An old manifest that has one is held to it too.
+        assert!(!ok(34, Some(now - MANIFEST_MAX_AGE_SECS - 1)));
+        assert_eq!(with_issued(40, "test", Some(now)).issued_at, Some(now));
+        // Present but not an integer: malformed.
+        let mut v: Value = serde_json::from_slice(&manifest(40, 0, "macos-arm64")).unwrap();
+        v["issued_at"] = json!("1800000000");
+        assert!(parse_manifest(v.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn channel_rules() {
+        let m = |ch| with_issued(40, ch, Some(1));
+        assert!(check_channel(&m("stable"), "stable").is_ok());
+        assert!(
+            check_channel(&m("test"), "stable").is_err(),
+            "stable device, test build"
+        );
+        assert!(check_channel(&m("stable"), "test").is_ok());
+        assert!(check_channel(&m("test"), "test").is_ok());
+        assert!(check_channel(&m("beta"), "test").is_err());
+        assert!(check_channel(&m(""), "test").is_err());
+        // An unknown pin behaves as stable.
+        assert!(check_channel(&m("test"), "bogus").is_err());
+        // First pin: the server's word, else stable.
+        assert_eq!(first_channel(Some("test")), "test");
+        assert_eq!(first_channel(Some("stable")), "stable");
+        assert_eq!(first_channel(Some("beta")), "stable");
+        assert_eq!(first_channel(None), "stable");
+        // C2-15: an unseen pin is the stricter channel, never "no check".
+        assert_eq!(effective_channel(""), "stable");
+        assert_eq!(effective_channel("test"), "test");
+        assert!(check_channel(&m("test"), effective_channel("")).is_err());
+        assert!(check_channel(&m("stable"), effective_channel("")).is_ok());
+    }
+
+    #[test]
+    fn file_check() {
+        let raw = manifest(75, 0, "macos-arm64");
+        let m = parse_manifest(&raw).unwrap();
+        let p = std::env::temp_dir().join(format!("fu-test-{}", std::process::id()));
+        std::fs::write(&p, b"abc").unwrap();
+        assert!(check_file(&m, &p).is_ok());
+        std::fs::write(&p, b"abd").unwrap();
+        assert!(check_file(&m, &p).is_err());
+        let _ = std::fs::remove_file(&p);
+        assert!(!valid_file_name("x-host=a,key=b,.exe"));
+    }
+
+    #[test]
+    fn channel_and_published_at_for_the_ui() {
+        let m = parse_manifest(&manifest(80, 0, "macos-arm64")).unwrap();
+        assert_eq!(m.channel, "stable");
+        assert_eq!(
+            published_at(&json!({"published_at": 1_800_000_000})),
+            Some(1_800_000_000)
+        );
+        assert_eq!(published_at(&json!({})), None);
+        assert_eq!(published_at(&json!({"published_at": "x"})), None);
+        assert_eq!(published_at(&json!({"published_at": 0})), None);
+    }
+
+    #[test]
+    fn download_without_progress_counts_as_failure() {
+        // Progress resets the count.
+        assert_eq!(next_tries(3, 100, 200), 0);
+        // An empty 206: Ok, but nothing added.
+        assert_eq!(next_tries(0, 100, 100), 1);
+        // A truncated 200 restarts the file and ends shorter than before.
+        assert_eq!(next_tries(1, 500, 300), 2);
+        // Repeating either ends the loop after DOWNLOAD_TRIES rounds.
+        let mut t = 0;
+        let mut rounds = 0;
+        while t < DOWNLOAD_TRIES {
+            t = next_tries(t, 100, 100);
+            rounds += 1;
+        }
+        assert_eq!(rounds, DOWNLOAD_TRIES);
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::{Arc, Mutex},
+    };
+
+    /// What the mock server answers to request number `n` (0-based) asking for `range`.
+    type Script = dyn Fn(usize, Option<u64>) -> Vec<u8> + Send + Sync;
+
+    struct Mock {
+        url: String,
+        /// The `Range` start of every request, in order.
+        ranges: Arc<Mutex<Vec<Option<u64>>>>,
+    }
+
+    fn read_head(s: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match s.read(&mut b) {
+                Ok(1) => head.push(b[0]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    fn range_of(head: &str) -> Option<u64> {
+        head.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if !k.eq_ignore_ascii_case("range") {
+                return None;
+            }
+            v.trim()
+                .strip_prefix("bytes=")?
+                .strip_suffix('-')?
+                .parse()
+                .ok()
+        })
+    }
+
+    fn mock(script: Box<Script>) -> Mock {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/qrd/update/file/x", l.local_addr().unwrap());
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let rec = ranges.clone();
+        std::thread::spawn(move || {
+            for (n, s) in l.incoming().enumerate() {
+                let Ok(mut s) = s else { break };
+                let range = range_of(&read_head(&mut s));
+                rec.lock().unwrap().push(range);
+                let _ = s.write_all(&script(n, range));
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        Mock { url, ranges }
+    }
+
+    fn resp(status: &str, extra: &str, content_length: usize, body: &[u8]) -> Vec<u8> {
+        let mut r = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {content_length}\r\n{extra}Connection: close\r\n\r\n"
+        )
+        .into_bytes();
+        r.extend_from_slice(body);
+        r
+    }
+
+    fn ok(body: &[u8], claimed: usize) -> Vec<u8> {
+        resp("200 OK", "", claimed, body)
+    }
+
+    fn partial(data: &[u8], from: usize, to: usize) -> Vec<u8> {
+        let extra = format!(
+            "Content-Range: bytes {from}-{}/{}\r\n",
+            to.max(from + 1) - 1,
+            data.len()
+        );
+        resp("206 Partial Content", &extra, to - from, &data[from..to])
+    }
+
+    fn data() -> Vec<u8> {
+        (0..10_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect()
+    }
+
+    fn manifest_for(d: &[u8]) -> Manifest {
+        Manifest {
+            file: "QRDesk-test.zip".to_owned(),
+            size: d.len() as u64,
+            sha256: sha256::hash(d)
+                .0
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("qrd-dl-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn run(dir: &Path, m: &Manifest, url: &str) -> ResultType<PathBuf> {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(download_to(dir, m, |from| {
+                let mut rb = client.get(url);
+                if from > 0 {
+                    rb = rb.header("Range", format!("bytes={from}-"));
+                }
+                async move { Ok(rb.send().await?) }
+            }))
+    }
+
+    #[test]
+    fn truncated_200_is_resumed_to_an_identical_file() {
+        let d = data();
+        let srv = d.clone();
+        let mock = mock(Box::new(move |_, range| match range {
+            None => ok(&srv[..4000], srv.len()),
+            Some(from) => partial(&srv, from as usize, srv.len()),
+        }));
+        let dir = scratch("resume");
+        let m = manifest_for(&d);
+        let out = run(&dir, &m, &mock.url).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), d);
+        assert_eq!(*mock.ranges.lock().unwrap(), vec![None, Some(4000)]);
+        assert!(!dir.join("QRDesk-test.zip.part").exists());
+        assert!(!dir.join("QRDesk-test.zip.part.sha256").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_continues_a_partial_file_left_by_an_earlier_run() {
+        let d = data();
+        let dir = scratch("earlier");
+        let m = manifest_for(&d);
+        std::fs::write(dir.join("QRDesk-test.zip.part"), &d[..6000]).unwrap();
+        std::fs::write(dir.join("QRDesk-test.zip.part.sha256"), &m.sha256).unwrap();
+        let srv = d.clone();
+        let mock = mock(Box::new(move |_, range| {
+            partial(&srv, range.unwrap_or(0) as usize, srv.len())
+        }));
+        let out = run(&dir, &m, &mock.url).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), d);
+        assert_eq!(*mock.ranges.lock().unwrap(), vec![Some(6000)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_file_of_another_release_is_discarded() {
+        let d = data();
+        let dir = scratch("other");
+        let m = manifest_for(&d);
+        std::fs::write(dir.join("QRDesk-test.zip.part"), &d[..6000]).unwrap();
+        std::fs::write(dir.join("QRDesk-test.zip.part.sha256"), "00").unwrap();
+        let srv = d.clone();
+        let mock = mock(Box::new(move |_, _| ok(&srv, srv.len())));
+        let out = run(&dir, &m, &mock.url).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), d);
+        assert_eq!(*mock.ranges.lock().unwrap(), vec![None]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_206_ends_after_the_try_limit() {
+        let d = data();
+        let srv = d.clone();
+        let mock = mock(Box::new(move |_, range| match range {
+            None => ok(&srv[..4000], srv.len()),
+            Some(from) => partial(&srv, from as usize, from as usize),
+        }));
+        let dir = scratch("empty206");
+        let m = manifest_for(&d);
+        assert!(run(&dir, &m, &mock.url).is_err());
+        let r = mock.ranges.lock().unwrap().clone();
+        assert_eq!(r.len(), 1 + DOWNLOAD_TRIES as usize, "{r:?}");
+        assert!(r[1..].iter().all(|x| *x == Some(4000)));
+        assert!(!dir.join("QRDesk-test.zip").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_truncated_200_ends_after_the_try_limit() {
+        // The server ignores Range and always cuts the body at the same point.
+        let d = data();
+        let srv = d.clone();
+        let mock = mock(Box::new(move |_, _| ok(&srv[..4000], srv.len())));
+        let dir = scratch("trunc");
+        let m = manifest_for(&d);
+        assert!(run(&dir, &m, &mock.url).is_err());
+        let r = mock.ranges.lock().unwrap().clone();
+        assert_eq!(r.len(), 1 + DOWNLOAD_TRIES as usize, "{r:?}");
+        assert_eq!(
+            std::fs::metadata(dir.join("QRDesk-test.zip.part"))
+                .unwrap()
+                .len(),
+            4000
+        );
+        assert!(!dir.join("QRDesk-test.zip").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_ignoring_range_restarts_from_zero() {
+        let d = data();
+        let dir = scratch("norange");
+        let m = manifest_for(&d);
+        // Stale bytes in the partial file must be replaced, not appended to.
+        std::fs::write(dir.join("QRDesk-test.zip.part"), vec![0xAAu8; 6000]).unwrap();
+        std::fs::write(dir.join("QRDesk-test.zip.part.sha256"), &m.sha256).unwrap();
+        let srv = d.clone();
+        let mock = mock(Box::new(move |_, _| ok(&srv, srv.len())));
+        let out = run(&dir, &m, &mock.url).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), d);
+        assert_eq!(*mock.ranges.lock().unwrap(), vec![Some(6000)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_416_is_a_failed_try() {
+        let d = data();
+        let srv = d.clone();
+        let mock = mock(Box::new(move |_, range| match range {
+            None => ok(&srv[..4000], srv.len()),
+            Some(_) => resp(
+                "416 Range Not Satisfiable",
+                &format!("Content-Range: bytes */{}\r\n", srv.len()),
+                0,
+                b"",
+            ),
+        }));
+        let dir = scratch("416");
+        let m = manifest_for(&d);
+        let e = run(&dir, &m, &mock.url).unwrap_err().to_string();
+        assert!(e.contains("416"), "{e}");
+        assert_eq!(
+            mock.ranges.lock().unwrap().len(),
+            1 + DOWNLOAD_TRIES as usize
+        );
+        assert!(!dir.join("QRDesk-test.zip").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_206_for_a_request_without_range_is_refused() {
+        let d = data();
+        let srv = d.clone();
+        let mock = mock(Box::new(move |_, _| partial(&srv, 0, srv.len())));
+        let dir = scratch("206at0");
+        let m = manifest_for(&d);
+        assert!(run(&dir, &m, &mock.url).is_err());
+        assert!(!dir.join("QRDesk-test.zip").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body_longer_than_the_manifest_is_refused() {
+        let d = data();
+        let mut srv = d.clone();
+        srv.extend_from_slice(b"extra");
+        let mock = mock(Box::new(move |_, _| ok(&srv, srv.len())));
+        let dir = scratch("long");
+        let m = manifest_for(&d);
+        assert!(run(&dir, &m, &mock.url).is_err());
+        assert!(!dir.join("QRDesk-test.zip").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn complete_file_with_wrong_hash_is_not_accepted() {
+        let d = data();
+        let mut srv = d.clone();
+        srv[1234] ^= 0xff;
+        let mock = mock(Box::new(move |_, _| ok(&srv, srv.len())));
+        let dir = scratch("hash");
+        let m = manifest_for(&d);
+        let e = run(&dir, &m, &mock.url).unwrap_err().to_string();
+        assert!(e.contains("sha256"), "{e}");
+        assert!(!dir.join("QRDesk-test.zip").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verified_file_already_present_is_reused_without_a_request() {
+        let d = data();
+        let dir = scratch("present");
+        let m = manifest_for(&d);
+        std::fs::write(dir.join("QRDesk-test.zip"), &d).unwrap();
+        let mock = mock(Box::new(|_, _| ok(b"", 0)));
+        let out = run(&dir, &m, &mock.url).unwrap();
+        assert_eq!(out, dir.join("QRDesk-test.zip"));
+        assert!(mock.ranges.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A full-size partial file with wrong bytes fails the hash check once, is
+    /// discarded, and the next run downloads from 0.
+    #[test]
+    fn corrupt_full_size_part_is_recovered_on_the_next_run() {
+        let d = data();
+        let dir = scratch("stuck");
+        let m = manifest_for(&d);
+        std::fs::write(dir.join("QRDesk-test.zip.part"), vec![0u8; d.len()]).unwrap();
+        std::fs::write(dir.join("QRDesk-test.zip.part.sha256"), &m.sha256).unwrap();
+        let srv = d.clone();
+        let mock = mock(Box::new(move |_, _| ok(&srv, srv.len())));
+        let first = run(&dir, &m, &mock.url);
+        assert!(first.is_err());
+        assert!(!dir.join("QRDesk-test.zip.part").exists());
+        let second = run(&dir, &m, &mock.url).unwrap();
+        assert_eq!(std::fs::read(&second).unwrap(), d);
+        assert_eq!(*mock.ranges.lock().unwrap(), vec![None]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 206 that starts somewhere other than the requested offset is a failed
+    /// try, never appended.
+    #[test]
+    fn partial_from_the_wrong_offset_is_refused() {
+        let d = data();
+        let dir = scratch("wrongoff");
+        let m = manifest_for(&d);
+        std::fs::write(dir.join("QRDesk-test.zip.part"), &d[..6000]).unwrap();
+        std::fs::write(dir.join("QRDesk-test.zip.part.sha256"), &m.sha256).unwrap();
+        let srv = d.clone();
+        // Always answers from 5000, whatever was asked.
+        let mock = mock(Box::new(move |_, _| partial(&srv, 5000, srv.len())));
+        let r = run(&dir, &m, &mock.url);
+        assert!(r.is_err());
+        assert!(r.unwrap_err().to_string().contains("Content-Range"));
+        assert_eq!(
+            std::fs::metadata(dir.join("QRDesk-test.zip.part"))
+                .unwrap()
+                .len(),
+            6000
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_range_start_must_match() {
+        assert!(range_starts_at("bytes 6000-9999/10000", 6000));
+        assert!(range_starts_at(" bytes 1-1/2", 1));
+        assert!(!range_starts_at("bytes 5000-9999/10000", 6000));
+        assert!(!range_starts_at("bytes */10000", 6000));
+        assert!(!range_starts_at("", 6000));
+        assert!(!range_starts_at("items 6000-9999/10000", 6000));
+    }
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::rollback_decidable;
+
+    #[test]
+    fn old_process_does_not_judge_during_install() {
+        // Install began at 1000 in this (old) process started at 900.
+        assert!(!rollback_decidable(900, 1000, 1002));
+        assert!(!rollback_decidable(
+            900,
+            1000,
+            1000 + super::HEALTH_SECS as i64 + 600
+        ));
+        // Still alive far past the health window: the install never happened.
+        assert!(rollback_decidable(
+            900,
+            1000,
+            1000 + super::HEALTH_SECS as i64 + 601
+        ));
+        // A process started after the install began may judge immediately.
+        assert!(rollback_decidable(1005, 1000, 1006));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod health_tests {
+    use super::write_health_in;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("fu-health-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn writes_marker_0644_in_private_dir() {
+        let base = scratch("ok");
+        let dir = base.join("app");
+        write_health_in(&dir, 87, false).unwrap();
+        let f = dir.join("health");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "87");
+        assert_eq!(std::fs::metadata(&f).unwrap().mode() & 0o777, 0o644);
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o755);
+        // Rewriting replaces the content; no temporary file is left behind.
+        write_health_in(&dir, 88, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "88");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn replaces_symlinked_dir_without_touching_target() {
+        let base = scratch("link");
+        let target = base.join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let dir = base.join("app");
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+        write_health_in(&dir, 87, false).unwrap();
+        assert!(std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .file_type()
+            .is_dir());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn replaces_group_writable_dir_and_planted_file() {
+        let base = scratch("perm");
+        let dir = base.join("app");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("health"), "87").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        write_health_in(&dir, 87, false).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o755);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn root_owner_required_when_asked() {
+        if unsafe { hbb_common::libc::geteuid() } == 0 {
+            return;
+        }
+        let base = scratch("root");
+        // A directory we own is not root's: it is replaced, then still not root's.
+        assert!(write_health_in(&base.join("app"), 87, true).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}

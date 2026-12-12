@@ -1,0 +1,30 @@
+#!/bin/sh
+# Forced command for the read-only `qrdesk-backup`
+# account. Its authorized_keys entry is
+#   restrict,command="/usr/local/bin/qrdesk-backup-serve" ssh-ed25519 AAAA... backup-pull
+# so the key can only list the encrypted backups and read one of them:
+#   ssh qrdesk-backup@server list
+#   ssh qrdesk-backup@server get qrdesk-backup-20261202-033000.tar.gz.age > file
+set -eu
+set -f
+DIR=/home/QRDServer/backup
+NAME_RE='^qrdesk-backup-[0-9]{8}-[0-9]{6}\.tar\.gz\.age$'
+# shellcheck disable=SC2086
+set -- ${SSH_ORIGINAL_COMMAND:-}
+case "${1:-}" in
+  list)
+    ls -1 "$DIR" | grep -E "$NAME_RE" || true
+    ;;
+  get)
+    n="${2:-}"
+    if [ $# -ne 2 ] || ! printf '%s\n' "$n" | grep -Eq "$NAME_RE"; then
+      echo "usage: get <qrdesk-backup-YYYYmmdd-HHMMSS.tar.gz.age>" >&2
+      exit 2
+    fi
+    exec cat -- "$DIR/$n"
+    ;;
+  *)
+    echo "usage: list | get <name>" >&2
+    exit 2
+    ;;
+esac

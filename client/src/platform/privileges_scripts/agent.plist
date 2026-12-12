@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+    <dict>
+        <key>Label</key>
+        <string>@FULL@_server</string>
+
+	<key>AssociatedBundleIdentifiers</key>
+	<string>@BUNDLE_ID@</string>
+    
+        <key>LimitLoadToSessionType</key>
+        <array>
+          <string>LoginWindow</string>
+          <string>Aqua</string>
+        </array>
+        <key>KeepAlive</key>
+        <dict>
+            <key>SuccessfulExit</key>
+            <false />
+            <key>AfterInitialDemand</key>
+            <false />
+        </dict>
+        <key>ThrottleInterval</key>
+        <integer>1</integer>
+        <key>RunAtLoad</key>
+        <true />
+        <key>ProgramArguments</key>
+        <array>
+            <string>/Applications/@APP@.app/Contents/MacOS/@APP@</string>
+            <string>--server</string>
+        </array>
+        <key>WorkingDirectory</key>
+        <string>/Applications/@APP@.app/Contents/MacOS/</string>
+        <key>ProcessType</key>
+        <string>Interactive</string>
+    </dict>
+</plist>

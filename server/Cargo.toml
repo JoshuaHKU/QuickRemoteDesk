@@ -1,0 +1,111 @@
+[package]
+name = "qrdeskserver"
+version = "1.0.0"
+authors = ["QuickRemoteDesk Ltd"]
+edition = "2021"
+build = "build.rs"
+default-run = "QRDeskServer"
+
+# The package (and its lib target, `use qrdeskserver::...`) was upstream's
+# `hbbs` until 1.0 b27; the installed binaries carry the product names.
+[[bin]]
+name = "QRDeskServer"
+path = "src/main.rs"
+
+[[bin]]
+name = "QRDeskRelay"
+path = "src/hbbr.rs"
+
+[[bin]]
+name = "QRDesk-utils"
+path = "src/utils.rs"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+hbb_common = { path = "libs/hbb_common" }
+serde_derive = "1.0"
+serde = "1.0"
+serde_json = "1.0"
+lazy_static = "1.4"
+# 1.8 (D14): notification URL parsing for the SSRF guard (already in Cargo.lock).
+url = "2"
+clap = "2"
+rust-ini = "0.18"
+minreq = { version = "2.4", features = ["punycode"] }
+machine-uid = "0.2"
+mac_address = "1.1.5"
+whoami = "1.2"
+base64 = "0.13"
+axum = { version = "0.5", features = ["headers"] }
+sqlx = { version = "0.6", features = [ "runtime-tokio-rustls", "sqlite", "macros", "chrono", "json" ] }
+deadpool = { version = "0.8", features = ["rt_tokio_1"] }
+async-trait = "0.1"
+async-speed-limit = { git = "https://github.com/open-trade/async-speed-limit" }
+uuid = { version = "1.0", features = ["v4"] }
+bcrypt = "0.13"
+chrono = "0.4"
+jsonwebtoken = "8"
+headers = "0.3"
+once_cell = "1.8"
+sodiumoxide = "0.2"
+tokio-tungstenite = "0.17"
+tungstenite = "0.17"
+regex = "1.4"
+tower-http = { version = "0.3", features = ["fs", "trace", "cors"] }
+http = "0.2"
+flexi_logger = { version = "0.22", features = ["async", "use_chrono_for_offset", "dont_minimize_extra_stacks"] }
+ipnetwork = "0.20"
+local-ip-address = "0.5.1"
+# 1.9.1 (P1-c): KCP legs on the relay; same revision as the QRDesk client.
+kcp-sys = { git = "https://github.com/rustdesk-org/kcp-sys", rev = "32a6c09fc6223f54aea83981a6aa8995931d29be" }
+dns-lookup = "1.0.8"
+ping = "0.4.0"
+flate2 = "1.0"
+# 1.8.0 (D01): native TLS for the API. axum-server 0.4.7 is the last line built on
+# hyper 0.14 / axum 0.5; it uses the rustls 0.20 / tokio-rustls 0.23 already in
+# Cargo.lock via sqlx, so this adds no further copy of rustls.
+axum-server = { version = "=0.4.7", features = ["tls-rustls"] }
+rustls = "0.20"
+rustls-pemfile = "1"
+# doctor: chain and host-name checks of the TLS certificate (already in the lock via rustls 0.20).
+webpki = { version = "0.22", features = ["std"] }
+# doctor's chain check (nameConstraints-aware; webpki 0.22 is not)
+rustls_webpki = { package = "rustls-webpki", version = "=0.101.7", features = ["std"] }
+tower = "0.4"
+hyper = { version = "0.14", features = ["server", "tcp", "http1", "stream"] }
+# 1.8.0 (D04): prompt for passwords instead of taking them on the command line.
+rpassword = "7"
+# 1.8.0 (D03/D10): kill(2), getuid(2) for the CLI -> server refresh signal.
+libc = "0.2"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# https://github.com/rustdesk/rustdesk-server-pro/issues/189, using native-tls for better tls support
+reqwest = { git = "https://github.com/rustdesk-org/reqwest", features = ["blocking", "socks", "json", "native-tls", "gzip"], default-features=false }
+
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+reqwest = { git = "https://github.com/rustdesk-org/reqwest", features = ["blocking", "socks", "json", "rustls-tls", "rustls-tls-native-roots", "gzip"], default-features=false }
+
+[dev-dependencies]
+rcgen = "0.13"
+tokio-rustls = "0.23"
+tempfile = "3"
+
+[build-dependencies]
+hbb_common = { path = "libs/hbb_common" }
+
+[workspace]
+members = ["libs/hbb_common"]
+
+#https://github.com/johnthagen/min-sized-rust
+#https://doc.rust-lang.org/cargo/reference/profiles.html#default-profiles
+[profile.release]
+lto = true
+codegen-units = 1
+panic = 'abort'
+strip = true
+#opt-level = 'z' # only have smaller size after strip # Default is 3, better performance
+#rpath = true # Not needed

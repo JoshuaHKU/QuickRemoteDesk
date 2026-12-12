@@ -1,0 +1,51 @@
+[Unit]
+Description=QRDesk ID/Rendezvous Server (QRDeskServer)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+LimitNOFILE=1000000
+# -p 21116 是基准端口，其余四个由它派生，不能分别指定：
+#   21115 NAT 类型探测 (port-1)   21116 ID 注册/信令 (tcp+udp)
+#   21118 WebSocket ID (port+2)   21114 账号 HTTP API (port-2)
+#   21120 账号 HTTPS API (port+4，QRD_TLS_PORT 可改)
+# -r  打洞失败时下发给客户端的中继地址；也是 RequestRelay 唯一允许的中继
+# -k _ 用工作目录下的 id_ed25519，并强制客户端持有匹配公钥
+ExecStart=/home/QRDServer/bin/QRDeskServer -p 21116 -r rd.example.com:21117 -k _
+# `systemctl reload QRDeskServer` reloads the TLS certificate (acme.sh
+# reloadcmd). TLS settings (QRD_TLS_PORT/CERT/KEY, ...) go in the data
+# directory's .env; see docs/environment-variables.md.
+# The plain-HTTP API (21114) is off unless QRD_PLAIN_API=updates|full
+# is set; the web console (QRD_ADMIN_WEB=Y) answers loopback only unless
+# QRD_ADMIN_WEB_ALLOW lists the LAN, e.g. QRD_ADMIN_WEB_ALLOW=192.168.0.0/16.
+ExecReload=/bin/kill -HUP $MAINPID
+WorkingDirectory=/home/QRDServer/data
+User=qrdesk
+Group=qrdesk
+Restart=always
+RestartSec=10
+# Resource ceilings: a runaway (memory flood, thread leak) gets this service
+# OOM-killed and restarted instead of starving the whole host. 1 GiB is far
+# above normal use; TasksMax leaves room for the tokio worker and blocking
+# pools (up to 512 blocking threads) plus SQLite connections. Raise either in
+# a drop-in if a large deployment needs it.
+MemoryMax=1G
+TasksMax=1024
+# Conservative sandboxing that leaves the layout under
+# /home/QRDServer/{bin,data,logs,tls} untouched (no ProtectHome, no
+# ProtectSystem=strict): /usr, /boot and /etc become read-only, nothing else.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+StandardOutput=append:/home/QRDServer/logs/QRDeskServer.log
+StandardError=append:/home/QRDServer/logs/QRDeskServer.error
+
+[Install]
+WantedBy=multi-user.target

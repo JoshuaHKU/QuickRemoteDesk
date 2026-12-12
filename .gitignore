@@ -1,0 +1,6 @@
+target/
+client/flutter/build/
+client/flutter/.dart_tool/
+.DS_Store
+*.pyc
+__pycache__/

@@ -1,0 +1,3402 @@
+//! LOCAL FORK (legacy 1.6.0): the device API.
+//!
+//! Everything here rides the account API: plain HTTP on `<port>-2` and, from
+//! legacy 1.8.0, HTTPS on `QRD_TLS_PORT` (see listener.rs):
+//!
+//! * **Device endpoints** (`/api/heartbeat`, `/api/sysinfo`, `/api/audit/*`) are the
+//!   ones the upstream client already calls. Requests carry an ed25519 signature
+//!   made with the device's own key (the one it registered through `RegisterPk`),
+//!   verified against `peer.pk`. Heartbeat answers are signed with the server key,
+//!   which the client already holds as its `key` option -- that is what lets a
+//!   heartbeat answer carry commands (disconnect, wake, blacklist) over plain HTTP
+//!   without a man in the middle being able to forge them.
+//! * **User endpoints** (`/api/qrd/*`) use the same bearer token as `/api/ab` and
+//!   only ever touch devices bound to the caller's account.
+//!
+//! Device API: accounts, signed device requests, audit, notifications, wake.
+//!
+//! New tables are created with runtime queries rather than `sqlx::query!`, so the
+//! compile-time database (repo-root `db_v2.sqlite3`) does not need them.
+//!
+//! legacy 1.8.0: device binding moves onto the signed heartbeat and `/api/qrd/bind`
+//! instead of the token in the registration message; signed answers bind to the
+//! request's nonce when it sends one (QRD2R); queued commands survive a restart
+//! (`qrd_pending`); caps is signed.
+
+use crate::api::{bearer, DEVICE_LIMIT, JSON_LIMIT};
+use crate::database::{Database, TokenKind, TokenLookup, User};
+use crate::listener::ClientIp;
+use crate::peer::PeerMap;
+use crate::ratelimit::Limits;
+use axum::{
+    body::Bytes,
+    extract::{ContentLengthLimit, Extension, Path, Query},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri},
+    response::{IntoResponse, Response},
+    Json,
+};
+use hbb_common::{log, tokio};
+use ipnetwork::IpNetwork;
+use serde_json::{json, Value};
+use sodiumoxide::crypto::{hash::sha256, sign};
+use sqlx::Row;
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    ops::DerefMut,
+    str::FromStr,
+    sync::{Arc, RwLock as StdRwLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// Same freshness window the rendezvous server uses for "online".
+const REG_TIMEOUT_MS: i64 = 30_000;
+/// Accepted clock skew for signed device requests.
+pub(crate) const MAX_SKEW_SECS: i64 = 300;
+/// Pending commands not picked up within this time are dropped.
+const PENDING_TTL: Duration = Duration::from_secs(120);
+/// A wake task is reported as timed out after this long.
+const WAKE_TIMEOUT_SECS: i64 = 180;
+/// Same device, same event kind (and, for logins, same controller): one
+/// notification per window.
+const NOTIFY_MERGE: Duration = Duration::from_secs(10);
+/// 3: legacy server 1.7.0 adds release distribution (`update` feature).
+/// 4: legacy 1.8.0 -- signed caps, QRD2R (`sig2`), device-signed binding (`bind`),
+/// rdv tokens (`rdv`), HTTPS listener (`tls`).
+pub const API_LEVEL: i64 = 4;
+
+// ------------------------------------------------------------------ state
+
+/// Queued command: close one connection on the device.
+pub const CMD_DISCONNECT: &str = "disconnect";
+/// Queued command: send Wake-on-LAN packets for another device.
+pub const CMD_WAKE: &str = "wake";
+/// Queued command: install the offered client update.
+pub const CMD_UPDATE: &str = "update";
+
+/// Queue a command for the device's next heartbeat. Persisted (`qrd_pending`),
+/// so a restart between queueing and pickup no longer loses it. `replace`
+/// drops earlier commands of the same kind first (one outstanding update push
+/// per device is enough).
+pub(crate) async fn queue_cmd(
+    state: &QrdState,
+    id: &str,
+    kind: &str,
+    payload: &Value,
+    replace: bool,
+) -> hbb_common::ResultType<()> {
+    let exp = now_secs() + PENDING_TTL.as_secs() as i64;
+    let (id2, kind2, body) = (id.to_owned(), kind.to_owned(), payload.to_string());
+    state
+        .db
+        .with_conn_detached(move |mut c| async move {
+            sqlx::query("begin immediate")
+                .execute(c.deref_mut())
+                .await?;
+            let r = async {
+                if replace {
+                    sqlx::query("delete from qrd_pending where device_id=? and kind=?")
+                        .bind(&id2)
+                        .bind(&kind2)
+                        .execute(c.deref_mut())
+                        .await?;
+                }
+                sqlx::query(
+                    "insert into qrd_pending(device_id, kind, payload, expires_at) values(?,?,?,?)",
+                )
+                .bind(&id2)
+                .bind(&kind2)
+                .bind(&body)
+                .bind(exp)
+                .execute(c.deref_mut())
+                .await?;
+                Ok::<_, sqlx::Error>(())
+            }
+            .await;
+            tx_end(&mut c, r).await
+        })
+        .await?;
+    state.has_pending.lock().await.insert(id.to_owned());
+    Ok(())
+}
+
+/// Commits on `Ok`, rolls back on `Err`, and passes the result through.
+async fn tx_end<T>(
+    c: &mut crate::database::DbConn,
+    r: Result<T, sqlx::Error>,
+) -> hbb_common::ResultType<T> {
+    match r {
+        Ok(v) => {
+            sqlx::query("commit").execute(c.deref_mut()).await?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = sqlx::query("rollback").execute(c.deref_mut()).await;
+            Err(e.into())
+        }
+    }
+}
+
+/// Take (select + delete, one transaction) the live commands for a device.
+/// Only devices in the in-memory `has_pending` set touch the table, so an idle
+/// heartbeat costs no query.
+async fn take_cmds(state: &QrdState, id: &str) -> Vec<(String, Value)> {
+    if !state.has_pending.lock().await.contains(id) {
+        return Vec::new();
+    }
+    let id2 = id.to_owned();
+    let now = now_secs();
+    let r = state
+        .db
+        .with_conn_detached(move |mut c| async move {
+            sqlx::query("begin immediate").execute(c.deref_mut()).await?;
+            let r = async {
+                let rows = sqlx::query(
+                    "select kind, payload from qrd_pending where device_id=? and expires_at>? order by id",
+                )
+                .bind(&id2)
+                .bind(now)
+                .fetch_all(c.deref_mut())
+                .await?;
+                sqlx::query("delete from qrd_pending where device_id=?")
+                    .bind(&id2)
+                    .execute(c.deref_mut())
+                    .await?;
+                Ok::<_, sqlx::Error>(
+                    rows.iter()
+                        .map(|r| {
+                            let k: String = r.try_get(0).unwrap_or_default();
+                            let p: String = r.try_get(1).unwrap_or_default();
+                            (k, serde_json::from_str(&p).unwrap_or(Value::Null))
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
+            .await;
+            tx_end(&mut c, r).await
+        })
+        .await;
+    match r {
+        Ok(v) => {
+            state.has_pending.lock().await.remove(id);
+            v
+        }
+        Err(e) => {
+            log::error!("qrd: reading queued commands for {id} failed: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Queue an update command for the device's next heartbeat (legacy 1.7.0).
+pub(crate) async fn queue_update(
+    state: &QrdState,
+    id: &str,
+    cmd: Value,
+) -> hbb_common::ResultType<()> {
+    queue_cmd(state, id, CMD_UPDATE, &cmd, true).await
+}
+
+/// Shared state of the device API (heartbeat, audit, binding, wake, notifications).
+#[derive(Clone)]
+pub struct QrdState {
+    pub db: Database,
+    pm: PeerMap,
+    sk: Option<sign::SecretKey>,
+    pub(crate) limits: Arc<Limits>,
+    /// "http" or "https": which listener this copy serves (API inventory).
+    pub(crate) scheme: &'static str,
+    /// Devices that may have rows in `qrd_pending`.
+    has_pending: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    notified: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
+    sysinfo_asked: Arc<tokio::sync::Mutex<HashSet<String>>>,
+}
+
+impl QrdState {
+    /// Shared state of the device API: database, peer map, server signing key and rate limits.
+    pub(crate) async fn new(
+        db: Database,
+        pm: PeerMap,
+        sk: Option<sign::SecretKey>,
+        limits: Arc<Limits>,
+    ) -> Self {
+        let pending: HashSet<String> = db
+            .with_conn(|mut c| async move {
+                Ok(
+                    sqlx::query("select distinct device_id from qrd_pending where expires_at>?")
+                        .bind(now_secs())
+                        .fetch_all(c.deref_mut())
+                        .await?
+                        .iter()
+                        .filter_map(|r| r.try_get::<String, _>(0).ok())
+                        .collect(),
+                )
+            })
+            .await
+            .unwrap_or_default();
+        let s = Self {
+            db,
+            pm,
+            sk,
+            limits,
+            scheme: "http",
+            has_pending: Arc::new(tokio::sync::Mutex::new(pending)),
+            notified: Default::default(),
+            sysinfo_asked: Default::default(),
+        };
+        let _ = PUSH_STATE.set(s.clone());
+        s
+    }
+
+    /// A copy that records which listener (`http` / `https`) serves the requests.
+    pub(crate) fn with_scheme(&self, scheme: &'static str) -> Self {
+        let mut s = self.clone();
+        s.scheme = scheme;
+        s
+    }
+
+    /// Console health: whether the server runs with a signing key.
+    pub(crate) fn has_key(&self) -> bool {
+        self.sk.is_some()
+    }
+
+    /// Console device list: online now, and how long ago the device
+    /// last registered, if it has since this process started.
+    pub(crate) async fn last_reg(&self, id: &str) -> (bool, Option<Duration>) {
+        match self.pm.get_in_memory(id).await {
+            Some(p) => {
+                let (t, addr) = {
+                    let g = p.read().await;
+                    (g.last_reg_time, g.socket_addr)
+                };
+                // A peer loaded from the table or looked up by someone else, but
+                // not registered since start-up, has no address and only a
+                // placeholder stamp; that is not a sighting.
+                let registered = addr.port() != 0;
+                (
+                    registered && is_online(Some(t)),
+                    registered.then(|| t.elapsed()),
+                )
+            }
+            None => (false, None),
+        }
+    }
+}
+
+/// Kill switch: `QRD_HEARTBEAT=N` stops advertising the command channel, and the
+/// client behaves as it would against a server without one.
+fn heartbeat_enabled() -> bool {
+    crate::common::get_arg_or("QRD_HEARTBEAT", "Y".to_owned()).to_uppercase() != "N"
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+// ------------------------------------------------------------------ schema
+
+/// The v1 baseline's QRDesk tables (see `Database::migrate`). Idempotent; runs
+/// at startup.
+///
+/// Schema v3 replaced the baseline's global `idx_audit_*_nonce` unique
+/// indexes with per-device `idx_audit_*_dev_nonce` ones. The old statements are
+/// gone from here (they would come back on every start); step 3 drops the old
+/// indexes from databases that have them.
+pub async fn migrate(db: &Database) -> hbb_common::ResultType<()> {
+    let stmts = [
+        "create table if not exists audit_conn (
+            id integer primary key autoincrement,
+            device_id varchar(100) not null, conn_id integer, session_id text,
+            action varchar(16) not null, peer_id varchar(100), peer_name text, ip varchar(64),
+            conn_type integer, primary_auth integer, two_factor integer, same_account boolean,
+            extra text, nonce varchar(64) not null,
+            created_at datetime not null default(current_timestamp))",
+        "create unique index if not exists idx_audit_conn_dev_nonce on audit_conn(device_id, nonce)",
+        "create index if not exists idx_audit_conn_dev on audit_conn(device_id, created_at)",
+        "create table if not exists audit_file (
+            id integer primary key autoincrement,
+            device_id varchar(100) not null, conn_id integer, peer_id varchar(100),
+            typ integer, path text, is_file boolean, info text, nonce varchar(64) not null,
+            created_at datetime not null default(current_timestamp))",
+        "create unique index if not exists idx_audit_file_dev_nonce on audit_file(device_id, nonce)",
+        "create index if not exists idx_audit_file_dev on audit_file(device_id, created_at)",
+        "create table if not exists audit_alarm (
+            id integer primary key autoincrement,
+            device_id varchar(100) not null, conn_id integer, typ integer, info text,
+            nonce varchar(64) not null,
+            created_at datetime not null default(current_timestamp))",
+        "create unique index if not exists idx_audit_alarm_dev_nonce on audit_alarm(device_id, nonce)",
+        "create index if not exists idx_audit_alarm_dev on audit_alarm(device_id, created_at)",
+        "create table if not exists qrd_pending (
+            id integer primary key autoincrement,
+            device_id varchar(100) not null, kind varchar(16) not null, payload text not null,
+            created_at datetime not null default(current_timestamp), expires_at integer not null)",
+        "create index if not exists idx_qrd_pending_dev on qrd_pending(device_id)",
+        "create table if not exists wake_task (
+            task varchar(36) primary key not null, user_guid blob not null,
+            target_id varchar(100) not null, proxies text not null, status varchar(16) not null,
+            detail text, created_at datetime not null default(current_timestamp), done_at datetime)",
+    ];
+    let mut conn = db.conn().await?;
+    for s in stmts {
+        sqlx::query(s).execute(conn.deref_mut()).await?;
+    }
+    // Release tables. The pool may hold a single connection: release ours
+    // first, or this waits for itself forever.
+    drop(conn);
+    crate::qrd_update::migrate(db).await?;
+    Ok(())
+}
+
+/// Hourly: purge old records (`AUDIT_RETENTION_DAYS`, default 180), expired
+/// tokens and stale queued commands. Every minute: the device -> account
+/// map. Every 10 minutes: rate-limit tables.
+pub fn spawn_maintenance(state: QrdState) {
+    let db2 = state.db.clone();
+    let limits = state.limits.clone();
+    tokio::spawn(async move {
+        loop {
+            let days: i64 = crate::common::get_arg_or("AUDIT_RETENTION_DAYS", "180".to_owned())
+                .parse()
+                .unwrap_or(180)
+                .max(1);
+            match purge(&state.db, days).await {
+                Ok(n) if n > 0 => log::info!("qrd: purged {n} audit rows older than {days} days"),
+                Ok(_) => {}
+                Err(e) => log::error!("qrd: purge failed: {e}"),
+            }
+            match state.db.purge_expired_tokens().await {
+                Ok(n) if n > 0 => log::info!("qrd: purged {n} expired tokens"),
+                Ok(_) => {}
+                Err(e) => log::error!("qrd: token purge failed: {e}"),
+            }
+            refresh_device_users(&state.db).await;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
+    // The device -> account map feeds the punch-hole IP blacklist; keep it fresher
+    // than the hourly purge.
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            refresh_device_users(&db2).await;
+        }
+    });
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            limits.prune();
+        }
+    });
+}
+
+/// SIGUSR1 from the CLI: account, binding or release changes take effect now.
+pub(crate) async fn refresh_now(state: &QrdState) {
+    refresh_device_users(&state.db).await;
+    crate::qrd_update::clear_caches();
+    crate::admin::reload_allow(&state.db).await;
+    crate::relays::reload(&state.db).await;
+    crate::ddns::wake();
+}
+
+/// Set a device's account and refresh the in-memory map the punch-hole
+/// blacklist reads, so a new binding applies immediately.
+pub(crate) async fn apply_binding(
+    db: &Database,
+    id: &str,
+    owner: Option<&[u8]>,
+) -> hbb_common::ResultType<()> {
+    db.set_peer_user(id, owner).await?;
+    refresh_device_users(db).await;
+    Ok(())
+}
+
+/// Daily: alarm `tls_expiring` (typ 2001, device "") when the certificate has
+/// fewer than `CERT_WARN_DAYS` left, pushed to every enabled admin's channels.
+/// Let's Encrypt no longer mails expiry reminders, and nobody runs doctor daily.
+/// Days the TLS certificate has left as of the last daily check, -1 when
+/// unknown. Reported in `/api/qrd/caps` (`cert_days`) for the client's
+/// network page (11 #9).
+pub(crate) static CERT_DAYS_LEFT: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(-1);
+
+fn note_cert_days(r: &Result<i64, String>) {
+    CERT_DAYS_LEFT.store(
+        *r.as_ref().unwrap_or(&-1),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub(crate) fn spawn_cert_check(state: QrdState, cert: std::path::PathBuf) {
+    if cert.exists() {
+        note_cert_days(&crate::listener::cert_days_left(&cert));
+    }
+    tokio::spawn(async move {
+        // Give the listener a moment; the first check runs a minute after start.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            if cert.exists() {
+                let r = crate::listener::cert_days_left(&cert);
+                note_cert_days(&r);
+                match r {
+                    Ok(days) if days < crate::listener::CERT_WARN_DAYS => {
+                        log::error!("TLS certificate {} expires in {days} days", cert.display());
+                        record_tls_expiring(&state, days).await;
+                    }
+                    Ok(days) => log::info!("TLS certificate valid for {days} more days"),
+                    Err(e) => log::warn!("TLS certificate expiry check: {e}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(86400)).await;
+        }
+    });
+}
+
+/// Server alarm: the TLS certificate expires soon.
+pub const ALARM_TLS_EXPIRING: i64 = 2001;
+/// Alarm types from this value up are recorded by the server only; the
+/// device endpoint refuses them.
+pub const ALARM_SERVER_MIN: i64 = 2000;
+
+/// Web-console sign-in, server alarms (device "").
+pub const ALARM_ADMIN_LOGIN_OK: i64 = 2002;
+/// Web-console sign-in failed.
+pub const ALARM_ADMIN_LOGIN_FAIL: i64 = 2003;
+/// Web console: a change made from the console (who, what, target).
+pub const ALARM_ADMIN_ACTION: i64 = 2004;
+
+/// A server alarm (device ""), recorded and pushed to every enabled
+/// admin whose channels take alarms. `merge` keys the notification merge window.
+pub(crate) async fn record_server_alarm(
+    state: &QrdState,
+    typ: i64,
+    info: Value,
+    text: String,
+    merge: String,
+) {
+    if !insert_server_alarm(state, typ, &info).await {
+        return;
+    }
+    let admins: Vec<User> = state
+        .db
+        .list_users()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| u.is_admin && u.status == 1)
+        .collect();
+    for a in admins {
+        let cfg = load_notify(&state.db, &a.guid).await;
+        if !notify_on(&cfg, "on_alarm") {
+            continue;
+        }
+        deliver(
+            state,
+            &a.guid,
+            format!("server|alarm{typ}|{merge}|{}", a.name),
+            "on_alarm",
+            text.clone(),
+            json!({"typ": typ, "info": info}),
+        )
+        .await;
+    }
+}
+
+/// Record a server alarm (device "") without pushing it. False if the insert failed.
+pub(crate) async fn insert_server_alarm(state: &QrdState, typ: i64, info: &Value) -> bool {
+    let nonce = format!("server:{typ}:{}", crate::account::generate_token());
+    let info_s = info.to_string();
+    let r = state
+        .db
+        .with_conn(|mut c| async move {
+            sqlx::query("insert into audit_alarm(device_id, conn_id, typ, info, nonce) values('', NULL, ?, ?, ?)")
+                .bind(typ)
+                .bind(&info_s)
+                .bind(&nonce)
+                .execute(c.deref_mut())
+                .await?;
+            Ok(())
+        })
+        .await;
+    if let Err(e) = r {
+        log::error!("qrd: recording server alarm {typ} failed: {e}");
+        return false;
+    }
+    true
+}
+
+/// Server alarm 2001 (TLS certificate expiring), at most once a day, pushed to admins.
+pub(crate) async fn record_tls_expiring(state: &QrdState, days_left: i64) {
+    let info = json!({ "days_left": days_left }).to_string();
+    // One row per day at most: the nonce is the date.
+    let nonce = format!("tls_expiring:{}", chrono::Utc::now().format("%Y-%m-%d"));
+    let info2 = info.clone();
+    let fresh = state
+        .db
+        .with_conn(|mut c| async move {
+            Ok(sqlx::query(
+                "insert or ignore into audit_alarm(device_id, conn_id, typ, info, nonce) values('', NULL, ?, ?, ?)",
+            )
+            .bind(ALARM_TLS_EXPIRING)
+            .bind(&info2)
+            .bind(&nonce)
+            .execute(c.deref_mut())
+            .await?
+            .rows_affected()
+                == 1)
+        })
+        .await
+        .unwrap_or(false);
+    if !fresh {
+        return;
+    }
+    let admins: Vec<User> = state
+        .db
+        .list_users()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| u.is_admin && u.status == 1)
+        .collect();
+    for a in admins {
+        let cfg = load_notify(&state.db, &a.guid).await;
+        if !notify_on(&cfg, "on_alarm") {
+            continue;
+        }
+        let text = format!("【QRDesk】服务器 TLS 证书将在 {days_left} 天后到期，请续签");
+        deliver(
+            state,
+            &a.guid,
+            format!("server|alarm{ALARM_TLS_EXPIRING}|{}", a.name),
+            "on_alarm",
+            text,
+            json!({"typ": ALARM_TLS_EXPIRING, "info": {"days_left": days_left}}),
+        )
+        .await;
+    }
+}
+
+/// Delete access records (connections, files, alarms) older than `days`; returns the row count.
+pub async fn purge(db: &Database, days: i64) -> hbb_common::ResultType<u64> {
+    let cut = format!("-{days} days");
+    let now = now_secs();
+    db.with_conn(|mut c| async move {
+        let mut n = 0;
+        for t in ["audit_conn", "audit_file", "audit_alarm"] {
+            n += sqlx::query(&format!(
+                "delete from {t} where created_at < datetime('now', ?)"
+            ))
+            .bind(&cut)
+            .execute(c.deref_mut())
+            .await?
+            .rows_affected();
+        }
+        n += sqlx::query("delete from wake_task where created_at < datetime('now', '-30 days')")
+            .execute(c.deref_mut())
+            .await?
+            .rows_affected();
+        // Not counted: queued commands nobody picked up are not records.
+        sqlx::query("delete from qrd_pending where expires_at <= ?")
+            .bind(now)
+            .execute(c.deref_mut())
+            .await?;
+        Ok(n)
+    })
+    .await
+}
+
+// ------------------------------------------------------------------ signatures
+
+/// Lower-case hex of `b`.
+pub(crate) fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The bytes a device signs for a request: `QRD1Q`, method, path, timestamp and body hash.
+/// Must stay byte-identical to the client (`hbbs_http/qrd_api.rs`).
+pub fn request_message(method: &str, path: &str, ts: &str, body: &[u8]) -> Vec<u8> {
+    format!(
+        "QRD1Q\n{}\n{}\n{}\n{}",
+        method,
+        path,
+        ts,
+        hex(&sha256::hash(body).0)
+    )
+    .into_bytes()
+}
+
+/// Since 1.0 b35: the request message with the `X-Qrd-Nonce` inside the
+/// signature (`X-Qrd-Sig2`), so a request cannot be replayed with the nonce
+/// stripped or changed. Byte-identical to the client.
+pub fn request_message_v2(method: &str, path: &str, ts: &str, nonce: &str, body: &[u8]) -> Vec<u8> {
+    format!(
+        "QRD2Q\n{}\n{}\n{}\n{}\n{}",
+        method,
+        path,
+        ts,
+        nonce,
+        hex(&sha256::hash(body).0)
+    )
+    .into_bytes()
+}
+
+/// The bytes the server signs for an answer: `QRD1R`, path, timestamp and body hash.
+pub fn response_message(path: &str, ts: &str, body: &[u8]) -> Vec<u8> {
+    format!("QRD1R\n{}\n{}\n{}", path, ts, hex(&sha256::hash(body).0)).into_bytes()
+}
+
+/// legacy 1.8.0 (against downgrade by a man in the middle): the answer to a request that sent `X-Qrd-Nonce` is bound to
+/// that request -- device id and nonce are signed with it, so an answer cannot
+/// be replayed to another device or to a later request.
+pub fn response_message_v2(
+    path: &str,
+    ts: &str,
+    device_id: &str,
+    nonce: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    format!(
+        "QRD2R\n{}\n{}\n{}\n{}\n{}",
+        path,
+        ts,
+        device_id,
+        nonce,
+        hex(&sha256::hash(body).0)
+    )
+    .into_bytes()
+}
+
+/// `X-Qrd-Nonce`: exactly 32 lowercase hex characters (16 random bytes).
+pub fn valid_nonce(n: &str) -> bool {
+    n.len() == 32
+        && n.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn header<'a>(h: &'a HeaderMap, k: &str) -> &'a str {
+    h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("")
+}
+
+/// A device whose request signature checked out.
+pub(crate) struct Device {
+    pub(crate) id: String,
+    user: Option<Vec<u8>>,
+    info: Value,
+    /// The request's valid `X-Qrd-Nonce`, if any (QRD2R answer).
+    pub(crate) nonce: Option<String>,
+}
+
+/// Whether `sig_b64` is a valid detached Ed25519 signature of `msg` by the
+/// raw public key `pk`; any malformed input is simply `false`.
+fn verify_sig(pk: &[u8], sig_b64: &str, msg: &[u8]) -> bool {
+    let Some(pk) = sign::PublicKey::from_slice(pk) else {
+        return false;
+    };
+    let Ok(sig) = base64::decode(sig_b64) else {
+        return false;
+    };
+    let Ok(sig) = sign::Signature::from_bytes(&sig) else {
+        return false;
+    };
+    sign::verify_detached(&sig, msg, &pk)
+}
+
+/// Check a device-signed request (headers `X-Qrd-Id`, `-Ts`, and `-Sig2`
+/// with `-Nonce`, or the legacy `-Sig`): known device, fresh timestamp, valid
+/// signature with its registered key, per-device rate limit, unused nonce.
+/// With `X-Qrd-Sig2` the QRD2Q signature counts (the legacy `X-Qrd-Sig` is
+/// then not needed) and its nonce must be unused; without it the QRD1Q one
+/// does, unless `QRD_SIG_NONCE` (the default) requires a nonce.
+///
+/// Order: signature, then the per-device limit, then the nonce cache -- a
+/// request refused by the limit never takes a slot in the cache.
+pub(crate) async fn verify_device(
+    state: &QrdState,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<Device, (StatusCode, &'static str)> {
+    let id = header(headers, "x-qrd-id");
+    let ts = header(headers, "x-qrd-ts");
+    let sig = header(headers, "x-qrd-sig");
+    let sig2 = header(headers, "x-qrd-sig2");
+    if id.is_empty() || ts.is_empty() || (sig.is_empty() && sig2.is_empty()) {
+        return Err((StatusCode::UNAUTHORIZED, "unsigned"));
+    }
+    let Ok(t) = ts.parse::<i64>() else {
+        return Err((StatusCode::UNAUTHORIZED, "bad ts"));
+    };
+    if (now_secs() - t).abs() > MAX_SKEW_SECS {
+        return Err((StatusCode::UNAUTHORIZED, "stale"));
+    }
+    let row = match state.db.get_peer(id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return Err((StatusCode::UNAUTHORIZED, "unknown device")),
+        Err(e) if crate::database::is_busy(&e) => {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "server_busy"))
+        }
+        Err(_) => return Err((StatusCode::UNAUTHORIZED, "unknown device")),
+    };
+    let nonce = header(headers, "x-qrd-nonce");
+    if !sig2.is_empty() {
+        // QRD2Q: the nonce is signed, so it may be remembered against replay.
+        if !valid_nonce(nonce) {
+            return Err((StatusCode::UNAUTHORIZED, "bad nonce"));
+        }
+        if !verify_sig(
+            &row.pk,
+            sig2,
+            &request_message_v2(method, path, ts, nonce, body),
+        ) {
+            log::warn!("qrd: bad signature from device {id} on {path}");
+            return Err((StatusCode::UNAUTHORIZED, "bad signature"));
+        }
+    } else {
+        if crate::switches::sig_nonce() {
+            return Err((StatusCode::UNAUTHORIZED, "nonce required"));
+        }
+        if !verify_sig(&row.pk, sig, &request_message(method, path, ts, body)) {
+            log::warn!("qrd: bad signature from device {id} on {path}");
+            return Err((StatusCode::UNAUTHORIZED, "bad signature"));
+        }
+    }
+    // Rate limit per device, after verification -- a forged id cannot spend someone
+    // else's budget.
+    if !state.limits.device.allow(&row.id) {
+        log::warn!(
+            "qrd: device {id} over {} signed requests/min ({path})",
+            crate::ratelimit::DEVICE_PER_MIN
+        );
+        return Err((StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
+    }
+    if !sig2.is_empty() {
+        match state
+            .limits
+            .device_nonce
+            .try_first_use(&format!("{}\n{nonce}", row.id))
+        {
+            Some(true) => {}
+            Some(false) => {
+                log::warn!("qrd: replayed request from device {id} on {path}");
+                return Err((StatusCode::UNAUTHORIZED, "replay"));
+            }
+            None => {
+                log::warn!("qrd: device nonce cache full; refusing {path} from {id}");
+                return Err((StatusCode::SERVICE_UNAVAILABLE, "server_busy"));
+            }
+        }
+    }
+    note_api_origin(state, &row.id, header(headers, "host")).await;
+    let nonce = Some(header(headers, "x-qrd-nonce"))
+        .filter(|n| valid_nonce(n))
+        .map(|n| n.to_owned());
+    Ok(Device {
+        id: row.id,
+        user: row.user,
+        info: serde_json::from_str(&row.info).unwrap_or(json!({})),
+        nonce,
+    })
+}
+
+lazy_static::lazy_static! {
+    /// Last (scheme, Host) recorded per device, so only changes are written.
+    static ref API_ORIGIN: std::sync::Mutex<HashMap<String, (String, String)>> = Default::default();
+}
+
+/// API inventory: which scheme and Host each device uses for the API, so
+/// `doctor devices` can say which devices still talk plain HTTP or use an IP.
+async fn note_api_origin(state: &QrdState, id: &str, host: &str) {
+    let host: String = host.chars().take(255).collect();
+    let cur = (state.scheme.to_owned(), host.clone());
+    {
+        let mut m = API_ORIGIN.lock().unwrap_or_else(|e| e.into_inner());
+        if m.get(id) == Some(&cur) {
+            return;
+        }
+        m.insert(id.to_owned(), cur);
+    }
+    let (id2, scheme) = (id.to_owned(), state.scheme);
+    let r = state
+        .db
+        .with_conn(|mut c| async move {
+            sqlx::query(
+                "insert into qrd_update_status(device_id, scheme, host, api_at) values(?,?,?,current_timestamp)
+                 on conflict(device_id) do update set scheme=excluded.scheme, host=excluded.host, api_at=excluded.api_at",
+            )
+            .bind(&id2)
+            .bind(scheme)
+            .bind(&host)
+            .execute(c.deref_mut())
+            .await?;
+            Ok(())
+        })
+        .await;
+    if let Err(e) = r {
+        log::warn!("qrd: recording API origin of {id} failed: {e}");
+        API_ORIGIN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+}
+
+/// Body plus `X-Qrd-Ts` / `X-Qrd-Sig`. Unsigned when the server runs keyless,
+/// in which case the client ignores any commands in it. With a device that sent
+/// a valid nonce the signature is QRD2R and `X-Qrd-Sig-V: 2` is set; without
+/// one it is QRD1R, which is what legacy 1.7 clients verify.
+pub(crate) fn signed(state: &QrdState, path: &str, body: String, dev: Option<&Device>) -> Response {
+    let mut resp = (StatusCode::OK, body.clone()).into_response();
+    resp.headers_mut()
+        .insert("content-type", HeaderValue::from_static("application/json"));
+    if let Some(sk) = &state.sk {
+        let ts = now_secs().to_string();
+        let v2 = dev.and_then(|d| d.nonce.as_deref().map(|n| (d.id.as_str(), n)));
+        let msg = match v2 {
+            Some((id, nonce)) => response_message_v2(path, &ts, id, nonce, body.as_bytes()),
+            None => response_message(path, &ts, body.as_bytes()),
+        };
+        let sig = sign::sign_detached(&msg, sk);
+        if let (Ok(t), Ok(s)) = (
+            HeaderValue::from_str(&ts),
+            HeaderValue::from_str(&base64::encode(sig.to_bytes())),
+        ) {
+            resp.headers_mut().insert("x-qrd-ts", t);
+            resp.headers_mut().insert("x-qrd-sig", s);
+            if v2.is_some() {
+                resp.headers_mut()
+                    .insert("x-qrd-sig-v", HeaderValue::from_static("2"));
+            }
+        }
+    }
+    resp
+}
+
+/// JSON error answer `{"error": msg}` with `code`.
+pub(crate) fn err(code: StatusCode, msg: &str) -> Response {
+    (code, Json(json!({ "error": msg }))).into_response()
+}
+
+/// Bearer user for the `/api/qrd/*` user endpoints (see `api::bearer`).
+pub(crate) async fn user_from(
+    state: &QrdState,
+    headers: &HeaderMap,
+    ip: IpAddr,
+) -> Result<User, Response> {
+    bearer(&state.db, &state.limits, headers, ip).await
+}
+
+/// The device row, if the caller may act on it (bound to them, or they are admin).
+pub(crate) async fn owned_peer(
+    state: &QrdState,
+    user: &User,
+    id: &str,
+) -> Option<crate::database::Peer> {
+    let p = state.db.get_peer(id).await.ok().flatten()?;
+    if user.is_admin || p.user.as_deref() == Some(user.guid.as_slice()) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Whether a registration at `last` is within `REG_TIMEOUT_MS` of now.
+fn is_online(last: Option<Instant>) -> bool {
+    last.map(|t| (t.elapsed().as_millis() as i64) < REG_TIMEOUT_MS)
+        .unwrap_or(false)
+}
+
+/// Whether the device registered with the rendezvous server recently enough to count as online.
+pub(crate) async fn online(state: &QrdState, id: &str) -> bool {
+    match state.pm.get_in_memory(id).await {
+        Some(p) => is_online(Some(p.read().await.last_reg_time)),
+        None => false,
+    }
+}
+
+/// legacy 1.9.3: the most readable name the device row has: the name the device set
+/// for itself, else its hostname, else empty.
+pub(crate) fn display_name(info: &Value) -> String {
+    for k in ["name", "hostname"] {
+        if let Some(s) = info[k].as_str() {
+            if !s.is_empty() {
+                return s.to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+/// legacy 1.9.3: a device name as stored and shown: control characters dropped,
+/// surrounding whitespace trimmed, at most [`DEVICE_NAME_MAX`] characters. The
+/// value comes from a signed request, but it is still shown to other users.
+pub(crate) const DEVICE_NAME_MAX: usize = 32;
+/// A device name as stored and shown: control characters removed, trimmed, at most
+/// `DEVICE_NAME_MAX` characters.
+pub(crate) fn clean_device_name(s: &str) -> String {
+    let s: String = s.chars().filter(|c| !c.is_control()).collect();
+    s.trim()
+        .chars()
+        .take(DEVICE_NAME_MAX)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn device_label(id: &str, info: &Value) -> String {
+    let n = display_name(info);
+    if n.is_empty() {
+        id.to_owned()
+    } else {
+        format!("{n}（{id}）")
+    }
+}
+
+// ------------------------------------------------------------------ caps
+
+/// Signed with QRD1R: a legacy 1.8 client accepts caps only with a valid
+/// signature from the configured server key, so a man in the middle cannot
+/// strip features to force a downgrade.
+pub async fn caps(Extension(state): Extension<QrdState>, uri: Uri) -> Response {
+    let mut f = vec![
+        "audit",
+        "wake",
+        "notify",
+        "blacklist",
+        "sig2",
+        "bind",
+        "rdv",
+        "p1",
+        // One-time proofs naming the requesting device (rdvproof.rs).
+        "p2",
+    ];
+    if heartbeat_enabled() {
+        f.push("heartbeat");
+    }
+    if crate::qrd_update::enabled() {
+        f.push("update");
+    }
+    let tls_port = crate::listener::TLS_PORT.load(std::sync::atomic::Ordering::Relaxed);
+    if tls_port != 0 {
+        f.push("tls");
+    }
+    if crate::rendezvous_server::udp_punch_enabled() {
+        f.push("udp");
+    }
+    if crate::rendezvous_server::ipv6_punch_enabled() {
+        f.push("ipv6");
+    }
+    let mut body = json!({
+        "server": "QRDeskServer",
+        "version": crate::version::VERSION,
+        "api": API_LEVEL,
+        "features": f,
+        "tls_port": tls_port,
+    });
+    // b45 (doc 17 §2.2): the relays a client may measure and be given.
+    let relays = crate::relays::caps();
+    if !relays.is_empty() {
+        body["relays"] = json!(relays);
+    }
+    let days = CERT_DAYS_LEFT.load(std::sync::atomic::Ordering::Relaxed);
+    if tls_port != 0 && days >= 0 {
+        body["cert_days"] = json!(days);
+    }
+    signed(&state, uri.path(), body.to_string(), None)
+}
+
+// ------------------------------------------------------------------ relay heartbeat
+
+/// `POST /api/qrd/relay/hb` (b45, doc 17 §2.1): a registered relay reports
+/// in with `Authorization: Bearer <registration token>`. HTTPS only (the
+/// plain listener never routes it). Unknown tokens count against the
+/// client IP like unknown account tokens and are recorded as alarm 2013 (at
+/// most once per IP per 10 minutes).
+pub async fn relay_hb(
+    Extension(state): Extension<QrdState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    ContentLengthLimit(body): ContentLengthLimit<Bytes, 4096>,
+) -> Response {
+    let Some(token) = crate::api::token_from_headers(&headers) else {
+        return err(StatusCode::UNAUTHORIZED, "Not authenticated");
+    };
+    let ip_key = crate::ratelimit::ip_key(ip);
+    if !state.limits.bearer_fail.has_budget(&ip_key) {
+        return crate::api::rate_limited();
+    }
+    let relay = match crate::relays::by_token(&state.db, &token).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            state.limits.bearer_fail.allow(&ip_key);
+            if relay_token_alarm_due(&ip_key) {
+                log::warn!("relay heartbeat from {ip} with an unknown token");
+                insert_server_alarm(
+                    &state,
+                    crate::relays::ALARM_RELAY_TOKEN,
+                    &json!({"ip": ip.to_string()}),
+                )
+                .await;
+            }
+            return err(StatusCode::UNAUTHORIZED, "Not authenticated");
+        }
+        Err(e) => return crate::api::db_error(&e),
+    };
+    if !relay.enabled {
+        return err(StatusCode::FORBIDDEN, "relay disabled");
+    }
+    let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let hb = match crate::relays::parse_hb(&v, ip, now_ms()) {
+        Ok(h) => h,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    let addr = crate::relays::record_hb(&state.db, &relay, hb).await;
+    Json(json!({
+        "ok": true,
+        "name": relay.name,
+        "addr": addr,
+        "interval": crate::relays::HB_EVERY.as_secs(),
+    }))
+    .into_response()
+}
+
+fn relay_token_alarm_due(ip_key: &str) -> bool {
+    lazy_static::lazy_static! {
+        static ref LAST: std::sync::Mutex<HashMap<String, Instant>> = Default::default();
+    }
+    let mut m = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    m.retain(|_, t| t.elapsed() < Duration::from_secs(600));
+    if m.contains_key(ip_key) || m.len() > 10_000 {
+        return false;
+    }
+    m.insert(ip_key.to_owned(), Instant::now());
+    true
+}
+
+// ------------------------------------------------------------------ sysinfo
+
+/// Locally administered MACs (second-lowest bit of the first octet) are virtual
+/// adapters, VPN taps and randomised Wi-Fi addresses -- useless for WOL.
+pub fn usable_mac(mac: &str) -> bool {
+    let hexs: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hexs.len() != 12 || hexs.chars().all(|c| c == '0') {
+        return false;
+    }
+    u8::from_str_radix(&hexs[0..2], 16)
+        .map(|b| b & 0x02 == 0)
+        .unwrap_or(false)
+}
+
+/// `POST /api/sysinfo` (device-signed): store platform, version, NICs and device name.
+pub async fn sysinfo(
+    Extension(state): Extension<QrdState>,
+    headers: HeaderMap,
+    uri: Uri,
+    ContentLengthLimit(body): ContentLengthLimit<Bytes, DEVICE_LIMIT>,
+) -> Response {
+    let dev = match verify_device(&state, &headers, "POST", uri.path(), &body).await {
+        Ok(d) => d,
+        Err((c, m)) => return (c, m).into_response(),
+    };
+    let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let nics: Vec<Value> = v["nics"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|n| usable_mac(n["mac"].as_str().unwrap_or("")))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let caps = v["qrd_caps"].clone();
+    let wol_hint = v["wol_hint"].clone();
+    let name = v["qrd_name"].as_str().map(clean_device_name);
+    if let Err(e) = state
+        .pm
+        .set_qrd_info(&dev.id, nics, now_secs(), wol_hint, caps, name)
+        .await
+    {
+        log::error!("qrd: store sysinfo for {} failed: {e}", dev.id);
+    }
+    state.sysinfo_asked.lock().await.remove(&dev.id);
+    // The upstream client expects exactly this literal.
+    (StatusCode::OK, "SYSINFO_UPDATED").into_response()
+}
+
+/// The upstream client asks this (with an empty body, so no device identity)
+/// before re-uploading unchanged sysinfo. A constant keeps its skip logic working;
+/// the heartbeat's `sysinfo: true` forces a re-upload when we lack the data.
+pub async fn sysinfo_ver() -> &'static str {
+    ""
+}
+
+// ------------------------------------------------------------------ heartbeat
+
+/// `POST /api/heartbeat` (device-signed): mark the device alive, apply account binding
+/// changes and hand back queued commands (update, disconnect, wake results).
+pub async fn heartbeat(
+    Extension(state): Extension<QrdState>,
+    headers: HeaderMap,
+    uri: Uri,
+    ContentLengthLimit(body): ContentLengthLimit<Bytes, DEVICE_LIMIT>,
+) -> Response {
+    if !heartbeat_enabled() {
+        return err(StatusCode::NOT_FOUND, "disabled");
+    }
+    let dev = match verify_device(&state, &headers, "POST", uri.path(), &body).await {
+        Ok(d) => d,
+        Err((c, m)) => return (c, m).into_response(),
+    };
+    let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+
+    // b45 (doc 17 §2.3): the device's measured round trips to the relays.
+    if v.get("relay_rtt").is_some() {
+        crate::relays::set_device_rtt(&dev.id, crate::relays::parse_rtt(&v["relay_rtt"]));
+    }
+
+    // Results of wake commands this device ran as a proxy.
+    // At most WAKE_RESULTS_MAX per heartbeat (each costs a database update).
+    if let Some(rs) = v["wake_results"].as_array() {
+        for r in rs.iter().take(WAKE_RESULTS_MAX) {
+            let task = r["task"].as_str().unwrap_or("");
+            let sent = r["sent"].as_i64().unwrap_or(0);
+            let e = r["error"].as_str().unwrap_or("");
+            let (status, detail) = if sent > 0 {
+                ("sent", json!({"by": dev.id, "sent": sent}).to_string())
+            } else {
+                ("failed", json!({"by": dev.id, "error": e}).to_string())
+            };
+            match set_wake_status(&state.db, task, &dev.id, status, &detail, status == "sent").await
+            {
+                Ok(true) => log::info!(
+                    "qrd: wake {} via {}: {status} {}",
+                    log_safe(task, 64),
+                    dev.id,
+                    log_safe(&detail, 512)
+                ),
+                // Not one of the task's proxies, an unknown task, or one already settled.
+                Ok(false) => log::info!(
+                    "qrd: wake result for {} from {} ignored",
+                    log_safe(task, 64),
+                    dev.id
+                ),
+                Err(e) => log::warn!("qrd: wake result from {} not stored: {e}", dev.id),
+            }
+        }
+    }
+
+    // Binding rides the signed heartbeat (legacy 1.8 clients send `bind_seq`;
+    // a client with a pending intent also sends `bind_action`).
+    if let Some(seq) = v["bind_seq"].as_u64() {
+        let action = match v["bind_action"].as_str() {
+            None => Some(BindAction::Bind),
+            Some("bind") => Some(BindAction::Bind),
+            Some("unbind") => Some(BindAction::Unbind),
+            Some(_) => None,
+        };
+        let token = v["account_token"].as_str().unwrap_or("");
+        match action {
+            Some(action) if seq_plausible(seq) => {
+                match bind_with_seq(&state, &dev, seq, action, token).await {
+                    Ok(_) | Err(BindError::Stale) => {}
+                    Err(BindError::Db(e)) => {
+                        log::warn!("qrd: heartbeat binding of {} failed: {e}", dev.id)
+                    }
+                }
+            }
+            Some(_) => log::warn!(
+                "qrd: {} sent an implausible bind_seq {seq}; ignored",
+                dev.id
+            ),
+            None => log::warn!("qrd: {} sent an unknown bind_action; ignored", dev.id),
+        }
+    }
+
+    let mut out = json!({});
+    // Always tell the device what the server holds, so it can clear its
+    // pending bind intent.
+    out["bind_seq_stored"] = json!(stored_seq(&state.db, &dev.id).await);
+    // Commands queued for this device.
+    let mut disconnect = Vec::new();
+    let mut wake = Vec::new();
+    for (kind, cmd) in take_cmds(&state, &dev.id).await {
+        match kind.as_str() {
+            CMD_DISCONNECT => disconnect.push(cmd),
+            CMD_WAKE => wake.push(cmd),
+            CMD_UPDATE => out["update"] = cmd,
+            _ => {}
+        }
+    }
+    if !disconnect.is_empty() {
+        out["disconnect"] = json!(disconnect);
+    }
+    if !wake.is_empty() {
+        out["wake"] = json!(wake);
+    }
+    // Account blacklist, via upstream's strategy mechanism. `modified_at` is the
+    // revision the client last applied.
+    if let Some(guid) = &dev.user {
+        let bl = load_blacklist(&state.db, guid).await;
+        let rev = bl["rev"].as_i64().unwrap_or(0);
+        out["modified_at"] = json!(rev);
+        if v["modified_at"].as_i64().unwrap_or(-1) != rev {
+            out["strategy"] = json!({"config_options": {
+                "qrd-blacklist-ids": join(&bl["ids"]),
+                "qrd-blacklist-ips": join(&bl["ips"]),
+            }});
+        }
+    }
+    // legacy 1.7.0: the client reports its build; tell it when a newer one is published.
+    if let Some(hint) = crate::qrd_update::on_heartbeat(&state, &dev.id, &v["qrd_update"]).await {
+        out["update_hint"] = hint;
+    }
+    // We have never stored this device's NICs: ask once per server run.
+    if dev.info["nics_at"].as_i64().unwrap_or(0) == 0 {
+        let mut asked = state.sysinfo_asked.lock().await;
+        if asked.insert(dev.id.clone()) {
+            out["sysinfo"] = json!(true);
+        }
+    }
+    signed(&state, uri.path(), out.to_string(), Some(&dev))
+}
+
+// ------------------------------------------------------------------ binding
+
+/// What a signed heartbeat asks for the device's account binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindAction {
+    Bind,
+    Unbind,
+}
+
+/// Why a bind request was not applied.
+pub enum BindError {
+    /// `seq` not above the stored maximum: a late or replayed request.
+    Stale,
+    Db(hbb_common::anyhow::Error),
+}
+
+/// What a bind request does to the device's account, given the token's state.
+/// `None` = leave it; `Some(None)` = clear; `Some(Some(g))` = bind to `g`.
+pub fn binding_outcome(
+    action: BindAction,
+    token_empty: bool,
+    lookup: Option<&TokenLookup>,
+) -> Option<Option<Vec<u8>>> {
+    match action {
+        BindAction::Unbind => Some(None),
+        BindAction::Bind if token_empty => None,
+        BindAction::Bind => match lookup {
+            Some(TokenLookup::Valid(u)) => Some(Some(u.guid.clone())),
+            // Expired: the device was signed in and has not refreshed; keeping
+            // the binding also keeps a CLI `user bind` intact.
+            Some(TokenLookup::Expired) => None,
+            Some(TokenLookup::Invalid) | None => Some(None),
+        },
+    }
+}
+
+/// A bind seq may not run ahead of the clock by more than a day.
+/// Without this one request carrying a huge seq would lock the device out of
+/// every later bind.
+pub const MAX_SEQ_AHEAD: u64 = 86400;
+
+/// A bind sequence number is accepted only if it is not further in the future than `MAX_SEQ_AHEAD`.
+pub fn seq_plausible(seq: u64) -> bool {
+    seq <= (now_secs().max(0) as u64).saturating_add(MAX_SEQ_AHEAD)
+}
+
+/// The stored maximum bind seq (0 when none).
+pub(crate) async fn stored_seq(db: &Database, id: &str) -> i64 {
+    db.with_conn(|mut c| async move {
+        Ok(
+            sqlx::query("select bind_seq from qrd_update_status where device_id=?")
+                .bind(id)
+                .fetch_optional(c.deref_mut())
+                .await?
+                .and_then(|r| r.try_get::<Option<i64>, _>(0).ok().flatten())
+                .unwrap_or(0),
+        )
+    })
+    .await
+    .unwrap_or(0)
+}
+
+/// Raise the device's stored `bind_seq` to `seq` if it is higher; false when
+/// it is not (the request is stale). One statement, so two racing requests
+/// cannot both win.
+async fn advance_seq(db: &Database, id: &str, seq: u64) -> hbb_common::ResultType<bool> {
+    // Callers check seq_plausible(); the clamp only keeps the cast lossless.
+    let seq = seq.min(i64::MAX as u64) as i64;
+    let id = id.to_owned();
+    db.with_conn(|mut c| async move {
+        sqlx::query("insert or ignore into qrd_update_status(device_id) values(?)")
+            .bind(&id)
+            .execute(c.deref_mut())
+            .await?;
+        Ok(sqlx::query(
+            "update qrd_update_status set bind_seq=? where device_id=? and (bind_seq is null or bind_seq < ?)",
+        )
+        .bind(seq)
+        .bind(&id)
+        .bind(seq)
+        .execute(c.deref_mut())
+        .await?
+        .rows_affected()
+            == 1)
+    })
+    .await
+}
+
+/// Returns whether the device is bound afterwards.
+async fn bind_with_seq(
+    state: &QrdState,
+    dev: &Device,
+    seq: u64,
+    action: BindAction,
+    token: &str,
+) -> Result<bool, BindError> {
+    if !advance_seq(&state.db, &dev.id, seq)
+        .await
+        .map_err(BindError::Db)?
+    {
+        return Err(BindError::Stale);
+    }
+    let lookup = if action == BindAction::Bind && !token.is_empty() {
+        Some(
+            state
+                .db
+                .lookup_token(token, &[TokenKind::Api])
+                .await
+                .map_err(BindError::Db)?,
+        )
+    } else {
+        None
+    };
+    match binding_outcome(action, token.is_empty(), lookup.as_ref()) {
+        None => Ok(dev.user.is_some()),
+        Some(owner) => {
+            if owner != dev.user {
+                apply_binding(&state.db, &dev.id, owner.as_deref())
+                    .await
+                    .map_err(BindError::Db)?;
+                log::info!(
+                    "qrd: {} {} (seq {seq})",
+                    dev.id,
+                    if owner.is_some() {
+                        "bound to an account"
+                    } else {
+                        "unbound"
+                    }
+                );
+            }
+            Ok(owner.is_some())
+        }
+    }
+}
+
+/// `POST /api/qrd/bind` (device-signed): `{"account_token", "action": "bind"|"unbind", "seq"}`.
+/// Sent by a legacy 1.8 client right after sign-in / sign-out, so grouping follows
+/// immediately instead of on the next heartbeat.
+pub async fn bind(
+    Extension(state): Extension<QrdState>,
+    headers: HeaderMap,
+    uri: Uri,
+    ContentLengthLimit(body): ContentLengthLimit<Bytes, DEVICE_LIMIT>,
+) -> Response {
+    let dev = match verify_device(&state, &headers, "POST", uri.path(), &body).await {
+        Ok(d) => d,
+        Err((c, m)) => return (c, m).into_response(),
+    };
+    let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let action = match v["action"].as_str() {
+        Some("bind") => BindAction::Bind,
+        Some("unbind") => BindAction::Unbind,
+        _ => return err(StatusCode::BAD_REQUEST, "bad action"),
+    };
+    let Some(seq) = v["seq"].as_u64().filter(|s| seq_plausible(*s)) else {
+        return err(StatusCode::BAD_REQUEST, "bad_seq");
+    };
+    let token = v["account_token"].as_str().unwrap_or("");
+    match bind_with_seq(&state, &dev, seq, action, token).await {
+        Ok(bound) => {
+            let stored = stored_seq(&state.db, &dev.id).await;
+            signed(
+                &state,
+                uri.path(),
+                json!({"ok": true, "bound": bound, "bind_seq_stored": stored}).to_string(),
+                Some(&dev),
+            )
+        }
+        Err(BindError::Stale) => {
+            let stored = stored_seq(&state.db, &dev.id).await;
+            // The current binding, read fresh: a newer intent (e.g. an unbind
+            // carried by a heartbeat) may have won the race against this call.
+            let bound = matches!(state.db.get_peer(&dev.id).await, Ok(Some(p)) if p.user.is_some());
+            let mut r = signed(
+                &state,
+                uri.path(),
+                json!({"error": "stale_seq", "bind_seq_stored": stored, "bound": bound})
+                    .to_string(),
+                Some(&dev),
+            );
+            *r.status_mut() = StatusCode::CONFLICT;
+            r
+        }
+        Err(BindError::Db(e)) => crate::api::db_error(&e),
+    }
+}
+
+fn join(v: &Value) -> String {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default()
+}
+
+// ------------------------------------------------------------------ audit (device)
+
+fn s(v: &Value) -> Option<String> {
+    match v {
+        Value::String(x) if !x.is_empty() => Some(x.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Wake results one heartbeat may report; the rest are ignored (a device
+/// proxies only a few wakes at a time).
+pub const WAKE_RESULTS_MAX: usize = 16;
+
+/// Longest text a device may store in one audit field, in bytes.
+pub const AUDIT_FIELD_MAX: usize = 4096;
+/// Audit rows one device may add per UTC day, the three tables together.
+pub const AUDIT_DAILY_CAP: i64 = 20_000;
+/// Longest device-chosen record nonce (the column is varchar(64)).
+const AUDIT_NONCE_MAX: usize = 64;
+
+/// `s` (truncated to `AUDIT_FIELD_MAX` bytes).
+fn s_clip(v: &Value) -> Option<String> {
+    s(v).map(|x| clip(x, AUDIT_FIELD_MAX))
+}
+
+/// Cut `x` to at most `max` bytes, on a character boundary.
+pub fn clip(mut x: String, max: usize) -> String {
+    if x.len() > max {
+        let mut i = max;
+        while !x.is_char_boundary(i) {
+            i -= 1;
+        }
+        x.truncate(i);
+    }
+    x
+}
+
+/// Device- or user-supplied text made safe for one log line: control
+/// characters (newlines included) become spaces, and it is cut to `max` characters.
+pub fn log_safe(x: &str, max: usize) -> String {
+    let mut out: String = x
+        .chars()
+        .take(max)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if x.chars().nth(max).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// Device-controlled text made safe for a terminal (CLI output): every
+/// control character, ESC included, becomes a space. Nothing is cut.
+pub fn cli_safe(x: &str) -> String {
+    x.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// A record nonce a device may choose. Never one with `:` -- server
+/// alarms (device "") use `kind:...` nonces, and a device must not be able to
+/// pre-empt one (the unique index is also per device since schema v3).
+pub fn valid_audit_nonce(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= AUDIT_NONCE_MAX
+        && !n.contains(':')
+        && !n.chars().any(|c| c.is_control())
+}
+
+/// Rows the device added to the three audit tables since 00:00 UTC.
+async fn audit_rows_today(db: &Database, id: &str) -> hbb_common::ResultType<i64> {
+    let id = id.to_owned();
+    db.with_conn(|mut c| async move {
+        let n: i64 = sqlx::query(
+            "select (select count(*) from audit_conn where device_id=?1 and created_at >= date('now'))
+                  + (select count(*) from audit_file where device_id=?1 and created_at >= date('now'))
+                  + (select count(*) from audit_alarm where device_id=?1 and created_at >= date('now'))",
+        )
+        .bind(&id)
+        .fetch_one(c.deref_mut())
+        .await?
+        .get(0);
+        Ok(n)
+    })
+    .await
+}
+
+lazy_static::lazy_static! {
+    /// Devices already warned about today's audit cap (id -> UTC date), so the
+    /// log gets one line per device and day.
+    static ref AUDIT_CAP_WARNED: std::sync::Mutex<HashMap<String, String>> = Default::default();
+}
+
+/// Checks shared by the device audit endpoints; on success, the record's nonce.
+///
+/// * a device bound to no account only heartbeats, uploads sysinfo and
+///   updates -- its records would reach nobody, and free device ids would
+///   otherwise be free disk space.
+/// * at most `AUDIT_DAILY_CAP` rows per device and UTC day.
+/// * a device-chosen nonce must pass `valid_audit_nonce`.
+///
+/// Refusals are 4xx, which the client does not retry.
+async fn audit_admit(state: &QrdState, dev: &Device, v: &Value) -> Result<String, Response> {
+    if dev.user.is_none() {
+        return Err(err(StatusCode::FORBIDDEN, "unbound"));
+    }
+    let nonce = match s(&v["nonce"]) {
+        Some(n) if valid_audit_nonce(&n) => n,
+        Some(_) => return Err(err(StatusCode::BAD_REQUEST, "bad_nonce")),
+        None => uuid::Uuid::new_v4().to_string(),
+    };
+    match audit_rows_today(&state.db, &dev.id).await {
+        Ok(n) if n >= AUDIT_DAILY_CAP => {
+            let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+            let mut w = AUDIT_CAP_WARNED.lock().unwrap_or_else(|e| e.into_inner());
+            if w.get(&dev.id) != Some(&day) {
+                log::warn!(
+                    "qrd: device {} reached {AUDIT_DAILY_CAP} audit records today; refusing more until 00:00 UTC",
+                    dev.id
+                );
+                w.retain(|_, d| *d == day);
+                w.insert(dev.id.clone(), day);
+            }
+            Err(err(StatusCode::TOO_MANY_REQUESTS, "audit_quota"))
+        }
+        Ok(_) => Ok(nonce),
+        Err(e) if crate::database::is_busy(&e) => {
+            Err(err(StatusCode::SERVICE_UNAVAILABLE, "server_busy"))
+        }
+        Err(e) => {
+            log::error!("qrd: counting audit rows of {} failed: {e}", dev.id);
+            Err(err(StatusCode::INTERNAL_SERVER_ERROR, "db"))
+        }
+    }
+}
+
+/// `POST /api/audit/conn`: record a connection start / end reported by the controlled device.
+pub async fn audit_conn(
+    Extension(state): Extension<QrdState>,
+    headers: HeaderMap,
+    uri: Uri,
+    ContentLengthLimit(body): ContentLengthLimit<Bytes, DEVICE_LIMIT>,
+) -> Response {
+    let dev = match verify_device(&state, &headers, "POST", uri.path(), &body).await {
+        Ok(d) => d,
+        Err((c, m)) => return (c, m).into_response(),
+    };
+    let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let nonce = match audit_admit(&state, &dev, &v).await {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    // Upstream sends three shapes: {action:new, ip}, {peer:[id,name], type, ...}
+    // on successful auth, and {action:close}.
+    let action = match v["action"].as_str() {
+        Some(a) if !a.is_empty() => clip(a.to_owned(), 16),
+        _ if v["peer"].is_array() => "auth".to_owned(),
+        _ => "other".to_owned(),
+    };
+    let conn_id = v["conn_id"].as_i64();
+    let session_id = s_clip(&v["session_id"]);
+    let peer_id = s_clip(&v["peer"][0]);
+    let peer_name = s_clip(&v["peer"][1]);
+    let mut ip = s_clip(&v["ip"]);
+    let same_account = v["same_account"].as_bool().unwrap_or(false);
+    let mut conn = match state.db.conn().await {
+        Ok(c) => c,
+        Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "db"),
+    };
+    if ip.is_none() {
+        // The auth and close records carry no IP; take it from this connection's
+        // `new` record so the list and the notification can show it.
+        ip = sqlx::query(
+            "select ip from audit_conn where device_id=? and conn_id=? and action='new' order by id desc limit 1",
+        )
+        .bind(&dev.id)
+        .bind(conn_id)
+        .fetch_optional(conn.deref_mut())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.try_get::<Option<String>, _>("ip").ok().flatten());
+    }
+    let r = sqlx::query(
+        "insert or ignore into audit_conn(device_id, conn_id, session_id, action, peer_id, peer_name, ip, conn_type, primary_auth, two_factor, same_account, extra, nonce)
+         values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    )
+    .bind(&dev.id)
+    .bind(conn_id)
+    .bind(&session_id)
+    .bind(&action)
+    .bind(&peer_id)
+    .bind(&peer_name)
+    .bind(&ip)
+    .bind(v["type"].as_i64())
+    .bind(v["primary_auth"].as_i64())
+    .bind(v["two_factor"].as_i64())
+    .bind(same_account)
+    .bind(s_clip(&v["conn_audit_ref"]))
+    .bind(&nonce)
+    .execute(conn.deref_mut())
+    .await;
+    let fresh = matches!(&r, Ok(x) if x.rows_affected() == 1);
+    if let Err(e) = r {
+        log::error!("qrd: audit_conn insert failed: {e}");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "db");
+    }
+    drop(conn);
+    if fresh {
+        let ev = ConnEvent {
+            action,
+            peer_id,
+            peer_name,
+            ip,
+            conn_type: v["type"].as_i64().unwrap_or(0),
+            primary_auth: v["primary_auth"].as_i64(),
+            same_account,
+            conn_id,
+        };
+        let st = state.clone();
+        tokio::spawn(async move { notify_conn(st, dev, ev).await });
+    }
+    // Empty body: the client's audit poster treats anything else as a failure
+    // and retries it (connection.rs::post_audit_async).
+    (StatusCode::OK, "").into_response()
+}
+
+/// `POST /api/audit/file`: record a file transfer.
+pub async fn audit_file(
+    Extension(state): Extension<QrdState>,
+    headers: HeaderMap,
+    uri: Uri,
+    ContentLengthLimit(body): ContentLengthLimit<Bytes, DEVICE_LIMIT>,
+) -> Response {
+    let dev = match verify_device(&state, &headers, "POST", uri.path(), &body).await {
+        Ok(d) => d,
+        Err((c, m)) => return (c, m).into_response(),
+    };
+    let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let nonce = match audit_admit(&state, &dev, &v).await {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let info = s_clip(&v["info"]).unwrap_or_default();
+    let r = match state.db.conn().await {
+        Ok(mut c) => sqlx::query(
+            "insert or ignore into audit_file(device_id, conn_id, peer_id, typ, path, is_file, info, nonce) values(?,?,?,?,?,?,?,?)",
+        )
+        .bind(&dev.id)
+        .bind(v["conn_id"].as_i64())
+        .bind(s_clip(&v["peer_id"]))
+        .bind(v["type"].as_i64())
+        .bind(s_clip(&v["path"]))
+        .bind(v["is_file"].as_bool().unwrap_or(false))
+        .bind(&info)
+        .bind(&nonce)
+        .execute(c.deref_mut())
+        .await
+        .map(|x| x.rows_affected() == 1),
+        Err(e) => Err(sqlx::Error::Protocol(e.to_string())),
+    };
+    match r {
+        Ok(true) => {
+            let st = state.clone();
+            let peer = s_clip(&v["peer_id"]).unwrap_or_default();
+            let typ = v["type"].as_i64().unwrap_or(0);
+            tokio::spawn(async move { notify_file(st, dev, peer, typ, info).await });
+        }
+        Ok(false) => {}
+        Err(e) => {
+            log::error!("qrd: audit_file insert failed: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "db");
+        }
+    }
+    // Empty body: the client's audit poster treats anything else as a failure
+    // and retries it (connection.rs::post_audit_async).
+    (StatusCode::OK, "").into_response()
+}
+
+/// `POST /api/audit/alarm`: record a security alarm and notify the account owner (except
+/// info-only types such as 1005 permission change).
+pub async fn audit_alarm(
+    Extension(state): Extension<QrdState>,
+    headers: HeaderMap,
+    uri: Uri,
+    ContentLengthLimit(body): ContentLengthLimit<Bytes, DEVICE_LIMIT>,
+) -> Response {
+    let dev = match verify_device(&state, &headers, "POST", uri.path(), &body).await {
+        Ok(d) => d,
+        Err((c, m)) => return (c, m).into_response(),
+    };
+    let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let typ = v["typ"].as_i64().unwrap_or(-1);
+    // 2000 and up are the server's own alarms (TLS expiry, console sign-in,
+    // key change, ...): a device cannot raise them.
+    if typ >= ALARM_SERVER_MIN {
+        return err(StatusCode::BAD_REQUEST, "reserved alarm type");
+    }
+    let nonce = match audit_admit(&state, &dev, &v).await {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let info = s_clip(&v["info"]).unwrap_or_default();
+    let r = match state.db.conn().await {
+        Ok(mut c) => sqlx::query(
+            "insert or ignore into audit_alarm(device_id, conn_id, typ, info, nonce) values(?,?,?,?,?)",
+        )
+        .bind(&dev.id)
+        .bind(v["conn_id"].as_i64())
+        .bind(typ)
+        .bind(&info)
+        .bind(&nonce)
+        .execute(c.deref_mut())
+        .await
+        .map(|x| x.rows_affected() == 1),
+        Err(e) => Err(sqlx::Error::Protocol(e.to_string())),
+    };
+    match r {
+        Ok(true) => {
+            let st = state.clone();
+            tokio::spawn(async move { notify_alarm(st, dev, typ, info).await });
+        }
+        Ok(false) => {}
+        Err(e) => {
+            log::error!("qrd: audit_alarm insert failed: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "db");
+        }
+    }
+    // Empty body: the client's audit poster treats anything else as a failure
+    // and retries it (connection.rs::post_audit_async).
+    (StatusCode::OK, "").into_response()
+}
+
+// ------------------------------------------------------------------ notifications
+
+struct ConnEvent {
+    action: String,
+    peer_id: Option<String>,
+    peer_name: Option<String>,
+    ip: Option<String>,
+    conn_type: i64,
+    primary_auth: Option<i64>,
+    same_account: bool,
+    conn_id: Option<i64>,
+}
+
+fn conn_type_name(t: i64) -> &'static str {
+    match t {
+        1 => "文件传输",
+        2 => "端口转发",
+        3 => "查看摄像头",
+        4 => "远程终端",
+        _ => "远程桌面",
+    }
+}
+
+/// How a connection was authorised, as the (Chinese) label the audit views
+/// and notifications show.
+fn auth_name(primary: Option<i64>, same_account: bool) -> &'static str {
+    if same_account {
+        return "同账号免密";
+    }
+    // ConnAuditPrimaryAuth in the client (connection.rs): 1 click (approved on the
+    // controlled side), 2 temporary password, 3 permanent password, 4 switch sides.
+    // 0/absent covers paths upstream does not classify (e.g. a recent session).
+    match primary {
+        Some(1) => "被控端确认",
+        Some(2) => "临时密码",
+        Some(3) => "固定密码",
+        Some(4) => "切换控制方向",
+        _ => "已认证",
+    }
+}
+
+/// Human-readable (Chinese) name of an alarm type, for notifications and the console.
+pub fn alarm_name(typ: i64) -> &'static str {
+    match typ {
+        0 => "IP 白名单拒绝",
+        1 => "密码错误超过 30 次",
+        2 => "1 分钟内 6 次密码错误",
+        6 => "同一 IPv6 前缀尝试过多",
+        7 | 8 => "终端登录尝试受限",
+        9 => "会话越权操作",
+        10 => "ID 白名单拒绝",
+        1001 => "安全重启",
+        1002 => "远程断开",
+        1003 => "黑名单拒绝",
+        1004 => "安全重启认证失败或已锁定",
+        ALARM_PERM_CHANGE => "权限变更",
+        ALARM_REMOTE_LOGOUT => "远程退出登录",
+        2001 => "服务器 TLS 证书即将到期",
+        2002 => "网页管理台登录成功",
+        2003 => "网页管理台登录失败",
+        ALARM_ADMIN_ACTION => "网页管理台操作",
+        crate::ddns::ALARM_DDNS_FAILED => "DDNS 更新失败",
+        crate::ddns::ALARM_DDNS_UPDATED => "DDNS 已更新",
+        crate::relays::ALARM_RELAY_TOKEN => "中继报到令牌错误",
+        ALARM_KEY_CHANGED => "设备公钥被更换，已解除账号绑定（如是重装，请在该设备上重新登录）",
+        _ => "安全告警",
+    }
+}
+
+/// An account's notification channels (JSON), or an empty object.
+pub(crate) async fn load_notify(db: &Database, guid: &[u8]) -> Value {
+    let raw = db
+        .with_conn(|mut c| async move {
+            Ok(sqlx::query("select notify from user where guid=?")
+                .bind(guid)
+                .fetch_optional(c.deref_mut())
+                .await?
+                .and_then(|r| r.try_get::<Option<String>, _>("notify").ok().flatten()))
+        })
+        .await;
+    match raw {
+        Err(_) => json!({}),
+        Ok(raw) => raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(json!({})),
+    }
+}
+
+/// Whether notification setting `key` is on; unset keys take the defaults
+/// (same-account connections stay quiet).
+fn notify_on(cfg: &Value, key: &str) -> bool {
+    let default = matches!(key, "on_auth" | "on_alarm" | "skip_same_account");
+    cfg[key].as_bool().unwrap_or(default)
+}
+
+/// Pushes one notification to the account's channels, unless an identical one went out within the merge window.
+async fn deliver(
+    state: &QrdState,
+    guid: &[u8],
+    merge_key: String,
+    event: &str,
+    text: String,
+    extra: Value,
+) {
+    let cfg = load_notify(&state.db, guid).await;
+    let channels = cfg["channels"].as_array().cloned().unwrap_or_default();
+    if channels.is_empty() {
+        return;
+    }
+    {
+        let mut m = state.notified.lock().await;
+        m.retain(|_, t| t.elapsed() < NOTIFY_MERGE);
+        if m.contains_key(&merge_key) {
+            log::debug!("qrd: notification merged: {merge_key}");
+            return;
+        }
+        m.insert(merge_key, Instant::now());
+    }
+    for ch in channels {
+        send_channel(state, &ch, event, &text, &extra).await;
+    }
+}
+
+/// One channel, two retries. Never logs the URL: for WeCom and Bark the key is in it.
+async fn send_channel(
+    _state: &QrdState,
+    ch: &Value,
+    event: &str,
+    text: &str,
+    extra: &Value,
+) -> bool {
+    let kind = ch["kind"].as_str().unwrap_or("");
+    let url = ch["url"].as_str().unwrap_or("");
+    // legacy 1.8 (SSRF guard): checked again at send time (DNS may have changed since the
+    // channel was saved); the request goes only to the addresses just checked.
+    let checked = match crate::netguard::check(url).await {
+        Ok(c) => c,
+        Err(r) => {
+            crate::netguard::log_refused(kind, &r);
+            return false;
+        }
+    };
+    let client = match crate::netguard::client_for(&checked) {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("qrd: notify via {kind}: no client: {}", e.without_url());
+            return false;
+        }
+    };
+    let body = match kind {
+        "wecom" => json!({"msgtype": "text", "text": {"content": text}}),
+        "bark" => json!({"title": "QRDesk", "body": text, "group": "QRDesk"}),
+        _ => json!({"source": "QRDesk", "event": event, "text": text, "data": extra}),
+    };
+    for attempt in 0..3 {
+        match client.post(checked.url.clone()).json(&body).send().await {
+            Ok(r) if r.status().is_success() => return true,
+            Ok(r) => log::warn!(
+                "qrd: notify via {kind} got HTTP {} (attempt {})",
+                r.status(),
+                attempt + 1
+            ),
+            Err(e) => log::warn!(
+                "qrd: notify via {kind} failed (attempt {}): {}",
+                attempt + 1,
+                e.without_url()
+            ),
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    false
+}
+
+/// Notification for a connection event on a bound device, per the owner's settings.
+async fn notify_conn(state: QrdState, dev: Device, ev: ConnEvent) {
+    let Some(guid) = dev.user.clone() else { return };
+    let cfg = load_notify(&state.db, &guid).await;
+    let name = device_label(&dev.id, &dev.info);
+    let who = match (&ev.peer_name, &ev.peer_id) {
+        (Some(n), Some(i)) if !n.is_empty() => format!("{n}（{i}）"),
+        (_, Some(i)) => i.clone(),
+        _ => "未知设备".to_owned(),
+    };
+    let from = ev
+        .ip
+        .clone()
+        .map(|i| format!("从 {i} "))
+        .unwrap_or_default();
+    let (key, text) = match ev.action.as_str() {
+        "auth" => {
+            if !notify_on(&cfg, "on_auth")
+                || (ev.same_account && notify_on(&cfg, "skip_same_account"))
+            {
+                return;
+            }
+            (
+                "on_auth",
+                format!(
+                    "【QRDesk】{name} 被 {who} {from}远程连接：{}，{}",
+                    conn_type_name(ev.conn_type),
+                    auth_name(ev.primary_auth, ev.same_account)
+                ),
+            )
+        }
+        "close" => {
+            if !notify_on(&cfg, "on_close") {
+                return;
+            }
+            let mins = session_minutes(&state.db, &dev.id, ev.conn_id).await;
+            (
+                "on_close",
+                format!(
+                    "【QRDesk】{name} 的远程会话已结束{}",
+                    mins.map(|m| format!("，时长 {m} 分钟")).unwrap_or_default()
+                ),
+            )
+        }
+        _ => return,
+    };
+    let extra = json!({"device": dev.id, "peer_id": ev.peer_id, "ip": ev.ip, "type": ev.conn_type});
+    // Merge per controller: a reconnect storm from one peer is one message, but a
+    // second, different controller within the window must still be reported.
+    let merge = format!(
+        "{}|{key}|{}",
+        dev.id,
+        ev.peer_id.clone().unwrap_or_default()
+    );
+    deliver(&state, &guid, merge, key, text, extra).await;
+}
+
+/// Minutes since the connection's first audit event, if known.
+async fn session_minutes(db: &Database, device: &str, conn_id: Option<i64>) -> Option<i64> {
+    db.with_conn(|mut c| async move {
+        let r = sqlx::query(
+            "select cast((julianday('now') - julianday(min(created_at))) * 1440 as integer) as m from audit_conn where device_id=? and conn_id=?",
+        )
+        .bind(device)
+        .bind(conn_id)
+        .fetch_one(c.deref_mut())
+        .await?;
+        Ok(r.try_get::<Option<i64>, _>("m").ok().flatten())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Client alarm 1005: the host user changed a permission in the
+/// prompt window. Kept in the access log as a record, but not pushed: it is
+/// routine, and every toggle would otherwise notify the admin.
+pub(crate) const ALARM_PERM_CHANGE: i64 = 1005;
+/// Client alarm 1006 (`QRD_ALARM_REMOTE_LOGOUT`, 1.0 b31): the device's account
+/// login was signed out remotely; info carries `by` and `ip`, like 1001.
+/// Pushed like the other security alarms.
+pub(crate) const ALARM_REMOTE_LOGOUT: i64 = 1006;
+
+/// Server alarm 2005: a device's public key was replaced (same uuid and
+/// source IP), so its account binding was removed. Recorded under the device
+/// and pushed to the account it was bound to.
+pub(crate) const ALARM_KEY_CHANGED: i64 = 2005;
+
+/// The device API state notifications are sent with; set by the first
+/// `QrdState::new` (production builds exactly one, tests several -- they
+/// configure no channels, so nothing is delivered).
+static PUSH_STATE: std::sync::OnceLock<QrdState> = std::sync::OnceLock::new();
+
+/// Records alarm 2005 for `id` and notifies `user`, the account it was bound to.
+pub(crate) async fn device_key_changed(
+    db: &Database,
+    id: &str,
+    user: Vec<u8>,
+    peer_info: &str,
+    ip: std::net::IpAddr,
+) {
+    let info = json!({"ip": ip.to_string()}).to_string();
+    // Server-made rows use a nonce devices cannot send (they may not contain ':').
+    // Random part: two key changes within one second are two alarms.
+    let nonce = format!(
+        "srv:key:{}:{}",
+        now_secs(),
+        hbb_common::sodiumoxide::randombytes::randombytes(8)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let (id_owned, info_owned) = (id.to_owned(), info.clone());
+    let r = db
+        .with_conn(|mut c| async move {
+            sqlx::query(
+                "insert or ignore into audit_alarm(device_id, typ, info, nonce) values(?,?,?,?)",
+            )
+            .bind(&id_owned)
+            .bind(ALARM_KEY_CHANGED)
+            .bind(&info_owned)
+            .bind(&nonce)
+            .execute(c.deref_mut())
+            .await?;
+            Ok(())
+        })
+        .await;
+    if let Err(e) = r {
+        log::error!("qrd: alarm {ALARM_KEY_CHANGED} for {id} not stored: {e}");
+    }
+    if let Some(state) = PUSH_STATE.get() {
+        let dev = Device {
+            id: id.to_owned(),
+            user: Some(user),
+            info: serde_json::from_str(peer_info).unwrap_or(json!({})),
+            nonce: None,
+        };
+        let st = state.clone();
+        tokio::spawn(async move { notify_alarm(st, dev, ALARM_KEY_CHANGED, info).await });
+    }
+}
+
+/// Whether a client alarm of type `typ` is sent to notification channels
+/// (permission changes are recorded only).
+fn alarm_is_pushed(typ: i64) -> bool {
+    typ != ALARM_PERM_CHANGE
+}
+
+/// Notification for a client alarm, if that alarm type is pushed and the owner wants alarms.
+async fn notify_alarm(state: QrdState, dev: Device, typ: i64, info: String) {
+    if !alarm_is_pushed(typ) {
+        return;
+    }
+    let Some(guid) = dev.user.clone() else { return };
+    let cfg = load_notify(&state.db, &guid).await;
+    if !notify_on(&cfg, "on_alarm") {
+        return;
+    }
+    let iv: Value = serde_json::from_str(&info).unwrap_or(json!({}));
+    let ip = iv["ip"]
+        .as_str()
+        .map(|i| format!("，来源 {i}"))
+        .unwrap_or_default();
+    let text = format!(
+        "【QRDesk】{}：{}{}",
+        device_label(&dev.id, &dev.info),
+        alarm_name(typ),
+        ip
+    );
+    deliver(
+        &state,
+        &guid,
+        format!("{}|alarm{typ}", dev.id),
+        "on_alarm",
+        text,
+        json!({"device": dev.id, "typ": typ, "info": iv}),
+    )
+    .await;
+}
+
+/// Notification for a file transfer, if the owner wants them.
+async fn notify_file(state: QrdState, dev: Device, peer: String, typ: i64, info: String) {
+    let Some(guid) = dev.user.clone() else { return };
+    let cfg = load_notify(&state.db, &guid).await;
+    if !notify_on(&cfg, "on_file") {
+        return;
+    }
+    let iv: Value = serde_json::from_str(&info).unwrap_or(json!({}));
+    let num = iv["num"].as_i64().unwrap_or(0);
+    let dir = if typ == 0 { "向" } else { "从" };
+    let verb = if typ == 0 { "发送" } else { "接收" };
+    let text = format!(
+        "【QRDesk】{} {dir} {peer} {verb} {num} 个文件",
+        device_label(&dev.id, &dev.info)
+    );
+    deliver(
+        &state,
+        &guid,
+        format!("{}|file", dev.id),
+        "on_file",
+        text,
+        json!({"device": dev.id, "peer": peer, "info": iv}),
+    )
+    .await;
+}
+
+// ------------------------------------------------------------------ wake
+
+/// A network interface reported in a device's sysinfo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Nic {
+    pub mac: String,
+    pub ip: Option<std::net::Ipv4Addr>,
+    pub prefix: u8,
+    pub wired: bool,
+}
+
+/// NICs (MAC, IPv4, mask) from a sysinfo JSON array; malformed entries are skipped.
+pub fn parse_nics(v: &Value) -> Vec<Nic> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| {
+                    let mac = n["mac"].as_str()?.to_owned();
+                    Some(Nic {
+                        mac,
+                        ip: n["ipv4"].as_str().and_then(|s| s.parse().ok()),
+                        prefix: n["prefix"].as_u64().unwrap_or(24).min(32) as u8,
+                        wired: n["wired"].as_bool().unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether two NICs' IPv4 addresses share a subnet, using the shorter of the
+/// two prefixes; `false` if either has no address or a zero prefix.
+fn same_subnet(a: &Nic, b: &Nic) -> bool {
+    let (Some(x), Some(y)) = (a.ip, b.ip) else {
+        return false;
+    };
+    let p = a.prefix.min(b.prefix);
+    if p == 0 {
+        return false;
+    }
+    let mask = u32::MAX.checked_shl(32 - p as u32).unwrap_or(0);
+    (u32::from(x) & mask) == (u32::from(y) & mask)
+}
+
+/// A device that might relay a Wake-on-LAN packet for the target.
+pub struct Candidate {
+    pub id: String,
+    pub public_ip: String,
+    pub nics: Vec<Nic>,
+    pub can_proxy: bool,
+}
+
+/// Proxy scoring: +3 shares a subnet with the target, +2 same public IP, +1 wired.
+/// Below 2 means "not on that LAN". Best two win.
+pub fn select_proxies(
+    target_nics: &[Nic],
+    target_ip: &str,
+    cands: &[Candidate],
+) -> Vec<(String, i32)> {
+    let mut scored: Vec<(String, i32)> = cands
+        .iter()
+        .filter(|c| c.can_proxy)
+        .filter_map(|c| {
+            let mut s = 0;
+            if c.nics
+                .iter()
+                .any(|n| target_nics.iter().any(|t| same_subnet(n, t)))
+            {
+                s += 3;
+            }
+            if !target_ip.is_empty() && c.public_ip == target_ip {
+                s += 2;
+            }
+            if s < 2 {
+                return None;
+            }
+            if c.nics.iter().any(|n| n.wired) {
+                s += 1;
+            }
+            Some((c.id.clone(), s))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    scored.truncate(2);
+    scored
+}
+
+/// Record a proxy's result. A success may replace an earlier failure (the other
+/// proxy may still get through); a failure never overwrites a success.
+///
+/// Only a device the task was sent to (one of its `proxies`) may report
+/// on it. Returns whether a row changed.
+pub(crate) async fn set_wake_status(
+    db: &Database,
+    task: &str,
+    by: &str,
+    status: &str,
+    detail: &str,
+    allow_from_failed: bool,
+) -> hbb_common::ResultType<bool> {
+    let q = if allow_from_failed {
+        "update wake_task set status=?, detail=? where task=? and status in ('queued','failed')
+         and exists (select 1 from json_each(wake_task.proxies) where json_extract(value, '$.id') = ?)"
+    } else {
+        "update wake_task set status=?, detail=? where task=? and status in ('queued')
+         and exists (select 1 from json_each(wake_task.proxies) where json_extract(value, '$.id') = ?)"
+    };
+    db.with_conn(|mut c| async move {
+        let n = sqlx::query(q)
+            .bind(status)
+            .bind(detail)
+            .bind(task)
+            .bind(by)
+            .execute(c.deref_mut())
+            .await?
+            .rows_affected();
+        Ok(n == 1)
+    })
+    .await
+}
+
+/// `POST /api/qrd/wake`: wake a device of the same account through a proxy device on its LAN.
+pub async fn wake(
+    Extension(state): Extension<QrdState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    ContentLengthLimit(Json(body)): ContentLengthLimit<Json<Value>, JSON_LIMIT>,
+) -> Response {
+    let user = match user_from(&state, &headers, ip).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let id = body["id"].as_str().unwrap_or("").trim().to_owned();
+    let Some(target) = owned_peer(&state, &user, &id).await else {
+        return err(StatusCode::OK, "not_found");
+    };
+    if online(&state, &id).await {
+        return (StatusCode::OK, Json(json!({"error": "already_online"}))).into_response();
+    }
+    let tinfo: Value = serde_json::from_str(&target.info).unwrap_or(json!({}));
+    let tnics = parse_nics(&tinfo["nics"]);
+    if tnics.is_empty() {
+        return (StatusCode::OK, Json(json!({"error": "no_mac"}))).into_response();
+    }
+    let tip = tinfo["ip"].as_str().unwrap_or("").to_owned();
+    // Candidates: online devices in the target's account.
+    let owner = target.user.clone().unwrap_or_default();
+    let rows = state
+        .db
+        .list_peers_of_user(&owner, 1000)
+        .await
+        .unwrap_or_default();
+    let mut cands = Vec::new();
+    let mut names = HashMap::new();
+    for r in rows {
+        if r.id == id {
+            continue;
+        }
+        let Some(p) = state.pm.get_in_memory(&r.id).await else {
+            continue;
+        };
+        let (fresh, ip) = {
+            let p = p.read().await;
+            (is_online(Some(p.last_reg_time)), p.info.ip.clone())
+        };
+        if !fresh {
+            continue;
+        }
+        let info: Value = serde_json::from_str(&r.info).unwrap_or(json!({}));
+        let can_proxy = info["caps"]
+            .as_array()
+            .map(|a| a.iter().any(|x| x.as_str() == Some("wake_proxy")))
+            .unwrap_or(false);
+        names.insert(r.id.clone(), device_label(&r.id, &info));
+        cands.push(Candidate {
+            id: r.id,
+            public_ip: ip,
+            nics: parse_nics(&info["nics"]),
+            can_proxy,
+        });
+    }
+    let chosen = select_proxies(&tnics, &tip, &cands);
+    if chosen.is_empty() {
+        return (StatusCode::OK, Json(json!({"error": "no_proxy"}))).into_response();
+    }
+    let task = uuid::Uuid::new_v4().to_string();
+    let macs: Vec<&str> = tnics.iter().map(|n| n.mac.as_str()).collect();
+    let subnets: Vec<Value> = tnics
+        .iter()
+        .filter_map(|n| {
+            n.ip.map(|ip| json!({"ip": ip.to_string(), "prefix": n.prefix}))
+        })
+        .collect();
+    let cmd = json!({"task": task, "macs": macs, "subnets": subnets});
+    let proxies: Vec<Value> = chosen
+        .iter()
+        .map(|(pid, _)| json!({"id": pid, "name": names.get(pid).cloned().unwrap_or_default()}))
+        .collect();
+    if let Ok(mut c) = state.db.conn().await {
+        let _ = sqlx::query("insert into wake_task(task, user_guid, target_id, proxies, status) values(?,?,?,?, 'queued')")
+            .bind(&task)
+            .bind(&user.guid)
+            .bind(&id)
+            .bind(json!(proxies).to_string())
+            .execute(c.deref_mut())
+            .await;
+    }
+    for (pid, _) in &chosen {
+        if let Err(e) = queue_cmd(&state, pid, CMD_WAKE, &cmd, false).await {
+            return crate::api::db_error(&e);
+        }
+    }
+    log::info!(
+        "qrd: wake {task} for {id} by {} via {:?}",
+        user.name,
+        chosen
+    );
+    (
+        StatusCode::OK,
+        Json(json!({"task": task, "proxies": proxies, "eta": 15})),
+    )
+        .into_response()
+}
+
+/// `GET /api/qrd/wake/:task`: progress of a wake request.
+pub async fn wake_status(
+    Extension(state): Extension<QrdState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(task): Path<String>,
+) -> Response {
+    let user = match user_from(&state, &headers, ip).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Ok(mut c) = state.db.conn().await else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "db");
+    };
+    let row = sqlx::query(
+        "select target_id, proxies, status, detail, user_guid, cast(strftime('%s','now') - strftime('%s', created_at) as integer) as age from wake_task where task=?",
+    )
+    .bind(&task)
+    .fetch_optional(c.deref_mut())
+    .await
+    .ok()
+    .flatten();
+    drop(c);
+    let Some(row) = row else {
+        return err(StatusCode::OK, "not_found");
+    };
+    let owner: Vec<u8> = row.try_get("user_guid").unwrap_or_default();
+    if owner != user.guid && !user.is_admin {
+        return err(StatusCode::OK, "not_found");
+    }
+    let target: String = row.try_get("target_id").unwrap_or_default();
+    let mut status: String = row.try_get("status").unwrap_or_default();
+    let age: i64 = row.try_get("age").unwrap_or(0);
+    if status != "online" && online(&state, &target).await {
+        status = "online".to_owned();
+        let _ = set_wake_status_any(&state.db, &task, "online").await;
+    } else if matches!(status.as_str(), "queued" | "sent") && age > WAKE_TIMEOUT_SECS {
+        status = "timeout".to_owned();
+        let _ = set_wake_status_any(&state.db, &task, "timeout").await;
+    }
+    let detail: Option<String> = row.try_get("detail").ok().flatten();
+    let proxies: String = row.try_get("proxies").unwrap_or_default();
+    Json(json!({
+        "task": task, "target": target, "status": status, "age": age,
+        "detail": detail.and_then(|d| serde_json::from_str::<Value>(&d).ok()),
+        "proxies": serde_json::from_str::<Value>(&proxies).unwrap_or(json!([])),
+    }))
+    .into_response()
+}
+
+/// Sets a wake task's status whatever its current state.
+async fn set_wake_status_any(
+    db: &Database,
+    task: &str,
+    status: &str,
+) -> hbb_common::ResultType<()> {
+    db.with_conn(|mut c| async move {
+        sqlx::query("update wake_task set status=?, done_at=current_timestamp where task=?")
+            .bind(status)
+            .bind(task)
+            .execute(c.deref_mut())
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+// ------------------------------------------------------------------ audit (user)
+
+/// One connection in the user's access log, folded from its audit events.
+#[derive(Debug, PartialEq)]
+pub struct ConnRow {
+    pub id: i64,
+    pub device_id: String,
+    pub conn_id: Option<i64>,
+    pub session_id: Option<String>,
+    pub action: String,
+    pub peer_id: Option<String>,
+    pub peer_name: Option<String>,
+    pub ip: Option<String>,
+    pub conn_type: Option<i64>,
+    pub primary_auth: Option<i64>,
+    pub same_account: bool,
+    pub at: String,
+}
+
+/// Fold new/auth/close events into one row per connection. Input is
+/// newest first; output keeps that order by the connection's latest event.
+pub fn fold_sessions(rows: &[ConnRow]) -> Vec<Value> {
+    let mut order: Vec<(String, Option<i64>)> = Vec::new();
+    let mut map: HashMap<(String, Option<i64>), Value> = HashMap::new();
+    for r in rows {
+        let k = (r.device_id.clone(), r.conn_id);
+        let e = map.entry(k.clone()).or_insert_with(|| {
+            order.push(k.clone());
+            json!({"device": r.device_id, "conn_id": r.conn_id, "cursor": r.id})
+        });
+        match r.action.as_str() {
+            "new" => {
+                e["start"] = json!(r.at);
+                if e["ip"].is_null() {
+                    e["ip"] = json!(r.ip);
+                }
+            }
+            "auth" => {
+                e["auth_at"] = json!(r.at);
+                e["peer_id"] = json!(r.peer_id);
+                e["peer_name"] = json!(r.peer_name);
+                e["type"] = json!(r.conn_type.unwrap_or(0));
+                e["auth"] = json!(auth_name(r.primary_auth, r.same_account));
+                e["session_id"] = json!(r.session_id);
+                if e["ip"].is_null() {
+                    e["ip"] = json!(r.ip);
+                }
+            }
+            "close" => e["end"] = json!(r.at),
+            _ => {}
+        }
+        if r.id < e["cursor"].as_i64().unwrap_or(i64::MAX) {
+            e["cursor"] = json!(r.id);
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|k| map.remove(&k))
+        // A bare `new` with no auth is a refused or abandoned attempt; keep it, the
+        // list marks it as such.
+        .collect()
+}
+
+/// One `audit_conn` row (columns as `audit_list` selects them).
+pub(crate) fn conn_row(r: &sqlx::sqlite::SqliteRow) -> ConnRow {
+    ConnRow {
+        id: r.try_get("id").unwrap_or(0),
+        device_id: r.try_get("device_id").unwrap_or_default(),
+        conn_id: r.try_get("conn_id").ok().flatten(),
+        session_id: r.try_get("session_id").ok().flatten(),
+        action: r.try_get("action").unwrap_or_default(),
+        peer_id: r.try_get("peer_id").ok().flatten(),
+        peer_name: r.try_get("peer_name").ok().flatten(),
+        ip: r.try_get("ip").ok().flatten(),
+        conn_type: r.try_get("conn_type").ok().flatten(),
+        primary_auth: r.try_get("primary_auth").ok().flatten(),
+        same_account: r
+            .try_get::<Option<bool>, _>("same_account")
+            .ok()
+            .flatten()
+            .unwrap_or(false),
+        at: r
+            .try_get::<chrono::NaiveDateTime, _>("created_at")
+            .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// Columns and table of the `file` / `alarm` record lists.
+pub(crate) fn record_query(kind: &str) -> (&'static str, &'static str) {
+    if kind == "file" {
+        (
+            "id, device_id, conn_id, peer_id, typ, path, is_file, info, created_at",
+            "audit_file",
+        )
+    } else {
+        (
+            "id, device_id, conn_id, typ, info, created_at, handled_at, handled_by",
+            "audit_alarm",
+        )
+    }
+}
+
+/// One `file` / `alarm` record as the lists return it.
+pub(crate) fn record_row(
+    kind: &str,
+    r: &sqlx::sqlite::SqliteRow,
+    names: &HashMap<String, String>,
+) -> Value {
+    let dev: String = r.try_get("device_id").unwrap_or_default();
+    let typ: i64 = r
+        .try_get::<Option<i64>, _>("typ")
+        .ok()
+        .flatten()
+        .unwrap_or(-1);
+    let info: String = r
+        .try_get::<Option<String>, _>("info")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mut x = json!({
+        "id": r.try_get::<i64, _>("id").unwrap_or(0),
+        "device": dev,
+        "device_name": names.get(&dev).cloned().unwrap_or_default(),
+        "conn_id": r.try_get::<Option<i64>, _>("conn_id").ok().flatten(),
+        "typ": typ,
+        "info": serde_json::from_str::<Value>(&info).unwrap_or(json!(info)),
+        "at": r.try_get::<chrono::NaiveDateTime, _>("created_at").map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string()).unwrap_or_default(),
+    });
+    if kind == "file" {
+        x["peer_id"] = json!(r.try_get::<Option<String>, _>("peer_id").ok().flatten());
+        x["path"] = json!(r.try_get::<Option<String>, _>("path").ok().flatten());
+    } else {
+        x["name"] = json!(alarm_name(typ));
+        x["handled_at"] = json!(r
+            .try_get::<Option<chrono::NaiveDateTime>, _>("handled_at")
+            .ok()
+            .flatten()
+            .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string()));
+        x["handled_by"] = json!(r.try_get::<Option<String>, _>("handled_by").ok().flatten());
+    }
+    x
+}
+
+/// `GET /api/qrd/audit`: access records of the caller's devices, newest first.
+pub async fn audit_list(
+    Extension(state): Extension<QrdState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match user_from(&state, &headers, ip).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let kind = q.get("kind").map(|s| s.as_str()).unwrap_or("conn");
+    let limit: i64 = q
+        .get("limit")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(50)
+        .clamp(1, 500);
+    let before: i64 = q
+        .get("before")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(i64::MAX);
+    // Devices the caller may see.
+    let devices: Vec<(String, Value)> = {
+        let rows = if user.is_admin {
+            state.db.list_peers(5000).await.unwrap_or_default()
+        } else {
+            state
+                .db
+                .list_peers_of_user(&user.guid, 5000)
+                .await
+                .unwrap_or_default()
+        };
+        rows.into_iter()
+            .map(|r| (r.id, serde_json::from_str(&r.info).unwrap_or(json!({}))))
+            .collect()
+    };
+    let wanted: Vec<String> = match q.get("device") {
+        Some(d) if !d.is_empty() => devices
+            .iter()
+            .filter(|x| &x.0 == d)
+            .map(|x| x.0.clone())
+            .collect(),
+        _ => devices.iter().map(|x| x.0.clone()).collect(),
+    };
+    let names: HashMap<String, String> = devices
+        .iter()
+        .map(|(id, info)| (id.clone(), display_name(info)))
+        .collect();
+    if wanted.is_empty() {
+        return Json(json!({"kind": kind, "items": [], "next": null})).into_response();
+    }
+    let ph = vec!["?"; wanted.len()].join(",");
+    let Ok(mut c) = state.db.conn().await else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "db");
+    };
+    let mut items: Vec<Value> = Vec::new();
+    let mut next: Option<i64> = None;
+    match kind {
+        "conn" => {
+            // Fetch enough events to fill `limit` sessions (about three each).
+            let sql = format!(
+                "select id, device_id, conn_id, session_id, action, peer_id, peer_name, ip, conn_type, primary_auth, same_account, created_at from audit_conn where device_id in ({ph}) and id < ? order by id desc limit ?"
+            );
+            let mut qq = sqlx::query(&sql);
+            for w in &wanted {
+                qq = qq.bind(w);
+            }
+            let rows = qq
+                .bind(before)
+                .bind(limit * 3)
+                .fetch_all(c.deref_mut())
+                .await
+                .unwrap_or_default();
+            let full = rows.len() as i64 == limit * 3;
+            let cr: Vec<ConnRow> = rows.iter().map(conn_row).collect();
+            let mut sess = fold_sessions(&cr);
+            drop(c);
+            for x in sess.iter_mut() {
+                let dev = x["device"].as_str().unwrap_or("").to_owned();
+                x["device_name"] = json!(names.get(&dev).cloned().unwrap_or_default());
+                let live =
+                    x["end"].is_null() && !x["auth_at"].is_null() && online(&state, &dev).await;
+                x["live"] = json!(live);
+            }
+            if full {
+                // The last session may be cut; resume from its oldest event.
+                next = sess.last().and_then(|x| x["cursor"].as_i64());
+                sess.pop();
+            }
+            items = sess;
+        }
+        "file" | "alarm" => {
+            let (cols, table) = record_query(kind);
+            let sql = format!("select {cols} from {table} where device_id in ({ph}) and id < ? order by id desc limit ?");
+            let mut qq = sqlx::query(&sql);
+            for w in &wanted {
+                qq = qq.bind(w);
+            }
+            let rows = qq
+                .bind(before)
+                .bind(limit)
+                .fetch_all(c.deref_mut())
+                .await
+                .unwrap_or_default();
+            for r in &rows {
+                items.push(record_row(kind, r, &names));
+            }
+            if rows.len() as i64 == limit {
+                next = items.last().and_then(|x| x["id"].as_i64());
+            }
+        }
+        _ => return err(StatusCode::BAD_REQUEST, "bad kind"),
+    }
+    Json(json!({"kind": kind, "items": items, "next": next})).into_response()
+}
+
+/// `POST /api/qrd/disconnect`: queue a disconnect of one connection on a device of the caller.
+pub async fn disconnect(
+    Extension(state): Extension<QrdState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    ContentLengthLimit(Json(body)): ContentLengthLimit<Json<Value>, JSON_LIMIT>,
+) -> Response {
+    let user = match user_from(&state, &headers, ip).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let id = body["id"].as_str().unwrap_or("").to_owned();
+    let Some(conn_id) = body["conn_id"].as_i64() else {
+        return err(StatusCode::BAD_REQUEST, "conn_id");
+    };
+    if owned_peer(&state, &user, &id).await.is_none() {
+        return err(StatusCode::OK, "not_found");
+    }
+    if !online(&state, &id).await {
+        return err(StatusCode::OK, "offline");
+    }
+    if let Err(e) = queue_cmd(&state, &id, CMD_DISCONNECT, &json!(conn_id), false).await {
+        return crate::api::db_error(&e);
+    }
+    log::info!("qrd: disconnect #{conn_id} on {id} queued by {}", user.name);
+    Json(json!({"ok": true, "eta": 3})).into_response()
+}
+
+// ------------------------------------------------------------------ notify settings
+
+/// The notification settings as stored: at most 8 channels of a known kind
+/// with an http(s) URL, plus the boolean event switches. Unknown keys are
+/// dropped. (URL safety is checked separately, see netguard.rs.)
+fn sanitize_notify(v: &Value) -> Value {
+    let channels: Vec<Value> = v["channels"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|c| {
+                    let k = c["kind"].as_str().unwrap_or("");
+                    let u = c["url"].as_str().unwrap_or("");
+                    matches!(k, "wecom" | "bark" | "webhook")
+                        && (u.starts_with("https://") || u.starts_with("http://"))
+                })
+                .take(8)
+                .map(|c| json!({"kind": c["kind"], "url": c["url"]}))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = json!({ "channels": channels });
+    for k in [
+        "on_auth",
+        "on_alarm",
+        "on_close",
+        "on_file",
+        "skip_same_account",
+    ] {
+        out[k] = json!(notify_on(v, k));
+    }
+    out
+}
+
+/// `GET /api/qrd/notify`: the caller's notification channels.
+pub async fn notify_get(
+    Extension(state): Extension<QrdState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Response {
+    let user = match user_from(&state, &headers, ip).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    Json(sanitize_notify(&load_notify(&state.db, &user.guid).await)).into_response()
+}
+
+/// `POST /api/qrd/notify`: replace the caller's notification channels (destinations are
+/// checked by `netguard`).
+pub async fn notify_set(
+    Extension(state): Extension<QrdState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    ContentLengthLimit(Json(body)): ContentLengthLimit<Json<Value>, JSON_LIMIT>,
+) -> Response {
+    let user = match user_from(&state, &headers, ip).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let v = sanitize_notify(&body);
+    // legacy 1.8 (SSRF guard): refuse the whole save if any channel points somewhere private.
+    for (i, ch) in v["channels"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        if let Err(r) = crate::netguard::check(ch["url"].as_str().unwrap_or("")).await {
+            crate::netguard::log_refused(ch["kind"].as_str().unwrap_or(""), &r);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": r.code(), "detail": r.reason(), "index": i})),
+            )
+                .into_response();
+        }
+    }
+    match set_user_json(&state.db, &user.guid, "notify", &v).await {
+        Ok(_) => {
+            log::info!(
+                "qrd: notify settings saved for {} ({} channels)",
+                user.name,
+                v["channels"].as_array().map(|a| a.len()).unwrap_or(0)
+            );
+            Json(v).into_response()
+        }
+        Err(e) => {
+            log::error!("qrd: save notify failed: {e}");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "db")
+        }
+    }
+}
+
+/// `POST /api/qrd/notify/test`: send a test notification to every channel.
+pub async fn notify_test(
+    Extension(state): Extension<QrdState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Response {
+    let user = match user_from(&state, &headers, ip).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    // legacy 1.8 (SSRF guard): each test POSTs to every channel; keep it from being a scanner.
+    if !crate::ratelimit::NOTIFY_TEST.allow(&user.name) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    }
+    let cfg = load_notify(&state.db, &user.guid).await;
+    let mut results = Vec::new();
+    for ch in cfg["channels"].as_array().cloned().unwrap_or_default() {
+        let ok = send_channel(
+            &state,
+            &ch,
+            "test",
+            "【QRDesk】这是一条测试消息，提醒渠道工作正常。",
+            &json!({}),
+        )
+        .await;
+        results.push(json!({"kind": ch["kind"], "ok": ok}));
+    }
+    Json(json!({ "results": results })).into_response()
+}
+
+/// Stores a JSON settings column (`notify` or `blacklist`) of an account.
+async fn set_user_json(
+    db: &Database,
+    guid: &[u8],
+    col: &str,
+    v: &Value,
+) -> hbb_common::ResultType<()> {
+    // `col` is one of two literals from this file, never user input.
+    debug_assert!(col == "notify" || col == "blacklist");
+    db.with_conn(|mut c| async move {
+        sqlx::query(&format!("update user set {col}=? where guid=?"))
+            .bind(v.to_string())
+            .bind(guid)
+            .execute(c.deref_mut())
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+// ------------------------------------------------------------------ blacklist
+
+lazy_static::lazy_static! {
+    /// device id -> account guid, for the punch-hole check.
+    static ref DEVICE_USER: StdRwLock<HashMap<String, Vec<u8>>> = Default::default();
+    /// account guid -> blocked networks.
+    static ref BLOCKED_NETS: StdRwLock<HashMap<Vec<u8>, Vec<IpNetwork>>> = Default::default();
+}
+
+/// CIDR networks from a JSON array of strings; invalid entries are skipped.
+pub fn parse_nets(list: &Value) -> Vec<IpNetwork> {
+    list.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .filter_map(|s| IpNetwork::from_str(s.trim()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `ip` (IPv4-mapped IPv6 counts as IPv4) lies in any of `nets`.
+pub fn ip_in(nets: &[IpNetwork], ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    nets.iter().any(|n| n.contains(ip))
+}
+
+/// The account's blacklist (`{"ids", "ips", "rev"}`); empty lists if unset, `{}` on a database error.
+async fn load_blacklist(db: &Database, guid: &[u8]) -> Value {
+    let raw = db
+        .with_conn(|mut c| async move {
+            Ok(sqlx::query("select blacklist from user where guid=?")
+                .bind(guid)
+                .fetch_optional(c.deref_mut())
+                .await?
+                .and_then(|r| r.try_get::<Option<String>, _>("blacklist").ok().flatten()))
+        })
+        .await;
+    match raw {
+        Err(_) => json!({}),
+        Ok(raw) => raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(json!({"ids": [], "ips": [], "rev": 0})),
+    }
+}
+
+/// Reload the device -> account map and per-account blacklists into memory.
+pub(crate) async fn refresh_device_users(db: &Database) {
+    let r = db
+        .with_conn(|mut c| async move {
+            let rows = sqlx::query("select id, user from peer where user is not null")
+                .fetch_all(c.deref_mut())
+                .await?;
+            let users = sqlx::query("select guid, blacklist from user where blacklist is not null")
+                .fetch_all(c.deref_mut())
+                .await?;
+            Ok((rows, users))
+        })
+        .await;
+    // On error keep the previous map rather than wiping every binding.
+    let Ok((rows, users)) = r else { return };
+    let mut m = HashMap::new();
+    for r in rows {
+        if let (Ok(id), Ok(Some(u))) = (
+            r.try_get::<String, _>("id"),
+            r.try_get::<Option<Vec<u8>>, _>("user"),
+        ) {
+            m.insert(id, u);
+        }
+    }
+    let mut b = HashMap::new();
+    for r in users {
+        let guid: Vec<u8> = r.try_get("guid").unwrap_or_default();
+        let raw: String = r
+            .try_get::<Option<String>, _>("blacklist")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let v: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+        let nets = parse_nets(&v["ips"]);
+        if !nets.is_empty() {
+            b.insert(guid, nets);
+        }
+    }
+    *DEVICE_USER.write().unwrap_or_else(|e| e.into_inner()) = m;
+    *BLOCKED_NETS.write().unwrap_or_else(|e| e.into_inner()) = b;
+}
+
+/// Hot path (every punch-hole / relay request): memory only.
+pub fn ip_blocked_for(target_id: &str, ip: IpAddr) -> bool {
+    // A poisoned lock must not turn every signalling request into a panic.
+    let guid = match DEVICE_USER
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(target_id)
+    {
+        Some(g) => g.clone(),
+        None => return false,
+    };
+    BLOCKED_NETS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&guid)
+        .map(|n| ip_in(n, ip))
+        .unwrap_or(false)
+}
+
+/// `GET /api/qrd/blacklist`: the caller's blocked IDs and IPs.
+pub async fn blacklist_get(
+    Extension(state): Extension<QrdState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Response {
+    let user = match user_from(&state, &headers, ip).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    Json(load_blacklist(&state.db, &user.guid).await).into_response()
+}
+
+/// `POST /api/qrd/blacklist`: replace the caller's blocked IDs and IPs.
+pub async fn blacklist_set(
+    Extension(state): Extension<QrdState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    ContentLengthLimit(Json(body)): ContentLengthLimit<Json<Value>, JSON_LIMIT>,
+) -> Response {
+    let user = match user_from(&state, &headers, ip).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let ids: Vec<String> = body["ids"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                })
+                .take(500)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut bad = Vec::new();
+    let ips: Vec<String> = body["ips"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    let ok = IpNetwork::from_str(s).is_ok();
+                    if !ok {
+                        bad.push(s.clone());
+                    }
+                    ok
+                })
+                .take(500)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !bad.is_empty() {
+        return (
+            StatusCode::OK,
+            Json(json!({"error": "bad_ip", "items": bad})),
+        )
+            .into_response();
+    }
+    let v = json!({"ids": ids, "ips": ips, "rev": now_ms()});
+    if let Err(e) = set_user_json(&state.db, &user.guid, "blacklist", &v).await {
+        log::error!("qrd: save blacklist failed: {e}");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "db");
+    }
+    refresh_device_users(&state.db).await;
+    log::info!(
+        "qrd: blacklist saved for {}: {} ids, {} ips",
+        user.name,
+        ids.len(),
+        ips.len()
+    );
+    Json(v).into_response()
+}
+
+// ------------------------------------------------------------------ admin helpers (CLI)
+
+/// `QRDesk-utils peer nics <id> <mac,...>`: register MACs by hand, so a
+/// device that predates legacy 1.6.0 can still be woken.
+pub async fn set_manual_nics(
+    db: &Database,
+    id: &str,
+    macs: &[String],
+) -> hbb_common::ResultType<bool> {
+    let Some(p) = db.get_peer(id).await? else {
+        return Ok(false);
+    };
+    let mut info: Value = serde_json::from_str(&p.info).unwrap_or(json!({}));
+    let nics: Vec<Value> = macs
+        .iter()
+        .map(|m| json!({"mac": m.to_lowercase(), "wired": true, "manual": true}))
+        .collect();
+    info["nics"] = json!(nics);
+    info["nics_at"] = json!(now_secs());
+    db.set_peer_info(id, &info.to_string()).await?;
+    Ok(true)
+}
+
+/// `QRDesk-utils audit list`: formatted access records.
+pub async fn list_audit_cli(
+    db: &Database,
+    device: Option<&str>,
+    kind: &str,
+    limit: i64,
+) -> hbb_common::ResultType<Vec<String>> {
+    let mut c = db.conn().await?;
+    let (sql, table) = match kind {
+        "file" => (
+            "select created_at, device_id, conn_id, peer_id, typ, path, '' as x from audit_file",
+            "file",
+        ),
+        "alarm" => (
+            "select created_at, device_id, conn_id, typ, info, '' as x, '' as y from audit_alarm",
+            "alarm",
+        ),
+        _ => (
+            "select created_at, device_id, conn_id, action, peer_id, peer_name, ip from audit_conn",
+            "conn",
+        ),
+    };
+    let sql = match device {
+        Some(_) => format!("{sql} where device_id=? order by id desc limit ?"),
+        None => format!("{sql} order by id desc limit ?"),
+    };
+    let mut q = sqlx::query(&sql);
+    if let Some(d) = device {
+        q = q.bind(d);
+    }
+    let rows = q.bind(limit).fetch_all(c.deref_mut()).await?;
+    let mut out = Vec::new();
+    for r in rows {
+        let at = r
+            .try_get::<chrono::NaiveDateTime, _>(0)
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+        let mut cols = vec![at];
+        for i in 1..r.len() {
+            let v = r
+                .try_get::<Option<String>, _>(i)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    r.try_get::<Option<i64>, _>(i)
+                        .ok()
+                        .flatten()
+                        .map(|n| n.to_string())
+                })
+                .unwrap_or_default();
+            cols.push(v);
+        }
+        if table == "alarm" {
+            let typ = cols[3].parse().unwrap_or(-1);
+            cols[3] = format!("{} ({})", cols[3], alarm_name(typ));
+        }
+        // Device-supplied fields: no terminal escapes on the admin's screen.
+        out.push(cli_safe(&cols.join("  ")));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_names_are_cleaned_and_preferred_over_hostnames() {
+        assert_eq!(
+            clean_device_name("  办公室 Mac\u{0007}mini\n "),
+            "办公室 Macmini"
+        );
+        assert_eq!(
+            clean_device_name(&"名".repeat(40)).chars().count(),
+            DEVICE_NAME_MAX
+        );
+        assert_eq!(clean_device_name("   "), "");
+        assert_eq!(
+            display_name(&json!({"hostname": "a1b2c3d4e5f6", "name": "OfficeMac"})),
+            "OfficeMac"
+        );
+        assert_eq!(
+            display_name(&json!({"hostname": "a1b2c3d4e5f6", "name": ""})),
+            "a1b2c3d4e5f6"
+        );
+        assert_eq!(
+            display_name(&json!({"hostname": "a1b2c3d4e5f6"})),
+            "a1b2c3d4e5f6"
+        );
+        assert_eq!(device_label("1", &json!({})), "1");
+        // A row written before legacy 1.9.3 has no `name` and must stay readable.
+        let old: crate::peer::PeerInfo =
+            serde_json::from_str(r#"{"ip":"x","hostname":"h"}"#).unwrap();
+        assert!(old.name.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"name\""));
+    }
+
+    fn nic(mac: &str, ip: &str, prefix: u8, wired: bool) -> Nic {
+        Nic {
+            mac: mac.into(),
+            ip: ip.parse().ok(),
+            prefix,
+            wired,
+        }
+    }
+
+    #[test]
+    fn device_text_is_clipped_and_log_safe() {
+        assert_eq!(clip("abc".to_owned(), 5), "abc");
+        assert_eq!(clip("abcdef".to_owned(), 4), "abcd");
+        // Never inside a character: "é" is two bytes.
+        assert_eq!(clip("aé".to_owned(), 2), "a");
+        assert_eq!(
+            log_safe("ok\nqrd: forged line\r\t", 100),
+            "ok qrd: forged line  "
+        );
+        assert_eq!(log_safe("abcdef", 3), "abc…");
+        assert_eq!(log_safe("名字", 64), "名字");
+        assert!(valid_audit_nonce("3f2a7c1e-58b4-4c3e-9a51-0d6c1b2e7f90"));
+        assert!(!valid_audit_nonce(""));
+        assert!(!valid_audit_nonce("tls_expiring:2026-12-07"));
+        assert!(!valid_audit_nonce(&"a".repeat(65)));
+        assert!(!valid_audit_nonce("a\u{0}b"));
+    }
+
+    #[test]
+    fn mac_filter() {
+        assert!(usable_mac("d0:11:e5:bc:f2:13"));
+        assert!(usable_mac("A8-A1-59-C0-A0-08"));
+        assert!(!usable_mac("5a:e7:ef:d3:0a:52")); // locally administered
+        assert!(!usable_mac("16:6d:0e:09:71:6e"));
+        assert!(!usable_mac("ee:72:3c:1b:51:4c"));
+        assert!(!usable_mac("00:00:00:00:00:00"));
+        assert!(!usable_mac("garbage"));
+    }
+
+    #[test]
+    fn proxy_selection() {
+        let target = vec![nic("aa", "192.168.61.80", 24, true)];
+        let cands = vec![
+            Candidate {
+                id: "mac-x".into(),
+                public_ip: "1.1.1.1".into(),
+                nics: vec![nic("x", "192.168.61.81", 24, true)],
+                can_proxy: true,
+            },
+            Candidate {
+                id: "far".into(),
+                public_ip: "9.9.9.9".into(),
+                nics: vec![nic("y", "192.168.53.240", 24, true)],
+                can_proxy: true,
+            },
+            Candidate {
+                id: "nat".into(),
+                public_ip: "1.1.1.1".into(),
+                nics: vec![nic("z", "10.0.0.5", 24, false)],
+                can_proxy: true,
+            },
+            Candidate {
+                id: "off".into(),
+                public_ip: "1.1.1.1".into(),
+                nics: vec![nic("w", "192.168.61.82", 24, true)],
+                can_proxy: false,
+            },
+        ];
+        let r = select_proxies(&target, "1.1.1.1", &cands);
+        assert_eq!(r, vec![("mac-x".to_owned(), 6), ("nat".to_owned(), 2)]);
+        // Different LAN and different exit: nobody qualifies.
+        assert!(select_proxies(&target, "", &cands[1..2]).is_empty());
+    }
+
+    #[test]
+    fn subnet_math() {
+        assert!(same_subnet(
+            &nic("", "10.1.2.3", 16, true),
+            &nic("", "10.1.9.9", 24, true)
+        ));
+        assert!(!same_subnet(
+            &nic("", "10.1.2.3", 24, true),
+            &nic("", "10.1.9.9", 24, true)
+        ));
+        assert!(!same_subnet(
+            &nic("", "", 24, true),
+            &nic("", "10.1.9.9", 24, true)
+        ));
+    }
+
+    #[test]
+    fn blacklist_match() {
+        let nets = parse_nets(&json!(["1.2.3.4", "5.6.7.0/24", "bogus"]));
+        assert_eq!(nets.len(), 2);
+        assert!(ip_in(&nets, "1.2.3.4".parse().unwrap()));
+        assert!(ip_in(&nets, "5.6.7.200".parse().unwrap()));
+        assert!(ip_in(&nets, "::ffff:5.6.7.9".parse().unwrap()));
+        assert!(!ip_in(&nets, "1.2.3.5".parse().unwrap()));
+    }
+
+    #[test]
+    fn signatures() {
+        sodiumoxide::init().ok();
+        let (pk, sk) = sign::gen_keypair();
+        let msg = request_message("POST", "/api/heartbeat", "1700000000", b"{}");
+        let sig = base64::encode(sign::sign_detached(&msg, &sk).to_bytes());
+        assert!(verify_sig(pk.as_ref(), &sig, &msg));
+        let tampered = request_message("POST", "/api/heartbeat", "1700000000", b"{\"x\":1}");
+        assert!(!verify_sig(pk.as_ref(), &sig, &tampered));
+        let (pk2, _) = sign::gen_keypair();
+        assert!(!verify_sig(pk2.as_ref(), &sig, &msg));
+        assert!(!verify_sig(pk.as_ref(), "not base64!", &msg));
+    }
+
+    #[test]
+    fn request_message_v2_matches_the_client() {
+        // Same literal as the client's `request_sig_v2_binds_the_nonce`.
+        let m = String::from_utf8(request_message_v2("GET", "/api/x", "1", "ab", b"")).unwrap();
+        assert_eq!(m, "QRD2Q\nGET\n/api/x\n1\nab\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    }
+
+    #[test]
+    fn session_folding() {
+        let row = |id, conn, action: &str, at: &str| ConnRow {
+            id,
+            device_id: "d".into(),
+            conn_id: Some(conn),
+            session_id: None,
+            action: action.into(),
+            peer_id: if action == "auth" {
+                Some("p".into())
+            } else {
+                None
+            },
+            peer_name: None,
+            ip: if action == "new" {
+                Some("1.2.3.4".into())
+            } else {
+                None
+            },
+            conn_type: Some(0),
+            primary_auth: Some(3),
+            same_account: false,
+            at: at.into(),
+        };
+        // Newest first, as the query returns them.
+        let rows = vec![
+            row(6, 2, "new", "t6"),
+            row(5, 1, "close", "t5"),
+            row(4, 1, "auth", "t4"),
+            row(3, 1, "new", "t3"),
+        ];
+        let s = fold_sessions(&rows);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0]["conn_id"], 2);
+        assert!(s[0]["auth_at"].is_null());
+        assert_eq!(s[1]["start"], "t3");
+        assert_eq!(s[1]["end"], "t5");
+        assert_eq!(s[1]["ip"], "1.2.3.4");
+        assert_eq!(s[1]["auth"], "固定密码");
+        assert_eq!(s[1]["cursor"], 3);
+    }
+
+    #[test]
+    fn notify_defaults() {
+        let v = json!({});
+        assert!(notify_on(&v, "on_auth"));
+        assert!(notify_on(&v, "on_alarm"));
+        assert!(!alarm_is_pushed(ALARM_PERM_CHANGE));
+        assert!(alarm_is_pushed(1004));
+        assert_eq!(alarm_name(ALARM_PERM_CHANGE), "权限变更");
+        assert_eq!(ALARM_REMOTE_LOGOUT, 1006);
+        assert_eq!(alarm_name(1006), "远程退出登录");
+        assert!(alarm_is_pushed(ALARM_REMOTE_LOGOUT));
+        assert!(notify_on(&v, "skip_same_account"));
+        assert!(!notify_on(&v, "on_close"));
+        assert!(!notify_on(&v, "on_file"));
+        let s = sanitize_notify(
+            &json!({"channels": [{"kind": "wecom", "url": "https://x"}, {"kind": "evil", "url": "https://y"}, {"kind": "bark", "url": "file:///etc"}], "on_close": true}),
+        );
+        assert_eq!(s["channels"].as_array().unwrap().len(), 1);
+        assert_eq!(s["on_close"], true);
+    }
+}

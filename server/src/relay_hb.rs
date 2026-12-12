@@ -1,0 +1,250 @@
+//! QRDesk b45 (doc 17 §2.1): a relay reports to its main server.
+//!
+//! QRDeskRelay calls [`spawn`] when its service file sets
+//! `QRD_RELAY_REGISTER=https://<main server>:41120` and
+//! `QRD_RELAY_TOKEN=<token from the console's relay page>`, optionally with
+//! `QRD_RELAY_CA=<path of the private CA's certificate>`. Every
+//! `interval` (30 s, or what the server answers) it posts version, port,
+//! UDP state, live sessions, current Mbit/s and its own stable global IPv6
+//! and public IPv4 addresses to `/api/qrd/relay/hb`. A relay whose console
+//! address is `auto` is handed out at the address this reports.
+
+use hbb_common::{log, tokio};
+use serde_json::{json, Value};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Live sessions and current Mbit/s of the relay.
+pub type StatsFn = Arc<dyn Fn() -> (u32, f64) + Send + Sync>;
+
+/// Where and how to report.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// `https://host:port`, no path.
+    pub server: String,
+    pub token: String,
+    /// PEM of the CA to trust in addition to the system roots.
+    pub ca_pem: Option<Vec<u8>>,
+    pub port: u16,
+    pub udp: bool,
+    pub version: String,
+}
+
+/// Reads `QRD_RELAY_REGISTER` / `QRD_RELAY_TOKEN` / `QRD_RELAY_CA` through
+/// `get`. `Ok(None)`: not configured.
+pub fn config_from(
+    get: impl Fn(&str) -> String,
+    port: u16,
+    udp: bool,
+    version: &str,
+) -> Result<Option<Config>, String> {
+    let server = get("QRD_RELAY_REGISTER").trim().trim_end_matches('/').to_owned();
+    if server.is_empty() {
+        return Ok(None);
+    }
+    let u = url::Url::parse(&server).map_err(|e| format!("QRD_RELAY_REGISTER: {e}"))?;
+    if u.scheme() != "https" || u.host_str().is_none() || u.path() != "/" {
+        return Err("QRD_RELAY_REGISTER must be https://host:port".to_owned());
+    }
+    let token = get("QRD_RELAY_TOKEN").trim().to_owned();
+    if token.is_empty() {
+        return Err("QRD_RELAY_REGISTER is set but QRD_RELAY_TOKEN is not".to_owned());
+    }
+    let ca = get("QRD_RELAY_CA").trim().to_owned();
+    let ca_pem = if ca.is_empty() {
+        None
+    } else {
+        Some(std::fs::read(&ca).map_err(|e| format!("QRD_RELAY_CA {ca}: {e}"))?)
+    };
+    Ok(Some(Config {
+        server,
+        token,
+        ca_pem,
+        port,
+        udp,
+        version: version.to_owned(),
+    }))
+}
+
+/// This host's addresses worth reporting: stable global IPv6 (ranked as for
+/// DDNS) and public IPv4.
+pub fn own_addrs() -> (Vec<IpAddr>, Vec<IpAddr>) {
+    use crate::ddns::addr;
+    let v6: Vec<IpAddr> = addr::candidates(&addr::list_v6(), "")
+        .into_iter()
+        .map(|a| IpAddr::V6(a.ip))
+        .take(8)
+        .collect();
+    let v4: Vec<IpAddr> = addr::list_v4()
+        .into_iter()
+        .map(|(_, ip)| ip)
+        .filter(|ip| addr::v4_public(*ip))
+        .map(IpAddr::V4)
+        .take(8)
+        .collect();
+    (v6, v4)
+}
+
+/// Every certificate of a PEM file, one PEM each: `QRD_RELAY_CA` may be a
+/// chain such as the relay host's own `fullchain.pem`, which ends with the
+/// private CA.
+pub fn pem_certs(pem: &[u8]) -> Vec<Vec<u8>> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let text = String::from_utf8_lossy(pem);
+    let mut out = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(i) = rest.find(BEGIN) {
+        let Some(j) = rest[i..].find(END) else { break };
+        out.push(rest[i..i + j + END.len()].as_bytes().to_vec());
+        rest = &rest[i + j + END.len()..];
+    }
+    out
+}
+
+/// The heartbeat body.
+pub fn body(cfg: &Config, sessions: u32, mbps: f64, v6: &[IpAddr], v4: &[IpAddr]) -> Value {
+    json!({
+        "version": cfg.version,
+        "port": cfg.port,
+        "udp": cfg.udp,
+        "sessions": sessions,
+        "mbps": (mbps * 100.0).round() / 100.0,
+        "v6": v6.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+        "v4": v4.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+    })
+}
+
+fn client(cfg: &Config) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(5))
+        .no_proxy();
+    if let Some(pem) = &cfg.ca_pem {
+        let certs = pem_certs(pem);
+        if certs.is_empty() {
+            return Err("QRD_RELAY_CA: no certificate in the file".to_owned());
+        }
+        for one in certs {
+            let c = reqwest::Certificate::from_pem(&one).map_err(|e| format!("QRD_RELAY_CA: {e}"))?;
+            b = b.add_root_certificate(c);
+        }
+    }
+    b.build().map_err(|e| e.to_string())
+}
+
+/// One heartbeat; `Ok((addr, interval))` from the server's answer.
+pub async fn send_once(
+    http: &reqwest::Client,
+    cfg: &Config,
+    body: &Value,
+) -> Result<(Option<String>, Option<u64>), String> {
+    let r = http
+        .post(format!("{}/api/qrd/relay/hb", cfg.server))
+        .bearer_auth(&cfg.token)
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = r.status();
+    let v: Value = r.json().await.unwrap_or(json!({}));
+    if !status.is_success() {
+        return Err(format!(
+            "HTTP {} {}",
+            status.as_u16(),
+            v["error"].as_str().unwrap_or("")
+        ));
+    }
+    Ok((
+        v["addr"].as_str().map(str::to_owned),
+        v["interval"].as_u64(),
+    ))
+}
+
+/// Reports forever in the background.
+pub fn spawn(cfg: Config, stats: StatsFn) {
+    tokio::spawn(async move {
+        let http = match client(&cfg) {
+            Ok(c) => c,
+            Err(e) => {
+                log::error!("relay registration disabled: {e}");
+                return;
+            }
+        };
+        log::info!("relay registration: reporting to {}", cfg.server);
+        let mut every = crate::relays::HB_EVERY;
+        // Logged on change only, so a server outage is one line, not one a minute.
+        let mut last: Option<Result<Option<String>, String>> = None;
+        loop {
+            let (v6, v4) = tokio::task::spawn_blocking(own_addrs).await.unwrap_or_default();
+            let (sessions, mbps) = stats();
+            let b = body(&cfg, sessions, mbps, &v6, &v4);
+            let now = match send_once(&http, &cfg, &b).await {
+                Ok((addr, iv)) => {
+                    if let Some(s) = iv.filter(|s| (10..=300).contains(s)) {
+                        every = Duration::from_secs(s);
+                    }
+                    Ok(addr)
+                }
+                Err(e) => Err(e),
+            };
+            if last.as_ref() != Some(&now) {
+                match &now {
+                    Ok(a) => log::info!(
+                        "relay registration: ok, handed out as {}",
+                        a.as_deref().unwrap_or("its configured address")
+                    ),
+                    Err(e) => log::warn!("relay registration: {e}"),
+                }
+                last = Some(now);
+            }
+            tokio::time::sleep(every).await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+                    .unwrap_or_default()
+            }
+        };
+        assert!(config_from(env(&[]), 41117, true, "1").unwrap().is_none());
+        assert!(config_from(env(&[("QRD_RELAY_REGISTER", "http://a:1")]), 1, true, "1").is_err());
+        assert!(config_from(env(&[("QRD_RELAY_REGISTER", "https://a:1/x")]), 1, true, "1").is_err());
+        assert!(config_from(env(&[("QRD_RELAY_REGISTER", "https://a:1")]), 1, true, "1").is_err());
+        let c = config_from(
+            env(&[("QRD_RELAY_REGISTER", "https://rd.example.com:41120/"), ("QRD_RELAY_TOKEN", " t ")]),
+            41117,
+            true,
+            "1.0.0",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((c.server.as_str(), c.token.as_str(), c.port), ("https://rd.example.com:41120", "t", 41117));
+        assert!(config_from(
+            env(&[("QRD_RELAY_REGISTER", "https://a:1"), ("QRD_RELAY_TOKEN", "t"), ("QRD_RELAY_CA", "/nonexistent")]),
+            1,
+            true,
+            "1"
+        )
+        .is_err());
+        let two = b"x\n-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nBB\n-----END CERTIFICATE-----\n";
+        let p = pem_certs(two);
+        assert_eq!(p.len(), 2);
+        assert!(String::from_utf8_lossy(&p[1]).contains("BB"));
+        let b = body(&c, 3, 12.345, &["2409::1".parse().unwrap()], &[]);
+        assert_eq!(b["mbps"], 12.35);
+        assert_eq!(b["v6"][0], "2409::1");
+    }
+}

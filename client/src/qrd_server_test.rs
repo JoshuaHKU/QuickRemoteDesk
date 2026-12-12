@@ -1,0 +1,638 @@
+//! "Test connection" for the first-run wizard and the
+//! Network settings tab.
+//!
+//! Checks, in order, without touching the saved configuration:
+//!
+//! 1. **ID server** (TCP): connect, then send a `PunchHoleRequest` for an ID that
+//!    cannot exist, carrying the Key. QRDeskServer checks the Key first and
+//!    answers `LICENSE_MISMATCH` when it is wrong, so any other answer means the
+//!    Key is accepted.
+//! 2. **Relay** (TCP): connect to the relay port.
+//! 3. **Relay UDP**: a KCP SYN to the relay port (as `tools/udpprobe.py`). A
+//!    missing answer is only a warning: sessions still work over TCP.
+//! 4. **Account API** (HTTPS): `GET /api/qrd/caps`; the certificate must verify
+//!    and the answer must be signed by the server key matching the Key.
+//!
+//! The result is JSON for the Dart side:
+//! `{"ok": bool, "items": [{"name", "state": "ok|warn|fail", "reason", "detail"}]}`.
+//! `reason` is a short code the UI translates (`qrd_test_<reason>`).
+
+use crate::hbbs_http::qrd_api;
+use hbb_common::{
+    config::{RELAY_PORT, RENDEZVOUS_PORT},
+    log,
+    protobuf::Message as _,
+    rendezvous_proto::*,
+    socket_client::{self, check_port},
+    tokio::{self, net::UdpSocket, time::timeout},
+};
+use serde_json::{json, Value};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const TCP_TIMEOUT_MS: u64 = 5_000;
+const READ_TIMEOUT_MS: u64 = 5_000;
+const MAX_SKEW_SECS: i64 = 300;
+
+/// Outcome of one check.
+#[derive(Debug, Clone, PartialEq)]
+pub enum State {
+    Ok,
+    Warn,
+    Fail,
+}
+
+/// One check result: name, state, reason code and free-text detail.
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub name: &'static str,
+    pub state: State,
+    pub reason: &'static str,
+    pub detail: String,
+    /// API item only (11 #9): the server's version and the days its TLS
+    /// certificate has left, from the signed caps answer.
+    pub server_version: String,
+    pub cert_days: Option<i64>,
+    /// API item only (b45): the server's relays as this device reaches them
+    /// (`qrd_relay_probe::list_json`); null when the server lists none.
+    pub relays: Value,
+}
+
+impl Item {
+    fn new(
+        name: &'static str,
+        state: State,
+        reason: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            name,
+            state,
+            reason,
+            detail: detail.into(),
+            server_version: String::new(),
+            cert_days: None,
+            relays: Value::Null,
+        }
+    }
+    fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "state": match self.state { State::Ok => "ok", State::Warn => "warn", State::Fail => "fail" },
+            "reason": self.reason,
+            "detail": self.detail,
+            "server_version": self.server_version,
+            "cert_days": self.cert_days,
+            "relays": self.relays,
+        })
+    }
+}
+
+/// Host part of `host[:port]` (IPv6 in brackets kept as is).
+fn host_only(addr: &str) -> &str {
+    if addr.starts_with('[') {
+        return addr.split(']').next().map(|h| &h[1..]).unwrap_or(addr);
+    }
+    match addr.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() && !h.contains(':') => h,
+        _ => addr,
+    }
+}
+
+/// Whether the host part of `addr` is a literal IP (the account API needs a domain for TLS).
+pub fn is_ip_host(addr: &str) -> bool {
+    host_only(addr).parse::<std::net::IpAddr>().is_ok()
+}
+
+/// An https API addressed by IP cannot pass certificate verification.
+pub fn api_host_is_ip(api: &str) -> bool {
+    url::Url::parse(api)
+        .ok()
+        .filter(|u| u.scheme() == "https")
+        .and_then(|u| u.host().map(|h| !matches!(h, url::Host::Domain(_))))
+        .unwrap_or(false)
+}
+
+/// The addresses a test uses, derived the way the client derives them when it
+/// runs (relay = ID port + 1, API = https on ID port + 4) unless given.
+pub fn targets(host: &str, relay: &str, api: &str) -> (String, String, String) {
+    let id = check_port(host.trim(), RENDEZVOUS_PORT);
+    let relay = if relay.trim().is_empty() {
+        crate::increase_port(&id, 1)
+    } else {
+        check_port(relay.trim(), RELAY_PORT)
+    };
+    let api = crate::common::get_api_server(api.trim().to_owned(), host.trim().to_owned());
+    (id, relay, api)
+}
+
+async fn test_id(id_addr: &str, key: &str) -> Item {
+    let mut conn = match socket_client::connect_tcp(id_addr.to_owned(), TCP_TIMEOUT_MS).await {
+        Ok(c) => c,
+        Err(e) => return Item::new("id", State::Fail, "id_unreachable", e.to_string()),
+    };
+    let mut msg = RendezvousMessage::new();
+    msg.set_punch_hole_request(PunchHoleRequest {
+        // Not a valid device ID (letters, too long), so it is never forwarded.
+        id: "qrd-test-not-a-device".to_owned(),
+        licence_key: key.to_owned(),
+        ..Default::default()
+    });
+    if let Err(e) = conn.send(&msg).await {
+        return Item::new("id", State::Fail, "id_unreachable", e.to_string());
+    }
+    match conn.next_timeout(READ_TIMEOUT_MS).await {
+        Some(Ok(bytes)) => match RendezvousMessage::parse_from_bytes(&bytes) {
+            Ok(m) => match m.union {
+                Some(rendezvous_message::Union::PunchHoleResponse(ph))
+                    if ph.failure.enum_value()
+                        == Ok(punch_hole_response::Failure::LICENSE_MISMATCH) =>
+                {
+                    Item::new("id", State::Fail, "key_mismatch", "")
+                }
+                Some(_) => Item::new("id", State::Ok, "", id_addr),
+                None => Item::new("id", State::Fail, "not_qrd", "empty answer"),
+            },
+            Err(e) => Item::new("id", State::Fail, "not_qrd", e.to_string()),
+        },
+        Some(Err(e)) => Item::new("id", State::Fail, "id_unreachable", e.to_string()),
+        None => Item::new("id", State::Fail, "no_answer", id_addr),
+    }
+}
+
+async fn test_relay_tcp(relay_addr: &str) -> Item {
+    match socket_client::connect_tcp(relay_addr.to_owned(), TCP_TIMEOUT_MS).await {
+        Ok(_) => Item::new("relay", State::Ok, "", relay_addr),
+        Err(e) => Item::new("relay", State::Fail, "relay_unreachable", e.to_string()),
+    }
+}
+
+/// kcp-sys SYN: conv, src_session, dst_session (u32 LE), flag = SYN, reserved,
+/// then the connection data "FRR1" + fec_k. Same bytes as tools/udpprobe.py.
+fn kcp_syn() -> Vec<u8> {
+    let mut p = Vec::with_capacity(19);
+    p.extend_from_slice(&7u32.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes());
+    p.extend_from_slice(&[1, 0]);
+    p.extend_from_slice(b"FRR1");
+    p.push(0);
+    p
+}
+
+async fn test_relay_udp(relay_addr: &str) -> Item {
+    let udp_port = relay_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(RELAY_PORT as u16);
+    let target = match tokio::net::lookup_host(relay_addr).await {
+        Ok(mut it) => match it.find(|a| a.is_ipv4()).or(None) {
+            Some(a) => a,
+            None => return Item::new("relay_udp", State::Warn, "udp_blocked", "no IPv4 address"),
+        },
+        Err(e) => return Item::new("relay_udp", State::Warn, "udp_blocked", e.to_string()),
+    };
+    let sock = match UdpSocket::bind("0.0.0.0:0").await {
+        Ok(s) => s,
+        Err(e) => return Item::new("relay_udp", State::Warn, "udp_blocked", e.to_string()),
+    };
+    let pkt = kcp_syn();
+    let mut buf = [0u8; 2048];
+    for _ in 0..3 {
+        if sock.send_to(&pkt, target).await.is_err() {
+            break;
+        }
+        if let Ok(Ok((n, _))) = timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await {
+            if n > 12 {
+                return Item::new("relay_udp", State::Ok, "", format!("{udp_port}/udp"));
+            }
+        }
+    }
+    Item::new(
+        "relay_udp",
+        State::Warn,
+        "udp_blocked",
+        format!("{udp_port}/udp"),
+    )
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+/// Classify a TLS / connect error from reqwest into a reason code.
+pub fn classify_http_error(e: &str) -> &'static str {
+    let l = e.to_lowercase();
+    if l.contains("notvalidforname")
+        || l.contains("not valid for")
+        || l.contains("hostname mismatch")
+    {
+        "cert_name"
+    } else if l.contains("certificate") || l.contains("unknownissuer") || l.contains("tls") {
+        "cert_invalid"
+    } else {
+        "api_unreachable"
+    }
+}
+
+/// Is the `/api/qrd/caps` answer signed by `key` and from a QRDeskServer?
+pub fn check_caps(
+    key: &str,
+    ts: &str,
+    sig: &str,
+    body: &[u8],
+    now: i64,
+) -> Result<(), &'static str> {
+    if ts.is_empty() || sig.is_empty() {
+        return Err("not_qrd");
+    }
+    match ts.parse::<i64>() {
+        Ok(t) if (now - t).abs() <= MAX_SKEW_SECS => {}
+        Ok(_) => return Err("clock_skew"),
+        Err(_) => return Err("not_qrd"),
+    }
+    if !qrd_api::verify_with(key, "/api/qrd/caps", ts, sig, body) {
+        return Err("key_mismatch");
+    }
+    let v: Value = serde_json::from_slice(body).map_err(|_| "not_qrd")?;
+    if v["server"].as_str() != Some("QRDeskServer") {
+        return Err("not_qrd");
+    }
+    Ok(())
+}
+
+async fn test_api(api: &str, host: &str, key: &str) -> Item {
+    if api.is_empty() {
+        return Item::new("api", State::Fail, "api_unreachable", "");
+    }
+    let _ = host;
+    if api_host_is_ip(api) {
+        // The private CA certificate names a domain; an IP never matches it.
+        return Item::new("api", State::Fail, "api_ip", api);
+    }
+    let url = format!("{}/api/qrd/caps", api.trim_end_matches('/'));
+    let client = match crate::hbbs_http::create_api_client_async(&url) {
+        Ok(c) => c,
+        Err(e) => return Item::new("api", State::Fail, "api_unreachable", e.to_string()),
+    };
+    let resp = match client
+        .get(&url)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // reqwest hides the TLS cause in the source chain.
+            let mut msg = e.to_string();
+            let mut src = std::error::Error::source(&e);
+            while let Some(s) = src {
+                msg.push_str(": ");
+                msg.push_str(&s.to_string());
+                src = s.source();
+            }
+            return Item::new("api", State::Fail, classify_http_error(&msg), msg);
+        }
+    };
+    if !resp.status().is_success() {
+        return Item::new(
+            "api",
+            State::Fail,
+            "not_qrd",
+            format!("HTTP {}", resp.status().as_u16()),
+        );
+    }
+    let header = |k: &str| {
+        resp.headers()
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let (ts, sig) = (header("x-qrd-ts"), header("x-qrd-sig"));
+    let body = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => return Item::new("api", State::Fail, "api_unreachable", e.to_string()),
+    };
+    match check_caps(key, &ts, &sig, &body, now_secs()) {
+        Ok(()) => {
+            let mut it = Item::new("api", State::Ok, "", api);
+            (it.server_version, it.cert_days) = caps_extras(&body);
+            // b45: each relay the server lists, measured from here.
+            #[cfg(not(target_os = "ios"))]
+            {
+                let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let relays = crate::qrd_relay_probe::parse_relays(&v["relays"]);
+                if !relays.is_empty() {
+                    let m = crate::qrd_relay_probe::measure_list(relays).await;
+                    it.relays = crate::qrd_relay_probe::list_json(&m);
+                }
+            }
+            it
+        }
+        Err(r) => Item::new("api", State::Fail, r, api),
+    }
+}
+
+/// `version` and `cert_days` of a verified caps answer (older servers send
+/// no `cert_days`).
+fn caps_extras(body: &[u8]) -> (String, Option<i64>) {
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    (
+        v["version"].as_str().unwrap_or("").to_owned(),
+        v["cert_days"].as_i64().filter(|d| *d >= 0),
+    )
+}
+
+/// Run every server check of the first-run wizard and return the results in order.
+pub async fn run(host: &str, key: &str, relay: &str, api: &str) -> Vec<Item> {
+    if host.trim().is_empty() {
+        return vec![Item::new("id", State::Fail, "no_host", "")];
+    }
+    if crate::common::get_rs_pk(key.trim()).is_none() {
+        return vec![Item::new("id", State::Fail, "bad_key", "")];
+    }
+    let key = key.trim();
+    let (id_addr, relay_addr, api_url) = targets(host, relay, api);
+    let (a, b, c, d) = tokio::join!(
+        test_id(&id_addr, key),
+        test_relay_tcp(&relay_addr),
+        test_relay_udp(&relay_addr),
+        test_api(&api_url, host, key),
+    );
+    let items = vec![a, b, c, d];
+    log::info!(
+        "qrd_test_server {host}: {:?}",
+        items
+            .iter()
+            .map(|i| (i.name, &i.state, i.reason))
+            .collect::<Vec<_>>()
+    );
+    items
+}
+
+/// Results as JSON for Flutter.
+pub fn to_json(items: &[Item]) -> String {
+    let ok = items.iter().all(|i| i.state != State::Fail);
+    json!({ "ok": ok, "items": items.iter().map(|i| i.to_json()).collect::<Vec<_>>() }).to_string()
+}
+
+/// `run` on its own runtime, returning the `to_json` result.
+#[tokio::main(flavor = "current_thread")]
+pub async fn run_blocking(host: String, key: String, relay: String, api: String) -> String {
+    to_json(&run(&host, &key, &relay, &api).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hbb_common::sodiumoxide::crypto::{hash::sha256, sign};
+
+    #[test]
+    fn caps_extras_read_version_and_cert_days() {
+        let (v, d) = caps_extras(br#"{"server":"QRDeskServer","version":"1.0.0","cert_days":68}"#);
+        assert_eq!((v.as_str(), d), ("1.0.0", Some(68)));
+        let (v, d) = caps_extras(br#"{"server":"QRDeskServer","version":"1.0.0"}"#);
+        assert_eq!((v.as_str(), d), ("1.0.0", None));
+        assert_eq!(caps_extras(br#"{"cert_days":-1}"#).1, None);
+        assert_eq!(caps_extras(b"junk"), (String::new(), None));
+    }
+
+    #[test]
+    fn host_parsing() {
+        assert_eq!(host_only("example.net:41116"), "example.net");
+        assert_eq!(host_only("example.net"), "example.net");
+        assert_eq!(host_only("192.0.2.1:41116"), "192.0.2.1");
+        assert_eq!(host_only("[2001:db8::1]:41116"), "2001:db8::1");
+        assert!(is_ip_host("192.0.2.1:41116"));
+        assert!(is_ip_host("[2001:db8::1]:41116"));
+        assert!(!is_ip_host("example.net:41116"));
+        assert!(api_host_is_ip("https://192.0.2.1:41120"));
+        assert!(api_host_is_ip("https://[2001:db8::1]:41120"));
+        assert!(!api_host_is_ip("https://rs.example:41120"));
+        assert!(!api_host_is_ip("http://192.0.2.1:41118"));
+    }
+
+    #[test]
+    fn derived_targets() {
+        let (id, relay, api) = targets("rs.example:41116", "", "");
+        assert_eq!(id, "rs.example:41116");
+        assert_eq!(relay, "rs.example:41117");
+        assert_eq!(api, "https://rs.example:41120");
+        let (id, relay, _) = targets("rs.example", "relay.example", "");
+        assert_eq!(id, format!("rs.example:{RENDEZVOUS_PORT}"));
+        assert_eq!(relay, format!("relay.example:{RELAY_PORT}"));
+        let (_, _, api) = targets("rs.example:41116", "", "https://api.example");
+        assert_eq!(api, "https://api.example");
+    }
+
+    #[test]
+    fn http_error_reasons() {
+        assert_eq!(
+            classify_http_error("invalid peer certificate: NotValidForName"),
+            "cert_name"
+        );
+        assert_eq!(
+            classify_http_error("invalid peer certificate: UnknownIssuer"),
+            "cert_invalid"
+        );
+        assert_eq!(
+            classify_http_error("error trying to connect: Connection refused"),
+            "api_unreachable"
+        );
+    }
+
+    #[test]
+    fn caps_signature_and_key() {
+        let (pk, sk) = sign::gen_keypair();
+        let (pk2, _) = sign::gen_keypair();
+        let key = hbb_common::base64::encode(pk.0);
+        let wrong = hbb_common::base64::encode(pk2.0);
+        let body = br#"{"server":"QRDeskServer","api":3,"features":[]}"#;
+        let now = 1_800_000_000i64;
+        let ts = now.to_string();
+        let hexd: String = sha256::hash(body)
+            .0
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect();
+        let msg = format!("QRD1R\n/api/qrd/caps\n{ts}\n{hexd}");
+        let sig = hbb_common::base64::encode(sign::sign_detached(msg.as_bytes(), &sk).to_bytes());
+        assert_eq!(check_caps(&key, &ts, &sig, body, now), Ok(()));
+        assert_eq!(
+            check_caps(&wrong, &ts, &sig, body, now),
+            Err("key_mismatch")
+        );
+        assert_eq!(
+            check_caps(&key, &ts, &sig, body, now + 3600),
+            Err("clock_skew")
+        );
+        assert_eq!(check_caps(&key, "", "", body, now), Err("not_qrd"));
+        let other = br#"{"server":"other","api":3}"#;
+        let hexo: String = sha256::hash(other)
+            .0
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect();
+        let msgo = format!("QRD1R\n/api/qrd/caps\n{ts}\n{hexo}");
+        let sigo = hbb_common::base64::encode(sign::sign_detached(msgo.as_bytes(), &sk).to_bytes());
+        assert_eq!(check_caps(&key, &ts, &sigo, other, now), Err("not_qrd"));
+    }
+
+    #[test]
+    fn no_built_in_server() {
+        assert!(hbb_common::config::RENDEZVOUS_SERVERS.is_empty());
+        assert!(hbb_common::config::RS_PUB_KEY.is_empty());
+    }
+
+    #[test]
+    fn empty_input_fails_fast() {
+        let r = run_blocking("".into(), "".into(), "".into(), "".into());
+        assert!(r.contains("\"no_host\""));
+        let r = run_blocking(
+            "rs.example".into(),
+            "not-a-key".into(),
+            "".into(),
+            "".into(),
+        );
+        assert!(r.contains("\"bad_key\""));
+    }
+
+    /// Live check, run by hand: QRD_TEST_HOST=host:port QRD_TEST_KEY=... cargo test
+    /// --lib qrd_server_test::tests::live -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live() {
+        let host = std::env::var("QRD_TEST_HOST").unwrap_or_default();
+        let key = std::env::var("QRD_TEST_KEY").unwrap_or_default();
+        println!("{}", run_blocking(host, key, "".into(), "".into()));
+    }
+
+    /// A local fake ID server: answers the first frame with `answer` (raw
+    /// bytes; `None` closes the connection instead). Returns its address.
+    async fn fake_id(answer: Option<Vec<u8>>) -> String {
+        let l = hbb_common::tcp::new_listener("127.0.0.1:0", false).await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (s, a) = l.accept().await.unwrap();
+            let mut f = hbb_common::tcp::FramedStream::from(s, a);
+            let _ = f.next().await;
+            if let Some(b) = answer {
+                let _ = f.send_bytes(b.into()).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        addr.to_string()
+    }
+
+    /// A port nothing listens on.
+    async fn closed_port() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap().to_string();
+        drop(l);
+        a
+    }
+
+    fn answer(u: rendezvous_message::Union) -> Vec<u8> {
+        let mut m = RendezvousMessage::new();
+        m.union = Some(u);
+        m.write_to_bytes().unwrap()
+    }
+
+    #[hbb_common::tokio::test]
+    async fn id_check_branches() {
+        let it = test_id(&closed_port().await, "k").await;
+        assert_eq!((it.state.clone(), it.reason), (State::Fail, "id_unreachable"));
+
+        let mismatch = answer(rendezvous_message::Union::PunchHoleResponse(PunchHoleResponse {
+            failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
+            ..Default::default()
+        }));
+        let it = test_id(&fake_id(Some(mismatch)).await, "k").await;
+        assert_eq!((it.state.clone(), it.reason), (State::Fail, "key_mismatch"));
+
+        // Any other answer (here: ID does not exist) means the key was accepted.
+        let offline = answer(rendezvous_message::Union::PunchHoleResponse(PunchHoleResponse {
+            failure: punch_hole_response::Failure::ID_NOT_EXIST.into(),
+            ..Default::default()
+        }));
+        let it = test_id(&fake_id(Some(offline)).await, "k").await;
+        assert_eq!(it.state, State::Ok);
+
+        // Something that is not a rendezvous message: not our server.
+        let it = test_id(&fake_id(Some(vec![0xff; 7])).await, "k").await;
+        assert_eq!((it.state.clone(), it.reason), (State::Fail, "not_qrd"));
+
+        // Hung up without answering.
+        let it = test_id(&fake_id(None).await, "k").await;
+        assert_eq!(it.state, State::Fail);
+        assert!(["no_answer", "id_unreachable"].contains(&it.reason), "{}", it.reason);
+    }
+
+    #[hbb_common::tokio::test]
+    async fn relay_check_branches() {
+        let it = test_relay_tcp(&closed_port().await).await;
+        assert_eq!((it.state.clone(), it.reason), (State::Fail, "relay_unreachable"));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let it = test_relay_tcp(&l.local_addr().unwrap().to_string()).await;
+        assert_eq!(it.state, State::Ok);
+
+        // UDP: a relay that answers the SYN is ok; silence is only a warning.
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            if let Ok((_, from)) = echo.recv_from(&mut b).await {
+                let _ = echo.send_to(&[0u8; 24], from).await;
+            }
+        });
+        let it = test_relay_udp(&echo_addr).await;
+        assert_eq!(it.state, State::Ok);
+        let mute = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let it = test_relay_udp(&mute.local_addr().unwrap().to_string()).await;
+        assert_eq!((it.state.clone(), it.reason), (State::Warn, "udp_blocked"));
+    }
+
+    /// With no server configured nothing has a target to talk to.
+    /// Only meaningful under an empty config (run-tests.sh uses a throwaway
+    /// HOME); skipped on a machine with a configured QRDesk.
+    #[test]
+    fn empty_server_has_no_targets() {
+        use hbb_common::config::Config;
+        if !Config::get_option("custom-rendezvous-server").is_empty() {
+            eprintln!("skipped: a server is configured in this HOME");
+            return;
+        }
+        assert!(Config::get_rendezvous_servers().is_empty());
+        assert_eq!(Config::get_rendezvous_server(), "");
+        assert_eq!(crate::common::get_api_server(String::new(), String::new()), "");
+    }
+
+    /// 11 #8: the start-up probes the rendezvous loop runs return at once
+    /// with no server, without dialling anything or writing the config.
+    #[test]
+    fn empty_server_probes_do_not_dial() {
+        use hbb_common::config::Config;
+        if !Config::get_option("custom-rendezvous-server").is_empty() {
+            eprintln!("skipped: a server is configured in this HOME");
+            return;
+        }
+        let t = std::time::Instant::now();
+        assert!(matches!(crate::common::test_nat_type_(), Ok(false)));
+        crate::common::test_rendezvous_server_();
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+        assert_eq!(Config::get_option("local-ip-addr"), "");
+        assert_eq!(Config::get_nat_type(), 0);
+    }
+
+    #[test]
+    fn kcp_syn_bytes() {
+        let p = kcp_syn();
+        assert_eq!(p.len(), 19);
+        assert_eq!(&p[..4], &[7, 0, 0, 0]);
+        assert_eq!(p[12], 1);
+        assert_eq!(&p[14..18], b"FRR1");
+    }
+}

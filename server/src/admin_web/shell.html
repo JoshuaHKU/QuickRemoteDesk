@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>QRDesk</title>
+<link rel="stylesheet" href="/admin/static/app.css">
+<script src="/admin/static/app.js" defer></script>
+</head>
+<body data-page="{{page}}">
+<header class="top">
+  <span class="brand">QRDesk <span class="brand-sub" data-i18n="console">管理台</span></span>
+  <nav>
+    <a href="/admin/" data-nav="overview" data-i18n="nav_overview">概览</a>
+    <a href="/admin/devices" data-nav="devices" data-i18n="nav_devices">设备</a>
+    <a href="/admin/audit" data-nav="audit" data-i18n="nav_audit">访问记录</a>
+    <a href="/admin/users" data-nav="users" data-i18n="nav_users">账号</a>
+    <a href="/admin/releases" data-nav="releases" data-i18n="nav_releases">版本</a>
+    <a href="/admin/relays" data-nav="relays" data-i18n="nav_relays">中继</a>
+    <a href="/admin/ddns" data-nav="ddns" data-i18n="nav_ddns">DDNS</a>
+    <a href="/admin/settings" data-nav="settings" data-i18n="nav_settings">设置</a>
+    <a href="/admin/health" data-nav="health" data-i18n="nav_health">自检</a>
+  </nav>
+  <span class="who" id="who"></span>
+  <button type="button" class="btn-plain" id="logout" data-i18n="logout">退出</button>
+</header>
+<main>
+  <h1 id="title"></h1>
+  <p class="readonly" data-i18n="readonly_note">修改账号、设备、版本时要再次输入你的密码。</p>
+  <div id="toolbar" class="toolbar"></div>
+  <div id="content"></div>
+  <p id="error" class="error" hidden></p>
+</main>
+</body>
+</html>

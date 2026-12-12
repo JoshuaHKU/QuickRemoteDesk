@@ -1,0 +1,131 @@
+[English](install-server.en.md)
+
+# 服务端安装
+
+以 Ubuntu 22.04 / 24.04（x86_64、systemd）为例。下文的 `rd.example.com` 换成你的域名，端口按默认基准端口 21116 计算；要换端口，用 `install.sh --port`（第 2.1 节）；手工安装时改两个 systemd 单元：`QRDeskServer.service` 的 `-p`（基准端口 P）和 `-r`（中继地址，端口 P+1），`QRDeskRelay.service` 的 `-p`（P+1）。其余端口由基准端口派生，见 [architecture.md](architecture.md) 第 2 节。基准端口不是 21116 时，客户端填服务器地址要带端口（`rd.example.com:P`）。
+
+## 1. 准备
+
+| 项 | 要求 |
+|---|---|
+| 域名 | 一个解析到服务器公网地址的域名。账号接口走 HTTPS，客户端按域名校验证书，**不能只用 IP** |
+| TLS 证书 | 覆盖该域名的证书。公开源码编译的客户端只信任系统根证书，所以用 Let's Encrypt 等公共 CA 签发的证书；自建私有 CA 时，客户端要用 `QRD_API_CA` 编译（见 [build.md](build.md)） |
+| 端口 | TCP 21115–21117 与 21120、UDP 21116–21117 放行（明文 API 开启时再加 TCP 21114）；在家庭路由器后面时做端口转发。WebSocket 端口 21118/21119 **不要**对外开放（见第 8 节） |
+| 软件 | `age`（加密备份用，可选）、`logrotate` |
+
+## 2. 编译
+
+```bash
+sudo apt install build-essential clang libclang-dev pkg-config
+curl https://sh.rustup.rs -sSf | sh
+cd server
+cargo build --release
+ls target/release/QRDeskServer target/release/QRDeskRelay target/release/QRDesk-utils
+```
+
+sqlx 在编译期按仓库里的 `server/db_v2.sqlite3`（只含表结构）校验 SQL，不需要连真实数据库。详细说明见 [build.md](build.md)。
+
+## 2.1 一键安装（可选）
+
+编译后可以直接用 `server/install.sh` 完成第 3、5 节的全部步骤（账号、目录与权限、程序、systemd 单元、logrotate、备份单元），并按你的域名和基准端口改写单元文件：
+
+```bash
+cd server
+sudo ./install.sh --domain rd.example.com --port 21116 \
+     --cert /path/fullchain.pem --key /path/key.pem
+```
+
+- `--port` 是基准端口（默认 21116），其余端口按 [architecture.md](architecture.md) 第 2 节派生；`--bin` 指定程序所在目录（默认 `target/release`）；`--cert` / `--key` 要一起给，不给时自己把证书放进 `tls/`（第 4 节）。
+- `--dry-run` 只打印将执行的命令；`--no-start` 装好不启动。
+- 备份单元会装好但定时器不启用：先按 [operations.md](operations.md) 第 6 节放好 `backup-recipients.txt` 再启用。
+- 再次运行即升级：数据目录、证书和 drop-in 不会被覆盖，旧程序留一份 `.prev`；正在运行的中继默认不重启（会断开中继会话），需要时加 `--restart-relay`。
+- 装完后照第 6 节取 Key、改管理员密码、自检。
+
+下面是手工安装的步骤。
+
+## 3. 账号与目录
+
+```bash
+sudo useradd --system --home /home/QRDServer --shell /usr/sbin/nologin qrdesk
+sudo mkdir -p /home/QRDServer/{bin,data,tls,logs,backup}
+sudo cp target/release/{QRDeskServer,QRDeskRelay,QRDesk-utils} /home/QRDServer/bin/
+sudo chown -R qrdesk:qrdesk /home/QRDServer/data /home/QRDServer/logs /home/QRDServer/backup
+sudo chmod 750 /home/QRDServer/data /home/QRDServer/backup
+sudo chown root:qrdesk /home/QRDServer/tls && sudo chmod 750 /home/QRDServer/tls
+```
+
+| 目录 | 内容 |
+|---|---|
+| `bin/` | 三个程序（root 所有，服务账号只读） |
+| `data/` | 工作目录：数据库、服务器密钥 `id_ed25519`、版本文件 `releases/`、`.env` |
+| `tls/` | `fullchain.pem`、`key.pem`（私钥 0640，属组 qrdesk） |
+| `logs/` | 服务日志 |
+| `backup/` | 加密备份 |
+
+## 4. TLS 证书
+
+把证书链（叶证书在前）放到 `/home/QRDServer/tls/fullchain.pem`，私钥放到 `key.pem`。私钥支持 PKCS#8、RSA（PKCS#1）和 SEC1 EC。
+
+用 acme.sh 续期时，把 reloadcmd 设成 `systemctl reload QRDeskServer`：服务收到 SIGHUP 重新加载证书，不断开现有连接。不设也行，服务每 10 分钟检查证书文件是否变化。证书 20 天内到期时服务器会给管理员推送告警。
+
+## 5. systemd
+
+仓库的 `server/systemd/` 里有现成的单元文件（基准端口 21116、中继 21117）。先把 `QRDeskServer.service` 里 `-r rd.example.com:21117` 的域名改成你的，需要时再按开头的说明改端口（两个单元都要改），然后安装：
+
+```bash
+sudo cp server/systemd/QRDeskServer.service server/systemd/QRDeskRelay.service /etc/systemd/system/
+sudo cp server/systemd/qrdeskserver.logrotate /etc/logrotate.d/qrdeskserver
+sudo systemctl daemon-reload
+sudo systemctl enable --now QRDeskServer QRDeskRelay
+```
+
+- `-k _`：用工作目录下的 `id_ed25519`（首次启动自动生成），并要求客户端持有匹配的公钥。
+- 其他配置写在 `/home/QRDServer/data/.env` 或 systemd drop-in（`/etc/systemd/system/QRDeskServer.service.d/*.conf` 的 `Environment=`），全部选项见 [environment-variables.md](../server/docs/environment-variables.md)。
+
+## 6. 首次启动之后
+
+```bash
+# 服务器公钥：客户端要填的 Key
+sudo cat /home/QRDServer/data/id_ed25519.pub; echo
+# 初始管理员密码（改密后此文件自动删除）
+sudo cat /home/QRDServer/data/initial-admin-password; echo
+# 改管理员密码（交互输入，至少 10 位）
+sudo -u qrdesk bash -c 'cd /home/QRDServer/data && /home/QRDServer/bin/QRDesk-utils user passwd admin'
+# 自检：文件权限、默认密码、证书与域名
+sudo -u qrdesk bash -c 'cd /home/QRDServer/data && /home/QRDServer/bin/QRDesk-utils doctor --domain rd.example.com'
+```
+
+`QRDesk-utils` 必须在数据目录下、以 `qrdesk` 身份运行。数据目录是 750、属 `qrdesk`，普通管理员账号 `cd` 不进去，所以 `cd` 要放在 `sudo -u qrdesk bash -c '…'` 里面；写成 `cd /home/QRDServer/data && sudo -u qrdesk …` 会在 `cd` 这一步失败，后面的命令根本不执行。
+
+## 7. 建议的加固
+
+在 drop-in 里设置：
+
+```ini
+[Service]
+# 明文 API 端口默认关闭（QRD_PLAIN_API=off），所有客户端都走 HTTPS；只有确需兼容时才设 updates / full
+```
+
+登录必须加密、设备名册必须登录才能取、信令只认一次性证明，这几项已经是默认值（`QRD_LOGIN_PLAIN=N`、`QRD_LISTPEERS_TOKEN=Y`、`QRD_RDV_ONLY=Y`、`QRD_RDV_RAW=N`），不用再设。只在确有旧客户端要接入时才放宽，见 [architecture.md](architecture.md) 第 10 节。
+
+同账号免密只认绑定请求方设备的新式证明（`QRD_RDV_P1=N`）、设备签名请求必须带 nonce（`QRD_SIG_NONCE=Y`），这两项也已是默认值，所有 QRDesk 客户端都满足，不用再设；不要为旧客户端把它们改成 `Y` / `N`。
+
+可选：
+
+- 网页管理台：`QRD_ADMIN_WEB=Y`，默认只允许从服务器本机访问，要在内网访问须用 `QRD_ADMIN_WEB_ALLOW` 指定来源网段（如 `192.168.1.0/24`）；然后访问 `https://rd.example.com:21120/admin/`。
+- 加密备份：见 [operations.md](operations.md) 第 6 节。
+- 点对点辅助：`UDP_PUNCH`（UDP 打洞）和 `QRD_IPV6_PUNCH`（转发双方的公网 IPv6 地址，让两端经 IPv6 直连）默认都开，一般不用改；服务器本身不需要 IPv6。设成 `N` 时客户端只走 IPv4 打洞或中继。
+
+## 8. 防火墙示例（ufw）
+
+```bash
+sudo ufw allow 21115:21117/tcp
+sudo ufw allow 21120/tcp
+sudo ufw allow 21116:21117/udp
+# 只有开启了明文 API（QRD_PLAIN_API=updates|full）时才需要：
+# sudo ufw allow 21114/tcp
+```
+
+**不要**对外开放 WebSocket 端口 21118/21119：它们只给本机或内网的反向代理（WSS）用，而且代理的地址必须写进 `TRUSTED_PROXIES`，`X-Real-IP` / `X-Forwarded-For` 才会被采信。这与 `install.sh` 结束时打印的端口清单一致。
+
+只在内网使用管理台时，不需要额外放行：它和 HTTPS 接口同端口，靠 `QRD_ADMIN_WEB_ALLOW` 限制来源。

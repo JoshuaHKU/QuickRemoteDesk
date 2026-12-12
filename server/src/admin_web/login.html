@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>QRDesk</title>
+<link rel="stylesheet" href="/admin/static/app.css">
+<script src="/admin/static/app.js" defer></script>
+</head>
+<body data-page="login" class="login-body">
+<form id="login" class="login-card" autocomplete="on">
+  <h1>QRDesk <span class="brand-sub" data-i18n="console">管理台</span></h1>
+  <label><span data-i18n="username">账号</span>
+    <input id="username" name="username" autocomplete="username" required></label>
+  <label><span data-i18n="password">密码</span>
+    <input id="password" name="password" type="password" autocomplete="current-password" required></label>
+  <button type="submit" class="btn" data-i18n="sign_in">登录</button>
+  <p id="error" class="error" hidden></p>
+  <p class="hint" data-i18n="admin_only">仅限管理员账号。</p>
+</form>
+</body>
+</html>

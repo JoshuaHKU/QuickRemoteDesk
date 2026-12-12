@@ -1,0 +1,449 @@
+//! legacy 1.8: account credentials on the client.
+//!
+//! * Encrypted login: the login request is sealed to the server key, the answer is sealed back
+//!   to a one-shot reply key. Rust-side copies of the password are zeroized. Not
+//!   wipeable: the Dart string, the FFI transfer buffer, and serde_json's internal
+//!   scratch while parsing escaped strings.
+//! * Split signalling credential: signalling carries the separate `rdv_token`, never the API bearer.
+//!
+//! Compiled on every platform (unlike qrd_api.rs), since iOS logs in too.
+
+use hbb_common::{bail, config::LocalConfig, log, sealed, sodiumoxide::crypto::box_, ResultType};
+use serde_json::{json, Map, Value};
+use std::time::Duration;
+use zeroize::Zeroize;
+
+/// LocalConfig key of the signalling (rendezvous) token from login.
+pub const OPT_RDV_TOKEN: &str = "qrd-rdv-token";
+/// LocalConfig key of the HTTP API access token.
+pub const OPT_ACCESS_TOKEN: &str = "access_token";
+
+/// Split signalling credential, step 2: "p1" when the server takes one-time proofs (login answer
+/// `rdv_proof`, or caps feature `p1` seen by qrd_api); "p2" (1.0 b35) when
+/// it also takes proofs that name this device (caps feature `p2`).
+pub const OPT_RDV_PROOF: &str = "qrd-rdv-proof";
+/// ListPeers proofs name this target.
+pub const LIST_TARGET: &str = "*list";
+
+/// Split signalling credential: the credential PunchHole / RequestRelay / ListPeers carry for `target`
+/// (the device asked for, or `LIST_TARGET`). Step 2: a fresh one-time proof
+/// bound to `target` when the server supports it, so a captured message is
+/// good for one use, for that device, for two minutes. Otherwise the raw rdv
+/// token, or the API token for sessions signed in before 1.8. Call it for
+/// every message sent: a proof must not be resent.
+pub fn rdv_credential(target: &str) -> String {
+    let rdv = LocalConfig::get_option(OPT_RDV_TOKEN);
+    let mode = LocalConfig::get_option(OPT_RDV_PROOF);
+    if !rdv.is_empty() && (mode == "p1" || mode == "p2") {
+        let nonce = hex(&hbb_common::sodiumoxide::randombytes::randombytes(16));
+        let ts = hbb_common::get_time() / 1000;
+        if mode == "p2" {
+            let from = hbb_common::config::Config::get_id();
+            if !from.is_empty() {
+                return make_proof2(&rdv, &from, target, ts, &nonce);
+            }
+        }
+        return make_proof(&rdv, target, ts, &nonce);
+    }
+    pick_rdv_credential(rdv, LocalConfig::get_option(OPT_ACCESS_TOKEN))
+}
+
+/// Whether this controller's proofs name it (p2), so a target may require
+/// `same_login_sig` before it skips the password.
+pub fn proofs_name_this_device() -> bool {
+    LocalConfig::get_option(OPT_RDV_PROOF) == "p2"
+        && !LocalConfig::get_option(OPT_RDV_TOKEN).is_empty()
+}
+
+/// The signalling credential to use: the split `rdv` token when the server
+/// issued one, else the API token.
+fn pick_rdv_credential(rdv: String, api: String) -> String {
+    if rdv.is_empty() {
+        api
+    } else {
+        rdv
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// `p1:<kid>:<ts>:<nonce>:<mac>` (QRDeskServer src/rdvproof.rs has the spec):
+/// h = sha256(rdv), kid = hex(h[0..8]), k = sha256("QRD1K" || h),
+/// mac = HMAC-SHA256(k, "QRD1P\n" target "\n" ts "\n" nonce).
+pub fn make_proof(rdv: &str, target: &str, ts: i64, nonce: &str) -> String {
+    let (kid, mac) = proof_mac(rdv, format!("QRD1P\n{target}\n{ts}\n{nonce}").as_bytes());
+    format!("p1:{kid}:{ts}:{nonce}:{mac}")
+}
+
+/// `p2:<kid>:<ts>:<nonce>:<from>:<mac>` (1.0 b35): as p1, but the mac also covers
+/// `from`, this device's ID: mac = HMAC-SHA256(k, "QRD2P\n" from "\n" target
+/// "\n" ts "\n" nonce).
+pub fn make_proof2(rdv: &str, from: &str, target: &str, ts: i64, nonce: &str) -> String {
+    let (kid, mac) = proof_mac(
+        rdv,
+        format!("QRD2P\n{from}\n{target}\n{ts}\n{nonce}").as_bytes(),
+    );
+    format!("p2:{kid}:{ts}:{nonce}:{from}:{mac}")
+}
+
+/// `(kid, mac)` for a proof: kid is the first 8 bytes of sha256(rdv) in hex;
+/// mac is HMAC-SHA256 of `input` under sha256("QRD1K" || sha256(rdv)).
+fn proof_mac(rdv: &str, input: &[u8]) -> (String, String) {
+    use hbb_common::sodiumoxide::crypto::{auth::hmacsha256, hash::sha256};
+    let h = sha256::hash(rdv.as_bytes()).0;
+    let mut km = b"QRD1K".to_vec();
+    km.extend_from_slice(&h);
+    let k = hmacsha256::Key(sha256::hash(&km).0);
+    let mac = hmacsha256::authenticate(input, &k);
+    km.zeroize();
+    (hex(&h[..8]), hex(&mac.0))
+}
+
+/// The bytes signed for `LoginRequest.qrd_same_sig` (`QRD1L`...).
+fn same_login_message(from: &str, target: &str, challenge: &str) -> Vec<u8> {
+    format!("QRD1L\n{from}\n{target}\n{challenge}").into_bytes()
+}
+
+/// `LoginRequest.qrd_same_sig` -- this device (`from`) signs the target's
+/// login challenge with its registered key, proving it is the device the
+/// server vouched for as same-account. `None` without a usable key.
+pub fn same_login_sig(sk: &[u8], from: &str, target: &str, challenge: &str) -> Option<Vec<u8>> {
+    use hbb_common::sodiumoxide::crypto::sign;
+    let sk = sign::SecretKey::from_slice(sk)?;
+    Some(
+        sign::sign_detached(&same_login_message(from, target, challenge), &sk)
+            .to_bytes()
+            .to_vec(),
+    )
+}
+
+/// On the target: does `sig` prove the requester holds the key the server
+/// registered for it?
+pub fn same_login_sig_ok(pk: &[u8], sig: &[u8], from: &str, target: &str, challenge: &str) -> bool {
+    use hbb_common::sodiumoxide::crypto::sign;
+    let (Some(pk), Ok(sig)) = (
+        sign::PublicKey::from_slice(pk),
+        sign::Signature::from_bytes(sig),
+    ) else {
+        return false;
+    };
+    !challenge.is_empty()
+        && sign::verify_detached(&sig, &same_login_message(from, target, challenge), &pk)
+}
+
+/// Zeroizes every string in `v`, recursively.
+fn wipe_strings(v: &mut Value) {
+    match v {
+        Value::String(s) => s.zeroize(),
+        Value::Array(a) => a.iter_mut().for_each(wipe_strings),
+        Value::Object(m) => m.values_mut().for_each(wipe_strings),
+        _ => {}
+    }
+}
+
+/// `{"sealed": ...}` body for `/api/login`: the request fields plus `ts` and
+/// `reply_pk`, sealed to the server's box key. Consumes and wipes `req_json`.
+pub fn seal_login_request(
+    req_json: &mut String,
+    server_key_b64: &str,
+    ts: i64,
+) -> ResultType<(String, box_::PublicKey, box_::SecretKey)> {
+    // Room for the parsed fields plus ts and reply_pk, so serialising never
+    // reallocates and leaves an unwiped copy behind.
+    let capacity = req_json.len() * 2 + 256;
+    let parsed = serde_json::from_str::<Map<String, Value>>(req_json);
+    req_json.zeroize();
+    let mut map = parsed?;
+    let server_pk = match sealed::server_box_pk(server_key_b64) {
+        Ok(pk) => pk,
+        Err(e) => {
+            map.values_mut().for_each(wipe_strings);
+            return Err(e);
+        }
+    };
+    let (rpk, rsk) = sealed::gen_reply_keypair();
+    map.insert("ts".to_owned(), json!(ts));
+    map.insert("reply_pk".to_owned(), json!(sealed::encode_pk(&rpk)));
+    let mut plain = Vec::with_capacity(capacity);
+    let written = serde_json::to_writer(&mut plain, &map);
+    map.values_mut().for_each(wipe_strings);
+    if let Err(e) = written {
+        plain.zeroize();
+        return Err(e.into());
+    }
+    let sealed_b64 = sealed::seal_to(&plain, &server_pk);
+    plain.zeroize();
+    Ok((json!({ "sealed": sealed_b64 }).to_string(), rpk, rsk))
+}
+
+/// The server's answer in its usual plain shape: a sealed success is opened, a
+/// plain JSON error is passed through, anything else becomes `{"error":...}`.
+///
+/// A success is accepted only sealed to our one-shot key: a plain object is
+/// passed through only when it is an error (has `error`, carries no token or
+/// user fields), so whoever can alter the HTTPS answer cannot forge a login.
+pub fn open_login_reply(
+    status: u16,
+    text: &str,
+    rpk: &box_::PublicKey,
+    rsk: &box_::SecretKey,
+) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return json!({ "error": format!("HTTP {status}") }).to_string();
+    };
+    match v.get("sealed").and_then(|s| s.as_str()) {
+        Some(s) => match sealed::open_with(s, rpk, rsk) {
+            Ok(mut plain) => {
+                let out = String::from_utf8_lossy(&plain).into_owned();
+                plain.zeroize();
+                out
+            }
+            Err(_) => json!({ "error": "bad sealed reply" }).to_string(),
+        },
+        None if is_plain_error(&v) => text.to_owned(),
+        None if v.is_object() => json!({ "error": "bad login reply" }).to_string(),
+        None => json!({ "error": format!("HTTP {status}") }).to_string(),
+    }
+}
+
+/// `{"error": "..."}` without anything a login success would carry.
+fn is_plain_error(v: &Value) -> bool {
+    const SUCCESS_FIELDS: [&str; 5] = ["access_token", "rdv_token", "rdv_proof", "user", "type"];
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    obj.get("error").map_or(false, |e| e.is_string())
+        && !SUCCESS_FIELDS.iter().any(|k| obj.contains_key(*k))
+}
+
+/// Encrypted login: `main_qrd_login`. Answers the same JSON the plain `/api/login` would
+/// (including `rdv_token`), or `{"error": ...}`.
+pub async fn login_sealed(mut req_json: String) -> String {
+    match login_sealed_(&mut req_json).await {
+        Ok(s) => s,
+        Err(e) => {
+            req_json.zeroize();
+            log::warn!("qrd login failed: {e}");
+            json!({ "error": e.to_string() }).to_string()
+        }
+    }
+}
+
+/// Sends the sealed login to `<api>/api/login` and opens the reply; wipes
+/// `req_json` on every path.
+async fn login_sealed_(req_json: &mut String) -> ResultType<String> {
+    let key = crate::ui_interface::get_option("key");
+    if key.is_empty() {
+        req_json.zeroize();
+        bail!("no server key configured");
+    }
+    let base = crate::ui_interface::get_api_server();
+    if base.is_empty() {
+        req_json.zeroize();
+        bail!("no API server configured");
+    }
+    let url = format!("{}/api/login", base.trim_end_matches('/'));
+    let (body, rpk, rsk) = seal_login_request(req_json, &key, sealed::now_secs())?;
+    let resp = super::create_api_client_async(&url)?
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await?;
+    Ok(open_login_reply(status, &text, &rpk, &rsk))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hbb_common::sodiumoxide::crypto::sign;
+
+    #[test]
+    fn proof_matches_server_vector() {
+        // Same vector as QRDeskServer src/rdvproof.rs (checked there against an
+        // independent Python implementation).
+        assert_eq!(
+            make_proof(
+                "qrd-test-rdv-token-0123456789abcdef",
+                "123456789",
+                1_800_000_000,
+                "000102030405060708090a0b0c0d0e0f"
+            ),
+            "p1:d086ca02902800b8:1800000000:000102030405060708090a0b0c0d0e0f:b84cb5a99001acbb37f50a52c533460bed1cfea5423d7c283ef7ba733d7ac3c4"
+        );
+    }
+
+    #[test]
+    fn proof2_matches_server_vector() {
+        // Computed independently with Python hashlib/hmac; QRDeskServer
+        // src/rdvproof.rs asserts the same string.
+        assert_eq!(
+            make_proof2(
+                "qrd-test-rdv-token-0123456789abcdef",
+                "987654321",
+                "123456789",
+                1_800_000_000,
+                "000102030405060708090a0b0c0d0e0f"
+            ),
+            "p2:d086ca02902800b8:1800000000:000102030405060708090a0b0c0d0e0f:987654321:43fb2a0aa751424e6f0c534866b499ec23196216087aafbf580e75799fdaa463"
+        );
+    }
+
+    #[test]
+    fn same_login_sig_binds_device_target_and_challenge() {
+        let (pk, sk) = sign::gen_keypair();
+        let (pk2, _) = sign::gen_keypair();
+        let sig = same_login_sig(&sk.0, "111111111", "222222222", "AbC123").unwrap();
+        assert!(same_login_sig_ok(
+            &pk.0,
+            &sig,
+            "111111111",
+            "222222222",
+            "AbC123"
+        ));
+        // Another key, requester, target or challenge: refused.
+        assert!(!same_login_sig_ok(
+            &pk2.0,
+            &sig,
+            "111111111",
+            "222222222",
+            "AbC123"
+        ));
+        assert!(!same_login_sig_ok(
+            &pk.0,
+            &sig,
+            "111111112",
+            "222222222",
+            "AbC123"
+        ));
+        assert!(!same_login_sig_ok(
+            &pk.0,
+            &sig,
+            "111111111",
+            "222222223",
+            "AbC123"
+        ));
+        assert!(!same_login_sig_ok(
+            &pk.0,
+            &sig,
+            "111111111",
+            "222222222",
+            "AbC124"
+        ));
+        // Missing or malformed signature, bad key, empty challenge.
+        assert!(!same_login_sig_ok(
+            &pk.0,
+            &[],
+            "111111111",
+            "222222222",
+            "AbC123"
+        ));
+        assert!(!same_login_sig_ok(
+            &pk.0,
+            &sig[..63],
+            "111111111",
+            "222222222",
+            "AbC123"
+        ));
+        assert!(!same_login_sig_ok(
+            &[0u8; 5],
+            &sig,
+            "111111111",
+            "222222222",
+            "AbC123"
+        ));
+        let sig0 = same_login_sig(&sk.0, "111111111", "222222222", "").unwrap();
+        assert!(!same_login_sig_ok(
+            &pk.0,
+            &sig0,
+            "111111111",
+            "222222222",
+            ""
+        ));
+        assert!(same_login_sig(&[1u8; 3], "a", "b", "c").is_none());
+    }
+
+    #[test]
+    fn rdv_credential_prefers_rdv_token() {
+        assert_eq!(pick_rdv_credential("r".into(), "a".into()), "r");
+        assert_eq!(pick_rdv_credential("".into(), "a".into()), "a");
+        assert_eq!(pick_rdv_credential("".into(), "".into()), "");
+    }
+
+    /// Mock server: opens the request with its secret key, checks the added
+    /// fields, seals an answer back to `reply_pk`.
+    #[test]
+    fn sealed_login_round_trip() {
+        hbb_common::sodiumoxide::init().ok();
+        let (spk, ssk) = sign::gen_keypair();
+        let key = crate::encode64(spk.as_ref());
+        let mut req = r#"{"username":"<user>","password":"<password>","id":"<id>"}"#.to_owned();
+        let (body, rpk, rsk) = seal_login_request(&mut req, &key, 1_700_000_000).unwrap();
+        assert!(req.is_empty(), "request string must be wiped");
+        assert!(!body.contains("<password>"));
+
+        let sealed_req = serde_json::from_str::<Value>(&body).unwrap()["sealed"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (bpk, bsk) = sealed::server_box_sk(&ssk).unwrap();
+        let plain: Value =
+            serde_json::from_slice(&sealed::open_with(&sealed_req, &bpk, &bsk).unwrap()).unwrap();
+        assert_eq!(plain["username"], "<user>");
+        assert_eq!(plain["password"], "<password>");
+        assert_eq!(plain["ts"], 1_700_000_000);
+        let reply_pk = sealed::decode_pk(plain["reply_pk"].as_str().unwrap()).unwrap();
+
+        let answer = r#"{"type":"access_token","access_token":"<a>","rdv_token":"<r>"}"#;
+        let wire = json!({ "sealed": sealed::seal_to(answer.as_bytes(), &reply_pk) }).to_string();
+        assert_eq!(open_login_reply(200, &wire, &rpk, &rsk), answer);
+    }
+
+    #[test]
+    fn login_reply_errors() {
+        hbb_common::sodiumoxide::init().ok();
+        let (rpk, rsk) = sealed::gen_reply_keypair();
+        let err = r#"{"error":"Stale request"}"#;
+        assert_eq!(open_login_reply(400, err, &rpk, &rsk), err);
+        assert_eq!(
+            open_login_reply(502, "<html>", &rpk, &rsk),
+            r#"{"error":"HTTP 502"}"#
+        );
+        // Sealed to someone else's key.
+        let (other, _) = sealed::gen_reply_keypair();
+        let wire = json!({ "sealed": sealed::seal_to(b"{}", &other) }).to_string();
+        assert!(open_login_reply(200, &wire, &rpk, &rsk).contains("bad sealed reply"));
+    }
+
+    #[test]
+    fn plain_success_rejected() {
+        hbb_common::sodiumoxide::init().ok();
+        let (rpk, rsk) = sealed::gen_reply_keypair();
+        let bad = r#"{"error":"bad login reply"}"#;
+        for forged in [
+            r#"{"type":"access_token","access_token":"<a>","user":{"name":"x"}}"#,
+            r#"{"access_token":"<a>"}"#,
+            r#"{"rdv_token":"<r>"}"#,
+            // An "error" next to a token is still not a plain error.
+            r#"{"error":"","access_token":"<a>"}"#,
+            r#"{}"#,
+        ] {
+            assert_eq!(open_login_reply(200, forged, &rpk, &rsk), bad, "{forged}");
+        }
+        // A plain error still passes, whatever the status.
+        let err = r#"{"error":"Wrong username or password"}"#;
+        assert_eq!(open_login_reply(200, err, &rpk, &rsk), err);
+    }
+
+    #[test]
+    fn bad_server_key_wipes_request() {
+        let mut req = r#"{"password":"<password>"}"#.to_owned();
+        assert!(seal_login_request(&mut req, "not-a-key", 1).is_err());
+        assert!(req.is_empty());
+    }
+}

@@ -1,0 +1,15 @@
+target
+id*
+db*
+debian-build
+debian/.debhelper
+debian/debhelper-build-stamp
+.DS_Store
+.vscode
+src/version.rs
+test.*
+.idea
+
+# Vendored dependencies: 912 MB of third-party source, shipped to the offline
+# build host as a tarball rather than tracked here.
+/vendor/

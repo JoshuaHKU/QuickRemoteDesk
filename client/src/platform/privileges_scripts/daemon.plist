@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+    <dict>
+        <key>Label</key>
+        <string>@FULL@_service</string>
+
+	<key>AssociatedBundleIdentifiers</key>
+	<string>@BUNDLE_ID@</string>
+    
+        <key>KeepAlive</key>
+        <true/>
+        <key>ThrottleInterval</key>
+        <integer>1</integer>
+        <key>ProgramArguments</key>
+        <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>/Applications/@APP@.app/Contents/MacOS/service</string>
+        </array>
+        <key>RunAtLoad</key>
+        <true/>
+        <key>WorkingDirectory</key>
+        <string>/Applications/@APP@.app/Contents/MacOS/</string>
+        <key>StandardErrorPath</key>
+        <string>/var/log/@app@_service.err</string>
+        <key>StandardOutPath</key>
+        <string>/var/log/@app@_service.out</string>
+    </dict>
+</plist>

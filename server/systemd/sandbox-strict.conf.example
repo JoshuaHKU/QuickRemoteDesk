@@ -1,0 +1,67 @@
+# Trial drop-in: tighter sandboxing for QRDeskServer and
+# QRDeskRelay than the ProtectSystem=full shipped in the unit files.
+#
+# NOT installed by install.sh, and NOT yet part of the units. Trial it on one
+# server first, then fold the settings into QRDeskServer.service /
+# QRDeskRelay.service once these all still work under it:
+#
+#   1. Start-up and normal service (registrations, punch, relay, HTTPS API).
+#   2. TLS hot reload: renew or touch the certificate, `systemctl reload
+#      QRDeskServer`, and check the log for the reload line. The certificate
+#      and key are only READ (default /home/QRDServer/tls/, or QRD_TLS_CERT /
+#      QRD_TLS_KEY), so tls/ needs no write access; ProtectSystem=strict keeps
+#      it readable.
+#   3. QRDesk-utils commands that signal the service (release add / target /
+#      withdraw send SIGUSR1 via data/QRDeskServer.pid) and the web console's
+#      release upload (writes under data/releases/).
+#   4. The backup timer: qrdesk-backup.service is a separate unit with its own
+#      sandbox (it writes /home/QRDServer/backup and reads data/ and tls/);
+#      QRDeskServer only reads backup/ for the health page, so backup/ is not
+#      listed here. Run `systemctl start qrdesk-backup` once and check the
+#      health page afterwards.
+#   5. Log rotation (logrotate as qrdesk, copytruncate) and log writing.
+#
+# What each service writes, from the code:
+#   QRDeskServer: data/ (db_v2.sqlite3 + -wal/-shm, releases/, QRDeskServer.pid,
+#                 initial-admin-password, id_ed25519 on first start); logs/ via
+#                 the units' StandardOutput=append:.
+#   QRDeskRelay:  logs/ only (it reads id_ed25519, blacklist.txt and
+#                 blocklist.txt from data/; listing data/ as writable is harmless).
+#
+# Trial, per unit:
+#   sudo install -d /etc/systemd/system/QRDeskServer.service.d
+#   sudo cp sandbox-strict.conf.example /etc/systemd/system/QRDeskServer.service.d/sandbox-strict.conf
+#   sudo systemctl daemon-reload && sudo systemctl restart QRDeskServer
+#   systemd-analyze security QRDeskServer      # compare the score before/after
+# (the same for QRDeskRelay.service.d -- restarting the relay drops relayed
+# sessions: check for active sessions first). To back out: delete the file,
+# daemon-reload, restart.
+#
+# If the data directory is somewhere else (DB_URL, QRD_RELEASE_DIR, a moved
+# install), adjust ReadWritePaths.
+
+[Service]
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/QRDServer/data /home/QRDServer/logs
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+# No capabilities at all: the ports are above 1024 and nothing needs root.
+CapabilityBoundingSet=
+AmbientCapabilities=
+# IPv4/IPv6 for the service, AF_UNIX for logging and name resolution. If the
+# server runs with --mask (LAN address detection via local_ip_address), add
+# AF_NETLINK.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native

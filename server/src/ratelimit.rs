@@ -1,0 +1,976 @@
+//! LOCAL FORK (legacy server 1.8.0, login and credential DoS hardening): in-memory rate limits and the
+//! password-hash gate.
+//!
+//! Everything here is per process and forgotten on restart, which is fine: the
+//! point is to make online guessing and request floods expensive, not to keep a
+//! permanent record. `prune` (every 10 minutes from the maintenance task) keeps
+//! the maps from growing without bound when keys are attacker-chosen.
+//!
+//! Keys for the non-login limits are *credentials* (token, device id), not IPs:
+//! devices at home reach the server's domain through the router's hairpin NAT,
+//! so many of them share one source IP and an IP limit would hit them together.
+//!
+//! Where a limit is keyed by address, it is [`ip_key`]: the full IPv4 address,
+//! but an IPv6 client's /64 (1.0 b31) -- one subscriber line gets a whole
+//! /64, so keying by the full address would hand it unlimited buckets.
+
+use hbb_common::tokio::{
+    self,
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+/// The rate-limit key of a client address: an IPv4 address (also written as
+/// `::ffff:a.b.c.d`) as itself, an IPv6 address by its /64 (`2001:db8:1:2::/64`).
+pub fn ip_key(ip: IpAddr) -> String {
+    match crate::switches::canonical_ip(ip) {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let net = std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
+            format!("{net}/64")
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic while holding one of these maps leaves only counters behind;
+    // carrying on with them is better than taking the API down.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ------------------------------------------------------------------ token bucket
+
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+/// `cap` requests, refilled evenly over `per`.
+pub struct RateLimiter {
+    cap: f64,
+    per: Duration,
+    map: Mutex<HashMap<String, Bucket>>,
+}
+
+impl RateLimiter {
+    /// A limiter allowing `cap` requests per key every `per`.
+    pub fn new(cap: u32, per: Duration) -> Self {
+        Self {
+            cap: cap.max(1) as f64,
+            per,
+            map: Default::default(),
+        }
+    }
+
+    /// Adds the tokens earned since `b.last` (a full bucket per `per`), capped
+    /// at `cap`.
+    fn refill(&self, b: &mut Bucket, now: Instant) {
+        let dt = now.saturating_duration_since(b.last).as_secs_f64();
+        let rate = self.cap / self.per.as_secs_f64().max(0.001);
+        b.tokens = (b.tokens + dt * rate).min(self.cap);
+        b.last = now;
+    }
+
+    /// Take one token for `key`; false when the bucket is empty.
+    pub fn allow(&self, key: &str) -> bool {
+        self.allow_at(key, Instant::now())
+    }
+
+    /// [`Self::allow`] at a given instant (testable).
+    fn allow_at(&self, key: &str, now: Instant) -> bool {
+        let mut m = lock(&self.map);
+        let b = m.entry(key.to_owned()).or_insert(Bucket {
+            tokens: self.cap,
+            last: now,
+        });
+        self.refill(b, now);
+        if b.tokens >= 1.0 {
+            b.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether `key` could take a token now, without taking it.
+    pub fn has_budget(&self, key: &str) -> bool {
+        let now = Instant::now();
+        let mut m = lock(&self.map);
+        match m.get_mut(key) {
+            None => true,
+            Some(b) => {
+                self.refill(b, now);
+                b.tokens >= 1.0
+            }
+        }
+    }
+
+    /// Drop buckets that have refilled completely: they carry no state.
+    pub fn prune(&self) {
+        let now = Instant::now();
+        let mut m = lock(&self.map);
+        m.retain(|_, b| now.saturating_duration_since(b.last) < self.per);
+    }
+
+    /// Number of keys currently tracked.
+    pub fn len(&self) -> usize {
+        lock(&self.map).len()
+    }
+
+    /// True if no key is tracked.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+// ------------------------------------------------------------------ logins
+
+/// Failed logins per (name, IP) before that pair is locked out.
+pub const PAIR_MAX_FAILS: u32 = 5;
+/// Window in which the (name, IP) failures are counted.
+pub const PAIR_WINDOW: Duration = Duration::from_secs(300);
+/// How long a (name, IP) pair stays locked out.
+pub const PAIR_LOCK: Duration = Duration::from_secs(300);
+/// Login requests per IP (any outcome).
+pub const IP_MAX_LOGINS: u32 = 20;
+/// Window for the per-IP login request count.
+pub const IP_WINDOW: Duration = Duration::from_secs(300);
+/// Failures per name, from anywhere, before every further attempt is slowed.
+pub const NAME_MAX_FAILS: u32 = 30;
+/// Window for the per-name failure count.
+pub const NAME_WINDOW: Duration = Duration::from_secs(3600);
+/// Delay added to every attempt on a name past `NAME_MAX_FAILS`.
+pub const NAME_DELAY: Duration = Duration::from_secs(2);
+/// Account lockout (1.0 b31), independent of the source address:
+/// `ACCOUNT_MAX_FAILS` failures within `ACCOUNT_WINDOW` lock the name for
+/// `ACCOUNT_LOCK_BASE`, doubling with each further lockout up to
+/// `ACCOUNT_LOCK_MAX`. Attempts while locked are refused without being
+/// counted, so an attacker cannot extend a lock beyond the cap; the doubling
+/// starts over after `ACCOUNT_CALM` without failures or after a successful
+/// login. Addresses that signed in to the name successfully before
+/// (`TRUSTED_TTL`, per process) are not subject to the account lock, so a
+/// stranger flooding the name does not lock its owner out.
+pub const ACCOUNT_MAX_FAILS: u32 = 10;
+/// See [`ACCOUNT_MAX_FAILS`]: window in which failures are counted.
+pub const ACCOUNT_WINDOW: Duration = Duration::from_secs(900);
+/// See [`ACCOUNT_MAX_FAILS`]: the first lockout's length.
+pub const ACCOUNT_LOCK_BASE: Duration = Duration::from_secs(60);
+/// See [`ACCOUNT_MAX_FAILS`]: the longest lockout.
+pub const ACCOUNT_LOCK_MAX: Duration = Duration::from_secs(900);
+/// See [`ACCOUNT_MAX_FAILS`]: quiet time after which the doubling starts over.
+pub const ACCOUNT_CALM: Duration = Duration::from_secs(3600);
+/// See [`ACCOUNT_MAX_FAILS`]: how long a successful sign-in keeps its address
+/// exempt from the account lock.
+pub const TRUSTED_TTL: Duration = Duration::from_secs(30 * 86400);
+/// Trusted addresses remembered per name at most.
+const TRUSTED_PER_NAME: usize = 16;
+
+#[derive(Clone, Copy)]
+struct Window {
+    count: u32,
+    start: Instant,
+    locked_until: Option<Instant>,
+}
+
+impl Window {
+    fn new(now: Instant) -> Self {
+        Self {
+            count: 0,
+            start: now,
+            locked_until: None,
+        }
+    }
+}
+
+/// Progressive lockout state of one account name.
+#[derive(Clone, Copy)]
+struct AccountLock {
+    count: u32,
+    start: Instant,
+    last_fail: Instant,
+    /// Lockouts so far in this streak (the next one lasts BASE * 2^level).
+    level: u32,
+    locked_until: Option<Instant>,
+}
+
+/// The length of the `level`-th lockout in a streak (0-based), capped.
+pub fn account_lock_for(level: u32) -> Duration {
+    let mult = 1u32.checked_shl(level.min(16)).unwrap_or(u32::MAX);
+    ACCOUNT_LOCK_BASE
+        .checked_mul(mult)
+        .unwrap_or(ACCOUNT_LOCK_MAX)
+        .min(ACCOUNT_LOCK_MAX)
+}
+
+/// Login brute-force protection: per-IP rate, per (name, IP) lockout,
+/// per-account progressive lockout, per-name slowdown.
+pub struct LoginGuard {
+    per_ip: RateLimiter,
+    pairs: Mutex<HashMap<String, Window>>,
+    names: Mutex<HashMap<String, Window>>,
+    accounts: Mutex<HashMap<String, AccountLock>>,
+    /// name -> (ip_key -> last successful sign-in from there).
+    trusted: Mutex<HashMap<String, HashMap<String, Instant>>>,
+    /// Failure log throttle: last line per IP key and how many were folded into it.
+    logged: Mutex<HashMap<String, (Instant, u32)>>,
+}
+
+impl Default for LoginGuard {
+    fn default() -> Self {
+        Self {
+            per_ip: RateLimiter::new(IP_MAX_LOGINS, IP_WINDOW),
+            pairs: Default::default(),
+            names: Default::default(),
+            accounts: Default::default(),
+            trusted: Default::default(),
+            logged: Default::default(),
+        }
+    }
+}
+
+/// Map key of a (name, IP) pair; the IP as [`ip_key`] groups it.
+fn pair_key(name: &str, ip: IpAddr) -> String {
+    format!("{name}|{}", ip_key(ip))
+}
+
+impl LoginGuard {
+    /// Counts this request against the IP. False -> answer 429.
+    pub fn ip_allowed(&self, ip: IpAddr) -> bool {
+        self.per_ip.allow(&ip_key(ip))
+    }
+
+    /// True while the (name, IP) pair is locked out, or the account is
+    /// locked and `ip` has not signed in to it before.
+    pub fn locked(&self, name: &str, ip: IpAddr) -> bool {
+        self.locked_at(name, ip, Instant::now())
+    }
+
+    /// [`Self::locked`] at a given instant: the pair is locked, or the account is
+    /// locked and `ip` is not a trusted address for `name`.
+    fn locked_at(&self, name: &str, ip: IpAddr, now: Instant) -> bool {
+        let pair = lock(&self.pairs)
+            .get(&pair_key(name, ip))
+            .and_then(|w| w.locked_until)
+            .map(|t| now < t)
+            .unwrap_or(false);
+        pair || (self.account_locked_at(name, now) && !self.trusted_at(name, ip, now))
+    }
+
+    /// When the account lock of `name` ends, if it is locked now.
+    pub fn account_locked_until(&self, name: &str) -> Option<Instant> {
+        let now = Instant::now();
+        lock(&self.accounts)
+            .get(name)
+            .and_then(|a| a.locked_until)
+            .filter(|t| now < *t)
+    }
+
+    /// Whether `name`'s account lock is in force at `now`.
+    fn account_locked_at(&self, name: &str, now: Instant) -> bool {
+        lock(&self.accounts)
+            .get(name)
+            .and_then(|a| a.locked_until)
+            .map(|t| now < t)
+            .unwrap_or(false)
+    }
+
+    /// Whether `ip` signed in to `name` successfully within `TRUSTED_TTL`.
+    fn trusted_at(&self, name: &str, ip: IpAddr, now: Instant) -> bool {
+        lock(&self.trusted)
+            .get(name)
+            .and_then(|m| m.get(&ip_key(ip)))
+            .map(|t| now.saturating_duration_since(*t) < TRUSTED_TTL)
+            .unwrap_or(false)
+    }
+
+    /// Records a failed login for the pair and the name.
+    pub fn note_failure(&self, name: &str, ip: IpAddr) {
+        self.note_failure_at(name, ip, Instant::now())
+    }
+
+    /// [`Self::note_failure`] at a given instant (testable).
+    fn note_failure_at(&self, name: &str, ip: IpAddr, now: Instant) {
+        {
+            let mut m = lock(&self.pairs);
+            let w = m.entry(pair_key(name, ip)).or_insert(Window::new(now));
+            if now.saturating_duration_since(w.start) > PAIR_WINDOW {
+                *w = Window {
+                    locked_until: w.locked_until,
+                    ..Window::new(now)
+                };
+            }
+            w.count += 1;
+            if w.count >= PAIR_MAX_FAILS {
+                w.locked_until = Some(now + PAIR_LOCK);
+                w.count = 0;
+                w.start = now;
+            }
+        }
+        {
+            let mut m = lock(&self.names);
+            let w = m.entry(name.to_owned()).or_insert(Window::new(now));
+            if now.saturating_duration_since(w.start) > NAME_WINDOW {
+                *w = Window::new(now);
+            }
+            w.count += 1;
+        }
+        let mut m = lock(&self.accounts);
+        let a = m.entry(name.to_owned()).or_insert(AccountLock {
+            count: 0,
+            start: now,
+            last_fail: now,
+            level: 0,
+            locked_until: None,
+        });
+        if a.locked_until.map(|t| now < t).unwrap_or(false) {
+            // A failure from a trusted address while the account is locked:
+            // it does not extend or deepen the lock.
+            return;
+        }
+        if now.saturating_duration_since(a.last_fail) > ACCOUNT_CALM {
+            a.level = 0;
+        }
+        if now.saturating_duration_since(a.start) > ACCOUNT_WINDOW {
+            a.count = 0;
+            a.start = now;
+        }
+        a.last_fail = now;
+        a.count += 1;
+        if a.count >= ACCOUNT_MAX_FAILS {
+            a.locked_until = Some(now + account_lock_for(a.level));
+            a.level = a.level.saturating_add(1);
+            a.count = 0;
+            a.start = now;
+        }
+    }
+
+    /// After a successful login: forgets the pair's and the account's
+    /// failures, and remembers `ip` as one the owner signs in from.
+    pub fn clear(&self, name: &str, ip: IpAddr) {
+        self.clear_at(name, ip, Instant::now())
+    }
+
+    fn clear_at(&self, name: &str, ip: IpAddr, now: Instant) {
+        lock(&self.pairs).remove(&pair_key(name, ip));
+        lock(&self.accounts).remove(name);
+        let mut t = lock(&self.trusted);
+        let m = t.entry(name.to_owned()).or_default();
+        m.insert(ip_key(ip), now);
+        if m.len() > TRUSTED_PER_NAME {
+            if let Some(oldest) = m.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) {
+                m.remove(&oldest);
+            }
+        }
+    }
+
+    /// Extra wait for a name under sustained attack. Applied *before* taking a
+    /// hash permit, so slowed attempts do not occupy the hash workers.
+    pub fn name_delay(&self, name: &str) -> Option<Duration> {
+        self.name_delay_at(name, Instant::now())
+    }
+
+    fn name_delay_at(&self, name: &str, now: Instant) -> Option<Duration> {
+        let m = lock(&self.names);
+        let w = m.get(name)?;
+        (now.saturating_duration_since(w.start) <= NAME_WINDOW && w.count >= NAME_MAX_FAILS)
+            .then_some(NAME_DELAY)
+    }
+
+    /// `Some(n)`: log this failure now, mentioning `n` folded since the last
+    /// line. `None`: stay quiet (at most one line per IP per minute).
+    pub fn should_log(&self, ip: IpAddr) -> Option<u32> {
+        let now = Instant::now();
+        let key = ip_key(ip);
+        let mut m = lock(&self.logged);
+        match m.get_mut(&key) {
+            Some((at, folded)) if now.saturating_duration_since(*at) < Duration::from_secs(60) => {
+                *folded += 1;
+                None
+            }
+            Some((at, folded)) => {
+                let n = *folded;
+                *at = now;
+                *folded = 0;
+                Some(n)
+            }
+            None => {
+                m.insert(key, (now, 0));
+                Some(0)
+            }
+        }
+    }
+
+    /// Drops expired windows.
+    pub fn prune(&self) {
+        let now = Instant::now();
+        self.per_ip.prune();
+        lock(&self.pairs).retain(|_, w| {
+            now.saturating_duration_since(w.start) <= PAIR_WINDOW
+                || w.locked_until.map(|t| now < t).unwrap_or(false)
+        });
+        lock(&self.names).retain(|_, w| now.saturating_duration_since(w.start) <= NAME_WINDOW);
+        lock(&self.accounts).retain(|_, a| {
+            now.saturating_duration_since(a.last_fail) <= ACCOUNT_CALM
+                || a.locked_until.map(|t| now < t).unwrap_or(false)
+        });
+        lock(&self.trusted).retain(|_, m| {
+            m.retain(|_, at| now.saturating_duration_since(*at) < TRUSTED_TTL);
+            !m.is_empty()
+        });
+        lock(&self.logged)
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < Duration::from_secs(600));
+    }
+}
+
+// ------------------------------------------------------------------ hash gate
+
+/// Argon2 is deliberately slow (~64 MB, a few hundred ms). Run it off the async
+/// workers, at most `HASH_WORKERS` at a time; a request that cannot get a permit
+/// within `HASH_WAIT` is answered 429 rather than queued indefinitely.
+pub const HASH_WORKERS: usize = 2;
+/// How long a request waits for a hash worker before it is answered 429.
+pub const HASH_WAIT: Duration = Duration::from_secs(3);
+
+/// No hash worker became free within the wait.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HashBusy;
+
+/// Bounds concurrent password hashing (see `HASH_WORKERS`).
+#[derive(Clone)]
+pub struct HashGate {
+    sem: Arc<Semaphore>,
+    wait: Duration,
+}
+
+impl Default for HashGate {
+    fn default() -> Self {
+        Self::new(HASH_WORKERS, HASH_WAIT)
+    }
+}
+
+impl HashGate {
+    /// A gate with `workers` permits; callers wait at most `wait`.
+    pub fn new(workers: usize, wait: Duration) -> Self {
+        Self {
+            sem: Arc::new(Semaphore::new(workers.max(1))),
+            wait,
+        }
+    }
+
+    /// Waits for a permit, or gives up with [`HashBusy`].
+    pub async fn permit(&self) -> Result<OwnedSemaphorePermit, HashBusy> {
+        match tokio::time::timeout(self.wait, self.sem.clone().acquire_owned()).await {
+            Ok(Ok(p)) => Ok(p),
+            _ => Err(HashBusy),
+        }
+    }
+
+    /// Run `f` on the blocking pool while holding a permit.
+    pub async fn run<T, F>(&self, f: F) -> Result<T, HashBusy>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = self.permit().await?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+        .await
+        .map_err(|_| HashBusy)
+    }
+}
+
+// ------------------------------------------------------------------ replay cache
+
+/// Sealed login payloads seen in the last `REPLAY_TTL` (240 s). The timestamp
+/// check alone leaves a window in which the same box can be sent again.
+/// Twice the accepted clock skew: a box is accepted for MAX_SKEW either side
+/// of its stamp, so it must be remembered for the whole span.
+pub const REPLAY_TTL: Duration = Duration::from_secs(2 * hbb_common::sealed::MAX_SKEW_SECS as u64);
+
+/// Nonces of signed device requests: their timestamps are accepted for the
+/// device-API skew either side, so they are remembered for twice that.
+pub const DEVICE_NONCE_TTL: Duration = Duration::from_secs(2 * crate::qrd::MAX_SKEW_SECS as u64);
+/// Most device nonces remembered at once. A device fills at most
+/// `DEVICE_PER_MIN` x TTL of them (nonces are only stored once the per-device
+/// limit has passed); past the cap new requests are refused, never forgotten
+/// early, which would reopen the replay window.
+pub const DEVICE_NONCE_MAX: usize = 200_000;
+
+/// Remembers sealed payloads to reject replays.
+#[derive(Default)]
+pub struct ReplayCache {
+    seen: Mutex<HashMap<String, Instant>>,
+    /// `None`: `REPLAY_TTL`.
+    ttl: Option<Duration>,
+    /// Most keys held; `None`: no cap.
+    max: Option<usize>,
+}
+
+impl ReplayCache {
+    /// A cache that remembers keys for `ttl` instead of `REPLAY_TTL`.
+    pub fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            seen: Default::default(),
+            ttl: Some(ttl),
+            max: None,
+        }
+    }
+
+    /// `with_ttl`, holding at most `max` keys (see `try_first_use`).
+    pub fn with_ttl_and_cap(ttl: Duration, max: usize) -> Self {
+        Self {
+            seen: Default::default(),
+            ttl: Some(ttl),
+            max: Some(max),
+        }
+    }
+
+    /// Keys currently held (expired ones included until pruned).
+    pub fn len(&self) -> usize {
+        lock(&self.seen).len()
+    }
+
+    /// Whether the cache holds no key.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn ttl(&self) -> Duration {
+        self.ttl.unwrap_or(REPLAY_TTL)
+    }
+
+    /// True the first time `key` is seen within the TTL. A full cache counts
+    /// as "seen" (refused).
+    pub fn first_use(&self, key: &str) -> bool {
+        self.try_first_use(key) == Some(true)
+    }
+
+    /// `Some(true)` the first time `key` is seen within the TTL, `Some(false)`
+    /// for a replay, `None` when the cache is full of live keys (the key is
+    /// not stored; the caller should refuse the request).
+    pub fn try_first_use(&self, key: &str) -> Option<bool> {
+        let now = Instant::now();
+        let ttl = self.ttl();
+        let mut m = lock(&self.seen);
+        if let Some(t) = m.get(key) {
+            if now.saturating_duration_since(*t) < ttl {
+                return Some(false);
+            }
+        }
+        if let Some(max) = self.max {
+            if m.len() >= max && !m.contains_key(key) {
+                m.retain(|_, t| now.saturating_duration_since(*t) < ttl);
+                if m.len() >= max {
+                    return None;
+                }
+            }
+        }
+        m.insert(key.to_owned(), now);
+        Some(true)
+    }
+
+    /// Drops entries older than the TTL.
+    pub fn prune(&self) {
+        let now = Instant::now();
+        let ttl = self.ttl();
+        lock(&self.seen).retain(|_, t| now.saturating_duration_since(*t) < ttl);
+    }
+}
+
+// ------------------------------------------------------------------ all of it
+
+/// Bearer calls per token per minute.
+pub const BEARER_PER_MIN: u32 = 120;
+/// Device-signed calls per device per minute.
+pub const DEVICE_PER_MIN: u32 = 60;
+/// ListPeers per credential per minute (rendezvous side).
+pub const LISTPEERS_PER_MIN: u32 = 20;
+/// legacy 1.8 (webhook SSRF guard): notify/test sends to every channel; per account per minute.
+pub const NOTIFY_TEST_PER_MIN: u32 = 3;
+/// Requests per IP per minute that present a token which does not resolve
+/// (Bearer and ListPeers alike); counted before the database is asked.
+pub const BAD_TOKEN_PER_MIN: u32 = 20;
+
+/// All rate limiters of the API, shared by its handlers.
+pub struct Limits {
+    pub login: LoginGuard,
+    pub bearer: RateLimiter,
+    /// Unknown Bearer tokens, keyed by client IP.
+    pub bearer_fail: RateLimiter,
+    pub device: RateLimiter,
+    pub hash: HashGate,
+    pub replay: ReplayCache,
+    /// (device id, nonce) of accepted QRD2Q requests.
+    pub device_nonce: ReplayCache,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            login: LoginGuard::default(),
+            bearer: RateLimiter::new(BEARER_PER_MIN, Duration::from_secs(60)),
+            bearer_fail: RateLimiter::new(BAD_TOKEN_PER_MIN, Duration::from_secs(60)),
+            device: RateLimiter::new(DEVICE_PER_MIN, Duration::from_secs(60)),
+            hash: HashGate::default(),
+            replay: ReplayCache::default(),
+            device_nonce: ReplayCache::with_ttl_and_cap(DEVICE_NONCE_TTL, DEVICE_NONCE_MAX),
+        }
+    }
+}
+
+impl Limits {
+    /// Drops expired entries from every limiter (called periodically).
+    pub fn prune(&self) {
+        self.login.prune();
+        self.bearer.prune();
+        self.bearer_fail.prune();
+        self.device.prune();
+        self.replay.prune();
+        self.device_nonce.prune();
+        LISTPEERS.prune();
+        LISTPEERS_FAIL.prune();
+        NOTIFY_TEST.prune();
+        RDV_PROOFS.prune();
+    }
+}
+
+lazy_static::lazy_static! {
+    /// The rendezvous server has no handle on the API's `Limits`.
+    pub static ref LISTPEERS: RateLimiter =
+        RateLimiter::new(LISTPEERS_PER_MIN, Duration::from_secs(60));
+    /// (kid, nonce) of accepted one-time signalling proofs, for 240 s.
+    pub static ref RDV_PROOFS: ReplayCache = ReplayCache::default();
+    /// legacy 1.8 (webhook SSRF guard): notify/test, keyed by account.
+    pub static ref NOTIFY_TEST: RateLimiter =
+        RateLimiter::new(NOTIFY_TEST_PER_MIN, Duration::from_secs(60));
+    /// ListPeers with a token that does not resolve, keyed by source IP.
+    pub static ref LISTPEERS_FAIL: RateLimiter =
+        RateLimiter::new(BAD_TOKEN_PER_MIN, Duration::from_secs(60));
+}
+
+/// ListPeers, before the token lookup: without a token the request counts
+/// against its IP; with one, an IP that has run out of bad-token budget is
+/// refused without a lookup.
+pub fn listpeers_pre(token: &str, ip: IpAddr) -> bool {
+    let ip = ip_key(ip);
+    if token.is_empty() {
+        LISTPEERS.allow(&format!("ip:{ip}"))
+    } else {
+        LISTPEERS_FAIL.has_budget(&ip)
+    }
+}
+
+/// A same-account credential in PunchHoleRequest / RequestRelay, before its
+/// lookup: refused (no lookup) once the source has spent its bad-token budget.
+pub fn signalling_proof_pre(ip: IpAddr) -> bool {
+    LISTPEERS_FAIL.has_budget(&ip_key(ip))
+}
+
+/// A same-account credential that did not resolve: counts against the source.
+pub fn signalling_proof_failed(ip: IpAddr) {
+    LISTPEERS_FAIL.allow(&ip_key(ip));
+}
+
+/// ListPeers, after the lookup of a non-empty token.
+pub fn listpeers_post(token: &str, resolved: bool, ip: IpAddr) -> bool {
+    if resolved {
+        LISTPEERS.allow(&format!("tok:{}", crate::database::token_hash(token)))
+    } else {
+        LISTPEERS_FAIL.allow(&ip_key(ip))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn bucket_refills() {
+        let r = RateLimiter::new(3, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(r.allow_at("k", t0));
+        assert!(r.allow_at("k", t0));
+        assert!(r.allow_at("k", t0));
+        assert!(!r.allow_at("k", t0));
+        // Another key is independent.
+        assert!(r.allow_at("other", t0));
+        // One token per 20 s.
+        assert!(r.allow_at("k", t0 + Duration::from_secs(21)));
+        assert!(!r.allow_at("k", t0 + Duration::from_secs(22)));
+    }
+
+    #[test]
+    fn per_token_counting() {
+        let r = RateLimiter::new(BEARER_PER_MIN, Duration::from_secs(60));
+        let t0 = Instant::now();
+        for _ in 0..BEARER_PER_MIN {
+            assert!(r.allow_at("tokA", t0));
+        }
+        assert!(!r.allow_at("tokA", t0));
+        assert!(
+            r.allow_at("tokB", t0),
+            "a different token has its own budget"
+        );
+    }
+
+    #[test]
+    fn pair_lockout() {
+        let g = LoginGuard::default();
+        let t0 = Instant::now();
+        let a = ip("192.0.2.1");
+        for _ in 0..PAIR_MAX_FAILS - 1 {
+            g.note_failure_at("u", a, t0);
+        }
+        assert!(!g.locked_at("u", a, t0));
+        g.note_failure_at("u", a, t0);
+        assert!(g.locked_at("u", a, t0));
+        // Same name from elsewhere is not locked; same IP other name neither.
+        assert!(!g.locked_at("u", ip("192.0.2.2"), t0));
+        assert!(!g.locked_at("v", a, t0));
+        assert!(!g.locked_at("u", a, t0 + PAIR_LOCK + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn ipv6_keyed_by_slash_64() {
+        assert_eq!(ip_key(ip("192.0.2.7")), "192.0.2.7");
+        assert_eq!(ip_key(ip("::ffff:192.0.2.7")), "192.0.2.7");
+        assert_eq!(ip_key(ip("2001:db8:1:2:aaaa::1")), "2001:db8:1:2::/64");
+        assert_eq!(
+            ip_key(ip("2001:db8:1:2:ffff:ffff:ffff:ffff")),
+            ip_key(ip("2001:db8:1:2::9"))
+        );
+        assert_ne!(ip_key(ip("2001:db8:1:2::1")), ip_key(ip("2001:db8:1:3::1")));
+        // The per-IP login cap: rotating addresses inside one /64 shares a bucket.
+        let g = LoginGuard::default();
+        for i in 0..IP_MAX_LOGINS {
+            assert!(g.ip_allowed(ip(&format!("2001:db8:5:6::{:x}", i + 1))));
+        }
+        assert!(!g.ip_allowed(ip("2001:db8:5:6:dead:beef::1")));
+        assert!(g.ip_allowed(ip("2001:db8:5:7::1")));
+        // The (name, IP) lockout as well.
+        let t0 = Instant::now();
+        for i in 0..PAIR_MAX_FAILS {
+            g.note_failure_at("u6", ip(&format!("2001:db8:9:9::{:x}", i + 1)), t0);
+        }
+        assert!(g.locked_at("u6", ip("2001:db8:9:9::abcd"), t0));
+        assert!(!g.locked_at("u6", ip("2001:db8:9:a::1"), t0));
+        // ListPeers' bad-token bucket.
+        for i in 0..BAD_TOKEN_PER_MIN {
+            assert!(listpeers_post(
+                "x",
+                false,
+                ip(&format!("2001:db8:77:1::{:x}", i + 1))
+            ));
+        }
+        assert!(!listpeers_pre("y", ip("2001:db8:77:1::ffff")));
+    }
+
+    #[test]
+    fn account_lockout_is_progressive_and_capped() {
+        let g = LoginGuard::default();
+        let t0 = Instant::now();
+        // Failures from many addresses (each below the pair limit).
+        let from = |i: u32| ip(&format!("198.51.100.{}", i % 250 + 1));
+        for i in 0..ACCOUNT_MAX_FAILS - 1 {
+            g.note_failure_at("bob", from(i), t0);
+        }
+        assert!(!g.locked_at("bob", ip("203.0.113.50"), t0));
+        g.note_failure_at("bob", from(99), t0);
+        // Locked from anywhere, including a fresh address.
+        assert!(g.locked_at("bob", ip("203.0.113.50"), t0));
+        assert!(!g.locked_at("carol", ip("203.0.113.50"), t0));
+        let first = account_lock_for(0);
+        assert_eq!(first, ACCOUNT_LOCK_BASE);
+        assert!(!g.locked_at(
+            "bob",
+            ip("203.0.113.50"),
+            t0 + first + Duration::from_secs(1)
+        ));
+        // The next lockout lasts twice as long.
+        let t1 = t0 + first + Duration::from_secs(2);
+        for i in 0..ACCOUNT_MAX_FAILS {
+            g.note_failure_at("bob", from(i + 100), t1);
+        }
+        assert!(g.locked_at(
+            "bob",
+            ip("203.0.113.50"),
+            t1 + first + Duration::from_secs(1)
+        ));
+        assert!(!g.locked_at(
+            "bob",
+            ip("203.0.113.50"),
+            t1 + 2 * first + Duration::from_secs(1)
+        ));
+        // Never longer than the cap, however many streaks.
+        for l in 0..40 {
+            assert!(account_lock_for(l) <= ACCOUNT_LOCK_MAX);
+        }
+        assert_eq!(account_lock_for(30), ACCOUNT_LOCK_MAX);
+        // Failures while locked do not extend the lock.
+        let t2 = t1 + 2 * first + Duration::from_secs(5);
+        for i in 0..ACCOUNT_MAX_FAILS {
+            g.note_failure_at("bob", from(i + 200), t2);
+        }
+        let until = lock(&g.accounts)["bob"].locked_until.unwrap();
+        g.note_failure_at("bob", from(7), t2 + Duration::from_secs(1));
+        assert_eq!(lock(&g.accounts)["bob"].locked_until.unwrap(), until);
+        // A successful login resets the streak.
+        g.clear_at("bob", ip("192.0.2.33"), t2);
+        assert!(!g.locked_at("bob", ip("203.0.113.50"), t2));
+        assert!(!lock(&g.accounts).contains_key("bob"));
+    }
+
+    #[test]
+    fn trusted_address_is_not_locked_out_by_strangers() {
+        let g = LoginGuard::default();
+        let t0 = Instant::now();
+        let home = ip("192.0.2.10");
+        g.clear_at("eve", home, t0);
+        for i in 0..ACCOUNT_MAX_FAILS {
+            g.note_failure_at("eve", ip(&format!("198.51.100.{}", i + 1)), t0);
+        }
+        assert!(g.locked_at("eve", ip("203.0.113.1"), t0));
+        assert!(!g.locked_at("eve", home, t0), "the owner's usual address");
+    }
+
+    #[test]
+    fn name_delay_after_many_failures() {
+        let g = LoginGuard::default();
+        let t0 = Instant::now();
+        for i in 0..NAME_MAX_FAILS {
+            assert!(g.name_delay_at("admin", t0).is_none());
+            g.note_failure_at("admin", ip(&format!("198.51.100.{}", i % 250 + 1)), t0);
+        }
+        assert_eq!(g.name_delay_at("admin", t0), Some(NAME_DELAY));
+        assert!(g
+            .name_delay_at("admin", t0 + NAME_WINDOW + Duration::from_secs(1))
+            .is_none());
+    }
+
+    #[test]
+    fn per_ip_login_cap() {
+        let g = LoginGuard::default();
+        let a = ip("203.0.113.9");
+        for _ in 0..IP_MAX_LOGINS {
+            assert!(g.ip_allowed(a));
+        }
+        assert!(!g.ip_allowed(a));
+        assert!(g.ip_allowed(ip("203.0.113.10")));
+    }
+
+    #[test]
+    fn failure_log_is_throttled() {
+        let g = LoginGuard::default();
+        let a = ip("192.0.2.77");
+        assert_eq!(g.should_log(a), Some(0));
+        assert_eq!(g.should_log(a), None);
+        assert_eq!(g.should_log(a), None);
+        assert_eq!(g.should_log(ip("192.0.2.78")), Some(0));
+    }
+
+    #[test]
+    fn replay_cache_cap_refuses_instead_of_forgetting() {
+        let c = ReplayCache::with_ttl_and_cap(Duration::from_secs(600), 3);
+        assert_eq!(c.try_first_use("a"), Some(true));
+        assert_eq!(c.try_first_use("b"), Some(true));
+        assert_eq!(c.try_first_use("c"), Some(true));
+        // Full of live keys: refused, and the old keys still count as seen.
+        assert_eq!(c.try_first_use("d"), None);
+        assert!(!c.first_use("d"));
+        assert_eq!(c.try_first_use("a"), Some(false));
+        assert_eq!(c.len(), 3);
+        // Expired keys make room.
+        let c = ReplayCache::with_ttl_and_cap(Duration::from_millis(1), 2);
+        assert!(c.first_use("a"));
+        assert!(c.first_use("b"));
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(c.try_first_use("c"), Some(true));
+        assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn has_budget_does_not_consume() {
+        let r = RateLimiter::new(1, Duration::from_secs(60));
+        assert!(r.has_budget("k"));
+        assert!(r.has_budget("k"));
+        assert!(r.allow("k"));
+        assert!(!r.has_budget("k"));
+    }
+
+    /// Unresolvable tokens: random tokens from one IP share that IP's bucket.
+    #[test]
+    fn listpeers_bad_tokens_keyed_by_ip() {
+        let a = ip("192.0.2.201");
+        for i in 0..BAD_TOKEN_PER_MIN {
+            let t = format!("random{i}");
+            assert!(listpeers_pre(&t, a));
+            assert!(listpeers_post(&t, false, a));
+        }
+        assert!(
+            !listpeers_pre("yet-another", a),
+            "no lookup once the IP is out of budget"
+        );
+        assert!(listpeers_pre("x", ip("192.0.2.202")));
+        // A resolving token from elsewhere uses its own bucket.
+        assert!(listpeers_post("good", true, ip("192.0.2.203")));
+    }
+
+    #[test]
+    fn replay_ttl_covers_both_skews() {
+        assert_eq!(
+            REPLAY_TTL.as_secs(),
+            2 * hbb_common::sealed::MAX_SKEW_SECS as u64
+        );
+    }
+
+    #[test]
+    fn replay_cache() {
+        let c = ReplayCache::default();
+        assert!(c.first_use("a"));
+        assert!(!c.first_use("a"));
+        assert!(c.first_use("b"));
+    }
+
+    #[test]
+    fn replay_cache_with_ttl_forgets_after_it() {
+        let c = ReplayCache::with_ttl(Duration::from_millis(20));
+        assert!(c.first_use("a"));
+        assert!(!c.first_use("a"));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(c.first_use("a"));
+        std::thread::sleep(Duration::from_millis(30));
+        c.prune();
+        assert!(lock(&c.seen).is_empty());
+        assert_eq!(DEVICE_NONCE_TTL.as_secs(), 600);
+    }
+
+    #[test]
+    fn prune_drops_idle() {
+        let r = RateLimiter::new(2, Duration::from_millis(1));
+        r.allow("x");
+        std::thread::sleep(Duration::from_millis(5));
+        r.prune();
+        assert!(r.is_empty());
+    }
+
+    #[hbb_common::tokio::test]
+    async fn hash_gate_times_out_when_full() {
+        let g = HashGate::new(1, Duration::from_millis(100));
+        let held = g.permit().await.unwrap();
+        assert_eq!(g.permit().await.err(), Some(HashBusy));
+        drop(held);
+        assert_eq!(g.run(|| 7).await, Ok(7));
+    }
+}

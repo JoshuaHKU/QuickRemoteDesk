@@ -1,0 +1,23 @@
+# Daily encrypted backup, started by qrdesk-backup.timer.
+# Needs: apt install age; /home/QRDServer/data/backup-recipients.txt with the age
+# PUBLIC key (age1...). The identity that decrypts never goes on this server.
+# If QRDeskServer runs with QRD_RELEASE_DIR, set the same value here
+# (Environment=QRD_RELEASE_DIR=...) so the release manifests are backed up.
+[Unit]
+Description=QRDeskServer encrypted backup
+After=QRDeskServer.service
+
+[Service]
+Type=oneshot
+User=qrdesk
+Group=qrdesk
+UMask=0022
+WorkingDirectory=/home/QRDServer/data
+Environment=QRD_DATA=/home/QRDServer/data
+Environment=QRD_TLS_CERT=/home/QRDServer/tls/fullchain.pem
+ExecStart=/home/QRDServer/bin/QRDesk-utils backup --out /home/QRDServer/backup
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/QRDServer/backup /home/QRDServer/data

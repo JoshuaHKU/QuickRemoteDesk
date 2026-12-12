@@ -1,0 +1,263 @@
+[中文](operations.md)
+
+# Operations manual
+
+All commands in this document are run on the server. `QRDesk-utils` must be run in the data directory as the service account. The data directory is mode 750 and owned by `qrdesk`, so an ordinary admin account cannot `cd` into it: the `cd` has to go inside `sudo -u qrdesk bash -c`. Below it is abbreviated as `U`:
+
+```bash
+U() { sudo -u qrdesk bash -c 'cd /home/QRDServer/data && exec /home/QRDServer/bin/QRDesk-utils "$@"' QRDesk-utils "$@"; }
+```
+
+`U` runs in the data directory, so give it **absolute paths** to files (manifests, installers), in a place the `qrdesk` account can read (for example `/tmp/qrd-b38/`, directory 755, files 644).
+
+`U` without arguments prints all subcommands. After changing accounts, tokens, bindings or releases, `U` sends SIGUSR1 to QRDeskServer and the service refreshes its in-memory caches immediately; no restart is needed.
+
+## 1. Services
+
+| Operation | Command |
+|---|---|
+| Status | `systemctl status QRDeskServer QRDeskRelay` |
+| Logs | `/home/QRDServer/logs/QRDeskServer.log`, `QRDeskRelay.log` (rotated daily by logrotate, kept for 14 days) |
+| Reload certificate | `systemctl reload QRDeskServer` |
+| Restart | `systemctl restart QRDeskServer` (ongoing sessions are not affected: sessions go peer-to-peer or through the relay; restarting the relay `QRDeskRelay` drops all relayed sessions) |
+| Self-check | `U doctor --domain rd.example.com`; to check ports from outside: `U doctor rd.example.com` |
+
+Before restarting the relay, make sure there are no ongoing relayed sessions (look at recent pairing entries in `QRDeskRelay.log`, or at today's connections under "Overview" in the web admin console).
+
+## 2. Accounts
+
+| Operation | Command |
+|---|---|
+| List | `U user list` |
+| Create | `U user add alice` (enter the password interactively, at least 10 characters; do not put the password on the command line) |
+| Reset password | `U user passwd alice` |
+| Disable / enable | `U user disable alice` / `U user enable alice` (disabling immediately invalidates all of the account's logins) |
+| Delete | `U user delete alice` |
+| Administrator | `U user admin alice on` / `off` (keep at least one enabled administrator) |
+| Devices of an account | `U user devices alice` |
+| Manually bind / unbind a device | `U user bind alice <device-id>` / `U user unbind <device-id>` |
+
+Devices are normally bound automatically when the user logs in on the client; `user bind` is for cases where logging in on that device is inconvenient.
+
+## 3. Login tokens
+
+```bash
+U token list [alice]                 # 8-character ID, user, device, type, time
+U token revoke <ID-prefix>            # revoke one login
+U token revoke --user alice          # revoke all logins of this account
+U token revoke --device <device-id>   # revoke the logins on one device
+```
+
+Web admin console sessions (type `web`) are listed and revoked here as well.
+
+## 4. Access records and alerts
+
+```bash
+U audit list --limit 50
+U audit list --device <device-id> --kind conn|file|alarm
+U audit purge --days 90
+```
+
+- Records are kept for 180 days by default (`AUDIT_RETENTION_DAYS`) and purged once an hour.
+- Users configure notification channels (WeCom, Bark, generic Webhook) in the client under Settings › Account & security › Alerts; alerts are sent to the account that owns the device. The server's own alerts (certificate about to expire, admin console logins, changes made in the admin console) are sent to all administrators.
+- Notification destinations must not resolve to a private network, loopback or this server. If you really need to deliver to a receiver on the internal network, list its host name in `NOTIFY_ALLOW_HOSTS`.
+
+## 5. Release distribution
+
+### 5.1 Publishing a release
+
+Releases are signed with an offline release private key; the server only stores and distributes them. Each release needs three files: the installer, `manifest.json` and `manifest.sig`.
+
+```bash
+U release add /tmp/qrd-b38/manifest.json /tmp/qrd-b38/manifest.sig /tmp/qrd-b38/QRDesk-1.0.0-b38-macos.zip --pubkey <release-public-key>
+U release list
+```
+
+- The release public key can also be placed in `release.pub` in the data directory or in the environment variable `QRD_RELEASE_PUBKEY`.
+- `release add` first verifies the signature and sha256, and refuses to store the release if either fails.
+- Sign with `release-tools/qrd-sign.py` (requires `pip install cryptography`), run on your own computer; do not put the private key file on the server:
+
+  ```bash
+  python3 release-tools/qrd-sign.py keygen ~/qrdesk-release.key      # once; the printed public key is used to build the client (QRD_RELEASE_PUBKEY)
+  python3 release-tools/qrd-sign.py sign ~/qrdesk-release.key QRDesk-1.0.0-b38-macos.zip \
+          --platform macos-arm64 --version 1.0.0 --build 38 --channel test \
+          --notes-zh "修正……" --notes-en "Fixes ..."      # writes manifest.json and manifest.sig
+  python3 release-tools/qrd-sign.py pubkey ~/qrdesk-release.key      # show the public key again
+  python3 release-tools/qrd-sign.py verify <release-public-key> manifest.json manifest.sig QRDesk-1.0.0-b38-macos.zip
+  ```
+
+  `--min-from N` keeps devices below build N from upgrading to this release automatically (use a number lower than this build, for example the first build compiled with `QRD_RELEASE_PUBKEY`; with this build's own number no existing device would get it); `--out` sets the output directory. A Windows package is the QRDesk installer (.exe) of that build. Keep the private key file offline and backed up: losing it means rebuilding and reinstalling every client by hand.
+
+  **Signing time `issued_at`**: the tool writes the signing time in Unix seconds into the manifest. Manifests for build 35 and later must carry it, or both the server (`release add` / `reissue`) and the clients refuse them; clients also refuse a manifest older than 180 days or more than a day ahead of their clock. So when the latest release is about 5 months old with nothing newer, sign the same installer again and renew it with `U release reissue` (see 5.2); otherwise every device stops accepting it once the manifest is 180 days old. For the manifest fields and signature algorithm see section 6.1 of [architecture.en.md](architecture.en.md).
+
+  **macOS self-update needs a stable code-signing identity**: a macOS package is a zip with a single `QRDesk.app` whose `CFBundleVersion` equals the build, and every build must be signed with the **same** code-signing identity (a Developer ID, or a code-signing certificate of your own). An unsigned app cannot be published as an update (the tool refuses it); an ad-hoc signature (`codesign -s -`) has a designated requirement that changes with every build, so clients refuse it and the Screen Recording and Accessibility grants are lost after the update. How to sign: section 2.2 of [build.en.md](build.en.md). The tool must run on a Mac to check the app and record its designated requirement (`macos_requirement`) in the manifest; signing a macOS package on another system fails unless you add `--no-macos-requirement` (clients then skip the identity check, which is weaker and not recommended).
+- Build numbers must strictly increase; do not reuse numbers that were withdrawn either.
+
+### 5.2 Channels and staged rollout
+
+```bash
+U release target <device-id> test      # this device receives test releases
+U release target <device-id> stable    # back to the stable channel (default)
+U release reissue /tmp/qrd-b38-stable/manifest.json /tmp/qrd-b38-stable/manifest.sig --pubkey <release-public-key>   # replace with a newly signed manifest (promote, renew)
+U release withdraw macos-arm64 26   # withdraw; no longer distributed
+U release status                    # each device's build and the result of its last upgrade
+```
+
+The server caches its answer to "is there a new version" for 60 seconds; devices learn about new versions through their heartbeat and usually show the notice within two or three minutes.
+
+- **Promoting a test release**: the channel is part of the signed manifest and clients check it, so changing the server's record is not enough. Sign the **same installer** again with `--channel stable`, then run `U release reissue <new manifest.json> <new manifest.sig> --pubkey <release-public-key>`. `reissue` verifies the signature and requires the new manifest's file name, size, sha256 and version to be exactly the same as before (release notes and `--min-from` may change), then replaces the manifest and signature; the channel follows the new manifest. For a test release that carries `issued_at`, `U release promote` and the console's "Promote" refuse (`needs_resign`); older manifests without `issued_at` can still be promoted with `U release promote <platform> <build>`. Every `release` subcommand exits with status 1 on error and writes the error to stderr.
+- **Renewing**: likewise sign the same installer again (same channel) and run `release reissue`; the manifest's `issued_at` becomes the new signing time.
+- **Devices remember their channel**: at its first update check a device remembers the channel the server reports (local option `qrd-update-channel`), and from then on a stable device accepts only stable manifests. To move a device that has already checked for updates from stable to test, run `release target <device-id> test` and also set `--option qrd-update-channel test` on that device (`sudo -H` on macOS, an elevated command prompt on Windows); moving from test back to stable needs only the server change. For a new device, run `release target` before its first update check.
+
+### 5.3 When devices upgrade
+
+- Devices with automatic updates enabled: installed automatically between 2 and 5 am local time when there is no session.
+- At other times: the user clicks "New version bN" in the navigation bar; or a controlling device of the same account pushes it via "Upgrade" in the device card menu or "Update this device" in the session menu.
+- If the new version fails to confirm it is healthy within 5 minutes after installation, it rolls back automatically, and `release status` shows `rolled_back`.
+
+## 6. Backup and restore
+
+### 6.1 Enabling encrypted backups
+
+Backups are encrypted with `age`. The server holds only the **public key**; the private key used for decryption is kept offline, so stolen backup files cannot be read.
+
+```bash
+sudo apt install age
+# On your own computer, generate a key pair and keep the private key offline (e.g. in a password manager); do not put it on the server
+age-keygen -o backup-identity.txt          # the "public key: age1..." in the output is the public key
+# On the server:
+echo 'age1...' | sudo -u qrdesk tee /home/QRDServer/data/backup-recipients.txt
+sudo cp server/systemd/qrdesk-backup.service server/systemd/qrdesk-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now qrdesk-backup.timer
+sudo systemctl start qrdesk-backup.service && ls -l /home/QRDServer/backup/
+```
+
+A backup runs daily at 03:30 and the 14 most recent are kept. A backup includes: the database (a consistent copy made with `VACUUM INTO`), the server key pair, `release.pub`, `.env`, the TLS files, and each release's manifest and signature (not the installers themselves; archive those separately).
+
+### 6.2 Read-only backup pulling (optional)
+
+`server/systemd/qrdesk-backup-serve` is an SSH forced command: in the `authorized_keys` of a read-only account `qrdesk-backup`, write
+
+```
+restrict,command="/usr/local/bin/qrdesk-backup-serve" ssh-ed25519 AAAA... backup-pull
+```
+
+That key can then only `list` backups and `get <file-name>`, and cannot run any other command.
+
+### 6.3 Restoring
+
+1. Following [install-server.en.md](install-server.en.md), install a server of the same or a newer version, **but do not start it yet**.
+2. On the computer that holds the private key, decrypt: `age -d -i backup-identity.txt qrdesk-backup-<time>.tar.gz.age | tar xzf - -C <temp-dir>`, check the `BACKUP-INFO.txt` inside, and copy the directory to the server.
+3. On the server (as root):
+
+```bash
+systemctl stop QRDeskServer
+D=/home/QRDServer/data; R=/tmp/restore
+install -o qrdesk -g qrdesk -m 0644 $R/db_v2.sqlite3 $D/db_v2.sqlite3
+rm -f $D/db_v2.sqlite3-wal $D/db_v2.sqlite3-shm
+install -o qrdesk -g qrdesk -m 0600 $R/id_ed25519 $D/
+install -o qrdesk -g qrdesk -m 0644 $R/id_ed25519.pub $D/
+[ -f $R/release.pub ] && install -o qrdesk -g qrdesk -m 0644 $R/release.pub $D/
+[ -f $R/.env ] && install -o qrdesk -g qrdesk -m 0600 $R/.env $D/
+install -o root -g qrdesk -m 0640 $R/tls/key.pem /home/QRDServer/tls/
+install -o root -g qrdesk -m 0644 $R/tls/fullchain.pem /home/QRDServer/tls/
+systemctl start QRDeskServer
+shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
+```
+
+4. Take the installers from your archive and republish them with `release add` (the manifests and signatures are in `$R/releases/<platform>/<build>/`).
+
+**`id_ed25519` must be restored to the original one**: it corresponds to the Key entered in every client; if it changes, every client's configuration has to be updated one by one.
+
+We recommend a restore drill once a quarter: restore on a temporary machine following the steps above and confirm that you can log in and that the device roster and access records are complete.
+
+## 7. Upgrading the server
+
+1. Build the new version ([build.en.md](build.en.md)) and run `cargo test` on a test machine first.
+2. Copy the new binaries to `/home/QRDServer/bin/` (back up the old ones first).
+3. `systemctl restart QRDeskServer`; if the relay has changed, `systemctl restart QRDeskRelay` after confirming there are no relayed sessions.
+4. Run `U doctor --domain rd.example.com` and check the logs for `ERROR`.
+
+If you installed with `install.sh`, running the same `install.sh` command again from `server/` does steps 2 and 3 (the old programs are kept as `.prev`; add `--restart-relay` when the relay has to be restarted).
+
+When the database schema changes, the service migrates it automatically on start; `QRDesk-utils` refuses to operate on an old schema and asks you to start the service first.
+
+### 7.1 Version compatibility
+
+- Build the server and the clients from the same version of the source where possible. Clients hide features the server's signed caps do not list, so upgrading the server first and the clients afterwards is the safest order; the other way round, a new client on an old server merely lacks the new features (for example direct IPv6 or the local wake decision). See section 10 of [architecture.en.md](architecture.en.md).
+- The compatibility switches default to the strictest setting: `QRD_LOGIN_PLAIN=N` (login must be encrypted), `QRD_RDV_ONLY=Y` (signaling accepts only the rdv credential issued at login), `QRD_RDV_RAW=N` (one-time proofs only), `QRD_LISTPEERS_TOKEN=Y` (the device roster requires login). Every QRDesk client meets them. If a drop-in or `.env` still carries older settings that relax these switches, remove them and restart the service.
+- Two more switches are strict by default as well: `QRD_RDV_P1=N` (same-account access accepts only the new proof bound to the requesting device) and `QRD_SIG_NONCE=Y` (device-signed requests must carry a nonce). Every QRDesk client meets them. An older client without the new proof and nonce signatures cannot check for updates (install a new version by hand) and needs a password even for devices of the same account; setting `QRD_RDV_P1=Y` / `QRD_SIG_NONCE=N` for it weakens security and is not recommended.
+- Upstream RustDesk clients are not supported; with the default settings they can neither log in nor fetch the device roster.
+
+## 8. Web admin console
+
+Add `QRD_ADMIN_WEB=Y` in a drop-in (by default only localhost may reach it; for LAN access add `QRD_ADMIN_WEB_ALLOW=192.168.1.0/24,...`), restart the service, then visit `https://rd.example.com:21120/admin/` and log in with an administrator account. Pages: Overview, Devices, Access records (exportable to CSV), Accounts, Releases, Self-check.
+
+Changes you can make in the console (everything else is still done with `U`):
+
+| Page | Actions |
+|---|---|
+| Accounts | Create an account, reset a password, enable / disable (the last enabled administrator cannot be disabled) |
+| Devices | Bind to an account, unbind, move between the stable and test channels, register NIC MACs (for remote wake), push an upgrade |
+| Releases | Upload a signed release (installer + manifest + signature, checked like `release add`; needs a release public key configured on the server), promote a test release to stable (a release that has to be signed again reports `needs_resign`; use `release reissue`), withdraw a release |
+| Access records (alarms) | Mark handled; the overview shows the number of unhandled alarms |
+
+Every change asks for the current administrator's password again in a dialog (failures count towards the login rate limit and lockout), and the request must carry the session's CSRF token. Changes take effect at once (like `kill -USR1`) and are recorded as alarm 2004 "web console action", pushed to administrators; marking alarms handled is recorded but not pushed. Resetting your own password ends your web session; sign in again.
+
+## 9. Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| The client wizard reports "Key is incorrect" | Is the Key exactly the contents of `id_ed25519.pub`; was the service started with `-k _` |
+| The wizard reports a certificate problem | Does the certificate cover the domain entered, has it expired; clients built from public source trust only public CAs |
+| The wizard reports "An IP address cannot be used for the account API" | The account API needs a domain (for certificate verification); signaling can use an IP, but account features will be unavailable |
+| UDP relay unreachable (warning) | Does the firewall / router allow UDP on the relay port; when unreachable it falls back to the TCP relay automatically |
+| A device shows as offline | Does the device log show it registering; is the server's 21116/udp reachable |
+| Same account still asks for a password | Are both devices logged in and bound to the same account (`U user devices`); is the account enabled; with `QRD_RDV_P1=N` on the server the connecting side must run a version that sends the new proof; a device whose key was replaced loses its binding (alarm 2005) — sign in again on that device |
+| A device does not show a new version | Does `U release list` have a higher build for that platform; the device's channel (`release target`); is the device's build below the manifest's `min_from_build`; was the client built with a release public key (without one it never checks). When a device finds a new version its `server` log has a line `qrd_update: build N available`; when a manifest is refused the log gives the reason, e.g. `older than 180 days` (renew it), `issued in the future` (the device's clock is wrong) or `release is for the "test" channel; this device follows "stable"` (also check the device's `qrd-update-channel`). With `QRD_SIG_NONCE=Y` on the server, older clients' update checks are refused; install by hand |
+| Returned to the old version after an upgrade | `U release status` shows `rolled_back`: the new version failed to confirm it was healthy within 5 minutes; check the device log |
+| Both sides have IPv6 but the session uses the relay | Search both clients' logs for `IPv6` (section 10): `not offered (option off)` means the option is off; `always relay` means the connection path is set to always relay; `no global IPv6 address` means this device has no public IPv6; `peer answered without an IPv6 address` means the other side has none or has it off; with `QRD_IPV6_PUNCH=N` on the server, clients default to off. If both sides offered addresses and it still fails, a firewall or router on one side is most likely blocking inbound UDP |
+| A device card shows "Not wakeable" | The server has no NIC MAC for the device (it reports one while online; virtual adapters and VPNs do not count), or no online device of the account shares its subnet and this computer is not on it either. An always-on device signed in to the same account on that subnet can act as the proxy. The target must also have wake-on-LAN enabled in its BIOS / NIC settings and be on a cable |
+| The wake dialog says "Not online after 3 minutes" | The magic packet was sent: check the target's wake-on-LAN setting, cable and power; some machines do not wake after a complete power loss |
+| A session hangs after switching Wi-Fi or VPN | A session with a spare path resumes on it (log `path: resumed on …`); otherwise a picture stalled for more than 2.5 s (6 s with path switching) reconnects by itself, and the log shows `local network changed during the session` and `network changed and nothing from the peer … reconnecting`. Reconnect by hand if it does not recover |
+| Stays on the relay although both are on the same LAN | A few seconds into the session the peer's private addresses are measured in the background and the session moves if one is clearly better; check the controlling side's `path:` lines (section 10): no `path: migration on` means one side runs an older version or has `qrd-path-migrate` off; `no usable candidates offered` / `none of … answered` means the peer has no usable private address or it is unreachable (firewall); `… switching back` means it got worse after switching and that address is avoided for 24 hours |
+| Connections are noticeably slow on Windows after installing a VPN or virtual adapter | An adapter whose gateway does not answer ARP makes every Windows interface listing take seconds. The client now serves a snapshot refreshed in the background, so only the first listing after the process starts waits; the log line `listing network interfaces took … (gateway ARP); served from a cache` shows that such an adapter is present. If it is still slow, make sure both sides run the latest version, or disable unused virtual adapters |
+| Something copied on one remote device cannot be pasted on another | Is Settings › Remote control › Session windows › "Share the clipboard between remote devices of your account only" on; is this computer signed in and do both devices belong to the account (nothing is forwarded with an older server); is the item over 8 MB; does the target session have "Disable clipboard" or "View only" set; does the controlled side allow the clipboard. Copying files is not included. The reason for not forwarding is in the controlling side's log |
+| Forgot the app password | Quit QRDesk, delete `QRDesk_applock.json` in the user configuration directory (section 5 of [install-client.en.md](install-client.en.md)) and open it again. The server keeps no record, so an administrator cannot reset it |
+| The controlled-side prompt window disappeared | It gets out of the way after authorization: minimized to the Dock on macOS, collapsed into an edge-docked strip on Windows; a new connection, an incoming call or the last disconnect restores it |
+
+## 10. Client logs
+
+For connection problems look at the logs of both sides. Directories are listed in section 5 of [install-client.en.md](install-client.en.md): on the controlling side the main window's log directory, on the controlled side the `server` subdirectory. The current file is named like `QRDesk_rCURRENT.log` and rotates daily.
+
+macOS:
+
+```bash
+grep -h "IPv6" ~/Library/Logs/QRDesk/*.log            # controlling side
+grep -h "IPv6" ~/Library/Logs/QRDesk/server/*.log     # controlled side
+grep -h "path:" ~/Library/Logs/QRDesk/*.log          # finding and switching paths (controlling side)
+grep -h "wake " ~/Library/Logs/QRDesk/*.log           # wake packets sent by this computer
+grep -h "qrd_update:" ~/Library/Logs/QRDesk/server/*.log   # update checks and installs
+```
+
+Windows: the controlling side logs to `%APPDATA%\QRDesk\log\`; on the controlled side the controlled process runs as SYSTEM and logs to `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\log\server\`, which must be read from a Command Prompt started with "Run as administrator":
+
+```bat
+findstr /c:"IPv6" "%APPDATA%\QRDesk\log\*.log"
+findstr /c:"IPv6" "C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\log\server\*.log"
+findstr /c:"used to establish" /c:"network changed" /c:"path:" "%APPDATA%\QRDesk\log\*.log"
+```
+
+Useful log lines:
+
+| Keyword | Meaning |
+|---|---|
+| `IPv6:` | Each step of direct IPv6 (whether an address was offered, the peer's answer, the KCP connection) |
+| `used to establish … connection` | Which path was finally used (`IPv6`, `UDP`, `TCP`, `LAN`, relay, ...) and how long it took |
+| `trying … private candidate(s)`, `relay offered with … private candidate(s)` | Private-network candidates |
+| `local network changed`, `reconnecting` | Automatic reconnection after a network change |
+| `path:` | Finding and switching paths during a session: `migration on`, `looking for a better path`, `now on …`, `switching back`, `resumed on …`, etc. (controlling side's main window log) |
+| `wake <ID>: N packet(s) sent from this machine` | Wake packets sent by this computer (main window log) |
+| `qrd_update:` | Update check, download, install (the controlled process's `server` log) |
+
+When asking for help, attach the output of Settings › About › Copy diagnostic information (it contains no keys or passwords) and the log lines above.

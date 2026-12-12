@@ -1,0 +1,39 @@
+[Unit]
+Description=QRDesk Relay Server (QRDeskRelay)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+LimitNOFILE=1000000
+# -p 21117 中继端口；WebSocket 中继在 21119 (port+2)，同样是派生的
+ExecStart=/home/QRDServer/bin/QRDeskRelay -p 21117 -k _
+WorkingDirectory=/home/QRDServer/data
+User=qrdesk
+Group=qrdesk
+Restart=always
+RestartSec=10
+# Resource ceilings: a runaway (memory flood, thread leak) gets this service
+# OOM-killed and restarted instead of starving the whole host. 1 GiB is far
+# above normal use; TasksMax leaves room for the tokio worker and blocking
+# pools (up to 512 blocking threads) plus SQLite connections. Raise either in
+# a drop-in if a large deployment needs it.
+MemoryMax=1G
+TasksMax=1024
+# Conservative sandboxing that leaves the layout under
+# /home/QRDServer/{bin,data,logs,tls} untouched (no ProtectHome, no
+# ProtectSystem=strict): /usr, /boot and /etc become read-only, nothing else.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+StandardOutput=append:/home/QRDServer/logs/QRDeskRelay.log
+StandardError=append:/home/QRDServer/logs/QRDeskRelay.error
+
+[Install]
+WantedBy=multi-user.target
