@@ -713,7 +713,7 @@ pub fn check_cert(
             },
             Err(_) => out.push((false, format!("{d} is not a valid DNS name"))),
         },
-        None => out.push((true, "host name not checked (no --domain)".to_owned())),
+        None => out.push((true, "host name not checked (no --host with a domain name)".to_owned())),
     }
     match ca {
         Some(ca) => {

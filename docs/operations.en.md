@@ -10,7 +10,7 @@ U() { sudo -u qrdesk bash -c 'cd /home/QRDServer/data && exec /home/QRDServer/bi
 
 `U` runs in the data directory, so give it **absolute paths** to files (manifests, installers), in a place the `qrdesk` account can read (for example `/tmp/qrd-b38/`, directory 755, files 644).
 
-`U` without arguments prints all subcommands. After changing accounts, tokens, bindings or releases, `U` sends SIGUSR1 to QRDeskServer and the service refreshes its in-memory caches immediately; no restart is needed.
+`U` without arguments prints all subcommands. After changing accounts, tokens, bindings, releases, relays, DDNS or the console whitelist, `U` sends SIGUSR1 to QRDeskServer and the service refreshes its in-memory caches immediately; no restart is needed.
 
 ## 1. Services
 
@@ -132,7 +132,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now qrdesk-backup.timer
 sudo systemctl start qrdesk-backup.service && ls -l /home/QRDServer/backup/
 ```
 
-A backup runs daily at 03:30 and the 14 most recent are kept. A backup includes: the database (a consistent copy made with `VACUUM INTO`), the server key pair, `release.pub`, `.env`, the TLS files, and each release's manifest and signature (not the installers themselves; archive those separately).
+A backup runs daily at 03:30 and the 14 most recent are kept. A backup includes: the database (a consistent copy made with `VACUUM INTO`), the server key pair, `release.pub`, `.env`, `secret.key` (opens the DDNS secrets in the database, section 8.2), the TLS files, and each release's manifest and signature (not the installers themselves; archive those separately). The key-bound certificate `qrd-tls-pinned.crt` / `.key` is not in the backup and does not need to be: the service makes a new one at start (with a new fingerprint, see section 4 of [install-server.en.md](install-server.en.md)).
 
 ### 6.2 Read-only backup pulling (optional)
 
@@ -159,6 +159,7 @@ install -o qrdesk -g qrdesk -m 0600 $R/id_ed25519 $D/
 install -o qrdesk -g qrdesk -m 0644 $R/id_ed25519.pub $D/
 [ -f $R/release.pub ] && install -o qrdesk -g qrdesk -m 0644 $R/release.pub $D/
 [ -f $R/.env ] && install -o qrdesk -g qrdesk -m 0600 $R/.env $D/
+[ -f $R/secret.key ] && install -o qrdesk -g qrdesk -m 0600 $R/secret.key $D/
 install -o root -g qrdesk -m 0640 $R/tls/key.pem /home/QRDServer/tls/
 install -o root -g qrdesk -m 0644 $R/tls/fullchain.pem /home/QRDServer/tls/
 systemctl start QRDeskServer
@@ -167,7 +168,7 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 
 4. Take the installers from your archive and republish them with `release add` (the manifests and signatures are in `$R/releases/<platform>/<build>/`).
 
-**`id_ed25519` must be restored to the original one**: it corresponds to the Key entered in every client; if it changes, every client's configuration has to be updated one by one.
+**`id_ed25519` must be restored to the original one**: it corresponds to the Key entered in every client; if it changes, every client's configuration has to be updated one by one. Restore `secret.key` together with the database; otherwise the DDNS secrets in the database cannot be opened and have to be entered again in the console.
 
 We recommend a restore drill once a quarter: restore on a temporary machine following the steps above and confirm that you can log in and that the device roster and access records are complete.
 
@@ -191,7 +192,7 @@ When the database schema changes, the service migrates it automatically on start
 
 ## 8. Web admin console
 
-Add `QRD_ADMIN_WEB=Y` in a drop-in (by default only localhost may reach it; for LAN access add `QRD_ADMIN_WEB_ALLOW=192.168.1.0/24,...`), restart the service, then visit `https://rd.example.com:21120/admin/` and log in with an administrator account. Pages: Overview, Devices, Access records (exportable to CSV), Accounts, Releases, Self-check.
+Add `QRD_ADMIN_WEB=Y` in a drop-in (by default only localhost may reach it; for LAN access add `QRD_ADMIN_WEB_ALLOW=192.168.1.0/24,...`), restart the service, then visit `https://rd.example.com:21120/admin/` and log in with an administrator account. Pages: Overview, Devices, Access records (exportable to CSV), Accounts, Releases, Relays (section 8.3), DDNS (section 8.2), Settings (access control, section 8.1), Self-check.
 
 Opened by IP address (e.g. `https://192.168.1.10:21120/admin/`), the server presents its key-bound certificate and the browser warns that the connection is not secure. Compare the SHA-256 fingerprint in the browser's certificate details with the "Key-bound TLS certificate" section of `U doctor` or the server's start-up log (`key-bound TLS certificate SHA-256 …`), and proceed only if they match. To get rid of the warning, give the server a domain and a CA certificate and open the console by domain.
 
@@ -203,8 +204,97 @@ Changes you can make in the console (everything else is still done with `U`):
 | Devices | Bind to an account, unbind, move between the stable and test channels, register NIC MACs (for remote wake), push an upgrade |
 | Releases | Upload a signed release (installer + manifest + signature, checked like `release add`; needs a release public key configured on the server), promote a test release to stable (a release that has to be signed again reports `needs_resign`; use `release reissue`), withdraw a release |
 | Access records (alarms) | Mark handled; the overview shows the number of unhandled alarms |
+| Relays | Add, edit, enable / disable, remove relays, test (TCP and UDP from the server), create, renew or revoke a relay token |
+| DDNS | Create, rename, delete configurations, save the secret, test (read-only), update now, enable / disable |
+| Settings | Console whitelist: add or remove LAN addresses or ranges |
 
 Every change asks for the current administrator's password again in a dialog (failures count towards the login rate limit and lockout), and the request must carry the session's CSRF token. Changes take effect at once (like `kill -USR1`) and are recorded as alarm 2004 "web console action", pushed to administrators; marking alarms handled is recorded but not pushed. Resetting your own password ends your web session; sign in again.
+
+### 8.1 Access control (console whitelist)
+
+The console answers allowed sources only; everyone else gets 404. The allowed sources are the union of:
+
+- the server itself (loopback), always allowed, so a mistake in the whitelist cannot lock you out;
+- `QRD_ADMIN_WEB_ALLOW` in a drop-in (addresses or ranges separated by commas or spaces), which may hold any address, public ones included;
+- the whitelist under Settings › Access control in the console: LAN addresses or ranges only (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, `fe80::/10`), at most 64 entries, each with an optional note. The page also shows the value of `QRD_ADMIN_WEB_ALLOW` (read-only) and your current address.
+
+So the first time you can open the console from the server itself (for example through an SSH tunnel), add the office subnet to the whitelist, and from then on open it directly from the LAN. Changing the whitelist asks for your password again like every other change and is recorded as alarm 2004. On the command line:
+
+```bash
+U admin-allow list
+U admin-allow add 192.168.1.0/24 office
+U admin-allow rm 192.168.1.0/24
+```
+
+The source is the real client address after `TRUSTED_PROXIES` is applied; refused sources are logged as `admin console: <IP> is outside QRD_ADMIN_WEB_ALLOW and the whitelist`.
+
+### 8.2 DDNS
+
+When the server's public address changes (for example a home connection's IPv6 prefix), QRDeskServer can keep its DNS records pointing at the current address itself; fields and notation follow ddns-go. Configure it on the console's DDNS page. You can have several configurations (at most 20), each one a DNS provider account with an IPv4 part and an IPv6 part.
+
+| Item | Description |
+|---|---|
+| DNS provider | Alibaba Cloud (Aliyun), DNSPod (Tencent Cloud), Cloudflare, Huawei Cloud. The last three are marked "experimental" (not verified against the real service): a test must pass first, and the configuration can be enabled within 30 minutes after it; a new one is saved disabled |
+| AccessKey ID / secret | The secret is write-only: after saving only its last 4 characters are shown, and it is stored in the database encrypted with `secret.key` in the data directory. Cloudflare uses an API token, entered as the secret; the ID is not used. Use a provider sub-account limited to DNS |
+| TTL | Auto (provider default), 1 minute, 2 minutes, 10 minutes, 1 hour |
+| IPv4 / IPv6 | Enabled separately. Source: "Interface" (the address on a local network interface) or "Echo URLs" (the URLs are tried in order, https only, and the first valid address in the answer is taken). An IPv4 result must be a public address: private, CGNAT (`100.64.0.0/10`), loopback and the like are never published |
+| Address selection (IPv6) | Empty means auto: only global unicast addresses are candidates, temporary and deprecated addresses never are, stable SLAAC addresses come first, then DHCPv6 addresses; `@N` takes the N-th candidate; anything else is a regular expression. The page shows live which address it will pick |
+| Domains | One per line: `rd.example.com` (the zone is found automatically), `rd:example.com` (host before the colon, zone after it), `example.com` (the zone itself). Empty means this family is not updated; the same domain and record type may not appear in two configurations |
+| Check interval, compare with DNS | By default the local address is read every 60 seconds (30–600 allowed); while it is unchanged, the provider's records are read and compared every 30 checks |
+
+How it works:
+
+- When the address has changed (or the compare count is reached, or "Update now" is clicked), the existing record of each domain is looked up: already the new address, nothing is done; different, it is modified; missing, it is created.
+- With IPv6 from an interface, the server uses the chosen address as the source address to fetch the echo URLs, confirming that the outside sees that very address; if the upstream translates prefixes, the address the outside sees is published and a warning logged.
+- After a failure it backs off 1, 2, 4 ... minutes, up to 30 minutes; three failures in a row raise alarm 2010, a written record raises alarm 2011, and both are pushed to administrators.
+- The page's Status card shows each domain's current DNS value, the local address, the outbound check, the time and result of the last check and update, and the failures in a row; the Log area keeps the last 50 entries. In the service log the lines start with `ddns <configuration> v4:` / `v6:`.
+
+Create and edit configurations on the page; the command line is for viewing, testing and emergencies:
+
+```bash
+U ddns list                 # configurations and their last result
+U ddns show <name>          # one configuration and its state (no secret)
+U ddns ifaces               # interfaces, IPv6 address labels, and what auto picks
+U ddns secret <name>        # set the secret (prompted)
+U ddns test <name>          # sign in to the provider and read the records, change nothing
+U ddns update-now <name>    # compare with DNS now
+U ddns enable|disable|rm <name>
+```
+
+### 8.3 The relay list and adding a relay
+
+QRDeskServer keeps a relay list: the relays given with `-r` in the service file (read-only in the console, source "service file -r"), plus relays added on the console's Relays page or with `U relay add` (at most 32).
+
+- The server checks every relay's TCP every 10 seconds and its UDP (a KCP handshake) every minute; relays failing the check are not handed out for now (if all fail, all are).
+- Enabled relays that are up go to clients in the signed caps; clients cache caps for up to 1 hour, so a change of the list reaches every client within an hour.
+- Clients measure their own latency to each relay (`relay probe:` in section 10). When punching, the server picks the relay with the lowest sum of both ends' latencies among those both ends measured, and adds up to 2 alternates; if the controlling side cannot reach the chosen relay, it tries the alternates in order. When either end has no measurements (an older client, just started), relays are handed out round robin. A controlled device with its own relay server set locally keeps using it.
+- When the controlling side requests a relay, the server accepts only enabled relays from the list (an `auto` relay at the address it last reported); with an empty list nothing is restricted.
+
+On the command line: `U relay list`, `U relay add <name> <host:port>`, `U relay addr <name> <host:port>`, `U relay enable|disable|rm <name>`, `U relay test <name|host:port>`. `relay list` shows only relays added through the console or `U` (relays from `-r` in the service file are listed by the console only); the `auto` address and relay tokens are available in the console only.
+
+**Adding a relay**:
+
+1. On the relay host, create the account and directories as in sections 3 and 5 of [install-server.en.md](install-server.en.md); only the `QRDeskRelay` program and `QRDeskRelay.service` are needed. In the unit file, change `-k _` to `-k <server-public-key>` (the contents of the main server's `id_ed25519.pub`): `-k _` would create a new key on this host, and clients' pairing requests would not match it. The relay does not need the server's private key.
+2. Open TCP and UDP 21117 on this host's firewall (section 8 of [install-server.en.md](install-server.en.md)).
+3. A relay with a fixed address: on the Relays page click "Add relay" and enter a name and `host:port` (IPv6 as `[2001:db8::20]:21117`), or run `U relay add relay2 rd2.example.com:21117`. Use "Test" on the page or `U relay test relay2` to check TCP and UDP from the server.
+4. A relay whose address changes (for example dynamic IPv6 only): enter the address `auto` (possible in the console only), then click "Token" on its row. The dialog shows the token once, together with the lines to put into `/etc/systemd/system/QRDeskRelay.service.d/qrd.conf` on the relay host:
+
+   ```ini
+   [Service]
+   Environment=QRD_RELAY_REGISTER=https://rd.example.com:21120
+   Environment=QRD_RELAY_TOKEN=<token>
+   Environment=QRD_RELAY_SERVER_KEY=<server-public-key>
+   Environment=QRD_RELAY_CA=/home/QRDServer/tls/fullchain.pem
+   ```
+
+   Then run `systemctl daemon-reload && systemctl restart QRDeskRelay` on the relay host.
+
+   - `QRD_RELAY_REGISTER` must be `https://host:port`, without a path.
+   - `QRD_RELAY_CA` is a CA certificate (PEM, may be a whole chain) trusted in addition to the system roots. If the main server uses a public CA certificate, delete this line; with a private CA, point it at a file on the relay host that holds that CA certificate.
+   - When the console was opened by IP address, the dialog gives the IP address (e.g. `https://192.168.1.10:21120`) and leaves out the `QRD_RELAY_CA` line: the relay accepts the main server's key-bound certificate by `QRD_RELAY_SERVER_KEY` (the server's public key, the clients' Key). `QRD_RELAY_SERVER_KEY` is supported on Linux only.
+   - The relay reports every 30 seconds: version, port, whether UDP is on, sessions, current traffic, and the host's stable global IPv6 and public IPv4 addresses. An `auto` relay is handed out at the first routable address in its report (or else the source address of the report), and leaves the list after 90 seconds without a report.
+   - On success the relay log shows `relay registration: ok, handed out as …` and the page's Reporting column shows "reporting". "New token" invalidates the old token at once; after "Revoke token" the relay's reports are refused, so remove these lines from the relay host as well. A relay with a fixed address may have a token too, so that the page shows its version, sessions and traffic.
+5. Clients need no settings.
 
 ## 9. Troubleshooting
 
@@ -214,6 +304,10 @@ Every change asks for the current administrator's password again in a dialog (fa
 | The wizard reports a certificate problem | With a domain: does the certificate cover it, has it expired; clients built from public source trust only public CAs. With an IP address: is the Key filled in (required with an IP); has the server turned the key-bound certificate off (`QRD_TLS_PINNED=N`) — see the "Key-bound TLS certificate" section of `U doctor` |
 | The wizard reports "The server's certificate is bound to a different Key" | The Key entered in the client differs from this server's `id_ed25519.pub`, or this is not your server |
 | UDP relay unreachable (warning) | Does the firewall / router allow UDP on the relay port; when unreachable it falls back to the TCP relay automatically |
+| The admin console does not open (404) | Is `QRD_ADMIN_WEB=Y` set; is it the HTTPS port (the plain port never serves the console); is the source address in `QRD_ADMIN_WEB_ALLOW` or the whitelist (section 8.1) — the service log has `admin console: <IP> is outside QRD_ADMIN_WEB_ALLOW and the whitelist`; behind a reverse proxy, the proxy's address must be in `TRUSTED_PROXIES` |
+| DDNS does not update the record | The DDNS page's status and log, or `U ddns show <name>`; is the family's domain box filled in; was an "experimental" provider enabled after a passing test; can `U ddns test <name>` sign in to the provider and read the records; with the interface source, does `U ddns ifaces` list a candidate; is the IPv4 result a public address. Three failures in a row raise alarm 2010 |
+| A relay fails to report | Look at the `relay registration:` lines in `QRDeskRelay.log` on the relay host: `HTTP 401` means the token is wrong, renewed or revoked (the main server records alarm 2013); `HTTP 403 relay disabled` means this relay is disabled in the list; `certificate is bound to a different server key` means `QRD_RELAY_SERVER_KEY` is not the main server's public key, or this is not your server; for other certificate errors, check `QRD_RELAY_CA` when reporting by domain, and set `QRD_RELAY_SERVER_KEY` when reporting by IP; `relay registration disabled: …` means a configuration error (e.g. `QRD_RELAY_REGISTER must be https://host:port`, or `QRD_RELAY_SERVER_KEY` on a host that is not Linux) |
+| A newly added relay is never chosen | Is its row on the Relays page enabled and "Handed out"; is an `auto` relay "reporting". The choice needs both clients to have measured this relay (`relay probe:` in section 10): a device without public IPv6 cannot measure a relay that has only IPv6 addresses; both ends must run a version that measures, otherwise relays are handed out round robin. The service log line `relay pick for <ID>: …` gives the chosen relay, both ends' latencies and the alternates. A controlled device with its own relay server set locally uses only that one |
 | A device shows as offline | Does the device log show it registering; is the server's 21116/udp reachable |
 | Same account still asks for a password | Are both devices logged in and bound to the same account (`U user devices`); is the account enabled; with `QRD_RDV_P1=N` on the server the connecting side must run a version that sends the new proof; a device whose key was replaced loses its binding (alarm 2005) — sign in again on that device |
 | A device does not show a new version | Does `U release list` have a higher build for that platform; the device's channel (`release target`); is the device's build below the manifest's `min_from_build`; was the client built with a release public key (without one it never checks). When a device finds a new version its `server` log has a line `qrd_update: build N available`; when a manifest is refused the log gives the reason, e.g. `older than 180 days` (renew it), `issued in the future` (the device's clock is wrong) or `release is for the "test" channel; this device follows "stable"` (also check the device's `qrd-update-channel`). With `QRD_SIG_NONCE=Y` on the server, older clients' update checks are refused; install by hand |
@@ -261,5 +355,7 @@ Useful log lines:
 | `path:` | Finding and switching paths during a session: `migration on`, `looking for a better path`, `now on …`, `switching back`, `resumed on …`, etc. (controlling side's main window log) |
 | `wake <ID>: N packet(s) sent from this machine` | Wake packets sent by this computer (main window log) |
 | `qrd_update:` | Update check, download, install (the controlled process's `server` log) |
+| `relay probe:` | This device's latency to each relay, e.g. `1=23ms+udp 2=no_ipv6` (the main window and the `server` log measure separately) |
+| `relay … failed (…), trying the next one` | The chosen relay is unreachable; trying the alternates the server sent (controlling side) |
 
 When asking for help, attach the output of Settings › About › Copy diagnostic information (it contains no keys or passwords) and the log lines above.

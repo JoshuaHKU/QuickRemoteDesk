@@ -9,9 +9,9 @@
 | 组件 | 语言 | 作用 |
 |---|---|---|
 | QRDesk（客户端） | Rust 核心 + Flutter 界面 | 同一个程序既是控制端也是被控端 |
-| QRDeskServer | Rust | 信令（ID 注册、打洞、中继调度）+ 账号与设备 API（HTTP/HTTPS）+ 网页管理台 |
-| QRDeskRelay | Rust | 中继：TCP、WebSocket、UDP（KCP） |
-| QRDesk-utils | Rust | 服务器本机的管理命令：账号、令牌、访问记录、版本、备份、自检 |
+| QRDeskServer | Rust | 信令（ID 注册、打洞、中继调度）+ 账号与设备 API（HTTP/HTTPS）+ 网页管理台 + 中继名单与择优 + DDNS |
+| QRDeskRelay | Rust | 中继：TCP、WebSocket、UDP（KCP）；可以向主服务器报到（第 3.2 节） |
+| QRDesk-utils | Rust | 服务器本机的管理命令：账号、令牌、访问记录、版本、备份、中继名单、DDNS、管理台白名单、自检 |
 
 主语言只有 Rust 和 Dart。平台胶水（Objective-C、C++、Swift、Kotlin）只修 bug，不加功能。脚本统一用 Python。网页管理台是编进服务端二进制的静态页面加原生 JS，没有前端构建步骤。
 
@@ -73,6 +73,18 @@
 - UDP 中继：同一端口号上的 KCP，每一段（控制端↔中继、中继↔被控端）单独做丢包重传，可选 XOR FEC（客户端决定，中继照做）。中继回答路径探测时附带另一段的往返时间，控制端据此估算端到端时延。
 - 中继只接受带正确服务器 Key 的配对请求，并按 IP 限制新会话速率。
 - WebSocket 中继只在 TCP 对端属于 `TRUSTED_PROXIES` 时才采信 `X-Real-IP` / `X-Forwarded-For`。
+- UDP 中继默认监听双栈，只有 IPv6 地址的中继主机也能走 UDP；客户端连只有 IPv6 地址的中继时用 IPv6 套接字。
+
+**中继名单**：QRDeskServer 把服务文件 `-r` 给出的中继和管理台（或 `QRDesk-utils relay`）添加的中继（数据库表 `qrd_relay`）合成一份生效名单。服务器每 10 s 测一次各中继的 TCP、每 60 s 做一次 KCP 握手（判断 UDP 是否可用），连不上的暂停分配，全部连不上时照常分配；结果每分钟写入 `qrd_relay_state`。启用且未知故障的中继以 `relays`（`id`、`name`、`addr`、`udp`）放进签名的 caps 下发；`-r` 中继的 id 是负数。`RequestRelay` 只接受生效名单里的中继，名单为空时不限制。
+
+**中继报到**：地址会变的中继（例如只有动态 IPv6）在名单里登记为 `auto`。管理员在管理台为它生成报到令牌（64 位十六进制，只显示一次，服务器只存 SHA-256），写进中继的 `QRD_RELAY_REGISTER`、`QRD_RELAY_TOKEN`；中继每 30 s（或服务器应答的间隔，10–300 s）经 HTTPS `POST /api/qrd/relay/hb` 报到：版本、端口、UDP 是否开启、会话数、当前 Mbit/s、本机的稳定全局 IPv6 与公网 IPv4。`auto` 中继按报到里第一个可路由的地址（没有就用来源地址）分配，90 s 没报到就移出生效名单。中继校验主服务器证书时，在系统根证书之外可以加 `QRD_RELAY_CA`（私有 CA）；设了 `QRD_RELAY_SERVER_KEY`（服务器公钥）时还接受主服务器的 Key 绑定证书（第 5 节），所以报到地址可以是 IP（仅 Linux）。令牌错误按 Bearer 失败限速，并记告警 2013；停用的中继得到 403。
+
+**客户端测量与择优**：
+- 被控进程和主窗口进程各自测量 caps 里的中继：启动 30 s 后、之后每 10 分钟、本机出口地址变化后（每分钟看一次，不发包）。每台中继测 3 次 TCP 握手取中位数，再做一次 KCP 握手看 UDP 能否通过；只有 IPv6 地址的中继，本机没有全局 IPv6 时直接记为不可达。结果只在内存里。
+- 被控端把最快的 4 台随设备心跳上报（`relay_rtt`），服务器在内存里保存 30 分钟；控制端把自己的结果放进 `PunchHoleRequest.qrd_relay_rtt`。
+- 服务器在两端都测到、启用且在轮换里的中继中，选 `控制端 ms + 被控端 ms + 负载惩罚` 最小的一台（中继报到的流量超过其近期峰值的 80% 时加 30 ms；峰值只在内存里），写进打洞应答的中继地址；其余按得分排序的最多 2 台作为 `qrd_relay_alts` 随 `PunchHoleResponse` 发给控制端。服务日志记一行 `relay pick for <ID>: …`。
+- 任一端没有测量数据时退回轮询；被控端本机设置了 `relay-server` 时仍用它自己的设置。
+- 控制端连选中的中继失败、且错误是中继本身连不上（不是服务器拒绝）时，依次换 `qrd_relay_alts` 里的下一台重新请求中继。
 
 ### 3.3 会话中择优与路径切换
 
@@ -109,6 +121,8 @@
 | `PunchHoleSent` / `PunchHoleResponse` / `RelayResponse` 的 `qrd_candidates = 1001`、`qrd_candidate_secret = 1002` | 被控端→服务器→控制端 | 私网候选地址（最多 4 个）与配对密钥 |
 | `PunchHole` / `FetchLocalAddr` 的 `qrd_requester_id = 21`、`qrd_requester_pk = 22`；`RequestRelay` 的同名字段 `= 22 / 23` | 服务器→被控端 | 同账号连接时，请求方设备的 ID 和服务器登记的设备公钥，被控端据此核对 `qrd_same_sig`（第 5.3 节）；`RequestRelay` 的这两项总是由服务器填写 |
 | `ListPeersResponse.account_scoped = 3` | 服务器→客户端 | 名单是否按登录账号筛选（凭据有效时为真），共享剪贴板据此判断哪些是本账号设备 |
+| `PunchHoleRequest.qrd_relay_rtt = 1004`（`QrdRelayRtt{int64 id; uint32 ms}`） | 控制端→服务器 | 控制端测得的各中继延迟，供服务器择优（第 3.2 节） |
+| `PunchHoleResponse.qrd_relay_alts = 1005` | 服务器→控制端 | 备选中继地址（最多 2 个，按得分排序）；`PunchHole` 里也有同名字段，暂未使用 |
 
 **兼容版本号**：上游在很多地方按对方版本号开关功能（键盘映射、隐私模式、截图等）。QRDesk 自己的版本是 1.0.0，比这些门槛都低，所以协议里的 `version` 字段发送单独的兼容版本号 `PROTOCOL_VERSION`（1.9.0），界面和更新使用 QRDesk 自己的版本。测试会扫描 Rust 和 Dart 里所有版本门槛，任何一处高于兼容版本号就失败。
 
@@ -137,9 +151,10 @@
 
 | 接口 | 身份 | 作用 |
 |---|---|---|
-| `GET /api/qrd/caps` | 无 | 服务器能力列表（签名），客户端据此隐藏不支持的功能；挂了 Key 绑定证书时带功能 `tls_pinned` 和证书指纹 `tls_fp` |
+| `GET /api/qrd/caps` | 无 | 服务器能力列表（签名），客户端据此隐藏不支持的功能；挂了 Key 绑定证书时带功能 `tls_pinned` 和证书指纹 `tls_fp`；`relays` 是中继名单（第 3.2 节） |
 | `POST /api/sysinfo`、`/api/sysinfo_ver` | 设备 | 上报平台、版本、网卡、设备名 |
-| `POST /api/heartbeat` | 设备 | 心跳；顺带下发排队的命令（推送升级、断开连接、唤醒结果）和账号绑定变更 |
+| `POST /api/heartbeat` | 设备 | 心跳；顺带下发排队的命令（推送升级、断开连接、唤醒结果）和账号绑定变更；请求可带 `relay_rtt`（本机测得的中继延迟） |
+| `POST /api/qrd/relay/hb` | 中继令牌 | 中继报到（第 3.2 节）；只在 HTTPS 上 |
 | `POST /api/audit/conn`、`/file`、`/alarm` | 设备 | 访问记录：连接、文件传输、安全告警 |
 | `POST /api/qrd/bind` | 用户 | 本设备绑定到登录账号 |
 | `POST /api/qrd/wake`、`GET /api/qrd/wake/:task` | 用户 | 远程唤醒的服务器一半：服务器挑选与目标同网段（或同一公网 IP）的同账号在线设备作代理发魔术包（第 5.5 节） |
@@ -171,6 +186,9 @@
 | 2002 / 2003 | 网页管理台登录成功 / 失败 | 推给全部管理员 |
 | 2004 | 网页管理台上的修改操作（操作者、操作、对象、IP） | 推给全部管理员（标记告警已处理只记录，不推送） |
 | 2005 | 设备公钥被更换，已解除账号绑定（第 5.3 节） | 推给原来绑定的账号；设备已不属于该账号，所以账号的访问记录里看不到，管理台能看到 |
+| 2010 | DDNS 连续 3 次更新失败（第 7.1 节） | 推给全部管理员 |
+| 2011 | DDNS 写入了记录，或失败后恢复 | 推给全部管理员 |
+| 2013 | 中继报到用了未知令牌（同一 IP 10 分钟最多一条） | 只记录，不推送 |
 
 ### 5.5 远程唤醒
 
@@ -212,18 +230,29 @@
 
 ## 7. 网页管理台
 
-- 挂在 HTTPS 监听的 `/admin/` 下，明文端口不提供。`QRD_ADMIN_WEB=Y` 才启用，`QRD_ADMIN_WEB_ALLOW` 限定来源网段（默认只允许本机；内网访问需显式设置），不满足时一律 404。
-- 页面：概览（在线 / 总设备、今日连接、24 小时告警、证书剩余天数、版本分布、自检摘要）、设备、访问记录（筛选、分页、CSV 导出）、账号、版本、自检。中英文按浏览器语言切换。
+- 挂在 HTTPS 监听的 `/admin/` 下，明文端口不提供。`QRD_ADMIN_WEB=Y` 才启用。来源（按 `TRUSTED_PROXIES` 处理后的地址）必须是回环、在 `QRD_ADMIN_WEB_ALLOW` 里，或在数据库白名单 `qrd_admin_allow` 里，否则一律 404。白名单在“设置 › 访问控制”里维护，只能加局域网范围（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`、`fe80::/10`），最多 64 条；公网地址只能写进 `QRD_ADMIN_WEB_ALLOW`。
+- 页面：概览（在线 / 总设备、今日连接、24 小时告警、证书剩余天数、版本分布、自检摘要）、设备、访问记录（筛选、分页、CSV 导出）、账号、版本、中继（名单、在线与 UDP 状态、报到状态、版本、会话数、流量）、DDNS（第 7.1 节）、设置（访问控制）、自检。中英文按浏览器语言切换。
 - 登录只接受启用的管理员，复用 `/api/login` 的限流。会话是 `web` 类型令牌（只存 SHA-256），Cookie `HttpOnly; Secure; SameSite=Strict; Path=/admin`，绝对 8 小时、空闲 30 分钟过期；改密、禁用、取消管理员立即失效。
-- 修改只有一个接口 `POST /admin/api/action`（`action` 取 `user_create`、`user_passwd`、`user_enable`、`user_disable`、`device_bind`、`device_unbind`、`device_channel`、`device_macs`（为唤醒登记网卡 MAC）、`device_update_push`（推送升级）、`release_promote`、`release_withdraw`、`alarm_handle`），另有上传已签名版本的 `POST /admin/api/release/upload`（安装包为请求体，清单、签名和管理员密码放在请求头里；与 `release add` 做同样的检查，公钥取 `QRD_RELEASE_PUBKEY` 或数据目录的 `release.pub`，都没有时上传按钮不可用）。`release_promote` 对需要重新签名的版本返回 409 `needs_resign`（第 6 节）。每次请求要带 `X-QRD-CSRF` 头（由会话令牌派生，登录和 `/admin/api/me` 返回，常量时间比较；缺失或不符 403），并在请求体里再次提交管理员密码（按登录校验，共用限流与锁定）。修改后像 SIGUSR1 一样立即刷新缓存，并记为服务器告警 2004（操作者、操作、对象、IP）推送给管理员；`alarm_handle` 只记录不推送。
+- 修改只有一个接口 `POST /admin/api/action`（`action` 取 `user_create`、`user_passwd`、`user_enable`、`user_disable`、`device_bind`、`device_unbind`、`device_channel`、`device_macs`（为唤醒登记网卡 MAC）、`device_update_push`（推送升级）、`release_promote`、`release_withdraw`、`alarm_handle`；中继：`relay_add`、`relay_edit`、`relay_enable`、`relay_disable`、`relay_remove`、`relay_test`、`relay_token`（应答里带新令牌，只此一次；服务器有公钥时还带 `server_key`）、`relay_token_clear`；DDNS：`ddns_save`、`ddns_rename`、`ddns_remove`、`ddns_secret`、`ddns_test`、`ddns_update_now`、`ddns_enable`、`ddns_disable`；白名单：`allow_add`、`allow_remove`），另有上传已签名版本的 `POST /admin/api/release/upload`（安装包为请求体，清单、签名和管理员密码放在请求头里；与 `release add` 做同样的检查，公钥取 `QRD_RELEASE_PUBKEY` 或数据目录的 `release.pub`，都没有时上传按钮不可用）。`release_promote` 对需要重新签名的版本返回 409 `needs_resign`（第 6 节）。每次请求要带 `X-QRD-CSRF` 头（由会话令牌派生，登录和 `/admin/api/me` 返回，常量时间比较；缺失或不符 403），并在请求体里再次提交管理员密码（按登录校验，共用限流与锁定）。修改后像 SIGUSR1 一样立即刷新缓存（含中继名单、DDNS 任务和白名单），并记为服务器告警 2004（操作者、操作、对象、IP）推送给管理员；`alarm_handle`、`ddns_test`、`relay_test` 只记录不推送。
 - 告警可标记已处理（`audit_alarm.handled_at` / `handled_by`，结构 v2），概览显示未处理告警数（不含登录记录 2002 与管理台操作 2004）。
 - 其余数据接口只有 GET；响应带 CSP、`X-Frame-Options: DENY`、`nosniff`、`no-referrer`、`no-store`，以及 `Strict-Transport-Security: max-age=0`（不强制 HSTS：它会作用于同一主机名的所有端口）；页面数据只经 `textContent` 写入；CSV 单元格防公式注入。令牌只显示 8 位 ID，不返回密码哈希、私钥或备份内容。
 
+### 7.1 DDNS
+
+QRDeskServer 进程里的后台任务，把 DNS 记录保持为服务器自己当前的公网 IPv6 / IPv4 地址，字段与域名写法参照 ddns-go。配置存在 `qrd_ddns`（最多 20 套），运行状态存在 `qrd_ddns_state`；没有配置、或某一族的域名为空时，不做任何更新。
+
+- **服务商**：阿里云（`alidns.aliyuncs.com`，RPC 签名）、DNSPod（腾讯云 API 3.0，TC3-HMAC-SHA256）、Cloudflare（API Token）、华为云（SDK-HMAC-SHA256），各自实现，统一为“列主域 / 读记录 / 写记录”三个操作。后三家标“实验”：要在 30 分钟内测试通过才能启用。“测试”只读，不写记录。
+- **取地址**：“网卡”方式在 Linux 上用 netlink 读地址和标志：IPv6 只取全局单播地址，排除文档段、临时、已废弃、检测中和重复地址检测失败的地址，SLAAC 稳定地址优先，其次 DHCPv6，同类按首选寿命长者优先；“地址选择”可用 `@N` 或正则。选出的 IPv6 地址再用作源地址访问查询网址做出站验证：对方看到的不是它（上游做了前缀转换）时发布对方看到的地址，连不上就换下一个候选。“接口”方式直接取查询网址（只接受 https、不跟随跳转、最多读 64 KB）返回的第一个合法地址。IPv4 结果必须是公网地址。
+- **更新**：每个检查间隔（默认 60 s）取一次地址；地址变了、或每 N 次检查（默认 30）、或手动“立即更新”时，对每个域名读现有记录，相同不动、不同修改、没有新建。失败按 1、2、4…最长 30 分钟退避；连续 3 次失败记告警 2010，写入记录或恢复时记告警 2011。最近 50 条日志保存在内存里，供管理台显示。
+- **密钥**：服务商 Secret 存在 `qrd_secret`，用数据目录的 `secret.key`（32 字节随机，0600，第一次使用时生成）做 XChaCha20-Poly1305 加密；管理台和 `QRDesk-utils` 只写不读，只显示后 4 位。这能防止数据库被单独拷走时泄露 AccessKey，防不了能读整个数据目录的人（那里也有 `id_ed25519`）。
+- **刻意不做**：ddns-go 的“命令”获取方式、Webhook 和“回调”服务商（会让网页能执行命令，或让服务器去连任意地址）。结果走现有的告警推送。
+
 ## 8. 服务端数据
 
-- SQLite 数据库 `db_v2.sqlite3`（工作目录下），结构版本记在 `schema_version`，从 v1 开始（v2：告警的已处理标记；v3：访问记录的去重索引改为“设备 + nonce”），启动时自动向前迁移；新库直接建到当前结构。已用过的数据目录里数据库缺失时服务拒绝启动（防止静默地从空库开始），首次启动或 `--init` 才建库。
+- SQLite 数据库 `db_v2.sqlite3`（工作目录下），结构版本记在 `schema_version`，从 v1 开始（v2：告警的已处理标记；v3：访问记录的去重索引改为“设备 + nonce”；v4：DDNS 配置与状态、管理台白名单、只写密钥四张表；v5：中继名单与中继状态），启动时自动向前迁移；新库直接建到当前结构。已用过的数据目录里数据库缺失时服务拒绝启动（防止静默地从空库开始），首次启动或 `--init` 才建库。
 - 新库会创建 `admin` 账号，随机 20 位初始密码写在数据目录的 `initial-admin-password`（0600），改密后自动删除。
 - 服务器身份密钥 `id_ed25519` / `id_ed25519.pub` 在数据目录；公钥就是客户端要填的 Key。
+- 数据目录里另有 `secret.key`（DDNS Secret 的加密钥匙，第 7.1 节，进加密备份）和 Key 绑定证书 `qrd-tls-pinned.crt` / `qrd-tls-pinned.key`（第 5 节；不进备份，丢了在启动时重新生成，指纹随之改变）。
 - 版本文件在 `releases/<平台>/<build>/`。
 - 访问记录默认保留 180 天（`AUDIT_RETENTION_DAYS`）。设备提交的 nonce 必须是 1–64 字节、不含 `:` 和控制字符；没有绑定账号的设备不能写访问记录；文本字段截到 4 KB；每台设备每天（UTC）最多 2 万条。
 
@@ -238,7 +267,9 @@
 | 暴力破解 | 登录按（用户名，IP）、每 IP（IPv6 按 /64）、每用户名三级限速；按账号渐进锁定（成功登录过的地址不受影响）；改密码时旧密码错误同样计入；哈希并发上限 |
 | 恶意更新 | 发布私钥离线，客户端只认内置公钥签名的清单；build 必须更高；清单超过 180 天拒收；stable 设备拒收 test 清单；安装后健康检查失败自动回滚 |
 | 告警推送被滥用为 SSRF | 推送目的地址解析后不得是私网、回环或本服务器（可用 `NOTIFY_ALLOW_HOSTS` 放行） |
-| 管理台 | 默认关闭、限来源网段、只在 TLS 上、严格 Cookie 与 CSP；修改需 CSRF 令牌并再次输入密码，每次修改记告警 |
+| 管理台 | 默认关闭、限来源网段（网页上的白名单只能加局域网范围，本机永远允许）、只在 TLS 上、严格 Cookie 与 CSP；修改需 CSRF 令牌并再次输入密码，每次修改记告警 |
+| 冒充中继报到 | 报到只走 HTTPS，令牌只存哈希、只显示一次；未知令牌限速并告警；中继按 CA 或 Key 绑定证书校验主服务器；下发给客户端的中继名单在签名的 caps 里，`RequestRelay` 只接受名单里的中继 |
+| DDNS 凭据泄露 | Secret 只写、加密存放（`secret.key`）；不提供执行命令或任意回调地址的功能；查询网址只接受 https，结果必须是公网地址 |
 | 旧式凭据与明文登录 | 默认最严格：登录必须加密（`QRD_LOGIN_PLAIN=N`）、信令只认登录时签发的 rdv 凭据（`QRD_RDV_ONLY=Y`）且只认一次性证明（`QRD_RDV_RAW=N`）、设备名册必须带有效凭据（`QRD_LISTPEERS_TOKEN=Y`） |
 | IPv6 地址转发被滥用 | 服务器只转发全球单播地址，不能借此让被控端去连链路本地、回环或私网地址 |
 | 被控端被悄悄控制 | 提示窗不可关闭，同账号也显示；显示对方身份与正在使用的输入类型；权限改动写访问记录 |
@@ -249,7 +280,7 @@
 ## 10. 版本兼容
 
 - **客户端与服务端**：QRDesk 客户端为 QRDeskServer 设计。账号、我的设备、访问记录、唤醒、版本分发等功能都依赖 QRDeskServer 的 API；客户端读取服务器签名的 caps，按其中的功能列表隐藏服务器不支持的功能，所以较旧的 QRDeskServer 只会让对应功能消失，不会出错。建议服务端与客户端用同一版本的源码编译。
-- **需要新服务端的功能**：IPv6 直连需要服务器转发 IPv6 地址（caps 含 `ipv6`）；设备卡片上的“本机唤醒”和“不可唤醒”判断需要名册里的 `subnets` / `wakeable` 字段，旧服务端的名册没有这两项时只能经服务器代发唤醒；绑定请求方设备的证明需要 caps 含 `p2`，否则客户端退回旧式证明；多设备共享剪贴板需要名册带 `account_scoped`，旧服务端上不转发。会话中路径切换不需要服务端支持。
+- **需要新服务端的功能**：IPv6 直连需要服务器转发 IPv6 地址（caps 含 `ipv6`）；设备卡片上的“本机唤醒”和“不可唤醒”判断需要名册里的 `subnets` / `wakeable` 字段，旧服务端的名册没有这两项时只能经服务器代发唤醒；绑定请求方设备的证明需要 caps 含 `p2`，否则客户端退回旧式证明；多设备共享剪贴板需要名册带 `account_scoped`，旧服务端上不转发。会话中路径切换不需要服务端支持。中继名单与择优需要服务端下发 caps 的 `relays`；旧服务端上客户端不测量，服务器照旧分配 `-r` 的中继。
 - **新式证明与带 nonce 的设备签名**：`QRD_RDV_P1` 默认 `N`（同账号免密只认新式证明），`QRD_SIG_NONCE` 默认 `Y`（设备签名请求必须带 nonce）。所有 QRDesk 客户端都满足这两项。不发新式证明或不带 nonce 签名的旧客户端，检查更新、心跳等设备签名请求会被拒，同账号连接要输入密码，只能手动安装新版；为它们设 `QRD_RDV_P1=Y`、`QRD_SIG_NONCE=N` 会降低安全性，不建议。
-- **客户端之间**：协议扩展都是可选字段，旧版本忽略。被控端较旧时，控制端收不到 `Misc.qrd_quality_event`，降级提示退回为推测；共享剪贴板只在控制端实现，与被控端版本无关；会话中路径切换要双方都支持（`qrd_path_v`），否则按建立时的路径用到底；被控端较旧、不认识 `qrd_same_sig` 时按旧规则免密。双方在协议里互报兼容版本号 `PROTOCOL_VERSION`（第 4 节），不是 QRDesk 自己的版本号。
+- **客户端之间**：协议扩展都是可选字段，旧版本忽略。被控端较旧时，控制端收不到 `Misc.qrd_quality_event`，降级提示退回为推测；共享剪贴板只在控制端实现，与被控端版本无关；会话中路径切换要双方都支持（`qrd_path_v`），否则按建立时的路径用到底；被控端较旧、不认识 `qrd_same_sig` 时按旧规则免密；任一端较旧、没有中继测量数据时，服务器按轮询分配中继，旧控制端也不会换备选中继。双方在协议里互报兼容版本号 `PROTOCOL_VERSION`（第 4 节），不是 QRDesk 自己的版本号。
 - **上游 RustDesk 客户端**：不在支持范围。QRDeskServer 的默认设置要求加密登录、只认一次性证明，上游客户端无法登录账号、取设备名册或免密连接。`QRD_LOGIN_PLAIN`、`QRD_RDV_ONLY`、`QRD_RDV_RAW`、`QRD_LISTPEERS_TOKEN` 可以放宽，但会降低安全性，不建议。

@@ -10,7 +10,7 @@ U() { sudo -u qrdesk bash -c 'cd /home/QRDServer/data && exec /home/QRDServer/bi
 
 `U` 在数据目录里运行，所以传给它的文件（清单、安装包）要写**绝对路径**，并且 `qrdesk` 账号要能读（例如放在 `/tmp/qrd-b38/`，目录 755、文件 644）。
 
-`U` 不带参数会打印全部子命令。改了账号、令牌、绑定或版本之后，`U` 会给 QRDeskServer 发 SIGUSR1，服务立即刷新内存里的缓存，不必重启。
+`U` 不带参数会打印全部子命令。改了账号、令牌、绑定、版本、中继、DDNS 或管理台白名单之后，`U` 会给 QRDeskServer 发 SIGUSR1，服务立即刷新内存里的缓存，不必重启。
 
 ## 1. 服务
 
@@ -132,7 +132,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now qrdesk-backup.timer
 sudo systemctl start qrdesk-backup.service && ls -l /home/QRDServer/backup/
 ```
 
-每天 03:30 备份一次，保留最近 14 份。备份包括：数据库（`VACUUM INTO` 的一致副本）、服务器密钥对、`release.pub`、`.env`、TLS 文件、每个版本的清单与签名（不含安装包本身，安装包请另行归档）。
+每天 03:30 备份一次，保留最近 14 份。备份包括：数据库（`VACUUM INTO` 的一致副本）、服务器密钥对、`release.pub`、`.env`、`secret.key`（解开数据库里的 DDNS Secret，第 8.2 节）、TLS 文件、每个版本的清单与签名（不含安装包本身，安装包请另行归档）。Key 绑定证书 `qrd-tls-pinned.crt` / `.key` 不在备份里，也不需要：服务启动时会重新生成（指纹会变，见 [install-server.md](install-server.md) 第 4 节）。
 
 ### 6.2 只读拉取备份（可选）
 
@@ -159,6 +159,7 @@ install -o qrdesk -g qrdesk -m 0600 $R/id_ed25519 $D/
 install -o qrdesk -g qrdesk -m 0644 $R/id_ed25519.pub $D/
 [ -f $R/release.pub ] && install -o qrdesk -g qrdesk -m 0644 $R/release.pub $D/
 [ -f $R/.env ] && install -o qrdesk -g qrdesk -m 0600 $R/.env $D/
+[ -f $R/secret.key ] && install -o qrdesk -g qrdesk -m 0600 $R/secret.key $D/
 install -o root -g qrdesk -m 0640 $R/tls/key.pem /home/QRDServer/tls/
 install -o root -g qrdesk -m 0644 $R/tls/fullchain.pem /home/QRDServer/tls/
 systemctl start QRDeskServer
@@ -167,7 +168,7 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 
 4. 安装包从你的归档里取出，用 `release add` 重新发布（清单和签名在 `$R/releases/<平台>/<build>/`）。
 
-**`id_ed25519` 必须恢复成原来那份**：它对应所有客户端里填的 Key，换了就得逐台修改客户端配置。
+**`id_ed25519` 必须恢复成原来那份**：它对应所有客户端里填的 Key，换了就得逐台修改客户端配置。`secret.key` 要和数据库一起恢复，否则数据库里的 DDNS Secret 解不开，要在管理台重新填。
 
 建议每季度做一次恢复演练：在一台临时机器上按上面步骤恢复，确认能登录、设备名册和访问记录完整。
 
@@ -191,7 +192,7 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 
 ## 8. 网页管理台
 
-在 drop-in 里加 `QRD_ADMIN_WEB=Y`（默认只允许本机访问；内网访问加 `QRD_ADMIN_WEB_ALLOW=192.168.1.0/24,...`），重启服务后访问 `https://rd.example.com:21120/admin/`，用管理员账号登录。页面：概览、设备、访问记录（可导出 CSV）、账号、版本、自检。
+在 drop-in 里加 `QRD_ADMIN_WEB=Y`（默认只允许本机访问；内网访问加 `QRD_ADMIN_WEB_ALLOW=192.168.1.0/24,...`），重启服务后访问 `https://rd.example.com:21120/admin/`，用管理员账号登录。页面：概览、设备、访问记录（可导出 CSV）、账号、版本、中继（第 8.3 节）、DDNS（第 8.2 节）、设置（访问控制，第 8.1 节）、自检。
 
 用 IP 打开（如 `https://192.168.1.10:21120/admin/`）时，服务器给出的是 Key 绑定证书，浏览器会提示连接不安全。在浏览器的证书详情里核对 SHA-256 指纹，与 `U doctor` 的“Key-bound TLS certificate”一节或服务启动日志（`key-bound TLS certificate SHA-256 …`）一致后再继续。想彻底消除提示，就给服务器配域名和 CA 证书，用域名打开。
 
@@ -203,8 +204,97 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 | 设备 | 绑定到账号、解绑、在正式 / 测试渠道之间切换、登记网卡 MAC（远程唤醒用）、推送升级 |
 | 版本 | 上传已签名的版本（安装包 + 清单 + 签名，检查同 `release add`；需要服务器配置了发布公钥）、把测试版转为正式版（需要重新签名的版本会提示 `needs_resign`，改用 `release reissue`）、撤回 |
 | 访问记录（告警） | 标记已处理；概览显示未处理告警数 |
+| 中继 | 添加、修改、启用 / 停用、删除中继，测试（从服务器测 TCP 和 UDP），生成、换新、撤销报到令牌 |
+| DDNS | 新建、改名、删除配置，保存 Secret，测试（只读），立即更新，启用 / 停用 |
+| 设置 | 管理台白名单：添加、移除局域网地址或网段 |
 
 每次修改都要在弹窗里再次输入当前管理员的密码（失败计入登录限流与锁定），请求还要带会话的 CSRF 令牌。修改立即生效（等同 `kill -USR1`），并记为告警 2004“网页管理台操作”推送给管理员；标记告警已处理只记录、不推送。重置自己的密码会结束当前网页会话，需重新登录。
+
+### 8.1 访问控制（管理台白名单）
+
+管理台只回应允许的来源，其余一律 404。允许的来源是下面三项的合并：
+
+- 服务器本机（回环），永远允许，所以白名单改错了也不会把自己锁在外面；
+- drop-in 里的 `QRD_ADMIN_WEB_ALLOW`（逗号或空格分隔的地址或网段），可以写任何地址，包括公网地址；
+- 管理台“设置 › 访问控制”里的白名单：只能加局域网范围内的地址或网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`、`fe80::/10`），最多 64 条，可带备注。页面同时只读显示 `QRD_ADMIN_WEB_ALLOW` 的值和你当前的地址。
+
+所以第一次可以从服务器本机打开管理台（例如经 SSH 隧道），把办公网段加进白名单，之后从内网直接访问。改白名单与其他修改一样要重输密码，并记告警 2004。命令行：
+
+```bash
+U admin-allow list
+U admin-allow add 192.168.1.0/24 office
+U admin-allow rm 192.168.1.0/24
+```
+
+来源地址按 `TRUSTED_PROXIES` 处理后的真实地址判断；被拒绝的来源在服务日志里记为 `admin console: <IP> is outside QRD_ADMIN_WEB_ALLOW and the whitelist`。
+
+### 8.2 DDNS
+
+服务器的公网地址会变（例如家庭宽带的 IPv6 前缀）时，QRDeskServer 可以自己把 DNS 记录更新成当前地址，字段与写法参照 ddns-go。在管理台“DDNS”页配置；可以建多套配置（最多 20 套），每套是一个 DNS 服务商账号，加 IPv4、IPv6 两部分。
+
+| 项 | 说明 |
+|---|---|
+| DNS 服务商 | 阿里云、DNSPod（腾讯云）、Cloudflare、华为云。后三家标“实验”（没有对真实服务验证过）：要先点“测试”并通过，之后 30 分钟内才能启用；新建时先保存为停用 |
+| AccessKey ID / Secret | Secret 只写：保存后只显示后 4 位，在数据库里用数据目录的 `secret.key` 加密。Cloudflare 用 API Token，填在 Secret，ID 不用填。建议在服务商处用只有 DNS 权限的子账号 |
+| TTL | 自动（服务商默认）、1 分钟、2 分钟、10 分钟、1 小时 |
+| IPv4 / IPv6 | 各自启用。获取方式：“网卡”（取本机网卡上的地址）或“接口”（依次访问查询网址，只接受 https，取返回内容里第一个合法地址）。IPv4 的结果必须是公网地址：私网、CGNAT（`100.64.0.0/10`）、回环等一律不更新 |
+| 地址选择（IPv6） | 留空为自动：只在全局单播地址里挑，临时地址和已废弃地址不算候选，SLAAC 稳定地址优先，其次 DHCPv6 地址；`@N` 取第 N 个候选；其他内容按正则匹配。页面上实时显示会选中哪个地址 |
+| 域名 | 每行一个：`rd.example.com`（自动判断主域）、`rd:example.com`（冒号前是主机名，后面是主域）、`example.com`（主域本身）。留空则这一族不更新；同一域名、同一记录类型不能出现在两套配置里 |
+| 检查间隔、与 DNS 比对 | 默认每 60 秒（可设 30–600 秒）取一次本机地址；地址没变时，每 30 次检查读一次服务商的记录核对 |
+
+工作方式：
+
+- 地址变了（或到了比对的次数、或点了“立即更新”）时，对每个域名查现有记录：已经是新地址就不动，不同就修改，没有就新建。
+- 用“网卡”方式取 IPv6 时，服务器用选中的地址作源地址访问查询网址，确认外面看到的就是这个地址；上游做了前缀转换时，发布外面看到的那个地址并记警告。
+- 失败后按 1、2、4…分钟退避，最长 30 分钟；连续 3 次失败记告警 2010，写入了记录时记告警 2011，两者都推送给管理员。
+- 页面的“状态”卡片显示每个域名当前的解析值、本机地址、出站验证结果、上次检查和更新的时间与结果、连续失败次数；“日志”区保留最近 50 条。服务日志里的对应行以 `ddns <配置名> v4:` / `v6:` 开头。
+
+新建与修改以网页为主；命令行用于查看、测试和应急：
+
+```bash
+U ddns list                 # 各套配置与上次结果
+U ddns show <名称>           # 一套配置与状态（不显示 Secret）
+U ddns ifaces               # 网卡、IPv6 地址标签，以及“自动”会选哪个
+U ddns secret <名称>         # 交互输入 Secret
+U ddns test <名称>           # 登录服务商并读记录，不做修改
+U ddns update-now <名称>     # 立即与 DNS 比对
+U ddns enable|disable|rm <名称>
+```
+
+### 8.3 中继名单与增加中继
+
+QRDeskServer 维护一份中继名单：服务文件 `-r` 给出的中继（管理台上只读，来源显示“服务文件 -r”），加上在管理台“中继”页或用 `U relay add` 添加的中继（最多 32 台）。
+
+- 服务器每 10 秒测一次各中继的 TCP、每分钟测一次 UDP（KCP 握手）；连不上的中继暂时不分配，全部连不上时照常分配。
+- 启用并在线的中继经签名的 caps 发给客户端；客户端最多缓存 1 小时，所以名单改动最迟 1 小时后到达所有客户端。
+- 客户端自己测到各中继的延迟（第 10 节的 `relay probe:`），打洞时服务器在两端都测到的中继里选延迟之和最小的一台，并附上最多 2 台备选；控制端连不上选中的中继时依次换备选。任一端没有测量数据（较旧的客户端、刚启动）时按轮询分配。被控端本机设置了中继服务器时仍用它自己的设置。
+- 控制端请求中继时，服务器只接受名单里启用的中继（`auto` 中继按它最近报到的地址）；名单为空时不做限制。
+
+命令行：`U relay list`、`U relay add <名称> <主机:端口>`、`U relay addr <名称> <主机:端口>`、`U relay enable|disable|rm <名称>`、`U relay test <名称|主机:端口>`。`relay list` 只列在管理台或用 `U` 添加的中继（服务文件 `-r` 的中继只在管理台显示）；`auto` 地址和报到令牌只能在管理台上操作。
+
+**增加一台中继**：
+
+1. 在中继主机上按 [install-server.md](install-server.md) 第 3、5 节建账号和目录，只需要 `QRDeskRelay` 程序和 `QRDeskRelay.service`。把单元文件里的 `-k _` 改成 `-k <服务器公钥>`（主服务器 `id_ed25519.pub` 的内容）：`-k _` 会在这台主机上生成一把新密钥，客户端的配对请求就对不上了。中继不需要服务器私钥。
+2. 防火墙放行这台主机的 TCP 和 UDP 21117（[install-server.md](install-server.md) 第 8 节）。
+3. 地址固定的中继：在“中继”页点“添加中继”，填名称和 `主机:端口`（IPv6 写成 `[2001:db8::20]:21117`），或执行 `U relay add relay2 rd2.example.com:21117`。用页面上的“测试”或 `U relay test relay2` 从服务器测一次 TCP 和 UDP。
+4. 地址会变的中继（例如只有动态 IPv6）：地址填 `auto`（只能在管理台填），再点这一行的“报到令牌”。对话框只显示一次令牌，并给出要写进中继主机 `/etc/systemd/system/QRDeskRelay.service.d/qrd.conf` 的几行：
+
+   ```ini
+   [Service]
+   Environment=QRD_RELAY_REGISTER=https://rd.example.com:21120
+   Environment=QRD_RELAY_TOKEN=<令牌>
+   Environment=QRD_RELAY_SERVER_KEY=<服务器公钥>
+   Environment=QRD_RELAY_CA=/home/QRDServer/tls/fullchain.pem
+   ```
+
+   然后在中继主机上执行 `systemctl daemon-reload && systemctl restart QRDeskRelay`。
+
+   - `QRD_RELAY_REGISTER` 必须是 `https://主机:端口`，不带路径。
+   - `QRD_RELAY_CA` 是在系统根证书之外额外信任的 CA 证书（PEM，可以是整条链）。主服务器用公共 CA 证书时删掉这一行；用私有 CA 时，改成中继主机上含该 CA 证书的文件。
+   - 用 IP 打开管理台时，对话框给出的地址是 IP（如 `https://192.168.1.10:21120`），并且没有 `QRD_RELAY_CA` 这一行：中继凭 `QRD_RELAY_SERVER_KEY`（服务器公钥，即客户端的 Key）认主服务器的 Key 绑定证书。`QRD_RELAY_SERVER_KEY` 只在 Linux 上支持。
+   - 中继每 30 秒报到一次：版本、端口、UDP 是否开启、会话数、当前流量、本机的稳定全局 IPv6 和公网 IPv4。`auto` 中继按报到里第一个可路由的地址分配（没有就用报到连接的来源地址），90 秒没报到就移出名单。
+   - 成功时中继日志有 `relay registration: ok, handed out as …`，页面的“报到”列显示“已报到”。“换新令牌”后旧令牌立即失效；“撤销令牌”后这台中继的报到会被拒绝，同时删掉中继主机上的这几行。地址固定的中继也可以配令牌，用来在页面上显示版本、会话数和流量。
+5. 客户端不需要任何设置。
 
 ## 9. 常见问题
 
@@ -214,6 +304,10 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 | 向导报证书问题 | 填的是域名时：证书是否覆盖该域名、是否过期；公开编译的客户端只认公共 CA。填的是 IP 时：是否填了 Key（用 IP 必须填）；服务端是否关了 Key 绑定证书（`QRD_TLS_PINNED=N`），用 `U doctor` 看“Key-bound TLS certificate”一节 |
 | 向导报“服务器证书绑定的是另一个 Key” | 客户端填的 Key 与这台服务器的 `id_ed25519.pub` 不一致，或者连到的不是你的服务器 |
 | UDP 中继不通（警告） | 防火墙 / 路由器是否放行中继端口的 UDP；不通时自动退回 TCP 中继 |
+| 管理台打不开（404） | 是否设了 `QRD_ADMIN_WEB=Y`；用的是否 HTTPS 端口（明文端口不提供管理台）；来源地址是否在 `QRD_ADMIN_WEB_ALLOW` 或白名单里（第 8.1 节），服务日志里有 `admin console: <IP> is outside QRD_ADMIN_WEB_ALLOW and the whitelist`；经反向代理访问时，代理的地址要在 `TRUSTED_PROXIES` 里 |
+| DDNS 没有更新记录 | “DDNS”页的状态与日志，或 `U ddns show <名称>`；这一族的域名框是否填了；“实验”服务商是否测试通过后启用了；`U ddns test <名称>` 能否登录服务商并读到记录；“网卡”方式下 `U ddns ifaces` 有没有候选地址；IPv4 取到的是否公网地址。连续失败 3 次会有告警 2010 |
+| 中继报到不成功 | 看中继主机 `QRDeskRelay.log` 里的 `relay registration:` 行：`HTTP 401` 是令牌不对、已换新或已撤销（主服务器记告警 2013）；`HTTP 403 relay disabled` 是这台中继在名单里被停用；`certificate is bound to a different server key` 是 `QRD_RELAY_SERVER_KEY` 不是主服务器的公钥，或者连到的不是你的服务器；其他证书错误时，用域名报到要检查 `QRD_RELAY_CA`，用 IP 报到要设 `QRD_RELAY_SERVER_KEY`；`relay registration disabled: …` 是配置有误（例如 `QRD_RELAY_REGISTER must be https://host:port`，或在非 Linux 主机上用了 `QRD_RELAY_SERVER_KEY`） |
+| 新加的中继从来没被选中 | “中继”页这一行是否启用、“分配中”；`auto` 中继是否“已报到”。择优要求两端客户端都测到这台中继（第 10 节 `relay probe:`）：只有 IPv6 地址的中继，没有公网 IPv6 的设备测不到；两端都要是支持测量的版本，否则按轮询分配。服务日志里的 `relay pick for <ID>: …` 行给出选中的中继、两端延迟和备选。被控端本机设了中继服务器时只用它自己的 |
 | 设备显示离线 | 设备日志里是否在注册；服务器 21116/udp 是否可达 |
 | 同账号仍要密码 | 两台设备是否都登录并绑定了同一账号（`U user devices`）；账号是否启用；服务器设了 `QRD_RDV_P1=N` 时，发起连接的一端必须是支持新式证明的版本；设备换过公钥会被解除绑定（告警 2005），在那台设备上重新登录即可 |
 | 设备不提示新版本 | `U release list` 有无该平台更高的 build；设备的渠道（`release target`，以及设备本机记住的 `qrd-update-channel`）；设备 build 是否低于清单的 `min_from_build`；客户端是否编译时带了发布公钥（没有就不检查更新）。设备发现新版本时 `server` 日志里有一行 `qrd_update: build N available`；清单被拒时日志写原因，例如 `older than 180 days`（要续期）、`issued in the future`（设备时钟不对）、`release is for the "test" channel; this device follows "stable"`。服务器设了 `QRD_SIG_NONCE=Y` 时，较旧的客户端检查更新会被拒，只能手动安装 |
@@ -261,5 +355,7 @@ findstr /c:"used to establish" /c:"network changed" /c:"path:" "%APPDATA%\QRDesk
 | `path:` | 会话中择优与切换：`migration on`、`looking for a better path`、`now on …`、`switching back`、`resumed on …` 等（控制端主窗口日志） |
 | `wake <ID>: N packet(s) sent from this machine` | 本机发出的唤醒包（主窗口日志） |
 | `qrd_update:` | 检查更新、下载、安装（被控进程的 `server` 日志） |
+| `relay probe:` | 本机测到的各中继延迟，例如 `1=23ms+udp 2=no_ipv6`（主窗口和 `server` 日志各测各的） |
+| `relay … failed (…), trying the next one` | 选中的中继连不上，换服务器给的备选中继（控制端） |
 
 提问时可以附上“设置 › 关于 › 复制诊断信息”的内容（不含密钥和密码）和上面这些日志行。

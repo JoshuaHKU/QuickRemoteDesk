@@ -255,7 +255,7 @@ Write `Y` or `N` for these; a wrong value is not warned about.
 
 | Variable | Default | Description |
 |---|---|---|
-| `API_BIND` | all interfaces | Local IP both API listeners bind to. |
+| `API_BIND` | `0.0.0.0` (all IPv4 interfaces) | Local IP both API listeners bind to. Set `::` to accept IPv6 too: on Linux (default `net.ipv6.bindv6only=0`) `::` listens on IPv4 and IPv6 at once. |
 | `QRD_TLS_PORT` | `PORT+4` | HTTPS API port (TLS terminated in-process with rustls). `0` disables TLS. If the CA certificate cannot be loaded, the TLS listener starts with the key-bound certificate alone (see `QRD_TLS_PINNED`) and keeps retrying the CA certificate; with `QRD_TLS_PINNED=N` (or no server key) it waits and retries as before. The plain listener is unaffected. |
 | `QRD_TLS_CERT` | `/home/QRDServer/tls/fullchain.pem` | PEM certificate chain, leaf first. |
 | `QRD_TLS_KEY` | `/home/QRDServer/tls/key.pem` | PEM private key: PKCS#8, RSA (PKCS#1) or SEC1 EC (`openssl ecparam` / acme.sh output) all work. |
@@ -431,8 +431,9 @@ that message names. The ID server forwards the request only if:
 - the target is registered and online (registered within the last 30 s, as for
   punch-hole requests); otherwise it answers with the refusal "Remote desktop is
   offline";
-- the relay named is one of `-r` / `RELAY-SERVERS` (or `local-ip` when `--mask`
-  is set). Names are compared as clients resolve them: host case-insensitive,
+- the relay named is in the effective relay list: `-r` / `RELAY-SERVERS` plus
+  the relays added in the web console or with `QRDesk-utils relay` (or
+  `local-ip` when `--mask` is set). Names are compared as clients resolve them: host case-insensitive,
   trailing dot ignored, IP literals in canonical form, a missing port meaning
   `21117`. So with `-r rd.example.com:41117`, `RD.Example.com:41117` matches but
   `rd.example.com` (port 21117) does not. Anything else is refused with "Relay

@@ -59,7 +59,7 @@ sudo chown root:qrdesk /home/QRDServer/tls && sudo chmod 750 /home/QRDServer/tls
 | 目录 | 内容 |
 |---|---|
 | `bin/` | 三个程序（root 所有，服务账号只读） |
-| `data/` | 工作目录：数据库、服务器密钥 `id_ed25519`、Key 绑定证书 `qrd-tls-pinned.crt` / `qrd-tls-pinned.key`（自动生成）、版本文件 `releases/`、`.env` |
+| `data/` | 工作目录：数据库、服务器密钥 `id_ed25519`、Key 绑定证书 `qrd-tls-pinned.crt` / `qrd-tls-pinned.key`（自动生成）、DDNS 密钥的加密钥匙 `secret.key`（第一次保存 DDNS Secret 时生成）、版本文件 `releases/`、`.env` |
 | `tls/` | CA 证书 `fullchain.pem`、`key.pem`（可选；私钥 0640，属组 qrdesk） |
 | `logs/` | 服务日志 |
 | `backup/` | 加密备份 |
@@ -73,13 +73,15 @@ sudo chown root:qrdesk /home/QRDServer/tls && sudo chmod 750 /home/QRDServer/tls
 
 没有 CA 证书时，HTTPS 接口直接以 Key 绑定证书启动。浏览器用 IP 打开管理台会提示证书不受信任，处理办法见第 7 节。
 
+Key 绑定证书的两个文件不需要备份（加密备份里也没有它们）：丢了或删了，服务下次启动时生成一张新的，SHA-256 指纹随之改变。客户端（以及设了 `QRD_RELAY_SERVER_KEY` 的中继）凭 Key 校验，不受影响；只有浏览器要按新指纹重新核对。数据目录不可写时，证书只保存在内存里，每次启动换一张，日志里有警告。
+
 要用 CA 证书时，把证书链（叶证书在前）放到 `/home/QRDServer/tls/fullchain.pem`，私钥放到 `key.pem`。私钥支持 PKCS#8、RSA（PKCS#1）和 SEC1 EC。
 
 用 acme.sh 续期时，把 reloadcmd 设成 `systemctl reload QRDeskServer`：服务收到 SIGHUP 重新加载证书，不断开现有连接。不设也行，服务每 10 分钟检查证书文件是否变化。证书 20 天内到期时服务器会给管理员推送告警。
 
 ## 5. systemd
 
-仓库的 `server/systemd/` 里有现成的单元文件（基准端口 21116、中继 21117）。先把 `QRDeskServer.service` 里 `-r rd.example.com:21117` 的域名改成你的，需要时再按开头的说明改端口（两个单元都要改），然后安装：
+仓库的 `server/systemd/` 里有现成的单元文件，写的是基准端口 41116、中继 41117（`install.sh` 安装时会按 `--port` 改写，手工安装则要自己改）。先把 `QRDeskServer.service` 里 `-r rd.example.com:41117` 的域名和两个单元里的端口改成你的（按本文的默认值就是 `-p 21116`、`-r rd.example.com:21117` 和中继的 `-p 21117`），然后安装：
 
 ```bash
 sudo cp server/systemd/QRDeskServer.service server/systemd/QRDeskRelay.service /etc/systemd/system/
@@ -124,8 +126,10 @@ sudo -u qrdesk bash -c 'cd /home/QRDServer/data && /home/QRDServer/bin/QRDesk-ut
 
 可选：
 
-- 网页管理台：`QRD_ADMIN_WEB=Y`，默认只允许从服务器本机访问，要在内网访问须用 `QRD_ADMIN_WEB_ALLOW` 指定来源网段（如 `192.168.1.0/24`）；然后访问 `https://rd.example.com:21120/admin/`。只用 IP 时访问 `https://192.168.1.10:21120/admin/`：浏览器不认 Key 绑定证书，会提示连接不安全；先在浏览器的证书详情里核对 SHA-256 指纹与 `doctor`（第 6 节）或服务日志里的一致，再继续访问。
+- 网页管理台：`QRD_ADMIN_WEB=Y`，默认只允许从服务器本机访问，要在内网访问须用 `QRD_ADMIN_WEB_ALLOW` 指定来源网段（如 `192.168.1.0/24`），或者先从本机（例如经 SSH 隧道）打开管理台，在“设置 › 访问控制”里加入局域网地址或网段（见 [operations.md](operations.md) 第 8.1 节）；然后访问 `https://rd.example.com:21120/admin/`。只用 IP 时访问 `https://192.168.1.10:21120/admin/`：浏览器不认 Key 绑定证书，会提示连接不安全；先在浏览器的证书详情里核对 SHA-256 指纹与 `doctor`（第 6 节）或服务日志里的一致，再继续访问。
 - 加密备份：见 [operations.md](operations.md) 第 6 节。
+- DDNS：服务器的公网 IPv6 / IPv4 会变时，由服务端自己更新 DNS 记录，在管理台的“DDNS”页配置，见 [operations.md](operations.md) 第 8.2 节。
+- 更多中继：在管理台的“中继”页维护中继名单，另一台主机上的中继可以向本服务器报到，见 [operations.md](operations.md) 第 8.3 节。
 - 点对点辅助：`UDP_PUNCH`（UDP 打洞）和 `QRD_IPV6_PUNCH`（转发双方的公网 IPv6 地址，让两端经 IPv6 直连）默认都开，一般不用改；服务器本身不需要 IPv6。设成 `N` 时客户端只走 IPv4 打洞或中继。
 
 ## 8. 防火墙示例（ufw）
@@ -140,4 +144,6 @@ sudo ufw allow 21116:21117/udp
 
 **不要**对外开放 WebSocket 端口 21118/21119：它们只给本机或内网的反向代理（WSS）用，而且代理的地址必须写进 `TRUSTED_PROXIES`，`X-Real-IP` / `X-Forwarded-For` 才会被采信。这与 `install.sh` 结束时打印的端口清单一致。
 
-只在内网使用管理台时，不需要额外放行：它和 HTTPS 接口同端口，靠 `QRD_ADMIN_WEB_ALLOW` 限制来源。
+只在内网使用管理台时，不需要额外放行：它和 HTTPS 接口同端口，靠 `QRD_ADMIN_WEB_ALLOW` 和管理台白名单限制来源。
+
+只跑中继的另一台主机只需放行中继端口：TCP 和 UDP 的 21117（`sudo ufw allow 21117/tcp`、`sudo ufw allow 21117/udp`）；它向主服务器报到时是出站连接主服务器的 21120，不需要入站规则。开了 DDNS 的服务器要能出站访问 HTTPS（DNS 服务商的接口和查询公网地址的网址）。

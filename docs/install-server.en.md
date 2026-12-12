@@ -59,7 +59,7 @@ sudo chown root:qrdesk /home/QRDServer/tls && sudo chmod 750 /home/QRDServer/tls
 | Directory | Contents |
 |---|---|
 | `bin/` | The three programs (owned by root, read-only for the service account) |
-| `data/` | Working directory: database, server key `id_ed25519`, key-bound certificate `qrd-tls-pinned.crt` / `qrd-tls-pinned.key` (generated automatically), release files `releases/`, `.env` |
+| `data/` | Working directory: database, server key `id_ed25519`, key-bound certificate `qrd-tls-pinned.crt` / `qrd-tls-pinned.key` (generated automatically), the key that encrypts DDNS secrets `secret.key` (created when a DDNS secret is first saved), release files `releases/`, `.env` |
 | `tls/` | CA certificate `fullchain.pem`, `key.pem` (optional; private key 0640, group qrdesk) |
 | `logs/` | Service logs |
 | `backup/` | Encrypted backups |
@@ -73,13 +73,15 @@ The account API (base port + 4, default 21120) has two certificates; the server 
 
 Without a CA certificate the HTTPS API starts right away with the key-bound certificate. Browsers opening the admin console by IP warn about the certificate; see section 7.
 
+The two key-bound certificate files need no backup (the encrypted backup does not contain them): if they are lost or deleted, the service creates a new certificate at its next start, with a new SHA-256 fingerprint. Clients (and relays with `QRD_RELAY_SERVER_KEY`) verify it with the Key and are not affected; only browsers need the new fingerprint checked again. If the data directory is not writable, the certificate is kept in memory only, a new one is made at every start, and the log warns about it.
+
 To use a CA certificate, put the certificate chain (leaf certificate first) at `/home/QRDServer/tls/fullchain.pem` and the private key at `key.pem`. PKCS#8, RSA (PKCS#1) and SEC1 EC private keys are supported.
 
 When renewing with acme.sh, set reloadcmd to `systemctl reload QRDeskServer`: on SIGHUP the service reloads the certificate without dropping existing connections. Leaving it unset also works: the service checks every 10 minutes whether the certificate files have changed. When the certificate expires within 20 days, the server sends an alert to the administrators.
 
 ## 5. systemd
 
-The repository's `server/systemd/` contains ready-made unit files (base port 21116, relay 21117). First change the domain in `-r rd.example.com:21117` in `QRDeskServer.service` to yours, change the ports if needed as described at the top (in both units), then install:
+The repository's `server/systemd/` contains ready-made unit files written for base port 41116 and relay 41117 (`install.sh` rewrites them from `--port`; when installing by hand, edit them yourself). Change the domain in `-r rd.example.com:41117` in `QRDeskServer.service` and the ports in both units to yours (with this guide's defaults: `-p 21116`, `-r rd.example.com:21117`, and `-p 21117` for the relay), then install:
 
 ```bash
 sudo cp server/systemd/QRDeskServer.service server/systemd/QRDeskRelay.service /etc/systemd/system/
@@ -124,8 +126,10 @@ Same-account access accepting only the new proof bound to the requesting device 
 
 Optional:
 
-- Web admin console: `QRD_ADMIN_WEB=Y`; by default only the server itself may reach it; for LAN access set `QRD_ADMIN_WEB_ALLOW` to the source subnets (e.g. `192.168.1.0/24`); then visit `https://rd.example.com:21120/admin/`. With an IP address only, visit `https://192.168.1.10:21120/admin/`: browsers do not trust the key-bound certificate and warn that the connection is not secure; compare the SHA-256 fingerprint in the browser's certificate details with the one from `doctor` (section 6) or the server log, then proceed.
+- Web admin console: `QRD_ADMIN_WEB=Y`; by default only the server itself may reach it; for LAN access set `QRD_ADMIN_WEB_ALLOW` to the source subnets (e.g. `192.168.1.0/24`), or first open the console from the server itself (for example through an SSH tunnel) and add LAN addresses or ranges under Settings › Access control (see section 8.1 of [operations.en.md](operations.en.md)); then visit `https://rd.example.com:21120/admin/`. With an IP address only, visit `https://192.168.1.10:21120/admin/`: browsers do not trust the key-bound certificate and warn that the connection is not secure; compare the SHA-256 fingerprint in the browser's certificate details with the one from `doctor` (section 6) or the server log, then proceed.
 - Encrypted backups: see section 6 of [operations.en.md](operations.en.md).
+- DDNS: when the server's public IPv6 / IPv4 address changes, the server updates the DNS records itself; configure it on the console's DDNS page, see section 8.2 of [operations.en.md](operations.en.md).
+- More relays: the relay list is kept on the console's Relays page, and a relay on another host can report to this server; see section 8.3 of [operations.en.md](operations.en.md).
 - P2P helpers: `UDP_PUNCH` (UDP hole punching) and `QRD_IPV6_PUNCH` (forward both peers' public IPv6 addresses so they can connect directly over IPv6) are both on by default and rarely need changing; the server itself needs no IPv6. Set to `N`, clients use only IPv4 punching or the relay.
 
 ## 8. Firewall example (ufw)
@@ -140,4 +144,6 @@ sudo ufw allow 21116:21117/udp
 
 Do **not** open the WebSocket ports 21118/21119 to the internet: they are for a reverse proxy (WSS) on this host or the LAN only, and the proxy's address must be in `TRUSTED_PROXIES` for `X-Real-IP` / `X-Forwarded-For` to count. This matches the port list `install.sh` prints when it finishes.
 
-If the admin console is only used on the internal network, nothing extra needs to be opened: it shares the port with the HTTPS API, and sources are restricted by `QRD_ADMIN_WEB_ALLOW`.
+If the admin console is only used on the internal network, nothing extra needs to be opened: it shares the port with the HTTPS API, and sources are restricted by `QRD_ADMIN_WEB_ALLOW` and the console whitelist.
+
+A second host that only runs a relay needs only the relay port open: TCP and UDP 21117 (`sudo ufw allow 21117/tcp`, `sudo ufw allow 21117/udp`); reporting to the main server is an outbound connection to the main server's 21120 and needs no inbound rule. A server with DDNS must be able to make outbound HTTPS connections (to the DNS provider's API and to the URLs that echo its public address).
