@@ -39,7 +39,7 @@ sudo ./install.sh --host 192.168.1.10 --port 21116
 
 - `--port` 是基准端口（默认 21116），其余端口按 [architecture.md](architecture.md) 第 2 节派生；`--bin` 指定程序所在目录（默认 `target/release`）；`--host` 接受域名、IPv4 或 IPv6（IPv6 在中继地址 `-r` 里会写成 `[2001:db8::10]:21117`），旧参数名 `--domain` 仍可用。`--cert` / `--key` 可选，要一起给；不给且 `tls/` 里没有证书时，脚本提示账号接口将使用 Key 绑定证书，以后要换成 CA 证书时自己放进 `tls/`（第 4 节）。
 - `--dry-run` 只打印将执行的命令；`--no-start` 装好不启动。
-- 备份单元会装好但定时器不启用：先按 [operations.md](operations.md) 第 6 节放好 `backup-recipients.txt` 再启用。
+- 备份单元总会装好；`data/backup-recipients.txt` 已存在并且装了 `age` 时，脚本同时启用定时器，否则结尾提示“not enabled”及原因。先按 [operations.md](operations.md) 第 6 节放好 `backup-recipients.txt`，再运行一次 `install.sh`（或手工 `systemctl enable --now qrdesk-backup.timer`）。
 - 再次运行即升级：数据目录、证书和 drop-in 不会被覆盖，旧程序留一份 `.prev`；正在运行的中继默认不重启（会断开中继会话），需要时加 `--restart-relay`。
 - 装完后照第 6 节取 Key、改管理员密码、自检。
 
@@ -92,7 +92,13 @@ sudo systemctl enable --now QRDeskServer QRDeskRelay
 
 - `-k _`：用工作目录下的 `id_ed25519`（首次启动自动生成），并要求客户端持有匹配的公钥。
 - 只用 IP 时，`-r` 写 `192.168.1.10:21117`；IPv6 要加方括号，如 `[2001:db8::10]:21117`。
-- 其他配置写在 `/home/QRDServer/data/.env` 或 systemd drop-in（`/etc/systemd/system/QRDeskServer.service.d/*.conf` 的 `Environment=`），全部选项见 [environment-variables.md](../server/docs/environment-variables.md)。
+- 其他配置写在 `/home/QRDServer/data/.env` 或 systemd drop-in（`/etc/systemd/system/QRDeskServer.service.d/*.conf` 的 `Environment=`），全部选项见 [environment-variables.md](../server/docs/environment-variables.md)。较新加入、运维常用的几项：
+  - `QRD_ROLE`（`primary` / `backup`，默认 primary）、`QRD_CLUSTER_PEER`（另一台的 `https://主机:端口`，即它的基准端口 +4；`backup` 时必填）、`QRD_CLUSTER_CA`（对端证书的 CA，PEM 文件；不设时用本机 `QRD_TLS_CERT` 证书链末尾的 CA）、`QRD_CLUSTER_ALLOW`（另外允许的集群来源网段；对端地址的同一 IPv6 /64 自动允许）、`QRD_CLUSTER_PUBLIC_CA`（默认 N；Y 时对端证书也可以是公共 CA 签发）：主备 ID 服务器，见 [operations.md](operations.md) 第 8.4 节。
+  - `QRD_RELAY_REQUIRE_KEY`（默认 N）：Y 时不带 Key 的中继请求一律拒绝，见 [operations.md](operations.md) 第 7.1 节。
+  - `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN`（8192 / 240）、`QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN`（4096 / 120）：信令与中继的连接总数和每个来源每分钟新建连接的上限（IPv6 按 /64，回环不受限）。
+  - `QRD_RUNTIME_CONSOLE`（默认 N）：回环上的文本运行时控制台。
+  - `QRD_BACKUP_FILE_MODE`（默认 0640，可选 0600 / 0640 / 0644）：写在 `qrdesk-backup.service` 的 drop-in 里。
+  - 中继的 `QRD_RELAY_REGISTER` 可以是逗号分隔的多个主服务器地址（主备 ID 服务器时同时向两台报到）。
 
 ## 6. 首次启动之后
 
@@ -130,6 +136,8 @@ sudo -u qrdesk bash -c 'cd /home/QRDServer/data && /home/QRDServer/bin/QRDesk-ut
 - 加密备份：见 [operations.md](operations.md) 第 6 节。
 - DDNS：服务器的公网 IPv6 / IPv4 会变时，由服务端自己更新 DNS 记录，在管理台的“DDNS”页配置，见 [operations.md](operations.md) 第 8.2 节。
 - 更多中继：在管理台的“中继”页维护中继名单，另一台主机上的中继可以向本服务器报到，见 [operations.md](operations.md) 第 8.3 节。
+- 备用 ID 服务器：再装一台 QRDeskServer 与本机共用服务器密钥、镜像账号数据，本机连不上时客户端自动改用它，见 [operations.md](operations.md) 第 8.4 节。
+- 全部设备都更新到当前客户端后，设 `QRD_RELAY_REQUIRE_KEY=Y`，不带 Key 的中继请求一律拒绝（见 [operations.md](operations.md) 第 7.1 节）。
 - 点对点辅助：`UDP_PUNCH`（UDP 打洞）和 `QRD_IPV6_PUNCH`（转发双方的公网 IPv6 地址，让两端经 IPv6 直连）默认都开，一般不用改；服务器本身不需要 IPv6。设成 `N` 时客户端只走 IPv4 打洞或中继。
 
 ## 8. 防火墙示例（ufw）
@@ -147,3 +155,7 @@ sudo ufw allow 21116:21117/udp
 只在内网使用管理台时，不需要额外放行：它和 HTTPS 接口同端口，靠 `QRD_ADMIN_WEB_ALLOW` 和管理台白名单限制来源。
 
 只跑中继的另一台主机只需放行中继端口：TCP 和 UDP 的 21117（`sudo ufw allow 21117/tcp`、`sudo ufw allow 21117/udp`）；它向主服务器报到时是出站连接主服务器的 21120，不需要入站规则。开了 DDNS 的服务器要能出站访问 HTTPS（DNS 服务商的接口和查询公网地址的网址）。
+
+备用 ID 服务器（[operations.md](operations.md) 第 8.4 节）与主服务器放行同样的端口（至少 21116 TCP/UDP、21120 TCP，本机跑中继时再加 21117 TCP/UDP）；两台服务器之间的 21120 要互通。
+
+客户端设备上的端口与这里无关：客户端开启“允许 IP 直接访问”时在本机监听 21118（明文），开启局域网加密连接时监听 21121，见 [install-client.md](install-client.md) 第 4.3 节。服务器的 WebSocket 端口恰好也是 21118，两者不是一回事。

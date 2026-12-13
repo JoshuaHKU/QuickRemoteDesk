@@ -39,7 +39,7 @@ sudo ./install.sh --host 192.168.1.10 --port 21116
 
 - `--port` is the base port (default 21116); the other ports are derived as in section 2 of [architecture.en.md](architecture.en.md). `--bin` is the directory holding the programs (default `target/release`). `--host` takes a domain, an IPv4 or an IPv6 address (an IPv6 address is written bracketed in the relay address `-r`, e.g. `[2001:db8::10]:21117`); the old name `--domain` still works. `--cert` / `--key` are optional and go together; without them and with no certificate in `tls/`, the script notes that the account API will use the key-bound certificate; to switch to a CA certificate later, put it into `tls/` yourself (section 4).
 - `--dry-run` only prints the commands that would be run; `--no-start` installs without starting.
-- The backup units are installed but the timer is left disabled: put `backup-recipients.txt` in place first (section 6 of [operations.en.md](operations.en.md)), then enable it.
+- The backup units are always installed; when `data/backup-recipients.txt` exists and `age` is installed the script also enables the timer, otherwise it ends with "not enabled" and the reason. Put `backup-recipients.txt` in place first (section 6 of [operations.en.md](operations.en.md)), then run `install.sh` again (or `systemctl enable --now qrdesk-backup.timer` by hand).
 - Running it again performs an upgrade: the data directory, certificates and drop-ins are not overwritten, and a `.prev` copy of the old programs is kept; a running relay is not restarted by default (that would drop relayed sessions); add `--restart-relay` when needed.
 - After installation, follow section 6 to get the Key, change the admin password and run the self-check.
 
@@ -92,7 +92,13 @@ sudo systemctl enable --now QRDeskServer QRDeskRelay
 
 - `-k _`: use `id_ed25519` in the working directory (generated automatically on first start), and require clients to hold the matching public key.
 - With an IP address only, write `-r 192.168.1.10:21117`; an IPv6 address needs brackets, e.g. `[2001:db8::10]:21117`.
-- Other settings go in `/home/QRDServer/data/.env` or a systemd drop-in (`Environment=` in `/etc/systemd/system/QRDeskServer.service.d/*.conf`); for all options see [environment-variables.md](../server/docs/environment-variables.md).
+- Other settings go in `/home/QRDServer/data/.env` or a systemd drop-in (`Environment=` in `/etc/systemd/system/QRDeskServer.service.d/*.conf`); for all options see [environment-variables.md](../server/docs/environment-variables.md). Newer ones that operators commonly need:
+  - `QRD_ROLE` (`primary` / `backup`, default primary), `QRD_CLUSTER_PEER` (the other server's `https://host:port`, i.e. its base port + 4; required for `backup`), `QRD_CLUSTER_CA` (CA of the peer's certificate, a PEM file; default: the CA at the end of this server's `QRD_TLS_CERT` chain), `QRD_CLUSTER_ALLOW` (extra allowed cluster source ranges; the same IPv6 /64 as the peer's address is allowed automatically), `QRD_CLUSTER_PUBLIC_CA` (default N; Y also accepts a peer certificate from a public CA): primary and backup ID servers, see section 8.4 of [operations.en.md](operations.en.md).
+  - `QRD_RELAY_REQUIRE_KEY` (default N): Y refuses relay requests without the Key, see section 7.1 of [operations.en.md](operations.en.md).
+  - `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN` (8192 / 240), `QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN` (4096 / 120): total connections and new connections per source per minute for signalling and relays (IPv6 per /64, loopback exempt).
+  - `QRD_RUNTIME_CONSOLE` (default N): the text runtime console on loopback.
+  - `QRD_BACKUP_FILE_MODE` (default 0640; 0600 / 0640 / 0644): set in a drop-in for `qrdesk-backup.service`.
+  - The relay's `QRD_RELAY_REGISTER` may list several main servers, comma-separated (with a backup ID server it reports to both).
 
 ## 6. After the first start
 
@@ -130,6 +136,8 @@ Optional:
 - Encrypted backups: see section 6 of [operations.en.md](operations.en.md).
 - DDNS: when the server's public IPv6 / IPv4 address changes, the server updates the DNS records itself; configure it on the console's DDNS page, see section 8.2 of [operations.en.md](operations.en.md).
 - More relays: the relay list is kept on the console's Relays page, and a relay on another host can report to this server; see section 8.3 of [operations.en.md](operations.en.md).
+- Backup ID server: a second QRDeskServer that shares this server's key and mirrors the account data; clients switch to it by themselves when this one cannot be reached, see section 8.4 of [operations.en.md](operations.en.md).
+- Once every device runs a current client, set `QRD_RELAY_REQUIRE_KEY=Y` so relay requests without the Key are refused (section 7.1 of [operations.en.md](operations.en.md)).
 - P2P helpers: `UDP_PUNCH` (UDP hole punching) and `QRD_IPV6_PUNCH` (forward both peers' public IPv6 addresses so they can connect directly over IPv6) are both on by default and rarely need changing; the server itself needs no IPv6. Set to `N`, clients use only IPv4 punching or the relay.
 
 ## 8. Firewall example (ufw)
@@ -147,3 +155,7 @@ Do **not** open the WebSocket ports 21118/21119 to the internet: they are for a 
 If the admin console is only used on the internal network, nothing extra needs to be opened: it shares the port with the HTTPS API, and sources are restricted by `QRD_ADMIN_WEB_ALLOW` and the console whitelist.
 
 A second host that only runs a relay needs only the relay port open: TCP and UDP 21117 (`sudo ufw allow 21117/tcp`, `sudo ufw allow 21117/udp`); reporting to the main server is an outbound connection to the main server's 21120 and needs no inbound rule. A server with DDNS must be able to make outbound HTTPS connections (to the DNS provider's API and to the URLs that echo its public address).
+
+A backup ID server (section 8.4 of [operations.en.md](operations.en.md)) opens the same ports as the primary (at least 21116 TCP/UDP and 21120 TCP, plus 21117 TCP/UDP if it runs a relay); 21120 must be reachable between the two servers.
+
+Ports on client devices are a separate matter: a client with "Enable direct IP access" listens on 21118 (plaintext) and one accepting encrypted LAN connections on 21121, see section 4.3 of [install-client.en.md](install-client.en.md). The server's WebSocket port happens to be 21118 too; the two are unrelated.

@@ -11,6 +11,8 @@ The client has no built-in server. On first launch a wizard pops up asking for y
 1. Run `QRDesk-<version>-install.exe` and follow the prompts (default `C:\Program Files\QRDesk`). The installer registers the Windows service, Start menu entries and the uninstall entry.
 2. You can also skip installation and run `QRDesk.exe` from the portable package (`-portable.zip`) directly. The portable version can only be controlled while the current user is logged in, and cannot update automatically.
 
+The installation directory, the portable zip and `QRDesk.app/Contents/Resources/` on macOS all carry `LICENSE.txt` (AGPL-3.0), `THIRD_PARTY_LICENSES.txt` and `SOURCE.txt` (how to get the source code).
+
 ### 1.1 Installers with a preset server
 
 Rename the installer to a file name carrying the server information; the configuration is written automatically during installation and the first step of the wizard is skipped:
@@ -60,11 +62,12 @@ A Mac with FileVault enabled stops at the pre-boot unlock screen after a restart
 
 ## 3. First-run wizard
 
-1. **Server**: enter the domain or IP address (e.g. `rs.example.com` or `192.168.1.10`) and the Key (the contents of the server's `id_ed25519.pub`). With an IP address **the Key is required**: the account API's certificate is verified with it. You can also paste a configuration string. Under "Advanced" you can specify the port, relay and API address separately.
+1. **Server**: enter the domain or IP address (e.g. `rd.example.com` or `192.168.1.10`) and the Key (the contents of the server's `id_ed25519.pub`). With an IP address **the Key is required**: the account API's certificate is verified with it. You can also paste a configuration string. Under "Advanced" you can specify the port, relay and API address separately.
 2. **Test connection**: checks in turn the signaling port and Key, relay TCP, relay UDP (failure is only a warning; it falls back to the TCP relay), and the HTTPS API's certificate and server signature. Each failed item gives a reason, for example "The certificate does not cover this domain" or "The server's certificate is bound to a different Key" (the Key is wrong, or this is not your server). When the certificate was not issued by a public CA (or the private CA built into internal builds) but authenticated by the server key, the result says "certificate verified with the Key". Once the HTTPS API item passes, and the server keeps a relay list, the result also lists those relays one by one: this device's latency, whether UDP works, and "fastest" on the fastest one; a relay with only IPv6 addresses shows "unreachable (no IPv6 on this device)" when this device has no IPv6.
+   Without a server, click "Use on the local network only (no server)" at the bottom of the wizard and confirm the explanation to enter LAN mode (section 4.3); the wizard no longer opens at start.
 3. **Log in** (can be skipped): after logging in, this device is bound to the account; devices of the same account connect to each other without a password and appear automatically in "My devices".
 
-Afterwards you can change the server and re-run the tests in Settings › Network.
+Afterwards you can change the server and re-run the tests in Settings › Network. With backup ID servers configured, the configuration string ("Export server config") carries an extra `ids` list; on import those backups are saved as manual entries.
 
 ## 4. Everyday use
 
@@ -75,7 +78,8 @@ Afterwards you can change the server and re-run the tests in Settings › Networ
 | Connect, view, transfer files, wake, restart, upgrade | Buttons and the "⋯" menu on the device card. An offline device that can be woken shows "Remote wake" (this computer sends the magic packet when it is on the same subnet, otherwise the server picks an online device of the account on that subnet to send it); when neither is possible it shows "Not wakeable" |
 | In-session quality, display, input and session actions | Toolbar at the top of the remote window; Ctrl+Shift+M (⌘⇧M on macOS) collapses the toolbar |
 | Controlled-side permissions and disconnecting | The controlled-side prompt window; it cannot be closed while there is a connection, but can be collapsed into a small edge-docked strip or minimized. A few seconds after a connection is authorized it gets out of the way by itself: minimized to the Dock on macOS, collapsed into the strip on Windows; a new connection, an incoming call or the last disconnect restores it. On devices that support a privacy screen, "Privacy screen now" hides this screen from the other side at once |
-| Permanent password, permission defaults, privacy screen, virtual display | Settings › This device |
+| Permanent password, permission defaults, privacy screen, virtual display | Settings › Incoming access. Privacy mode offers "Black screen" and "Show a notice" on both macOS and Windows (the text is set in the privacy-screen notice field, which now applies to Windows too); a Windows controlled side with the virtual display driver installed and running also offers "Virtual display" |
+| LAN mode, direct IP access, LAN devices with confirmed fingerprints | Settings › Network, Settings › Incoming access › Security, Settings › Remote control › LAN devices (see 4.3 below) |
 | Connection path (Automatic / Prefer direct (private network) / Always relay), Enable IPv6 P2P connection, Enable UDP hole punching, Disable UDP | Settings › Network › Advanced (see 4.1 below) |
 | Share the clipboard between remote devices of your account only | Settings › Remote control › Session windows. On by default: with several devices of your account open at once, text or an image copied on one can be pasted into another (this computer must be signed in; at most 8 MB per item); turned off, the clipboard is only synchronized between this computer and each device |
 | Updates | When a new version is available, "New version bN" appears in the navigation bar; automatic updates can be enabled in Settings › Updates (installed only between 2 and 5 am when there is no session), which also shows this device's update channel and the release date. At its first update check the device remembers the channel the server assigns (stable / test); from then on a stable device accepts only stable releases |
@@ -86,6 +90,8 @@ Afterwards you can change the server and re-run the tests in Settings › Networ
 
 - **Enable IPv6 P2P connection**: when both sides have public IPv6, connect directly over IPv6 even if IPv4 needs a relay. While not set by hand it follows the server: on if the server forwards IPv6 addresses (QRDeskServer does by default). Not used when the connection path is "Always relay". Sessions over IPv6 show the path "direct (IPv6)" in Recent and in the session stats bar.
 - **Relay choice**: when the server has several relays, the client measures this device's latency to each in the background (30 seconds after start, then every 10 minutes, and after a network change); when connecting, the server picks the relay by the sum of both ends' latencies, and an alternate is tried if it cannot be reached. Nothing needs to be set. With a relay server entered under "Advanced", this device always uses that one when it is the controlled side.
+- **Relay failover and the read-only list**: after connecting to a relay the controlling side waits at most 30 seconds for the other side to pair, then moves to the next alternate (and reports it to the server, which may alert the administrator). In the Settings › Network › ID/relay server dialog, a read-only list under the relay field shows the relays the server hands out with this device's latency, UDP and the fastest one; leave the field empty to use them.
+- **Backup ID servers**: in the same dialog, below the Key, is the "Backup ID servers" list. Backups registered on the server appear by themselves (marked "from the server", cannot be removed); "+" adds one by hand (address, optional API), saved only if it answers with the same Key as the primary. Each row shows whether it is reachable and its latency, and which one the account API is using. When the primary cannot be reached, the device registers, connects and signs in through a backup and moves back once the primary answers, without signing in again (server setup: section 8.4 of [operations.en.md](operations.en.md)).
 - **Enable UDP hole punching**: IPv4 UDP hole punching, off by default for a self-hosted server; worth trying on networks where IPv4 sessions often end up on the relay.
 - **Disable UDP**: this device registers with the server and stays online over TCP instead, for networks that block or limit UDP.
 - **Moving to a better path during a session**: a session starts on whichever path connects first (usually a picture in under a second), then measures the peer's other addresses in the background (for example private addresses on the same LAN or VPN) and, if one is clearly better, moves the session to it mid-way without dropping or signing in again; if it turns out worse it switches back within 15 s. The next connection to the same device takes the last result on the current network into account. Both sides need a version that supports it; it can be turned off from the command line with `--option qrd-path-migrate N` (`sudo -H` on macOS).
@@ -101,13 +107,36 @@ Settings › Account & security › tick "App password" and set a password (at l
 - The password is stored only as a hash in `QRDesk_applock.json` in this computer's configuration directory, is never sent to the server and cannot be recovered. **Forgotten password**: quit QRDesk, delete that file (other settings are kept) and open QRDesk again.
 - It is not encryption: the device list, sign-in state and other settings are stored as before, and anyone who can modify this user's configuration directory can remove it. Not available on mobile.
 
+### 4.3 LAN mode and direct IP access
+
+Without a server, or while it cannot be reached, devices on the same local network can connect by IP address. There are two ways; **prefer the encrypted LAN connection**:
+
+| | Encrypted LAN connection | Direct IP access |
+|---|---|---|
+| Turned on at the controlled side | Settings › Incoming access › Security › "Allow encrypted LAN connections" (on by default in LAN mode); "LAN port" can be changed | Settings › Incoming access › Security › "Enable direct IP access" (**off by default**); change "Port" and click "Apply" if needed |
+| Default port (on the client device, TCP) | 21121 (1024–65535 only, and not 21114–21120) | 21118 |
+| Encryption | Encrypted; on the first connection you compare the other device's fingerprint, afterwards a changed key is refused | **Not encrypted**, and the other side does not prove its identity; a "not encrypted" prompt must be confirmed before connecting |
+| Other side's password or click-to-accept still needed | Yes | Yes |
+
+**LAN mode**: click "Use on the local network only (no server)" in the first-run wizard, or turn on "LAN mode (no server)" in Settings › Network, and the device stops using a server: devices on the same network segment appear on the LAN page (cards marked "Encrypted LAN", "Plaintext only" or "Fingerprint checked"), and devices on other segments are added by IP or `IP:port` with "+" at the top right of the LAN page. There are no accounts, My devices, automatic updates or access records on a server; install new versions by hand. With a server configured, turning LAN mode on asks first and clears this device's server settings (the sign-in is kept but not used); saving a server later in the wizard or the settings leaves LAN mode.
+
+**Connecting**: type the other device's IP in the connection box, `IP:port` for a non-default port, `[address]:port` for IPv6. Without a port the encrypted port 21121 is tried first and, after 3 seconds without an answer, plaintext 21118 (with the "not encrypted" prompt). The first encrypted connection to a device shows its full fingerprint in the session window: continue only if it matches Settings › About on that device. If the device was reinstalled, the connection is refused with the reason: click "Forget" for it under Settings › Remote control › LAN devices, connect again and compare the new fingerprint. Confirmed devices are kept in `qrd_lan_pins.json` in the user configuration directory. In server mode, when connecting by ID fails and the device is on the local network and accepts encrypted connections, QRDesk offers to connect over the LAN instead; it never switches by itself.
+
+**Points to note**:
+
+- Both ports listen on **all addresses of the device, IPv6 included**. Many home routers let inbound IPv6 through, so the ports may be reachable from the internet: turn them off when not needed, or allow only the local network in the system firewall or router. **Do not** forward 21118 or 21121 on the router.
+- On Windows the firewall asks the first time the port is opened: tick "Private networks" only. macOS may ask whether QRDesk may accept incoming connections (choose "Allow"), and newer macOS versions may ask for "Local Network" access. For devices behind a firewall, allow the TCP port in question.
+- With direct IP access the picture, keystrokes and clipboard travel in plaintext, and anyone on the same network can eavesdrop or impersonate: use it only on a local network you trust, never on public networks, and turn it off afterwards; use the encrypted LAN connection whenever you can.
+- The controlled side still applies its password settings: use a strong permanent password or the one-time password, and click-to-accept for more safety; repeated wrong passwords are refused for a while.
+- Sessions over IP or the LAN are reported to the server by the controlled side too, but the server accepts records only from **devices signed in to an account**; devices that are not signed in, and devices in LAN mode, leave no access records.
+
 ## 5. File locations
 
 | Item | macOS | Windows |
 |---|---|---|
 | Program | `/Applications/QRDesk.app` | `C:\Program Files\QRDesk` |
 | User configuration | `~/Library/Preferences/com.quickremotedesk.QRDesk/` | `%APPDATA%\QRDesk\config\` |
-| App password, path memory | `QRDesk_applock.json`, `qrd_pathmem.json` in the user configuration directory | Same |
+| App password, path memory, LAN device fingerprints | `QRDesk_applock.json`, `qrd_pathmem.json`, `qrd_lan_pins.json` in the user configuration directory | Same |
 | Logs: main window and outgoing sessions (controlling side) | `~/Library/Logs/QRDesk/` | `%APPDATA%\QRDesk\log\` |
 | Logs: controlled process (controlled side) | `~/Library/Logs/QRDesk/server/` | `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\log\server\` (runs as SYSTEM; read it from an elevated Command Prompt) |
 | Logs: service | `/var/root/Library/Logs/QRDesk/service/` | `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\log\service\` |

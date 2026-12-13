@@ -60,6 +60,7 @@ U audit purge --days 90
 
 - Records are kept for 180 days by default (`AUDIT_RETENTION_DAYS`) and purged once an hour.
 - Users configure notification channels (WeCom, Bark, generic Webhook) in the client under Settings › Account & security › Alerts; alerts are sent to the account that owns the device. The server's own alerts (certificate about to expire, admin console logins, changes made in the admin console) are sent to all administrators.
+- Server alarms for the cluster and relays: 2012 the primary / backup mirror peer is unreachable or recovered (pushed), 2014 a cluster request was refused (recorded only), 2015 one device ID is a different installation on the two servers (pushed), 2016 controllers reported the same relay failing twice within 30 seconds (pushed, at most once per relay per 10 minutes); see sections 8.3 and 8.4.
 - Notification destinations must not resolve to a private network, loopback or this server. If you really need to deliver to a receiver on the internal network, list its host name in `NOTIFY_ALLOW_HOSTS`.
 
 ## 5. Release distribution
@@ -132,7 +133,11 @@ sudo systemctl daemon-reload && sudo systemctl enable --now qrdesk-backup.timer
 sudo systemctl start qrdesk-backup.service && ls -l /home/QRDServer/backup/
 ```
 
-A backup runs daily at 03:30 and the 14 most recent are kept. A backup includes: the database (a consistent copy made with `VACUUM INTO`), the server key pair, `release.pub`, `.env`, `secret.key` (opens the DDNS secrets in the database, section 8.2), the TLS files, and each release's manifest and signature (not the installers themselves; archive those separately). The key-bound certificate `qrd-tls-pinned.crt` / `.key` is not in the backup and does not need to be: the service makes a new one at start (with a new fingerprint, see section 4 of [install-server.en.md](install-server.en.md)).
+A backup runs daily at 03:30 and the 14 most recent are kept. A backup includes: the database (a consistent copy made with `VACUUM INTO`), the server key pair, `release.pub`, `.env`, `secret.key` (opens the DDNS secrets in the database, section 8.2), the TLS files, and each release's manifest and signature (not the installers themselves; archive those separately). The key-bound certificate `qrd-tls-pinned.crt` / `.key` is not in the backup and does not need to be: the service makes a new one at start (with a new fingerprint, see section 4 of [install-server.en.md](install-server.en.md)). The backup also includes the relay's `blacklist.txt` and `blocklist.txt` when present.
+
+When `install.sh` installs or upgrades and `data/backup-recipients.txt` exists and `age` is installed, it enables `qrdesk-backup.timer` by itself; otherwise it ends with a clear "not enabled" and the reason (a timer already enabled is never turned off).
+
+Backup files are 0640 (owner `qrdesk`) by default, a `.part` file being written is 0600, a newly created backup directory is 0750, and the backup unit sets `UMask=0027`. To change the file mode, set `Environment=QRD_BACKUP_FILE_MODE=0600|0640|0644` in a drop-in for `qrdesk-backup.service` (any other value means 0640).
 
 ### 6.2 Read-only backup pulling (optional)
 
@@ -143,6 +148,8 @@ restrict,command="/usr/local/bin/qrdesk-backup-serve" ssh-ed25519 AAAA... backup
 ```
 
 That key can then only `list` backups and `get <file-name>`, and cannot run any other command.
+
+The account must be able to read the backup files. Adding it to the `qrdesk` group would also let it read `data/`, which is not recommended. The backup directory is 0750 and the files 0640; grant just this account with ACLs: `setfacl -m u:qrdesk-backup:rx /home/QRDServer/backup`, plus a default ACL so later files are readable too: `setfacl -d -m u:qrdesk-backup:r /home/QRDServer/backup`. If it reads the files only through the "other" bits, set `QRD_BACKUP_FILE_MODE=0644` instead.
 
 ### 6.3 Restoring
 
@@ -183,11 +190,16 @@ If you installed with `install.sh`, running the same `install.sh` command again 
 
 When the database schema changes, the service migrates it automatically on start; `QRDesk-utils` refuses to operate on an old schema and asks you to start the service first.
 
+With primary and backup ID servers (section 8.4), upgrade both to the same version: the signature format of cluster requests changes with versions, and two different versions refuse each other (alarm 2014).
+
 ### 7.1 Version compatibility
 
 - Build the server and the clients from the same version of the source where possible. Clients hide features the server's signed caps do not list, so upgrading the server first and the clients afterwards is the safest order; the other way round, a new client on an old server merely lacks the new features (for example direct IPv6 or the local wake decision). See section 10 of [architecture.en.md](architecture.en.md).
 - The compatibility switches default to the strictest setting: `QRD_LOGIN_PLAIN=N` (login must be encrypted), `QRD_RDV_ONLY=Y` (signaling accepts only the rdv credential issued at login), `QRD_RDV_RAW=N` (one-time proofs only), `QRD_LISTPEERS_TOKEN=Y` (the device roster requires login). Every QRDesk client meets them. If a drop-in or `.env` still carries older settings that relax these switches, remove them and restart the service.
 - Two more switches are strict by default as well: `QRD_RDV_P1=N` (same-account access accepts only the new proof bound to the requesting device) and `QRD_SIG_NONCE=Y` (device-signed requests must carry a nonce). Every QRDesk client meets them. An older client without the new proof and nonce signatures cannot check for updates (install a new version by hand) and needs a password even for devices of the same account; setting `QRD_RDV_P1=Y` / `QRD_SIG_NONCE=N` for it weakens security and is not recommended.
+- `QRD_RELAY_REQUIRE_KEY` defaults to `N`. With `Y`, a relay request without the Key is refused ("Key mismatch"), as a punch request without it already is; current clients send the Key in this request, but older test builds of the controlling side can no longer be relayed through the server once it is `Y` (hole punching and direct connections still work). Turn it on after every device is updated; it has no effect when the server runs without `-k`.
+- Signalling and relays have connection limits (loopback exempt, IPv6 counted per /64 as one source): `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN` default to 8192 / 240 (total / new connections per source per minute), `QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN` to 4096 / 120. Raise them only for very many devices or many devices behind one address.
+- The text runtime console on loopback is off by default (`QRD_RUNTIME_CONSOLE=N`); use the admin console and `U` instead.
 - Upstream RustDesk clients are not supported; with the default settings they can neither log in nor fetch the device roster.
 
 ## 8. Web admin console
@@ -204,11 +216,13 @@ Changes you can make in the console (everything else is still done with `U`):
 | Devices | Bind to an account, unbind, move between the stable and test channels, register NIC MACs (for remote wake), push an upgrade |
 | Releases | Upload a signed release (installer + manifest + signature, checked like `release add`; needs a release public key configured on the server), promote a test release to stable (a release that has to be signed again reports `needs_resign`; use `release reissue`), withdraw a release |
 | Access records (alarms) | Mark handled; the overview shows the number of unhandled alarms |
-| Relays | Add, edit, enable / disable, remove relays, test (TCP and UDP from the server), create, renew or revoke a relay token |
+| Relays | Add, edit, enable / disable, remove relays, test (TCP and UDP from the server), create, renew or revoke a relay token; in the "Backup ID servers" section at the bottom, add, edit, enable / disable, remove backup ID servers (section 8.4) |
 | DDNS | Create, rename, delete configurations, save the secret, test (read-only), update now, enable / disable |
 | Settings | Console whitelist: add or remove LAN addresses or ranges |
 
 Every change asks for the current administrator's password again in a dialog (failures count towards the login rate limit and lockout), and the request must carry the session's CSRF token. Changes take effect at once (like `kill -USR1`) and are recorded as alarm 2004 "web console action", pushed to administrators; marking alarms handled is recorded but not pushed. Resetting your own password ends your web session; sign in again.
+
+On a backup server (`QRD_ROLE=backup`, section 8.4) the console header says "backup server", and changes that only the primary may make answer `backup_readonly`. The footer of the console and of its login page links to the source code (AGPL-3.0 section 13); the client installers and zips also carry `LICENSE.txt`, `THIRD_PARTY_LICENSES.txt` and `SOURCE.txt`.
 
 ### 8.1 Access control (console whitelist)
 
@@ -269,6 +283,8 @@ QRDeskServer keeps a relay list: the relays given with `-r` in the service file 
 - Enabled relays that are up go to clients in the signed caps; clients cache caps for up to 1 hour, so a change of the list reaches every client within an hour.
 - Clients measure their own latency to each relay (`relay probe:` in section 10). When punching, the server picks the relay with the lowest sum of both ends' latencies among those both ends measured, and adds up to 2 alternates; if the controlling side cannot reach the chosen relay, it tries the alternates in order. When either end has no measurements (an older client, just started), relays are handed out round robin. A controlled device with its own relay server set locally keeps using it.
 - When the controlling side requests a relay, the server accepts only enabled relays from the list (an `auto` relay at the address it last reported); with an empty list nothing is restricted.
+- Failover and alarm: once the controlling side has connected to the chosen relay and has an alternate left, it waits at most 30 seconds for the controlled side to pair; if that does not happen (or the relay cannot be reached) it moves to the next relay and reports the one it gave up in the new request. When the same relay is reported twice within 30 seconds, the server raises alarm 2016 "relay failed repeatedly within 30 seconds" and pushes it to administrators (at most once per relay per 10 minutes). Older clients do not report; they just never trigger the alarm.
+- In the client's Settings › Network › ID/relay server dialog, a read-only list under the relay field shows the relays the server hands out: name, address, this device's measured latency, whether UDP works, and the fastest one. Leave the relay field empty to use them.
 
 On the command line: `U relay list`, `U relay add <name> <host:port>`, `U relay addr <name> <host:port>`, `U relay enable|disable|rm <name>`, `U relay test <name|host:port>`. `relay list` shows only relays added through the console or `U` (relays from `-r` in the service file are listed by the console only); the `auto` address and relay tokens are available in the console only.
 
@@ -293,8 +309,79 @@ On the command line: `U relay list`, `U relay add <name> <host:port>`, `U relay 
    - `QRD_RELAY_CA` is a CA certificate (PEM, may be a whole chain) trusted in addition to the system roots. If the main server uses a public CA certificate, delete this line; with a private CA, point it at a file on the relay host that holds that CA certificate.
    - When the console was opened by IP address, the dialog gives the IP address (e.g. `https://192.168.1.10:21120`) and leaves out the `QRD_RELAY_CA` line: the relay accepts the main server's key-bound certificate by `QRD_RELAY_SERVER_KEY` (the server's public key, the clients' Key). `QRD_RELAY_SERVER_KEY` is supported on Linux only.
    - The relay reports every 30 seconds: version, port, whether UDP is on, sessions, current traffic, and the host's stable global IPv6 and public IPv4 addresses. An `auto` relay is handed out at the first routable address in its report (or else the source address of the report), and leaves the list after 90 seconds without a report.
+   - With a backup ID server (section 8.4) an `auto` relay must report to both: write `QRD_RELAY_REGISTER` as a comma-separated list, e.g. `https://rd.example.com:21120,https://backup.example.com:21120`; there is one heartbeat loop per server, and the token, `QRD_RELAY_CA` and `QRD_RELAY_SERVER_KEY` serve both. If any entry is malformed, reporting is not enabled at all.
    - On success the relay log shows `relay registration: ok, handed out as …` and the page's Reporting column shows "reporting". "New token" invalidates the old token at once; after "Revoke token" the relay's reports are refused, so remove these lines from the relay host as well. A relay with a fixed address may have a token too, so that the page shows its version, sessions and traffic.
 5. Clients need no settings.
+
+### 8.4 Primary and backup ID servers
+
+You can install a second QRDeskServer as a **backup ID server** (hot standby): both share the same server key, and the account data is mirrored between them continuously. When the primary cannot be reached, clients register, connect and call the account API through the backup by themselves; users change nothing.
+
+**Who does what**:
+
+| Function | Primary | Backup |
+|---|---|---|
+| Device registration, online state, hole punching, relay assignment, signed answers | ✓ | ✓ (devices register with both) |
+| Login, logout, My devices, same-account access, binding / unbinding / renaming devices, address book, notification channels, blacklist, access records and handling alarms | ✓ | ✓ (written locally, mirrored back to the primary) |
+| Creating / disabling / deleting accounts, changing passwords, granting admin; publishing and serving releases; the relay list; the ID server list | ✓ | Refused: a client changing its password is told to do it on the primary, the console answers `backup_readonly` ("This is the backup server; change this on the primary server"), `U` refuses |
+| Automatic updates | ✓ | Not served; update checks answer "no new version" |
+| DDNS, console whitelist, `secret.key` | Each server its own, not mirrored | Each server its own, not mirrored |
+
+**What is mirrored**: accounts, login tokens (except web console sessions), the device table, and access records and alarms (from the moment the backup joins) both ways; the relay list and the ID server list from primary to backup only; release files are not mirrored. On a conflict the newer change wins, the primary on a tie; one device ID that is a different installation on each server keeps the one registered first and raises alarm 2015. The first time the backup connects, a full snapshot from the primary **replaces** its own account and device data.
+
+**Steps** (both servers on the same server version, upgraded together; ports for the default base port 21116):
+
+1. **Back up both**: run `sudo systemctl start qrdesk-backup.service` on the primary; on the backup copy the whole `/home/QRDServer/data/` to a directory only root can read (its own accounts and devices will be replaced).
+2. **Share the server key**: stop `QRDeskServer` on the backup; copy the primary's `/home/QRDServer/data/id_ed25519` and `id_ed25519.pub` to the same path on the backup over a secure channel (`scp`), deleting any intermediate copy at once; then
+   ```bash
+   sudo chown qrdesk:qrdesk /home/QRDServer/data/id_ed25519*
+   sudo chmod 600 /home/QRDServer/data/id_ed25519
+   sudo chmod 644 /home/QRDServer/data/id_ed25519.pub
+   sudo rm -f /home/QRDServer/data/qrd-tls-pinned.*     # bound to the old key; made again at start
+   sha256sum /home/QRDServer/data/id_ed25519.pub          # must match on both (compare the public key only)
+   ```
+   A relay on the backup host needs this public key in `-k` and in `QRD_RELAY_SERVER_KEY`. **This is a second place holding the server private key**, and the backup will also hold every account's password hash: protect it like the primary.
+3. **Certificates**: the cluster channel is HTTPS (21120) and by default accepts the private CA certificate and the key-bound certificate (both servers have the same key, so the peer may be named by IP). If the private CA certificate is not at the end of `fullchain.pem`, put it at `/home/QRDServer/tls/ca.pem` on both and point `QRD_CLUSTER_CA` at it; set `QRD_CLUSTER_PUBLIC_CA=Y` if the peer uses a public CA certificate.
+4. **Drop-ins** (`/etc/systemd/system/QRDeskServer.service.d/qrd.conf`):
+   ```ini
+   # Primary
+   [Service]
+   Environment=QRD_CLUSTER_PEER=https://backup.example.com:21120
+   Environment=QRD_CLUSTER_CA=/home/QRDServer/tls/ca.pem
+   # If the backup's outgoing address changes (e.g. dynamic IPv6): the same /64 is allowed
+   # automatically, add other ranges here
+   # Environment=QRD_CLUSTER_ALLOW=2001:db8::/32
+
+   # Backup
+   [Service]
+   Environment=QRD_ROLE=backup
+   Environment=QRD_CLUSTER_PEER=https://rd.example.com:21120
+   Environment=QRD_CLUSTER_CA=/home/QRDServer/tls/ca.pem
+   ```
+   An IPv6-only backup also needs `API_BIND=::`. Run `systemctl daemon-reload` on both, **start the backup first, then restart** `QRDeskServer` on the primary (established sessions are not affected).
+5. **Firewall**: the backup must accept 21116 TCP/UDP, 21117 TCP/UDP (if it runs a relay) and 21120 TCP (clients call its account API while the primary is down). Cluster requests are accepted only from the addresses `QRD_CLUSTER_PEER` resolves to (for IPv6, the same /64 counts) plus `QRD_CLUSTER_ALLOW`, and must be signed with the server key, so 21120 needs no extra restriction. 21120 must be reachable between the two servers.
+6. **Check the mirror**: run `U cluster status` on both: `role` primary / backup and `state` `ok`; the backup's log shows once `cluster: replaced the account data with the primary's snapshot (…)`. The console's Self-check page shows the same in its "Primary / backup mirror" section. Rename a device on the primary's console and it shows on the backup within seconds.
+7. **Register the ID server list** (on the primary only):
+   ```bash
+   U idsrv add backup1 backup.example.com:21116                 # API defaults to port 21120 on the same host
+   # or: an IPv6 signalling address with a separate API
+   # U idsrv add backup1 [2001:db8::20]:21116 https://backup.example.com:21120
+   U idsrv list
+   U idsrv edit|enable|disable|rm …
+   ```
+   or add it in the "Backup ID servers" section at the bottom of the console's Relays page. The list travels in the signed caps; clients have it within an hour and show it as a "from the server" row in Settings › Network › ID/relay server.
+8. **Relays with the address `auto`**: relay presence and current addresses are not mirrored; only the server a relay reports to knows them. Let it report to both: `QRD_RELAY_REGISTER=https://rd.example.com:21120,https://backup.example.com:21120` (comma-separated, one heartbeat loop per server; the token, `QRD_RELAY_CA` and `QRD_RELAY_SERVER_KEY` serve both). Relays with a fixed address need no change; each server checks them itself.
+9. **Acceptance**: with `QRDeskServer` stopped on the primary, a controlling client connects through the backup after about 3 seconds; My devices still shows, and a password change is sent to the primary. After the primary starts again, the clients' account API moves back within 60 seconds, and bindings and renames made on the backup meanwhile appear on the primary.
+
+**Client behaviour**: the controlled side registers with every server and reconnects only the one that dropped; the controlling side gives the primary 3 seconds, then tries the backups in turn (3 seconds each), and if none answers gives the primary its full timeout. When the account API cannot reach the primary (or gets a 5xx) it moves to the first backup that answers, retries the primary every 60 seconds and moves back once it answers; login tokens work on both, so no new login is needed. Users can also add a backup by hand with "+" in Settings › Network › ID/relay server; it is saved only if it answers signed with the same Key. Older clients without backup support use the primary only and cannot connect while it is down.
+
+**Alarms**: 2012 cluster peer unreachable (3 pulls in a row failed) or recovered, pushed to administrators; 2014 cluster request refused (bad signature or source; once per source per 10 minutes, recorded only); 2015 one device ID is a different installation on the two servers, pushed to administrators.
+
+**Commands**: `U cluster status`; `U cluster resync` (on the backup: take a full snapshot at the next pull; on the primary: skip the backup's older changes and continue from its current position).
+
+**Rolling back**: remove the lines above from both drop-ins, `daemon-reload`, restart, and `U idsrv rm backup1` on the primary. To make the backup a standalone server again, restore its own `id_ed25519*` and database from the copy made in step 1.
+
+**If the key leaks**: if the server private key may have leaked, change it on both together: generate a new `id_ed25519`, copy it to the other server, and enter the new Key on every client. When the backup is retired, delete its `id_ed25519` and run `U idsrv rm` on the primary.
 
 ## 9. Troubleshooting
 
@@ -309,6 +396,9 @@ On the command line: `U relay list`, `U relay add <name> <host:port>`, `U relay 
 | A relay fails to report | Look at the `relay registration:` lines in `QRDeskRelay.log` on the relay host: `HTTP 401` means the token is wrong, renewed or revoked (the main server records alarm 2013); `HTTP 403 relay disabled` means this relay is disabled in the list; `certificate is bound to a different server key` means `QRD_RELAY_SERVER_KEY` is not the main server's public key, or this is not your server; for other certificate errors, check `QRD_RELAY_CA` when reporting by domain, and set `QRD_RELAY_SERVER_KEY` when reporting by IP; `relay registration disabled: …` means a configuration error (e.g. `QRD_RELAY_REGISTER must be https://host:port`, or `QRD_RELAY_SERVER_KEY` on a host that is not Linux) |
 | A newly added relay is never chosen | Is its row on the Relays page enabled and "Handed out"; is an `auto` relay "reporting". The choice needs both clients to have measured this relay (`relay probe:` in section 10): a device without public IPv6 cannot measure a relay that has only IPv6 addresses; both ends must run a version that measures, otherwise relays are handed out round robin. The service log line `relay pick for <ID>: …` gives the chosen relay, both ends' latencies and the alternates. A controlled device with its own relay server set locally uses only that one |
 | A device shows as offline | Does the device log show it registering; is the server's 21116/udp reachable |
+| The primary / backup mirror does not sync | The `state` in `U cluster status`: with `retrying` / `unreachable`, check that 21120 is reachable between the servers and that `QRD_CLUSTER_PEER` is `https://host:port`. If the peer logs `cluster: refused … from <IP>` (alarm 2014), check that the source is an address `QRD_CLUSTER_PEER` resolves to (otherwise add `QRD_CLUSTER_ALLOW`), that both have the same `id_ed25519.pub`, the same version, and clocks within 60 seconds. Two servers with no role set, or both with `QRD_ROLE=backup`, do not sync |
+| Clients do not show the backup ID server | Was it added with `U idsrv add` on the **primary** and enabled; clients get it within an hour with the caps; does the client version support backups (older ones use the primary only) |
+| Alarm 2016 (relay failing repeatedly) | Check the relay with `U relay test <name>` and the Relays page; look at the relay host's firewall and `QRDeskRelay.log`; disable it on the Relays page if needed |
 | Same account still asks for a password | Are both devices logged in and bound to the same account (`U user devices`); is the account enabled; with `QRD_RDV_P1=N` on the server the connecting side must run a version that sends the new proof; a device whose key was replaced loses its binding (alarm 2005) — sign in again on that device |
 | A device does not show a new version | Does `U release list` have a higher build for that platform; the device's channel (`release target`); is the device's build below the manifest's `min_from_build`; was the client built with a release public key (without one it never checks). When a device finds a new version its `server` log has a line `qrd_update: build N available`; when a manifest is refused the log gives the reason, e.g. `older than 180 days` (renew it), `issued in the future` (the device's clock is wrong) or `release is for the "test" channel; this device follows "stable"` (also check the device's `qrd-update-channel`). With `QRD_SIG_NONCE=Y` on the server, older clients' update checks are refused; install by hand |
 | Returned to the old version after an upgrade | `U release status` shows `rolled_back`: the new version failed to confirm it was healthy within 5 minutes; check the device log |

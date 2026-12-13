@@ -60,6 +60,7 @@ U audit purge --days 90
 
 - 记录默认保留 180 天（`AUDIT_RETENTION_DAYS`），每小时清理一次。
 - 用户在客户端“设置 › 账号与安全 › 提醒”里配置推送渠道（企业微信、Bark、通用 Webhook）；告警发给设备所属账号。服务器自身的告警（证书将到期、管理台登录、管理台上的修改）发给全部管理员。
+- 与集群和中继有关的服务器告警：2012 主备镜像的对端不可达或已恢复（推送）、2014 集群请求被拒绝（只记录）、2015 同一设备 ID 在两台服务器上是不同的安装（推送）、2016 同一台中继 30 秒内被控制端报告连接失败 2 次（推送，同一台中继 10 分钟最多一次），见第 8.3、8.4 节。
 - 推送目的地址不能解析到私网、回环或本服务器。确需推到内网接收端时，在 `NOTIFY_ALLOW_HOSTS` 里列出主机名。
 
 ## 5. 版本分发
@@ -132,7 +133,11 @@ sudo systemctl daemon-reload && sudo systemctl enable --now qrdesk-backup.timer
 sudo systemctl start qrdesk-backup.service && ls -l /home/QRDServer/backup/
 ```
 
-每天 03:30 备份一次，保留最近 14 份。备份包括：数据库（`VACUUM INTO` 的一致副本）、服务器密钥对、`release.pub`、`.env`、`secret.key`（解开数据库里的 DDNS Secret，第 8.2 节）、TLS 文件、每个版本的清单与签名（不含安装包本身，安装包请另行归档）。Key 绑定证书 `qrd-tls-pinned.crt` / `.key` 不在备份里，也不需要：服务启动时会重新生成（指纹会变，见 [install-server.md](install-server.md) 第 4 节）。
+每天 03:30 备份一次，保留最近 14 份。备份包括：数据库（`VACUUM INTO` 的一致副本）、服务器密钥对、`release.pub`、`.env`、`secret.key`（解开数据库里的 DDNS Secret，第 8.2 节）、TLS 文件、每个版本的清单与签名（不含安装包本身，安装包请另行归档）。Key 绑定证书 `qrd-tls-pinned.crt` / `.key` 不在备份里，也不需要：服务启动时会重新生成（指纹会变，见 [install-server.md](install-server.md) 第 4 节）。备份还包括中继的 `blacklist.txt`、`blocklist.txt`（有的话）。
+
+用 `install.sh` 安装或升级时，如果 `data/backup-recipients.txt` 已经存在、并且装了 `age`，脚本会自动启用 `qrdesk-backup.timer`；否则在结尾明确提示“not enabled”及原因（已启用的定时器不会被关掉）。
+
+备份文件默认权限 0640（属 `qrdesk`），写入中的 `.part` 文件为 0600，新建的备份目录为 0750，备份单元设了 `UMask=0027`。要改文件权限，在 `qrdesk-backup.service` 的 drop-in 里设 `Environment=QRD_BACKUP_FILE_MODE=0600|0640|0644`（其他值按 0640）。
 
 ### 6.2 只读拉取备份（可选）
 
@@ -143,6 +148,8 @@ restrict,command="/usr/local/bin/qrdesk-backup-serve" ssh-ed25519 AAAA... backup
 ```
 
 这把密钥就只能 `list` 备份和 `get <文件名>`，不能执行其他命令。
+
+这个账号要能读备份文件：加入 `qrdesk` 组会顺带能读 `data/`，不建议。备份目录是 0750、文件 0640，可以用 ACL 只放行它：`setfacl -m u:qrdesk-backup:rx /home/QRDServer/backup`，再加默认 ACL 让以后的文件也能读：`setfacl -d -m u:qrdesk-backup:r /home/QRDServer/backup`。只靠“其他人”位读文件时，改设 `QRD_BACKUP_FILE_MODE=0644`。
 
 ### 6.3 恢复
 
@@ -183,11 +190,16 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 
 数据库结构有变化时服务启动时自动迁移；`QRDesk-utils` 遇到旧结构会拒绝操作并提示先启动服务。
 
+配了主备 ID 服务器（第 8.4 节）时，两台要升级到同一版本：集群请求的签名格式随版本变化，版本不同的两台会互相拒绝（告警 2014）。
+
 ### 7.1 版本兼容
 
 - 服务端与客户端尽量用同一版本的源码编译。客户端按服务器签名的 caps 隐藏服务器不支持的功能，所以先升级服务端、后升级客户端最稳妥；反过来，新客户端连旧服务端也只是缺少新功能（例如 IPv6 直连、本机唤醒判断）。详见 [architecture.md](architecture.md) 第 10 节。
 - 兼容开关的默认值是最严格的：`QRD_LOGIN_PLAIN=N`（登录必须加密）、`QRD_RDV_ONLY=Y`（信令只认登录时签发的 rdv 凭据）、`QRD_RDV_RAW=N`（只认一次性证明）、`QRD_LISTPEERS_TOKEN=Y`（取设备名册必须登录）。所有 QRDesk 客户端都满足这些要求。如果 drop-in 或 `.env` 里还留着放宽这些开关的旧设置，删掉后重启服务。
 - 另两个开关默认也是严格的：`QRD_RDV_P1=N`（同账号免密只认绑定请求方设备的新式证明）、`QRD_SIG_NONCE=Y`（设备签名请求必须带 nonce）。所有 QRDesk 客户端都满足。不支持新式证明和 nonce 签名的旧客户端无法检查更新（只能手动安装新版），连同账号设备也要输密码；为它们设 `QRD_RDV_P1=Y`、`QRD_SIG_NONCE=N` 会降低安全性，不建议。
+- `QRD_RELAY_REQUIRE_KEY` 默认 `N`。设为 `Y` 后，不带 Key 的中继请求一律拒绝（“Key mismatch”），与打洞请求一致；当前的客户端都在这条请求里带 Key，更早的测试版控制端设 `Y` 后不能再经服务器走中继（打洞和直连不受影响）。全部设备都更新后再打开；服务器没有用 `-k` 启动时无效。
+- 信令与中继有连接数上限（回环不受限，IPv6 按 /64 计一个来源）：`QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN` 默认 8192 / 240（总数 / 每个来源每分钟新建），`QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN` 默认 4096 / 120。设备非常多或很多设备在同一出口地址后面时再调大。
+- 回环上的文本运行时控制台默认关闭（`QRD_RUNTIME_CONSOLE=N`），运维请用管理台和 `U`。
 - 上游 RustDesk 客户端不在支持范围，在默认设置下无法登录或取设备名册。
 
 ## 8. 网页管理台
@@ -204,11 +216,13 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 | 设备 | 绑定到账号、解绑、在正式 / 测试渠道之间切换、登记网卡 MAC（远程唤醒用）、推送升级 |
 | 版本 | 上传已签名的版本（安装包 + 清单 + 签名，检查同 `release add`；需要服务器配置了发布公钥）、把测试版转为正式版（需要重新签名的版本会提示 `needs_resign`，改用 `release reissue`）、撤回 |
 | 访问记录（告警） | 标记已处理；概览显示未处理告警数 |
-| 中继 | 添加、修改、启用 / 停用、删除中继，测试（从服务器测 TCP 和 UDP），生成、换新、撤销报到令牌 |
+| 中继 | 添加、修改、启用 / 停用、删除中继，测试（从服务器测 TCP 和 UDP），生成、换新、撤销报到令牌；页面下方“备用 ID 服务器”一节添加、修改、启用 / 停用、删除（第 8.4 节） |
 | DDNS | 新建、改名、删除配置，保存 Secret，测试（只读），立即更新，启用 / 停用 |
 | 设置 | 管理台白名单：添加、移除局域网地址或网段 |
 
 每次修改都要在弹窗里再次输入当前管理员的密码（失败计入登录限流与锁定），请求还要带会话的 CSRF 令牌。修改立即生效（等同 `kill -USR1`），并记为告警 2004“网页管理台操作”推送给管理员；标记告警已处理只记录、不推送。重置自己的密码会结束当前网页会话，需重新登录。
+
+备用服务器（`QRD_ROLE=backup`，第 8.4 节）的管理台页头标“备用服务器”，只能在主服务器上做的修改回 `backup_readonly`。管理台和登录页的页脚有源代码链接（AGPL-3.0 第 13 条）；客户端安装包和 zip 里也带 `LICENSE.txt`、`THIRD_PARTY_LICENSES.txt`、`SOURCE.txt`。
 
 ### 8.1 访问控制（管理台白名单）
 
@@ -269,6 +283,8 @@ QRDeskServer 维护一份中继名单：服务文件 `-r` 给出的中继（管�
 - 启用并在线的中继经签名的 caps 发给客户端；客户端最多缓存 1 小时，所以名单改动最迟 1 小时后到达所有客户端。
 - 客户端自己测到各中继的延迟（第 10 节的 `relay probe:`），打洞时服务器在两端都测到的中继里选延迟之和最小的一台，并附上最多 2 台备选；控制端连不上选中的中继时依次换备选。任一端没有测量数据（较旧的客户端、刚启动）时按轮询分配。被控端本机设置了中继服务器时仍用它自己的设置。
 - 控制端请求中继时，服务器只接受名单里启用的中继（`auto` 中继按它最近报到的地址）；名单为空时不做限制。
+- 切换与告警：控制端连上选中的中继后，如果还有备选，最多等 30 秒等被控端配对；等不到（或连不上这台中继）就换下一台，并在新的请求里报告刚放弃的那台。同一台中继 30 秒内被报告 2 次，服务器记告警 2016“中继 30 秒内连续连接失败”并推送给管理员（同一台中继 10 分钟最多一次）。较旧的客户端不报告，只是不会触发告警。
+- 客户端的“设置 › 网络 › ID/中继服务器”对话框里，中继输入框下面只读列出服务器给的中继：名称、地址、本机测得的延迟、UDP 是否可用、最快的一台；中继输入框留空就使用这些中继。
 
 命令行：`U relay list`、`U relay add <名称> <主机:端口>`、`U relay addr <名称> <主机:端口>`、`U relay enable|disable|rm <名称>`、`U relay test <名称|主机:端口>`。`relay list` 只列在管理台或用 `U` 添加的中继（服务文件 `-r` 的中继只在管理台显示）；`auto` 地址和报到令牌只能在管理台上操作。
 
@@ -293,8 +309,78 @@ QRDeskServer 维护一份中继名单：服务文件 `-r` 给出的中继（管�
    - `QRD_RELAY_CA` 是在系统根证书之外额外信任的 CA 证书（PEM，可以是整条链）。主服务器用公共 CA 证书时删掉这一行；用私有 CA 时，改成中继主机上含该 CA 证书的文件。
    - 用 IP 打开管理台时，对话框给出的地址是 IP（如 `https://192.168.1.10:21120`），并且没有 `QRD_RELAY_CA` 这一行：中继凭 `QRD_RELAY_SERVER_KEY`（服务器公钥，即客户端的 Key）认主服务器的 Key 绑定证书。`QRD_RELAY_SERVER_KEY` 只在 Linux 上支持。
    - 中继每 30 秒报到一次：版本、端口、UDP 是否开启、会话数、当前流量、本机的稳定全局 IPv6 和公网 IPv4。`auto` 中继按报到里第一个可路由的地址分配（没有就用报到连接的来源地址），90 秒没报到就移出名单。
+   - 配了备用 ID 服务器（第 8.4 节）时，`auto` 中继要同时向两台报到：`QRD_RELAY_REGISTER` 写成逗号分隔的列表，例如 `https://rd.example.com:21120,https://backup.example.com:21120`，每台一个心跳循环，令牌、`QRD_RELAY_CA`、`QRD_RELAY_SERVER_KEY` 通用；列表里任何一项格式不对时整个报到不启用。
    - 成功时中继日志有 `relay registration: ok, handed out as …`，页面的“报到”列显示“已报到”。“换新令牌”后旧令牌立即失效；“撤销令牌”后这台中继的报到会被拒绝，同时删掉中继主机上的这几行。地址固定的中继也可以配令牌，用来在页面上显示版本、会话数和流量。
 5. 客户端不需要任何设置。
+
+### 8.4 主备 ID 服务器
+
+可以再装一台 QRDeskServer 作为**备用 ID 服务器**（热备）：两台共用同一把服务器密钥，账号数据经集群镜像实时同步；主服务器连不上时，客户端自动改用备用服务器注册、建立连接和调用账号接口，用户不需要改任何设置。
+
+**两台的分工**：
+
+| 功能 | 主服务器 | 备用服务器 |
+|---|---|---|
+| 设备注册、在线状态、打洞、中继分配、签名应答 | ✓ | ✓（设备同时向两台注册） |
+| 登录、退出、我的设备、同账号免密、设备绑定 / 解绑 / 改名、地址簿、提醒渠道、黑名单、访问记录与告警处理 | ✓ | ✓（本地写入，经镜像回到主服务器） |
+| 新建 / 停用 / 删除账号、改密码、授予管理员；版本发布与分发；中继名单；ID 服务器名单 | ✓ | 拒绝：客户端改密码提示到主服务器上改，管理台回 `backup_readonly`（“这是备用服务器，此项只能在主服务器上修改”），`U` 直接拒绝 |
+| 自动更新 | ✓ | 不分发，检查更新回答“没有新版” |
+| DDNS、管理台白名单、`secret.key` | 各管各的，不镜像 | 各管各的，不镜像 |
+
+**镜像范围**：账号、登录令牌（网页管理台会话除外）、设备表、访问记录与告警（从加入时刻起）双向同步；中继名单和 ID 服务器名单只从主到备；版本文件不镜像。冲突时以更新时间新的为准，同一毫秒主服务器优先；同一设备 ID 在两台上是不同的安装时保留先注册的一方并记告警 2015。备用服务器第一次连上时会用主服务器的全量快照**整体替换**自己的账号与设备数据。
+
+**步骤**（两台都要是同一版本的服务端，同时升级；端口按默认基准 21116 写）：
+
+1. **先备份两台**：主服务器跑一次 `sudo systemctl start qrdesk-backup.service`；备用服务器把整个 `/home/QRDServer/data/` 拷一份到只有 root 能读的目录（它原有的账号与设备数据会被替换）。
+2. **共用服务器密钥**：停备用服务器的 `QRDeskServer`；把主服务器的 `/home/QRDServer/data/id_ed25519` 与 `id_ed25519.pub` 经安全通道（`scp`）拷到备用服务器的同一路径，中转副本用完立刻删除；然后
+   ```bash
+   sudo chown qrdesk:qrdesk /home/QRDServer/data/id_ed25519*
+   sudo chmod 600 /home/QRDServer/data/id_ed25519
+   sudo chmod 644 /home/QRDServer/data/id_ed25519.pub
+   sudo rm -f /home/QRDServer/data/qrd-tls-pinned.*     # 与旧密钥绑定，启动时自动重新生成
+   sha256sum /home/QRDServer/data/id_ed25519.pub          # 两台结果必须相同（只比公钥）
+   ```
+   备用服务器上的中继，`-k` 和 `QRD_RELAY_SERVER_KEY` 都要改成这把公钥。**这是第二处保存服务器私钥的地方**，备用服务器还会有全部账号的密码哈希，按主服务器同样的级别保护。
+3. **证书**：集群通道走 HTTPS（21120），默认接受私有 CA 证书和 Key 绑定证书（两台同 Key，所以对端可以直接写 IP）。私有 CA 的证书不在 `fullchain.pem` 末尾时，把它放到两台的 `/home/QRDServer/tls/ca.pem` 并用 `QRD_CLUSTER_CA` 指向它；对端用公共 CA 证书时设 `QRD_CLUSTER_PUBLIC_CA=Y`。
+4. **drop-in**（`/etc/systemd/system/QRDeskServer.service.d/qrd.conf`）：
+   ```ini
+   # 主服务器
+   [Service]
+   Environment=QRD_CLUSTER_PEER=https://backup.example.com:21120
+   Environment=QRD_CLUSTER_CA=/home/QRDServer/tls/ca.pem
+   # 备用服务器的出站地址会变（例如动态 IPv6）时：同一 /64 自动放行，其他网段加在这里
+   # Environment=QRD_CLUSTER_ALLOW=2001:db8::/32
+
+   # 备用服务器
+   [Service]
+   Environment=QRD_ROLE=backup
+   Environment=QRD_CLUSTER_PEER=https://rd.example.com:21120
+   Environment=QRD_CLUSTER_CA=/home/QRDServer/tls/ca.pem
+   ```
+   只有 IPv6 的备用服务器还要设 `API_BIND=::`。两台各 `systemctl daemon-reload`，**先启动备用服务器，再重启主服务器**的 `QRDeskServer`（不影响已建立的会话）。
+5. **防火墙**：备用服务器对外放行 21116 TCP/UDP、21117 TCP/UDP（若在本机跑中继）、21120 TCP（客户端在主服务器不可用时要调用它的账号接口）。集群请求只认 `QRD_CLUSTER_PEER` 解析出的地址（IPv6 同一 /64 也算）加 `QRD_CLUSTER_ALLOW`，并且要用服务器密钥签名，不必另外限制 21120。两台之间的 21120 要互通。
+6. **检查同步**：两台各运行 `U cluster status`：`role` 分别是 primary / backup，`state` 为 `ok`；备用服务器日志里有一次 `cluster: replaced the account data with the primary's snapshot (…)`。管理台“自检”页的“主备镜像”一节显示同样的状态。在主服务器管理台改一个设备名，几秒内在备用服务器上能看到。
+7. **登记 ID 服务器名单**（只能在主服务器上）：
+   ```bash
+   U idsrv add backup1 backup.example.com:21116                 # API 默认是同一主机的 21120
+   # 或者：信令用 IPv6 地址，API 另行指定
+   # U idsrv add backup1 [2001:db8::20]:21116 https://backup.example.com:21120
+   U idsrv list
+   U idsrv edit|enable|disable|rm …
+   ```
+   或在管理台“中继”页下方的“备用 ID 服务器”一节添加。名单随签名的 caps 下发，客户端最迟 1 小时后拿到，在“设置 › 网络 › ID/中继服务器”里显示为“来自服务器”的一行。
+8. **地址为 `auto` 的中继**：中继的在线状态和当前地址不镜像，只有它报到的那台服务器知道。让它同时向两台报到：`QRD_RELAY_REGISTER=https://rd.example.com:21120,https://backup.example.com:21120`（逗号分隔，每台一个心跳循环；令牌、`QRD_RELAY_CA`、`QRD_RELAY_SERVER_KEY` 两台通用）。地址固定的中继不用改，两台各自检查。
+9. **验收**：停主服务器的 `QRDeskServer` 后，主控端约 3 秒后经备用服务器连上被控端；“我的设备”照常显示，改密码提示到主服务器上改。启动主服务器后，客户端账号接口 60 秒内切回，停机期间在备用服务器上做的绑定、改名出现在主服务器上。
+
+**客户端的行为**：被控端向主、备每台都注册，一台断开只重连那一台；主控端先给主服务器 3 秒，再依次试备用服务器（各 3 秒），都不通时再给主服务器完整的超时。账号接口连不上主服务器（或回 5xx）时换到第一台能应答的备用服务器，之后每 60 秒试一次主服务器，恢复后切回；登录令牌两边都认，不用重新登录。用户也可以在“设置 › 网络 › ID/中继服务器”里用“+”手动加备用服务器，只有用同一把 Key 签名应答的才能保存。不支持备用服务器的旧客户端只连主服务器，主服务器停机时连不上。
+
+**告警**：2012 集群对端不可达（连续 3 次拉取失败）或已恢复，推送给管理员；2014 集群请求被拒绝（签名或来源不对，同一来源 10 分钟记一次，只记录）；2015 同一设备 ID 在两台上是不同的安装，推送给管理员。
+
+**命令**：`U cluster status`；`U cluster resync`（在备用服务器上：下次拉取时重新取全量快照；在主服务器上：跳过备用服务器较早的改动，从它当前的位置接着读）。
+
+**回退**：两台 drop-in 删掉上面几行，`daemon-reload` 后重启，主服务器上 `U idsrv rm backup1`。备用服务器要回到独立服务器时，从第 1 步的备份恢复它原来的 `id_ed25519*` 和数据库。
+
+**密钥泄露预案**：怀疑服务器私钥外泄时，两台要一起换钥：重新生成 `id_ed25519`、拷到另一台，所有客户端改填新 Key。备用服务器退役时删除它上面的 `id_ed25519`，并在主服务器上 `U idsrv rm`。
 
 ## 9. 常见问题
 
@@ -309,6 +395,9 @@ QRDeskServer 维护一份中继名单：服务文件 `-r` 给出的中继（管�
 | 中继报到不成功 | 看中继主机 `QRDeskRelay.log` 里的 `relay registration:` 行：`HTTP 401` 是令牌不对、已换新或已撤销（主服务器记告警 2013）；`HTTP 403 relay disabled` 是这台中继在名单里被停用；`certificate is bound to a different server key` 是 `QRD_RELAY_SERVER_KEY` 不是主服务器的公钥，或者连到的不是你的服务器；其他证书错误时，用域名报到要检查 `QRD_RELAY_CA`，用 IP 报到要设 `QRD_RELAY_SERVER_KEY`；`relay registration disabled: …` 是配置有误（例如 `QRD_RELAY_REGISTER must be https://host:port`，或在非 Linux 主机上用了 `QRD_RELAY_SERVER_KEY`） |
 | 新加的中继从来没被选中 | “中继”页这一行是否启用、“分配中”；`auto` 中继是否“已报到”。择优要求两端客户端都测到这台中继（第 10 节 `relay probe:`）：只有 IPv6 地址的中继，没有公网 IPv6 的设备测不到；两端都要是支持测量的版本，否则按轮询分配。服务日志里的 `relay pick for <ID>: …` 行给出选中的中继、两端延迟和备选。被控端本机设了中继服务器时只用它自己的 |
 | 设备显示离线 | 设备日志里是否在注册；服务器 21116/udp 是否可达 |
+| 主备镜像不同步 | `U cluster status` 的 `state`：`retrying` / `unreachable` 时检查两台之间 21120 是否互通、`QRD_CLUSTER_PEER` 是否 `https://主机:端口`；对端日志有 `cluster: refused … from <IP>`（告警 2014）时，看来源地址是否是 `QRD_CLUSTER_PEER` 解析出的地址（否则加 `QRD_CLUSTER_ALLOW`）、两台的 `id_ed25519.pub` 是否相同、版本是否一致、时钟是否相差超过 60 秒；两台都没设或都设了 `QRD_ROLE=backup` 时不同步 |
+| 客户端看不到备用 ID 服务器 | 是否在**主服务器**上 `U idsrv add` 并启用；客户端最迟 1 小时随 caps 拿到；客户端版本是否支持备用服务器（较旧的只连主服务器） |
+| 告警 2016（中继连续连接失败） | 用 `U relay test <名称>` 和“中继”页检查这台中继；看中继主机的防火墙和 `QRDeskRelay.log`；必要时先在“中继”页停用它 |
 | 同账号仍要密码 | 两台设备是否都登录并绑定了同一账号（`U user devices`）；账号是否启用；服务器设了 `QRD_RDV_P1=N` 时，发起连接的一端必须是支持新式证明的版本；设备换过公钥会被解除绑定（告警 2005），在那台设备上重新登录即可 |
 | 设备不提示新版本 | `U release list` 有无该平台更高的 build；设备的渠道（`release target`，以及设备本机记住的 `qrd-update-channel`）；设备 build 是否低于清单的 `min_from_build`；客户端是否编译时带了发布公钥（没有就不检查更新）。设备发现新版本时 `server` 日志里有一行 `qrd_update: build N available`；清单被拒时日志写原因，例如 `older than 180 days`（要续期）、`issued in the future`（设备时钟不对）、`release is for the "test" channel; this device follows "stable"`。服务器设了 `QRD_SIG_NONCE=Y` 时，较旧的客户端检查更新会被拒，只能手动安装 |
 | 升级后又回到旧版本 | `U release status` 显示 `rolled_back`：新版本没能在 5 分钟内确认健康，看设备日志 |
