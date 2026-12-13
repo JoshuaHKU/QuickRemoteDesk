@@ -331,9 +331,9 @@ mod fork_translation_tests {
             || k.starts_with("privacy_mode_impl_macos_")
     }
 
-    #[test]
-    fn fork_keys_in_every_language() {
-        let all: Vec<(&str, &HashMap<&str, &str>)> = vec![
+    fn all_languages() -> Vec<(&'static str, &'static HashMap<&'static str, &'static str>)> {
+        vec![
+            ("en", en::T.deref()),
             ("ar", ar::T.deref()),
             ("be", be::T.deref()),
             ("bg", bg::T.deref()),
@@ -382,7 +382,190 @@ mod fork_translation_tests {
             ("tw", tw::T.deref()),
             ("uk", uk::T.deref()),
             ("vi", vi::T.deref()),
+        ]
+    }
+
+    /// Doc 29 T1/T3: "RustDesk" in a translation is shown as the product
+    /// name; any other spelling ("rustdesk", "RUSTDESK") would reach the
+    /// user as is. Only the three keys that keep the upstream name on
+    /// purpose may carry it.
+    #[test]
+    fn direct_unreachable_carries_the_address() {
+        // What the client returns (client::qrd_direct_unreachable) and the
+        // Flutter dialog passes to translate() as one string.
+        let text = "qrd_direct_ip_unreachable {192.0.2.81:21118}";
+        for (locale, must) in [("zh-CN", "允许 IP 直接访问"), ("en-US", "Enable direct IP access")] {
+            let t = translate_locale(text.to_owned(), locale);
+            assert!(t.contains("192.0.2.81:21118"), "{locale}: {t}");
+            assert!(!t.contains("qrd_"), "{locale}: untranslated {t}");
+            // Only meaningful when the test HOME has no "lang" option set.
+            if hbb_common::config::LocalConfig::get_option("lang").is_empty() {
+                assert!(t.contains(must), "{locale}: {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_upstream_name_reaches_the_user() {
+        let mut leaks = Vec::new();
+        for (code, m) in all_languages() {
+            for (k, v) in m.iter() {
+                if k.starts_with("upgrade_rustdesk_server_pro")
+                    || *k == "powered_by_me"
+                    || *k == "qrd_about_license"
+                {
+                    continue;
+                }
+                if v.replace("RustDesk", "").to_lowercase().contains("rustdesk") {
+                    leaks.push(format!("{code}:{k}"));
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{} values show the upstream name: {:?}", leaks.len(), leaks);
+    }
+
+    /// Doc 29c batch 1: the keys the Rust side shows by name.
+    #[test]
+    fn qrd_29c_keys_translated() {
+        for k in [
+            crate::client::QrdInsecure::DirectIp.tip(),
+            crate::client::QrdInsecure::Unverified.tip(),
+            "qrd_no_server_key",
+            "qrd_direct_ip_plaintext_subtitle",
+        ] {
+            let en = en::T.get(k).copied().unwrap_or_default();
+            assert!(!en.is_empty(), "en lacks {k}");
+            for (code, m) in [
+                ("cn", cn::T.deref()),
+                ("tw", tw::T.deref()),
+                ("de", de::T.deref()),
+            ] {
+                let v = m.get(k).copied().unwrap_or_default();
+                assert!(!v.is_empty() && v != en, "{code}:{k} not translated");
+            }
+        }
+    }
+
+    /// Doc 30 (b50): the keys the Rust side shows by name, with their
+    /// placeholder kept in every language.
+    #[test]
+    fn qrd_lan_keys_translated() {
+        for k in [
+            "qrd_lan_fp_title {}",
+            "qrd_lan_fp_new {}",
+            "qrd_lan_key_changed {}",
+            "qrd_lan_unreachable {}",
+            "qrd_lan_offer_text {}",
+        ] {
+            let en = en::T.get(k).copied().unwrap_or_default();
+            assert!(en.contains("{}"), "en lacks {k}");
+            for (code, m) in [("cn", cn::T.deref()), ("tw", tw::T.deref()), ("de", de::T.deref())] {
+                let v = m.get(k).copied().unwrap_or_default();
+                assert!(v.contains("{}") && v != en, "{code}:{k} not translated");
+            }
+            for (code, m) in all_languages() {
+                let v = m.get(k).copied().unwrap_or_default();
+                assert!(v.is_empty() || v.contains("{}"), "{code}:{k} lost its placeholder");
+            }
+        }
+        assert!(crate::client::QRD_LAN_KEY_CHANGED == "qrd_lan_key_changed");
+        assert!(crate::client::QRD_LAN_UNREACHABLE == "qrd_lan_unreachable");
+    }
+
+    /// Doc 29d [04]: keys the Dart UI builds at run time (`'qrd_hint_path_$p'`
+    /// and the like) cannot be found by client/release/check-dart-keys.py, so
+    /// their value sets are listed here by hand. Each list mirrors a Dart (or
+    /// Rust) source named in the comment; change both together.
+    #[test]
+    fn dynamic_key_families() {
+        let families: &[(&str, &[&str])] = &[
+            // qrd_last_path.dart qrdPathOf; qrd_quality.dart, my_devices_view.dart
+            ("qrd_hint_path_", &["direct", "ipv6", "private", "relay"]),
+            ("qrd_path_", &["direct", "ipv6", "private", "relay"]),
+            // network_tab.dart
+            ("qrd_path_prefer_", &["auto", "private", "relay"]),
+            // qrd_api.dart kQrdErrorCodes
+            (
+                "qrd_err_",
+                &[
+                    "not_logged_in",
+                    "forbidden",
+                    "offline",
+                    "https_required",
+                    "login_required",
+                    "rate_limited",
+                    "bad_url",
+                    "bad_ip",
+                    "server_error",
+                    "unsupported",
+                    "transport",
+                    "qrd_api_unavailable",
+                    "no_mac",
+                    "no_proxy",
+                    "already_online",
+                    "not_found",
+                    "up_to_date",
+                    "too_old",
+                    "unknown_version",
+                    "disabled",
+                    "stale_request",
+                    "self_connect",
+                    "insecure_api_server",
+                ],
+            ),
+            // qrd_features.dart: wake dialog, records, alert channels and flags
+            ("qrd_wake_", &["queued", "sent", "online", "timeout", "failed"]),
+            ("qrd_records_", &["conn", "file", "alarm"]),
+            ("qrd_ch_", &["wecom", "bark", "webhook"]),
+            (
+                "qrd_notify_",
+                &["on_auth", "on_alarm", "on_close", "on_file", "skip_same_account"],
+            ),
+            // qrd_update.rs / qrd_api.rs unavailable_reason ("no_pubkey" is not shown)
+            (
+                "qrd_update_unavailable_",
+                &["no_server", "not_qrd", "disabled", "ipc_failed"],
+            ),
+            // qrd_server_test.rs Item names and reason codes
+            ("qrd_test_item_", &["id", "relay", "relay_udp", "api", "relays"]),
+            (
+                "qrd_test_",
+                &[
+                    "id_unreachable",
+                    "key_mismatch",
+                    "not_qrd",
+                    "no_answer",
+                    "relay_unreachable",
+                    "udp_blocked",
+                    "cert_key_mismatch",
+                    "cert_name",
+                    "cert_invalid",
+                    "api_unreachable",
+                    "clock_skew",
+                    "no_host",
+                    "bad_key",
+                ],
+            ),
+            // qrd_mac_permissions.dart
+            ("qrd_perm_", &["screen", "accessibility", "input"]),
+            ("qrd_perm_", &["screen_desc", "accessibility_desc", "input_desc"]),
         ];
+        let mut missing = Vec::new();
+        for (prefix, values) in families {
+            for v in *values {
+                let k = format!("{prefix}{v}");
+                if en::T.get(k.as_str()).map(|s| s.is_empty()).unwrap_or(true) {
+                    missing.push(k);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "en.rs lacks {:?}", missing);
+    }
+
+    #[test]
+    fn fork_keys_in_every_language() {
+        let all: Vec<(&str, &HashMap<&str, &str>)> =
+            all_languages().into_iter().filter(|(c, _)| *c != "en").collect();
         let fork: Vec<&str> = en::T.keys().copied().filter(|k| is_fork_key(k)).collect();
         assert!(
             fork.len() > 150,

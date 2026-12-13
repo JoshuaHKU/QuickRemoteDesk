@@ -286,6 +286,48 @@ mod tests {
         }
     }
 
+    // QRD (doc 29c C-2): the pre-login frame limit.
+    #[test]
+    fn max_packet_length_is_inclusive() {
+        for n in [0usize, 1, 0x3F, 0x40, 1 << 20] {
+            let mut enc = BytesCodec::new();
+            let mut ok = BytesMut::new();
+            enc.encode(vec![7u8; n].into(), &mut ok).unwrap();
+            let mut codec = BytesCodec::new();
+            codec.set_max_packet_length(n);
+            let got = codec.decode(&mut ok).unwrap().unwrap();
+            assert_eq!(got.len(), n);
+
+            let mut big = BytesMut::new();
+            enc.encode(vec![7u8; n + 1].into(), &mut big).unwrap();
+            let mut codec = BytesCodec::new();
+            codec.set_max_packet_length(n);
+            let e = codec.decode(&mut big).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "n={n}");
+        }
+    }
+
+    #[test]
+    fn max_packet_length_rejects_on_header_alone() {
+        // A 1 GiB announcement is refused as soon as its 4-byte header is in,
+        // without waiting for (or buffering) any payload.
+        let mut codec = BytesCodec::new();
+        codec.set_max_packet_length(1 << 20);
+        let mut buf = BytesMut::new();
+        buf.put_u32_le((0x3FFF_FFFFu32 << 2) | 0x3);
+        assert_eq!(
+            codec.decode(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Lifting the limit again (after login) accepts the same header.
+        let mut codec = BytesCodec::new();
+        codec.set_max_packet_length(1 << 20);
+        codec.set_max_packet_length(usize::MAX);
+        let mut buf = BytesMut::new();
+        buf.put_u32_le((0x3FFF_FFFFu32 << 2) | 0x3);
+        assert!(matches!(codec.decode(&mut buf), Ok(None)));
+    }
+
     #[test]
     fn decode_large_frame_header_caps_preallocation() {
         let mut codec = BytesCodec::new();

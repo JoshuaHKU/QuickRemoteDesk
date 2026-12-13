@@ -59,6 +59,8 @@ pub(super) fn start_listening() -> ResultType<()> {
                                     hostname,
                                     username: crate::platform::get_active_username(),
                                     platform: whoami::platform().to_string(),
+                                    // Doc 30 (b50): encrypted LAN port, if on.
+                                    misc: crate::qrd_lan::own_misc(),
                                     ..Default::default()
                                 };
                                 msg_out.set_peer_discovery(peer);
@@ -310,6 +312,12 @@ fn wait_response(
                                     hostname: p.hostname.clone(),
                                     platform: p.platform.clone(),
                                     online: true,
+                                    // Doc 30 (b50): checked, re-encoded; display
+                                    // and port choice only.
+                                    qrd_lan: crate::qrd_lan::parse_misc(&p.misc)
+                                        .map(|c| c.to_misc())
+                                        .unwrap_or_default(),
+                                    qrd_manual: false,
                                 }));
                             }
                         }

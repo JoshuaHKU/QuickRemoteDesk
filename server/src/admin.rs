@@ -193,6 +193,7 @@ pub fn router(st: AdminState) -> Router {
         .route("/admin/api/releases", get(releases))
         .route("/admin/api/health", get(health))
         .route("/admin/api/relays", get(relays_view))
+        .route("/admin/api/idsrv", get(idsrv_view))
         .route("/admin/api/ddns", get(ddns_view))
         .route("/admin/api/ddns/logs", get(ddns_logs))
         .route("/admin/api/ifaces", get(ifaces))
@@ -490,9 +491,7 @@ async fn login(
     let user = match account::authenticate(&st.qrd.db, &limits.hash, &name, &password).await {
         // Same rule as /api/login: a legacy pre-1.8 default password works from the
         // server itself only.
-        Ok(Some(_))
-            if password == account::DEFAULT_ADMIN_PASSWORD && !switches::is_loopback(ip) =>
-        {
+        Ok(Some(_)) if account::default_password_refused(&password, ip) => {
             log::error!("admin console login for {shown} from {ip} refused: default password");
             None
         }
@@ -574,7 +573,9 @@ async fn me(
 ) -> Response {
     let u = signed_in!(st, headers, ip);
     let csrf = cookie_token(&headers).map(|t| csrf_for(&t));
-    Json(json!({"name": u.name, "csrf": csrf})).into_response()
+    // S6b: the console marks a backup server and hides primary-only writes.
+    let role = if crate::cluster::is_backup() { "backup" } else { "primary" };
+    Json(json!({"name": u.name, "csrf": csrf, "role": role})).into_response()
 }
 
 // ------------------------------------------------------------------ helpers
@@ -800,7 +801,7 @@ async fn devices(
                     .fetch_all(c.deref_mut())
                     .await?
                     .iter()
-                    .map(|r| (r.get::<String, _>(0), r.get::<String, _>(1)))
+                    .filter_map(|r| Some((r.try_get::<String, _>(0).ok()?, r.try_get::<String, _>(1).ok()?)))
                     .collect();
             Ok((m, targets))
         })
@@ -1106,7 +1107,7 @@ async fn users(
                     .fetch_all(c.deref_mut())
                     .await?
                     .iter()
-                    .map(|r| (r.get::<Vec<u8>, _>(0), r.get::<i64, _>(1)))
+                    .filter_map(|r| Some((r.try_get::<Vec<u8>, _>(0).ok()?, r.try_get::<i64, _>(1).ok()?)))
                     .collect::<HashMap<Vec<u8>, i64>>(),
             )
         })
@@ -1186,7 +1187,12 @@ async fn releases(
             .fetch_all(c.deref_mut())
             .await?
             .iter()
-            .map(|r| ((r.get::<String, _>(0), r.get::<i64, _>(1)), r.get::<i64, _>(2)))
+            .filter_map(|r| {
+                Some((
+                    (r.try_get::<String, _>(0).ok()?, r.try_get::<i64, _>(1).ok()?),
+                    r.try_get::<i64, _>(2).ok()?,
+                ))
+            })
             .collect();
             let targets: i64 = sqlx::query("select count(*) from qrd_release_target where channel = 'test'")
                 .fetch_one(c.deref_mut())
@@ -1305,6 +1311,13 @@ async fn write_guard(
         return Err(json_err(StatusCode::FORBIDDEN, "password_required"));
     }
     match account::authenticate(&st.qrd.db, &limits.hash, &u.name, password).await {
+        Ok(Some(_)) if account::default_password_refused(password, ip) => {
+            log::error!(
+                "admin console: write by {} from {ip} refused: default password",
+                u.name
+            );
+            Err(json_err(StatusCode::FORBIDDEN, "default_password"))
+        }
         Ok(Some(_)) => {
             limits.login.clear(&u.name, ip);
             Ok(u)
@@ -1360,10 +1373,26 @@ async fn target_device(st: &AdminState, id: &str) -> Result<(), Response> {
     }
 }
 
+/// S6b (doc 17 §3.1, §9 item 1): console actions only the primary
+/// performs -- accounts' passwords and status, update distribution and the
+/// cluster configuration (relays, ID servers). Device binding, alarms, DDNS
+/// and the console whitelist (both per server) work on the backup too.
+pub(crate) fn primary_only_action(act: &str) -> bool {
+    matches!(
+        act,
+        "user_create" | "user_passwd" | "user_enable" | "user_disable" | "device_channel" | "device_update_push"
+    ) || act.starts_with("release_")
+        || (act.starts_with("relay_") && act != "relay_test")
+        || act.starts_with("idsrv_")
+}
+
 /// One change, already authorised. Returns the target for the record.
 async fn apply_action(st: &AdminState, act: &str, b: &Value) -> Result<String, Response> {
     let s = |k: &str| b[k].as_str().unwrap_or("").trim().to_owned();
     let db = &st.qrd.db;
+    if crate::cluster::is_backup() && primary_only_action(act) {
+        return Err(json_err(StatusCode::CONFLICT, "backup_readonly"));
+    }
     match act {
         "user_create" => {
             let name = s("name");
@@ -1603,6 +1632,44 @@ async fn apply_action(st: &AdminState, act: &str, b: &Value) -> Result<String, R
             };
             Ok(addr)
         }
+        // S6b (doc 17 §3.3): backup ID servers handed to clients in caps.
+        "idsrv_add" | "idsrv_edit" => {
+            use crate::cluster::idsrv;
+            let (name, addr, api) =
+                idsrv::check(&s("name"), &s("addr"), &s("api")).map_err(|e| json_err(StatusCode::BAD_REQUEST, e))?;
+            let all = idsrv::list(db).await.map_err(|e| db_error(&e))?;
+            let id = b["id"].as_i64().unwrap_or(0);
+            if act == "idsrv_edit" && !all.iter().any(|r| r.id == id) {
+                return Err(json_err(StatusCode::NOT_FOUND, "no_idsrv"));
+            }
+            if all.iter().any(|r| r.name == name && r.id != id) {
+                return Err(json_err(StatusCode::CONFLICT, "idsrv_exists"));
+            }
+            if act == "idsrv_add" {
+                if all.len() >= idsrv::MAX_IDSRV {
+                    return Err(json_err(StatusCode::BAD_REQUEST, "too_many"));
+                }
+                idsrv::add(db, &name, &addr, &api).await.map_err(|e| db_error(&e))?;
+            } else {
+                idsrv::update(db, id, &name, &addr, &api).await.map_err(|e| db_error(&e))?;
+            }
+            Ok(format!("{name} {addr}"))
+        }
+        "idsrv_remove" | "idsrv_enable" | "idsrv_disable" => {
+            use crate::cluster::idsrv;
+            let id = b["id"].as_i64().unwrap_or(0);
+            let r = idsrv::by_id(db, id)
+                .await
+                .map_err(|e| db_error(&e))?
+                .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "no_idsrv"))?;
+            match act {
+                "idsrv_remove" => idsrv::remove(db, id).await,
+                "idsrv_enable" => idsrv::set_enabled(db, id, true).await,
+                _ => idsrv::set_enabled(db, id, false).await,
+            }
+            .map_err(|e| db_error(&e))?;
+            Ok(r.name)
+        }
         "allow_add" => {
             let Some(n) = lan_entry(&s("cidr")) else {
                 return Err(json_err(StatusCode::BAD_REQUEST, "not_lan"));
@@ -1809,6 +1876,20 @@ async fn ddns_view(Extension(st): Extension<AdminState>, ClientIp(ip): ClientIp,
     }
 }
 
+/// `GET /admin/api/idsrv`: the backup ID servers handed to clients (S6b).
+async fn idsrv_view(Extension(st): Extension<AdminState>, ClientIp(ip): ClientIp, headers: HeaderMap) -> Response {
+    let _u = signed_in!(st, headers, ip);
+    match crate::cluster::idsrv::list(&st.qrd.db).await {
+        Ok(v) => Json(json!({
+            "items": v.iter().map(|s| s.to_json()).collect::<Vec<_>>(),
+            "max": crate::cluster::idsrv::MAX_IDSRV,
+            "role": if crate::cluster::is_backup() { "backup" } else { "primary" },
+        }))
+        .into_response(),
+        Err(e) => db_error(&e),
+    }
+}
+
 /// `GET /admin/api/relays`: the relay list with health.
 async fn relays_view(Extension(st): Extension<AdminState>, ClientIp(ip): ClientIp, headers: HeaderMap) -> Response {
     let _u = signed_in!(st, headers, ip);
@@ -1941,6 +2022,9 @@ async fn release_upload(
         Ok(u) => u,
         Err(r) => return r,
     };
+    if crate::cluster::is_backup() {
+        return json_err(StatusCode::CONFLICT, "backup_readonly");
+    }
     let pk = match crate::qrd_update::server_release_pubkey() {
         Ok(pk) => pk,
         Err(why) => return json_err(StatusCode::CONFLICT, why),
@@ -2262,6 +2346,11 @@ async fn health(
             "QRD_UPDATE": crate::qrd_update::enabled(),
         },
         "schema": {"expected": database::SCHEMA_VERSION},
+        "cluster": crate::cluster::status_json(
+            &crate::cluster::status(),
+            &crate::cluster::config(),
+            crate::cluster::store::log_stats(&st.qrd.db).await.ok(),
+        ),
         "backup": backup,
         "backup_dir": backup_dir().display().to_string(),
         "server_version": crate::version::VERSION,

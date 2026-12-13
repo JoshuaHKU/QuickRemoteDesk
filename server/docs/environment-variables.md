@@ -99,7 +99,8 @@ These may also be placed in `.env` using the uppercase spellings shown above
 * **`blocklist.txt`** — IPs that are **refused** outright.
 
 Both can also be edited live through the `QRDeskRelay` loopback console (`ba`/`br`,
-`Ba`/`Br`).
+`Ba`/`Br`). Both files, when present in the data directory, are included in
+`QRDesk-utils backup`.
 
 ### Runtime console
 
@@ -299,6 +300,7 @@ without a key (`-k` empty) cannot bind a certificate and logs a warning.
 | `QRD_HTTP_MAX_CONN` | `2048` | Concurrent connections per HTTP listener (plain and HTTPS each); one over is closed at once. Connections idle for 120 s (no bytes either way, keep-alive included) are closed. |
 | `QRD_RELEASE_PUBKEY` | *(empty)* | Release public key (base64) for the console's release upload; else `release.pub` in the working (data) directory. Neither: the upload control is disabled. `QRDesk-utils release add` reads the same two places (plus `--pubkey`). |
 | `QRD_BACKUP_DIR` | `/home/QRDServer/backup` | Where the console's health page looks for the newest `qrdesk-backup-*.tar.gz.age` (names, dates and sizes only). |
+| `QRD_BACKUP_FILE_MODE` | `0640` | Mode of each finished backup file written by `QRDesk-utils backup` (`0600`, `0640` or `0644`; anything else means `0640`). Set it in `qrdesk-backup.service` (a drop-in), not the server's. `0644` only if the account that pulls backups reads them through the "other" bits. |
 
 Sign-in is for enabled admin accounts only (`POST /admin/api/login`, same rate
 limits as `/api/login`; a non-admin gets 403). The session is a `web` row in
@@ -439,9 +441,13 @@ that message names. The ID server forwards the request only if:
   `rd.example.com` (port 21117) does not. Anything else is refused with "Relay
   server not allowed by the ID server". An empty relay is filled with the
   server's own (`-r`);
-- a licence key, if the request carries one, equals `-k` (clients need not
-  put the key in this message -- the relay itself checks it -- so an empty key
-  is accepted).
+- a licence key, if the request carries one, equals `-k`. Clients before b48
+  do not put the key in this message (the relay itself checks it), so an
+  empty key is accepted unless `QRD_RELAY_REQUIRE_KEY=Y`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QRD_RELAY_REQUIRE_KEY` | `N` | `Y`: a RequestRelay without a licence key is refused ("Key mismatch"), as a PunchHoleRequest without one already is. Clients send the key in this message from b48; b47 and older cannot be relayed through the server once this is `Y` (hole punching and direct connections still work). No effect when the server runs without `-k`. |
 
 Refusals are answered at once (`RelayResponse.refuse_reason`, which the client
 shows as the connection error) and logged at info level with the source

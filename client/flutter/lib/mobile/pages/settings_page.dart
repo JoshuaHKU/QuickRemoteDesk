@@ -462,6 +462,11 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                     Text(translate("Direct IP Access")),
+                    // QRD (doc 29c C-1): direct IP sessions are not encrypted.
+                    Text(
+                      translate('qrd_direct_ip_plaintext_subtitle'),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
                     Offstage(
                         offstage: !_enableDirectIPAccess,
                         child: Text(

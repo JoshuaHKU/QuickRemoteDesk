@@ -11,7 +11,7 @@ After=QRDeskServer.service
 Type=oneshot
 User=qrdesk
 Group=qrdesk
-UMask=0022
+UMask=0027
 WorkingDirectory=/home/QRDServer/data
 Environment=QRD_DATA=/home/QRDServer/data
 Environment=QRD_TLS_CERT=/home/QRDServer/tls/fullchain.pem

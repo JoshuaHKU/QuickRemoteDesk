@@ -120,12 +120,47 @@ impl Class {
     }
 }
 
-/// Class of the path a session started on, from its label.
+/// Class of the path a session started on, from its label alone (when its
+/// address is not known). QRD (doc 29c C-5): a private candidate (`LAN`,
+/// `LAN-UDP`) is at least Routed; it used to count as Direct, so a routed
+/// spare (a VPN) looked like a better class than a same-subnet session.
 pub fn class_of_label(label: &str) -> Class {
     if label.starts_with("Relay") || label == "WebSocket" {
         Class::Relay
+    } else if label.starts_with("LAN") {
+        Class::Routed
     } else {
         Class::Direct
+    }
+}
+
+/// QRD (doc 29c C-5): class of the path a session started on, from its label
+/// and the address it went to: a private address is same-subnet or routed like
+/// a candidate (this covers the server's `is_local` LAN connection, labelled
+/// `TCP`), a relay stays a relay, anything else is direct.
+pub fn first_class(label: &str, addr: Option<SocketAddr>) -> Class {
+    first_class_with(label, addr, crate::qrd_candidates::on_link)
+}
+
+/// [`first_class`] with the same-subnet check as a parameter (tests).
+fn first_class_with(
+    label: &str,
+    addr: Option<SocketAddr>,
+    on_link: impl Fn(std::net::IpAddr) -> bool,
+) -> Class {
+    if label.starts_with("Relay") || label == "WebSocket" {
+        return Class::Relay;
+    }
+    match addr {
+        Some(a) if crate::qrd_candidates::is_private_candidate(a.ip()) => {
+            if on_link(a.ip()) {
+                Class::SameSubnet
+            } else {
+                Class::Routed
+            }
+        }
+        Some(_) => Class::Direct,
+        None => class_of_label(label),
     }
 }
 
@@ -441,7 +476,9 @@ impl MemFile {
     /// only on Unix.
     fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         let data = serde_json::to_vec(self)?;
-        let tmp = path.with_extension("json.tmp");
+        // QRD (doc 29c C-14): per process, so two processes saving at once
+        // do not write into one temp file.
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         let res = (|| -> std::io::Result<()> {
             std::fs::write(&tmp, data)?;
             #[cfg(unix)]
@@ -646,7 +683,13 @@ struct Finder {
 }
 
 impl Finder {
-    fn new(ctl: MigCtl, peer: String, first_label: &str, pin_relay: bool) -> Self {
+    fn new(
+        ctl: MigCtl,
+        peer: String,
+        first_label: &str,
+        first_addr: Option<SocketAddr>,
+        pin_relay: bool,
+    ) -> Self {
         let MigCtl {
             cmd,
             ev,
@@ -659,8 +702,10 @@ impl Finder {
         current_class.insert(
             first,
             (
-                class_of_label(first_label),
+                first_class(first_label, first_addr),
                 first_label.to_owned(),
+                // Not the address: a switch back to the first path that goes
+                // badly must not mark it avoided (as before C-5).
                 None,
                 None,
             ),
@@ -1058,7 +1103,12 @@ impl Finder {
                 None => "staying".to_owned(),
             }
         );
-        self.baseline = Some(cur_rtt.clone());
+        // QRD (doc 29c C-11): a round in which the session path answered no
+        // ping says nothing about its round trip; an all-zero baseline made
+        // the health check fire on any median over 30 ms.
+        if cur_rtt.got > 0 {
+            self.baseline = Some(cur_rtt.clone());
+        }
         let Some(_) = verdict else {
             return;
         };
@@ -1258,10 +1308,11 @@ pub fn spawn_controller(
     ctl: MigCtl,
     peer: String,
     first_label: String,
+    first_addr: Option<SocketAddr>,
     pin_relay: bool,
     notify: Option<PathNotify>,
 ) {
-    let mut f = Finder::new(ctl, peer, &first_label, pin_relay);
+    let mut f = Finder::new(ctl, peer, &first_label, first_addr, pin_relay);
     f.notify = notify;
     tokio::spawn(f.run(first_label));
 }
@@ -1319,7 +1370,7 @@ impl Finder {
                         health.remove(0);
                     }
                 }
-                if let Some(b) = f.baseline.clone() {
+                if let Some(b) = f.baseline.clone().filter(|b| b.got > 0) {
                     let mut h = health.clone();
                     h.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                     if h.len() >= 4 && since_round >= MIN_ROUND_GAP {
@@ -1587,6 +1638,70 @@ mod tests {
         assert!(Class::Direct < Class::Relay);
         assert_eq!(class_of_label("Relay-UDP"), Class::Relay);
         assert_eq!(class_of_label("TCP"), Class::Direct);
+        // QRD (doc 29c C-5): private candidates are never "direct".
+        assert_eq!(class_of_label("LAN"), Class::Routed);
+        assert_eq!(class_of_label("LAN-UDP"), Class::Routed);
+        assert_eq!(class_of_label("WebSocket"), Class::Relay);
+    }
+
+    /// QRD (doc 29c C-5): the first path's class comes from its address.
+    #[test]
+    fn first_class_by_address() {
+        let a = |s: &str| Some(s.parse::<SocketAddr>().unwrap());
+        // "On link" = 192.168.1.0/24 here, never the machine's real interfaces.
+        let link = |ip: std::net::IpAddr| match ip {
+            std::net::IpAddr::V4(v4) => v4.octets()[..3] == [192, 168, 1],
+            _ => false,
+        };
+        let cases: &[(&str, Option<SocketAddr>, Class)] = &[
+            // The server's is_local LAN connection, same subnet.
+            ("TCP", a("192.168.1.20:21118"), Class::SameSubnet),
+            ("LAN", a("192.168.1.20:40000"), Class::SameSubnet),
+            ("LAN-UDP", a("192.168.1.20:40000"), Class::SameSubnet),
+            // Private, another subnet.
+            ("TCP", a("10.8.0.5:21118"), Class::Routed),
+            ("LAN", a("172.16.3.4:40000"), Class::Routed),
+            // CGNAT overlay (Tailscale, ZeroTier).
+            ("LAN-UDP", a("100.101.102.103:40000"), Class::Routed),
+            // Public: a punched path.
+            ("TCP", a("203.0.113.7:21118"), Class::Direct),
+            ("UDP", a("203.0.113.7:21118"), Class::Direct),
+            ("IPv6", a("[2001:db8::1]:21118"), Class::Direct),
+            // The relay is the relay, whatever address it has.
+            ("Relay", a("192.168.1.2:21117"), Class::Relay),
+            ("Relay-UDP", None, Class::Relay),
+            ("WebSocket", a("10.0.0.1:443"), Class::Relay),
+            // No address: the label decides.
+            ("TCP", None, Class::Direct),
+            ("LAN", None, Class::Routed),
+        ];
+        for (label, addr, want) in cases {
+            assert_eq!(
+                first_class_with(label, *addr, link),
+                *want,
+                "{label} {addr:?}"
+            );
+        }
+    }
+
+    /// QRD (doc 29c C-5): a same-subnet session is not moved to a routed
+    /// path (a VPN) that is only 1 ms quicker; as "direct" it was.
+    #[test]
+    fn same_subnet_session_stays_off_a_routed_spare() {
+        let cand = Cand {
+            class: Class::Routed,
+            rtt: rtt(4.0, 6.0, 0.0),
+            bw_bps: None,
+        };
+        let mut cur = Current {
+            class: Some(Class::SameSubnet),
+            rtt: rtt(5.0, 7.0, 0.0),
+            rate_bps: 0.0,
+            bw_bps: None,
+        };
+        assert_eq!(should_switch(&cur, &cand), None);
+        cur.class = Some(Class::Direct);
+        assert!(should_switch(&cur, &cand).is_some());
     }
 
     // -- Finder state machine ------------------------------------------------
@@ -1640,7 +1755,7 @@ mod tests {
                 first,
                 auth: Default::default(),
             };
-            let mut f = Finder::new(ctl, "test-peer".to_owned(), "Relay-UDP", false);
+            let mut f = Finder::new(ctl, "test-peer".to_owned(), "Relay-UDP", None, false);
             f.switch_wait = Duration::from_millis(200);
             f.observe_for = Duration::from_millis(500);
             Harness {
@@ -1702,6 +1817,24 @@ mod tests {
         assert_eq!(h.f.sending_on, Some(s));
         assert!(h.f.spares.is_empty());
         assert!(h.cmds().is_empty());
+    }
+
+    /// QRD (doc 29c C-11): a round in which the session path answers no
+    /// ping leaves the baseline as it was.
+    #[tokio::test]
+    async fn round_without_session_pongs_keeps_the_baseline() {
+        let mut h = Harness::new().await;
+        let s = h.add_spare().await;
+        // Same class as the session path, so no switch is tried.
+        h.f.spares[0].class = Class::Relay;
+        h.f.baseline = Some(rtt(12.0, 15.0, 0.0));
+        // Nobody answers the session pings sent through `h.cmd`.
+        h.f.round("test").await;
+        let b = h.f.baseline.clone().unwrap();
+        assert_eq!(b.p50_ms, 12.0);
+        assert_eq!(b.got, 100);
+        assert_eq!(h.f.spare_idx(s), Some(0));
+        assert!(!h.cmds().iter().any(|c| c.starts_with("switch")));
     }
 
     #[tokio::test]

@@ -155,7 +155,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
       _svcStopped.value
           ? translate("Service is not running")
           : _svcIsUsingPublicServer.value
-              ? translate('qrd_server_not_configured')
+              ? qrdNoServerStatus()
               : stateGlobal.svcStatus.value == SvcStatus.connecting
                   ? translate("connecting_status")
                   : stateGlobal.svcStatus.value == SvcStatus.notReady

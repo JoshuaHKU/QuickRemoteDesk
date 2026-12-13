@@ -20,10 +20,6 @@ pub const PRIVACY_MODE_IMPL: &str = "privacy_mode_impl_macos";
 pub const PRIVACY_MODE_IMPL_NOTICE: &str = "privacy_mode_impl_macos_notice";
 
 pub const OPT_LOCK_ON_END: &str = "qrd-privacy-lock-on-end";
-pub const OPT_NOTICE_TEXT: &str = "qrd-privacy-notice";
-/// Used when no translation is available for the controlled Mac's language.
-const DEFAULT_NOTICE: &str = "This computer is under remote maintenance. Please do not use it.";
-const NOTICE_KEY: &str = "qrd_privacy_notice_default";
 
 /// Set by the connection right before it turns privacy mode off because the
 /// session is over (normally or not), so that path locks the screen first.
@@ -99,14 +95,8 @@ impl PrivacyMode for PrivacyModeImpl {
         // agent runs as root, so fall back to black there.
         let want_notice = self.impl_key == PRIVACY_MODE_IMPL_NOTICE && !crate::platform::is_root();
         if want_notice {
-            let mut text = Config::get_option(OPT_NOTICE_TEXT);
-            if text.trim().is_empty() {
-                // Shown on the controlled Mac, so in that Mac's UI language.
-                text = crate::lang::translate(NOTICE_KEY.to_owned());
-                if text.trim().is_empty() || text == NOTICE_KEY {
-                    text = DEFAULT_NOTICE.to_owned();
-                }
-            }
+            // Shared with the Windows notice screen (b50, doc 32).
+            let text = super::privacy_notice_text();
             let c = std::ffi::CString::new(text).unwrap_or_default();
             let mut ids = [0u32; 16];
             let n = unsafe { fr_notice_show(c.as_ptr(), ids.as_mut_ptr(), ids.len() as u32) };

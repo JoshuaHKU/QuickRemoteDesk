@@ -199,6 +199,7 @@ fn open_body(
         log::warn!("{what}: replayed sealed payload from {ip}");
         return Err(ok(json!({"error": "Stale request"})));
     }
+    crate::cluster::note_nonce(crate::cluster::NonceKind::Sealed, &key);
     let reply_pk = match v["reply_pk"].as_str().map(sealed::decode_pk) {
         Some(Ok(pk)) => Some(pk),
         Some(Err(_)) => return Err(ok(json!({"error": "Bad reply key"}))),
@@ -270,7 +271,7 @@ async fn login(
             // A legacy pre-1.8 deployment may still carry admin/admin. It keeps
             // working from the server itself (so nobody is locked out), never
             // from anywhere else.
-            if password == account::DEFAULT_ADMIN_PASSWORD && !switches::is_loopback(ip) {
+            if account::default_password_refused(&password, ip) {
                 log::error!(
                     "login for {name} from {ip} refused: the account still has the default password; \
                      change it on the server with: QRDesk-utils user passwd {name}"
@@ -436,6 +437,11 @@ async fn change_password(
     ContentLengthLimit(Json(body)): ContentLengthLimit<Json<Value>, JSON_LIMIT>,
 ) -> Response {
     let ok = |v: Value| (StatusCode::OK, Json(v)).into_response();
+    // S6b (doc 17 §9 item 1): only the primary changes passwords -- it alone
+    // can revoke the old tokens on both servers at once.
+    if crate::cluster::is_backup() {
+        return ok(json!({"error": crate::cluster::backup_refusal()}));
+    }
     let user = match bearer(&state.db, &state.limits, &headers, ip).await {
         Ok(u) => u,
         Err(r) => return r,
@@ -518,6 +524,9 @@ pub fn router(state: ApiState, qrd: crate::qrd::QrdState) -> Router {
         // LOCAL FORK (legacy 1.6.0): device API, see qrd.rs.
         .route("/api/qrd/caps", get(qrd::caps))
         .route("/api/qrd/relay/hb", post(qrd::relay_hb))
+        .route("/api/qrd/cluster/changes", get(crate::cluster::net::changes))
+        .route("/api/qrd/cluster/snapshot", get(crate::cluster::net::snapshot))
+        .route("/api/qrd/cluster/probe", post(crate::cluster::net::probe))
         .route("/api/heartbeat", post(qrd::heartbeat))
         .route("/api/sysinfo", post(qrd::sysinfo))
         .route("/api/sysinfo_ver", post(qrd::sysinfo_ver))
@@ -666,6 +675,11 @@ pub(crate) async fn serve(
     crate::relays::reload(&db).await;
     crate::relays::spawn(db.clone());
     crate::ddns::spawn(qrd.clone());
+    crate::cluster::spawn(
+        qrd.clone(),
+        rendezvous_port,
+        &listener::tls_cert_path(),
+    );
     if crate::qrd_update::enabled() {
         crate::qrd_update::spawn_renewal_check(db.clone());
     }
@@ -703,14 +717,8 @@ pub(crate) async fn serve(
         log::info!("HTTPS API disabled (QRD_TLS_PORT=0)");
     } else {
         listener::TLS_PORT.store(tport, std::sync::atomic::Ordering::Relaxed);
-        let cert = std::path::PathBuf::from(crate::common::get_arg_or(
-            "QRD_TLS_CERT",
-            listener::DEFAULT_TLS_CERT.to_owned(),
-        ));
-        let key = std::path::PathBuf::from(crate::common::get_arg_or(
-            "QRD_TLS_KEY",
-            listener::DEFAULT_TLS_KEY.to_owned(),
-        ));
+        let cert = std::path::PathBuf::from(listener::tls_cert_path());
+        let key = std::path::PathBuf::from(listener::tls_key_path());
         crate::qrd::spawn_cert_check(qrd.clone(), cert.clone());
         // The web console exists on the HTTPS listener only (it answers
         // 404 there too unless QRD_ADMIN_WEB=Y).

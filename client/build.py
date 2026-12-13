@@ -899,6 +899,27 @@ def build_deb_from_folder(version, binary_folder, want_drm=False):
     os.chdir("..")
 
 
+# Doc 29 P1-2 / 31 §3: every client package carries the AGPL licence, the
+# third-party licence list and where to get the source. Paths are relative to
+# the client/ directory; the generated list comes from
+# release/gen-third-party-licenses.py.
+LEGAL_FILES = [
+    ('LICENCE', 'LICENSE.txt'),
+    ('res/legal/THIRD_PARTY_LICENSES.txt', 'THIRD_PARTY_LICENSES.txt'),
+    ('res/legal/SOURCE.txt', 'SOURCE.txt'),
+]
+
+
+def copy_legal_files(client_dir, dest_dir):
+    """Copy LEGAL_FILES into dest_dir; a missing source file fails the build."""
+    for src, name in LEGAL_FILES:
+        path = os.path.join(client_dir, src)
+        if not os.path.isfile(path):
+            print(f'missing {path} (doc 29 P1-2)')
+            exit(-1)
+        shutil.copyfile(path, os.path.join(dest_dir, name))
+
+
 def build_flutter_dmg(version, features):
     if not skip_cargo:
         # LOCAL FORK: 12.3, not 10.14. The macOS capture backend is ScreenCaptureKit
@@ -918,6 +939,8 @@ def build_flutter_dmg(version, features):
     system2(
         f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release')
     system2('cp -rf ../target/release/service ./build/macos/Build/Products/Release/QRDesk.app/Contents/MacOS/')
+    # Before the re-sign below, so the seal covers them.
+    copy_legal_files('..', './build/macos/Build/Products/Release/QRDesk.app/Contents/Resources')
     # LOCAL FORK: copying `service` in after Xcode signed the bundle breaks the seal.
     # codesign --verify then reports "a sealed resource is missing or invalid", and dyld
     # refuses to load the nested FlutterMacOS.framework ("different Team IDs"), so the
@@ -961,6 +984,9 @@ def build_flutter_windows(version, features, skip_portable_pack):
     os.chdir('..')
     shutil.copy2('target/release/deps/dylib_virtual_display.dll',
                  flutter_build_dir_2)
+    # In the Release directory: the portable zip and the installer payload are
+    # both made from it.
+    copy_legal_files('.', flutter_build_dir_2)
     if skip_portable_pack:
         return
     # QRD: the installer's own FileVersion comes from libs/portable/Cargo.toml.
@@ -980,10 +1006,10 @@ def build_flutter_windows(version, features, skip_portable_pack):
         f'"{sys.executable}" ./generate.py -f ../../{flutter_build_dir_2} -o . -e ../../{flutter_build_dir_2}/QRDesk.exe')
     os.chdir('../..')
     if os.path.exists('./QRDesk_portable.exe'):
-        os.replace('./target/release/rustdesk-portable-packer.exe',
+        os.replace('./target/release/qrdesk-portable-packer.exe',
                    './QRDesk_portable.exe')
     else:
-        os.rename('./target/release/rustdesk-portable-packer.exe',
+        os.rename('./target/release/qrdesk-portable-packer.exe',
                   './QRDesk_portable.exe')
     print(
         f'output location: {os.path.abspath(os.curdir)}/rustdesk_portable.exe')

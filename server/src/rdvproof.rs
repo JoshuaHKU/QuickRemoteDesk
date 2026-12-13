@@ -131,7 +131,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     }
     (0..s.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
         .collect()
 }
 
@@ -284,7 +284,14 @@ pub async fn signalling_lookup(
         })?;
         return Ok(
             match verify(&p, target, now_secs(), &rows, |k| {
-                crate::ratelimit::RDV_PROOFS.first_use(k)
+                // Only after the mac checked out, so forged proofs cannot
+                // spend a credential's budget; over it counts as a replay.
+                let fresh = crate::ratelimit::RDV_PROOFS_PER_KID.allow(&p.kid)
+                    && crate::ratelimit::RDV_PROOFS.first_use(k);
+                if fresh {
+                    crate::cluster::note_nonce(crate::cluster::NonceKind::Proof, k);
+                }
+                fresh
             }) {
                 Ok(u) => Some(u),
                 Err(r) => {

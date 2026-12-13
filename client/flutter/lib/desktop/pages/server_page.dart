@@ -21,6 +21,7 @@ import '../../common/widgets/chat_page.dart';
 import '../../models/file_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/qrd_cm_activity.dart';
+import '../../models/qrd_cm_close.dart';
 import '../../models/server_model.dart';
 import 'qrd_cm_window.dart';
 
@@ -67,7 +68,10 @@ class _DesktopServerPageState extends State<DesktopServerPage>
 
   @override
   void onWindowClose() {
-    if (desktopType == DesktopType.cm && qrdHasActiveConnections()) {
+    if (qrdCmCloseAction(
+            isCm: desktopType == DesktopType.cm,
+            hasActiveConnections: qrdHasActiveConnections()) ==
+        QrdCmCloseAction.collapse) {
       qrdCollapseCm();
       return;
     }
@@ -296,12 +300,12 @@ class ConnectionManagerState extends State<ConnectionManager>
                       padding: const EdgeInsets.symmetric(
                           horizontal: 6, vertical: 1),
                       decoration: BoxDecoration(
-                        color: MyTheme.accentTint,
+                        color: MyTheme.tint(context),
                         borderRadius: BorderRadius.circular(8),
                       ),
                       child: Text('$active',
                           style: TextStyle(
-                              fontSize: 11, color: MyTheme.accentTintText)),
+                              fontSize: 11, color: MyTheme.tintText(context))),
                     ),
                 ],
               ),
@@ -313,8 +317,8 @@ class ConnectionManagerState extends State<ConnectionManager>
               message: translate('Minimize'),
               child: IconButton(
                 onPressed: qrdMinimizeCm,
-                icon:
-                    Icon(Icons.remove_rounded, size: 16, color: MyTheme.accent),
+                icon: Icon(Icons.remove_rounded,
+                    size: 16, color: MyTheme.accentFg(context)),
                 splashRadius: 16,
               ),
             ),
@@ -324,7 +328,7 @@ class ConnectionManagerState extends State<ConnectionManager>
               child: IconButton(
                 onPressed: qrdCollapseCm,
                 icon: Icon(Icons.close_fullscreen_rounded,
-                    size: 16, color: MyTheme.accent),
+                    size: 16, color: MyTheme.accentFg(context)),
                 splashRadius: 16,
               ),
             ),
@@ -508,13 +512,14 @@ Widget buildConnectionCard(Client client) {
 }
 
 /// 认证方式小标签（同账号 / 固定密码 / 临时密码 / 已接受 / 切换方向）。
-Widget? _qrdAuthChip(Client client, {bool onDark = false}) {
+Widget? _qrdAuthChip(BuildContext context, Client client,
+    {bool onDark = false}) {
   final key = qrdAuthKindKey(client.authKind);
   if (key.isEmpty) return null;
   return Container(
     padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
     decoration: BoxDecoration(
-      color: onDark ? Colors.white.withOpacity(0.22) : MyTheme.accentTint,
+      color: onDark ? Colors.white.withOpacity(0.22) : MyTheme.tint(context),
       borderRadius: BorderRadius.circular(8),
     ),
     child: Text(
@@ -522,7 +527,8 @@ Widget? _qrdAuthChip(Client client, {bool onDark = false}) {
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
       style: TextStyle(
-          fontSize: 11, color: onDark ? Colors.white : MyTheme.accentTintText),
+          fontSize: 11,
+          color: onDark ? Colors.white : MyTheme.tintText(context)),
     ),
   );
 }
@@ -550,7 +556,7 @@ class _QrdCmRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final chip = _qrdAuthChip(client);
+    final chip = _qrdAuthChip(context, client);
     final showBoard = !(client.type_() == ClientType.file ||
         client.type_() == ClientType.portForward ||
         client.type_() == ClientType.terminal ||
@@ -562,7 +568,7 @@ class _QrdCmRow extends StatelessWidget {
         borderRadius: BorderRadius.circular(10),
         border: Border.all(
             color: expanded
-                ? MyTheme.accent.withOpacity(0.5)
+                ? MyTheme.accentFg(context).withOpacity(0.5)
                 : MyTheme.color(context).border ?? Colors.black12),
       ),
       child: Column(
@@ -627,7 +633,7 @@ class _QrdCmRow extends StatelessWidget {
                   if (client.authorized && !client.disconnected)
                     QrdActivityIcons(
                       activeKinds: client.activity.activeKinds,
-                      activeColor: MyTheme.accent,
+                      activeColor: MyTheme.accentFg(context),
                       idleColor: Colors.grey.withOpacity(0.45),
                       size: 13,
                     ),
@@ -828,9 +834,9 @@ class _CmHeaderState extends State<_CmHeader>
                 if (client.authorized && !client.disconnected)
                   Row(
                     children: [
-                      if (_qrdAuthChip(client, onDark: true) != null)
+                      if (_qrdAuthChip(context, client, onDark: true) != null)
                         Flexible(
-                            child: _qrdAuthChip(client, onDark: true)!
+                            child: _qrdAuthChip(context, client, onDark: true)!
                                 .marginOnly(right: 8)),
                       QrdActivityIcons(
                         activeKinds: client.activity.activeKinds,

@@ -33,24 +33,80 @@ use crate::{
 
 type Message = RendezvousMessage;
 
-fn connection_meta(
-    control_permissions: Option<ControlPermissions>,
+/// What a signalling message lets the connection it announces do.
+///
+/// Signalling messages are not authenticated by themselves (UDP ones can be
+/// forged by anyone who reaches this socket), so (doc 29 P0-1):
+/// - `same_account` stands only with a grant the ID server signed for this
+///   device, the named requester and its key, checked against `key=`; and the
+///   connection then still needs the requester's own signature at login;
+/// - `control_permissions` from the message is ignored: this server never sends
+///   it, and honouring it would let a forged message turn on what the local
+///   settings turned off.
+async fn connection_meta(
+    _control_permissions: Option<ControlPermissions>,
     controlled_context: Option<ControlledContext>,
     same_account: bool,
     requester_id: String,
     requester_pk: Vec<u8>,
+    grant: &[u8],
 ) -> ConnectionMeta {
+    let same_account = same_account && {
+        let key = crate::get_key(true).await;
+        match qrd_grant_ok(
+            &key,
+            grant,
+            &Config::get_id(),
+            &requester_id,
+            &requester_pk,
+            hbb_common::get_time() / 1000,
+        ) {
+            Ok(()) => true,
+            Err(reason) => {
+                log::warn!(
+                    "same-account flag for a request from {:?} ignored: {}",
+                    requester_id,
+                    reason
+                );
+                false
+            }
+        }
+    };
     ConnectionMeta {
-        control_permissions,
+        control_permissions: None,
         controlled_context,
         same_account,
-        qrd_requester: if same_account && !requester_pk.is_empty() {
+        qrd_requester: if same_account {
             Some((requester_id, requester_pk))
         } else {
             None
         },
         qrd_routed_peer: None,
+        qrd_lan_bind: None,
     }
+}
+
+/// The grant check of [`connection_meta`], with the server key as configured
+/// (base64) and the time given.
+fn qrd_grant_ok(
+    key_b64: &str,
+    grant: &[u8],
+    local_id: &str,
+    requester_id: &str,
+    requester_pk: &[u8],
+    now: i64,
+) -> Result<(), &'static str> {
+    let Some(server_pk) = crate::common::get_rs_pk(key_b64) else {
+        return Err("no server key configured");
+    };
+    hbb_common::qrd_grant::verify_grant(
+        &server_pk.0,
+        grant,
+        local_id,
+        requester_id,
+        requester_pk,
+        now,
+    )
 }
 
 lazy_static::lazy_static! {
@@ -171,6 +227,14 @@ impl RendezvousMediator {
         tokio::spawn(async move {
             direct_server(server_cloned).await;
         });
+        // Doc 30 (b50): the encrypted LAN listener (LAN mode, or turned on).
+        #[cfg(not(target_os = "android"))]
+        {
+            let server_cloned = server.clone();
+            tokio::spawn(async move {
+                crate::qrd_lan::listen_loop(server_cloned).await;
+            });
+        }
         #[cfg(target_os = "android")]
         let start_lan_listening = true;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -204,9 +268,18 @@ impl RendezvousMediator {
                 }
                 SHOULD_EXIT.store(false, Ordering::SeqCst);
                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
+                // QRDesk S6b (doc 17 §3.3): with backup ID servers each
+                // registration retries on its own, so one server going down
+                // does not take the others with it. A single server keeps the
+                // upstream behaviour (exit, then the loop below restarts it).
+                let independent = servers.len() > 1;
                 for host in servers.clone() {
                     let server = server.clone();
                     let timeout = timeout.clone();
+                    if independent {
+                        futs.push(tokio::spawn(Self::run_one(server, host)));
+                        continue;
+                    }
                     futs.push(tokio::spawn(async move {
                         if let Err(err) = Self::start(server, host).await {
                             let err = format!("rendezvous mediator error: {err}");
@@ -238,6 +311,33 @@ impl RendezvousMediator {
                 // https://github.com/rustdesk/rustdesk/issues/12233
                 sleep(0.033).await;
             }
+        }
+    }
+
+    /// One of several ID servers (S6b): restart its registration after an
+    /// error (3 s, growing to 30 s while it keeps failing) until the whole
+    /// mediator restarts (`SHOULD_EXIT`: options changed, manual restart).
+    async fn run_one(server: ServerPtr, host: String) {
+        let mut delay = 3_000u64;
+        loop {
+            let t0 = Instant::now();
+            if let Err(err) = Self::start(server.clone(), host.clone()).await {
+                log::error!("rendezvous mediator error ({host}): {err}");
+            }
+            if SHOULD_EXIT.load(Ordering::SeqCst) {
+                break;
+            }
+            if t0.elapsed() > Duration::from_secs(60) {
+                delay = 3_000;
+            }
+            let until = Instant::now() + Duration::from_millis(delay);
+            while Instant::now() < until {
+                if SHOULD_EXIT.load(Ordering::SeqCst) {
+                    return;
+                }
+                sleep(0.5).await;
+            }
+            delay = (delay * 2).min(30_000);
         }
     }
 
@@ -571,7 +671,9 @@ impl RendezvousMediator {
             rr.same_account,
             rr.qrd_requester_id.clone(),
             rr.qrd_requester_pk.to_vec(),
-        );
+            &rr.qrd_grant,
+        )
+        .await;
 
         self.create_relay(
             rr.socket_addr.into(),
@@ -668,7 +770,9 @@ impl RendezvousMediator {
             fla.same_account,
             fla.qrd_requester_id.clone(),
             fla.qrd_requester_pk.to_vec(),
-        );
+            &fla.qrd_grant,
+        )
+        .await;
         if peer_addr_v6.port() > 0 && !relay {
             socket_addr_v6 = start_ipv6(peer_addr_v6, addr, server.clone(), meta.clone()).await;
         } else {
@@ -759,7 +863,9 @@ impl RendezvousMediator {
             ph.same_account,
             ph.qrd_requester_id.clone(),
             ph.qrd_requester_pk.to_vec(),
-        );
+            &ph.qrd_grant,
+        )
+        .await;
         if peer_addr_v6.port() > 0 && !relay {
             socket_addr_v6 =
                 start_ipv6(peer_addr_v6, peer_addr, server.clone(), meta.clone()).await;
@@ -1139,5 +1245,37 @@ impl Drop for CheckIfResendPk {
             Config::set_key_confirmed(false);
             log::info!("Set key_confirmed to false due to pk changed, will resend register_pk");
         }
+    }
+}
+
+#[cfg(test)]
+mod qrd_grant_tests {
+    use super::*;
+    use hbb_common::sodiumoxide::crypto::sign;
+
+    /// Doc 29 P0-1: the target honours `same_account` only with a grant the
+    /// configured server key signed for it, the requester and its key.
+    #[test]
+    fn same_account_needs_a_server_grant() {
+        let (spk, ssk) = sign::gen_keypair();
+        let (rpk, _) = sign::gen_keypair();
+        let key = crate::encode64(spk.0);
+        let now = 1_800_000_000;
+        let g = hbb_common::qrd_grant::sign_grant(&ssk, "222222222", "111111111", &rpk.0, now);
+        let ok = |key: &str, g: &[u8], local: &str, from: &str, pk: &[u8]| {
+            qrd_grant_ok(key, g, local, from, pk, now)
+        };
+        assert_eq!(ok(&key, &g, "222222222", "111111111", &rpk.0), Ok(()));
+        // A forged message: no grant, or one naming the forger's own key.
+        assert!(ok(&key, &[], "222222222", "111111111", &rpk.0).is_err());
+        let (fpk, _) = sign::gen_keypair();
+        assert!(ok(&key, &g, "222222222", "111111111", &fpk.0).is_err());
+        // A grant for another device, or signed by another server.
+        assert!(ok(&key, &g, "333333333", "111111111", &rpk.0).is_err());
+        let (opk, _) = sign::gen_keypair();
+        assert!(ok(&crate::encode64(opk.0), &g, "222222222", "111111111", &rpk.0).is_err());
+        // No key configured, or no requester named (legacy p1 grant).
+        assert!(ok("", &g, "222222222", "111111111", &rpk.0).is_err());
+        assert!(ok(&key, &g, "222222222", "", &[]).is_err());
     }
 }

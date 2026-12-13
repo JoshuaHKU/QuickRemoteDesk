@@ -314,6 +314,8 @@ pub struct Connection {
     stream: super::Stream,
     server: super::ServerPtrWeak,
     hash: Hash,
+    /// Doc 30 (b50): H(handshake) of an encrypted-LAN-port connection.
+    qrd_lan_bind: Option<[u8; 32]>,
     read_jobs: Vec<fs::TransferJob>,
     timer: crate::RustDeskInterval,
     file_timer: crate::RustDeskInterval,
@@ -479,6 +481,7 @@ impl Connection {
             same_account,
             qrd_requester,
             qrd_routed_peer,
+            qrd_lan_bind,
         } = meta;
         if let Some(p) = qrd_routed_peer {
             crate::qrd_candidates::track_routed(id, p);
@@ -493,6 +496,8 @@ impl Connection {
         let hash = Hash {
             salt,
             challenge: Config::get_auto_password(6),
+            // Doc 30 (b50): the encrypted LAN port binds the login proof.
+            qrd_lan_bind: qrd_lan_bind.is_some(),
             ..Default::default()
         };
         let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
@@ -533,6 +538,7 @@ impl Connection {
             stream,
             server,
             hash,
+            qrd_lan_bind,
             read_jobs: Vec::new(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_timer: crate::rustdesk_interval(time::interval(SEC30)),
@@ -624,6 +630,9 @@ impl Connection {
         let addr = hbb_common::try_into_v4(addr);
         if !conn.on_open(addr).await {
             conn.closed = true;
+            // QRD (doc 29 P3-E): the routed-session mark set above would
+            // otherwise stay behind for this connection id.
+            crate::qrd_candidates::untrack_routed(id);
             // sleep to ensure msg got received.
             sleep(1.).await;
             return;
@@ -1461,6 +1470,12 @@ impl Connection {
             return;
         }
         let Some((from, pk)) = self.qrd_requester.as_ref() else {
+            // Doc 29 P0-1: no grant without the requesting device it names.
+            log::warn!(
+                "#{} same-account grant without a requesting device withdrawn",
+                self.inner.id()
+            );
+            self.same_account = false;
             return;
         };
         if let Some(reason) = qrd_same_account_withdrawal(
@@ -1864,6 +1879,17 @@ impl Connection {
                 Err(e) => (true, e.to_string()),
             };
             let elapsed = started.elapsed();
+            if qrd_audit_unbound(&err) {
+                // Expected, not a failure: the server keeps no records for a
+                // device bound to no account (qrd.rs audit_admit). Say it once
+                // per process instead of an ERROR on every session event.
+                if !QRD_AUDIT_UNBOUND_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::info!(
+                        "audit: this device is not signed in to an account, so the server keeps no access records for it"
+                    );
+                }
+                bail!("{}", err);
+            }
             if !retryable || attempt >= ATTEMPTS || elapsed >= RETRY_DEADLINE {
                 log::error!(
                     "Audit post dropped (attempt {}/{}, {:?} elapsed): {}",
@@ -2015,6 +2041,10 @@ impl Connection {
             return false;
         }
         self.authorized = true;
+        // QRD (doc 29c C-2): the pre-login frame limit set in
+        // `create_tcp_connection` ends here. Clipboard images, files and key
+        // frames have no reliable upper bound, so none is set from now on.
+        self.stream.set_max_packet_length(usize::MAX);
         // Releases the budget `check_id_whitelist` charges against this address: only a peer
         // that got this far proved more than a self-reported id.
         self.clear_id_whitelist_failures();
@@ -2685,6 +2715,13 @@ impl Connection {
     }
 
     fn verify_h1(&self, h1: &[u8]) -> bool {
+        // Doc 30 (b50) E2: on the encrypted LAN port only the proof bound to
+        // this connection's handshake counts, so one relayed by a man in the
+        // middle (who sees another handshake) does not.
+        if let Some(bind) = self.qrd_lan_bind.as_ref() {
+            let h2 = crate::qrd_lan::bound_h2(h1, self.hash.challenge.as_bytes(), bind);
+            return constant_time_eq(&h2[..], &self.lr.password[..]);
+        }
         let mut hasher2 = Sha256::new();
         hasher2.update(h1);
         hasher2.update(self.hash.challenge.as_bytes());
@@ -5430,6 +5467,8 @@ impl Connection {
             self.send(msg_out).await;
             return;
         }
+        // b50 (doc 32): reply with the mode really used (old keys are mapped).
+        let impl_key = privacy_mode::resolve_impl_key(&impl_key);
 
         let msg_out = if !privacy_mode::is_privacy_mode_supported() {
             crate::common::make_privacy_mode_msg_with_details(
@@ -8137,5 +8176,33 @@ mod test {
             scoped.terminal_persistent.enum_value(),
             Ok(BoolOption::NotSet)
         );
+    }
+}
+
+/// Set once the "not signed in, no access records" line has been logged.
+static QRD_AUDIT_UNBOUND_SAID: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The server's answer to an audit post from a device bound to no account
+/// (`status 403: {"error":"unbound"}`, as `post_audit_async` words it).
+fn qrd_audit_unbound(err: &str) -> bool {
+    err.starts_with("status 403:")
+        && serde_json::from_str::<Value>(err["status 403:".len()..].trim())
+            .ok()
+            .and_then(|v| v.get("error")?.as_str().map(|e| e == "unbound"))
+            .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod qrd_audit_unbound_tests {
+    use super::qrd_audit_unbound;
+
+    #[test]
+    fn only_the_unbound_refusal_is_quiet() {
+        assert!(qrd_audit_unbound(r#"status 403: {"error":"unbound"}"#));
+        assert!(!qrd_audit_unbound(r#"status 403: {"error":"bad_sig"}"#));
+        assert!(!qrd_audit_unbound(r#"status 400: {"error":"unbound"}"#));
+        assert!(!qrd_audit_unbound("status 403: <html>unbound</html>"));
+        assert!(!qrd_audit_unbound(r#"server error: unbound"#));
     }
 }

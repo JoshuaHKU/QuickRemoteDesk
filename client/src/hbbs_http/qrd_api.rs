@@ -54,6 +54,8 @@ pub struct Caps {
     pub version: String,
     /// b45: the server's relays (doc 17 §2.2).
     pub relays: Vec<crate::qrd_relay_probe::RelayInfo>,
+    /// S6b: the backup ID servers (doc 17 §3.3).
+    pub id_servers: Vec<hbb_common::config::QrdIdServer>,
 }
 
 impl Caps {
@@ -141,10 +143,11 @@ pub fn new_nonce() -> String {
 /// derives it (explicit `api-server`, else rendezvous host with port - 2). Empty
 /// for the public RustDesk servers.
 pub fn base_url() -> String {
-    let url = crate::common::get_api_server(
+    // S6b (doc 17 §3.3): a backup's API while the primary is unreachable.
+    let url = crate::qrd_id_servers::active_api(crate::common::get_api_server(
         Config::get_option("api-server"),
         Config::get_option("custom-rendezvous-server"),
-    );
+    ));
     if url.is_empty() || crate::is_public(&url) {
         return "".to_owned();
     }
@@ -192,6 +195,10 @@ pub async fn caps_for(base: &str) -> Option<Caps> {
         );
     }
     note_p2p(caps.as_ref());
+    if let Some(c) = &caps {
+        // S6b: signed by the server key, so the list is trusted as is.
+        crate::qrd_id_servers::note_caps(&c.id_servers);
+    }
     match &caps {
         Some(c) => log::info!(
             "qrd_api: {base} is QRDeskServer api={} {:?}",
@@ -219,7 +226,11 @@ fn rdv_proof_mode(p1: bool, p2: bool, has_rdv: bool) -> &'static str {
 /// server took proofs switch to them here; a server without `p1` (rolled back)
 /// gets the raw rdv token again rather than proofs it cannot read.
 fn note_rdv_proof(p1: bool, p2: bool) {
-    use super::qrd_auth::{OPT_RDV_PROOF, OPT_RDV_TOKEN};
+    use super::qrd_auth::{OPT_RDV_CAPS, OPT_RDV_PROOF, OPT_RDV_TOKEN};
+    let caps = super::qrd_auth::proof_caps_value(p1, p2);
+    if LocalConfig::get_option(OPT_RDV_CAPS) != caps {
+        LocalConfig::set_option_fresh(OPT_RDV_CAPS.to_owned(), caps.to_owned());
+    }
     let want = rdv_proof_mode(p1, p2, !LocalConfig::get_option(OPT_RDV_TOKEN).is_empty());
     if LocalConfig::get_option(OPT_RDV_PROOF) != want {
         LocalConfig::set_option_fresh(OPT_RDV_PROOF.to_owned(), want.to_owned());
@@ -273,6 +284,15 @@ pub fn cached_server_version() -> String {
     }
 }
 
+/// The relays the cached caps list (b50, settings page); empty when none
+/// are cached.
+pub fn cached_relays() -> Vec<crate::qrd_relay_probe::RelayInfo> {
+    match CAPS.lock().unwrap().as_ref() {
+        Some((_, Some(c), _)) => c.relays.clone(),
+        _ => Vec::new(),
+    }
+}
+
 pub fn forget_caps() {
     *CAPS.lock().unwrap() = None;
 }
@@ -293,7 +313,10 @@ async fn probe(base: &str) -> Option<Caps> {
         .timeout(Duration::from_secs(8))
         .send()
         .await
-        .map_err(|e| log::debug!("qrd_api: caps probe failed: {e}"))
+        .map_err(|e| {
+            log::debug!("qrd_api: caps probe failed: {e}");
+            crate::qrd_id_servers::note_api_failure(&url);
+        })
         .ok()?;
     if !resp.status().is_success() {
         return None;
@@ -327,6 +350,7 @@ fn parse_caps(
         api,
         version: v["version"].as_str().unwrap_or("").to_owned(),
         relays: crate::qrd_relay_probe::parse_relays(&v["relays"]),
+        id_servers: crate::qrd_id_servers::parse_caps(&v["id_servers"]),
         features: v["features"]
             .as_array()
             .map(|a| {
@@ -467,8 +491,15 @@ pub async fn post_signed(url: &str, body: String) -> ResultType<SignedResponse> 
         .body(body)
         .timeout(Duration::from_secs(15))
         .send()
-        .await?;
+        .await
+        .map_err(|e| {
+            crate::qrd_id_servers::note_api_failure(url);
+            e
+        })?;
     let status = resp.status().as_u16();
+    if crate::qrd_id_servers::is_server_failure(Some(status)) {
+        crate::qrd_id_servers::note_api_failure(url);
+    }
     let (rts, rsig) = sig_headers(resp.headers());
     let sig_v = resp
         .headers()
@@ -1038,7 +1069,9 @@ pub async fn user_api(req: &str) -> Value {
     }
 }
 
-/// UI error mapping: the one error shape `user_api` answers itself.
+/// UI error mapping: the one error shape `user_api` answers itself. A new code
+/// must be added to client/flutter/test/qrd_error_codes_test.dart (and, if the
+/// user can act on it, to `kQrdErrorCodes` and every language as `qrd_err_<code>`).
 fn api_error(code: &str, detail: &str) -> Value {
     json!({"error": {"code": code, "detail": detail}})
 }

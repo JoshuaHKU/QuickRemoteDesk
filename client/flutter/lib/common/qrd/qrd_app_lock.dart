@@ -339,6 +339,7 @@ void showQrdAppLockSetDialog({required bool enabled, VoidCallback? onDone}) {
   final confirm = TextEditingController();
   String? err;
   var busy = false;
+  var closed = false;
   gFFI.dialogManager.show((setState, close, context) {
     void done() {
       cur.clear();
@@ -378,6 +379,7 @@ void showQrdAppLockSetDialog({required bool enabled, VoidCallback? onDone}) {
         onDone?.call();
       } else {
         cur.clear();
+        if (closed) return; // closed (Esc) while the call ran: doc 29d [03]
         setState(() => err = _resultText(r));
       }
     }
@@ -425,7 +427,7 @@ void showQrdAppLockSetDialog({required bool enabled, VoidCallback? onDone}) {
       onSubmit: submit,
       onCancel: done,
     );
-  });
+  }).whenComplete(() => closed = true);
 }
 
 /// Turns the app password off after asking for the current one; [onDone]
@@ -434,6 +436,7 @@ void showQrdAppLockDisableDialog({VoidCallback? onDone}) {
   final cur = TextEditingController();
   String? err;
   var busy = false;
+  var closed = false;
   gFFI.dialogManager.show((setState, close, context) {
     void done() {
       cur.clear();
@@ -458,6 +461,7 @@ void showQrdAppLockDisableDialog({VoidCallback? onDone}) {
         onDone?.call();
       } else {
         cur.clear();
+        if (closed) return; // closed (Esc) while the call ran: doc 29d [03]
         setState(() => err = _resultText(r));
       }
     }
@@ -486,5 +490,5 @@ void showQrdAppLockDisableDialog({VoidCallback? onDone}) {
       onSubmit: submit,
       onCancel: done,
     );
-  });
+  }).whenComplete(() => closed = true);
 }

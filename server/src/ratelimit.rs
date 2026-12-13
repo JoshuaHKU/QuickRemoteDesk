@@ -82,6 +82,24 @@ impl RateLimiter {
         self.allow_at(key, Instant::now())
     }
 
+    /// Take `n` tokens for `key` at once; false (taking none) when fewer are
+    /// left. `n` above the cap never passes.
+    pub fn allow_n(&self, key: &str, n: u32) -> bool {
+        let now = Instant::now();
+        let mut m = lock(&self.map);
+        let b = m.entry(key.to_owned()).or_insert(Bucket {
+            tokens: self.cap,
+            last: now,
+        });
+        self.refill(b, now);
+        if b.tokens >= n as f64 {
+            b.tokens -= n as f64;
+            true
+        } else {
+            false
+        }
+    }
+
     /// [`Self::allow`] at a given instant (testable).
     fn allow_at(&self, key: &str, now: Instant) -> bool {
         let mut m = lock(&self.map);
@@ -504,6 +522,12 @@ pub const DEVICE_NONCE_TTL: Duration = Duration::from_secs(2 * crate::qrd::MAX_S
 /// early, which would reopen the replay window.
 pub const DEVICE_NONCE_MAX: usize = 200_000;
 
+/// Most one-time signalling proofs remembered at once (doc 29 P2-B).
+pub const RDV_PROOFS_MAX: usize = 200_000;
+/// Accepted signalling proofs per credential per minute (each connection
+/// attempt and roster refresh uses one; a device needs a few a minute).
+pub const RDV_PROOFS_PER_KID_PER_MIN: u32 = 600;
+
 /// Remembers sealed payloads to reject replays.
 #[derive(Default)]
 pub struct ReplayCache {
@@ -577,6 +601,18 @@ impl ReplayCache {
         Some(true)
     }
 
+    /// Records `key` as used without asking (a cluster peer accepted it).
+    /// A full cache skips it rather than forgetting live keys.
+    pub fn mark_used(&self, key: &str) {
+        let mut m = lock(&self.seen);
+        if let Some(max) = self.max {
+            if m.len() >= max && !m.contains_key(key) {
+                return;
+            }
+        }
+        m.entry(key.to_owned()).or_insert_with(Instant::now);
+    }
+
     /// Drops entries older than the TTL.
     pub fn prune(&self) {
         let now = Instant::now();
@@ -639,6 +675,7 @@ impl Limits {
         LISTPEERS_FAIL.prune();
         NOTIFY_TEST.prune();
         RDV_PROOFS.prune();
+        RDV_PROOFS_PER_KID.prune();
     }
 }
 
@@ -646,14 +683,42 @@ lazy_static::lazy_static! {
     /// The rendezvous server has no handle on the API's `Limits`.
     pub static ref LISTPEERS: RateLimiter =
         RateLimiter::new(LISTPEERS_PER_MIN, Duration::from_secs(60));
-    /// (kid, nonce) of accepted one-time signalling proofs, for 240 s.
-    pub static ref RDV_PROOFS: ReplayCache = ReplayCache::default();
+    /// (kid, nonce) of accepted one-time signalling proofs, for 240 s; at
+    /// most `RDV_PROOFS_MAX` held (doc 29 P2-B): when full of live entries a
+    /// new proof is refused, never an old one forgotten early.
+    pub static ref RDV_PROOFS: ReplayCache =
+        ReplayCache::with_ttl_and_cap(REPLAY_TTL, RDV_PROOFS_MAX);
+    /// Doc 29 P2-B: accepted proofs per credential (key id) per minute, so
+    /// one token cannot fill `RDV_PROOFS` on its own.
+    pub static ref RDV_PROOFS_PER_KID: RateLimiter =
+        RateLimiter::new(RDV_PROOFS_PER_KID_PER_MIN, Duration::from_secs(60));
     /// legacy 1.8 (webhook SSRF guard): notify/test, keyed by account.
     pub static ref NOTIFY_TEST: RateLimiter =
         RateLimiter::new(NOTIFY_TEST_PER_MIN, Duration::from_secs(60));
+    /// Doc 29 (29b B5): same-account grants per credential (key id).
+    pub static ref SAME_ACCOUNT_GRANTS: RateLimiter =
+        RateLimiter::new(60, Duration::from_secs(60));
+    /// Doc 29 (29b B4): OnlineRequest per source, in requests and in IDs
+    /// asked about; over either, the answer says nobody is online.
+    pub static ref ONLINE_REQS: RateLimiter =
+        RateLimiter::new(ONLINE_REQS_PER_MIN, Duration::from_secs(60));
+    pub static ref ONLINE_IDS: RateLimiter =
+        RateLimiter::new(ONLINE_IDS_PER_MIN, Duration::from_secs(60));
     /// ListPeers with a token that does not resolve, keyed by source IP.
     pub static ref LISTPEERS_FAIL: RateLimiter =
         RateLimiter::new(BAD_TOKEN_PER_MIN, Duration::from_secs(60));
+}
+
+/// OnlineRequest IDs answered per request; the rest are reported offline.
+pub const ONLINE_MAX_IDS: usize = 500;
+const ONLINE_REQS_PER_MIN: u32 = 240;
+const ONLINE_IDS_PER_MIN: u32 = 6000;
+
+/// Whether an OnlineRequest from `ip` asking about `n` IDs (after the
+/// per-request cap) gets real answers.
+pub fn online_allowed(ip: IpAddr, n: usize) -> bool {
+    let k = ip_key(ip);
+    ONLINE_REQS.allow(&k) && ONLINE_IDS.allow_n(&k, n.min(ONLINE_MAX_IDS) as u32)
 }
 
 /// ListPeers, before the token lookup: without a token the request counts
@@ -694,6 +759,14 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// conngate (compiled into QRDeskRelay too) keeps its own copy.
+    #[test]
+    fn conngate_source_key_is_ip_key() {
+        for a in ["203.0.113.5", "::ffff:203.0.113.5", "2001:db8:1:2:3:4:5:6", "fe80::1"] {
+            assert_eq!(crate::conngate::source_key(ip(a)), ip_key(ip(a)), "{a}");
+        }
     }
 
     #[test]
@@ -910,6 +983,34 @@ mod tests {
     }
 
     /// Unresolvable tokens: random tokens from one IP share that IP's bucket.
+    #[test]
+    fn allow_n_takes_all_or_nothing() {
+        let r = RateLimiter::new(10, Duration::from_secs(60));
+        assert!(r.allow_n("a", 6));
+        assert!(!r.allow_n("a", 5), "only 4 left");
+        assert!(r.allow_n("a", 4));
+        assert!(!r.allow("a"));
+        assert!(!r.allow_n("b", 11), "above the cap never passes");
+        assert!(r.allow_n("b", 10));
+    }
+
+    #[test]
+    fn online_requests_are_budgeted_per_source() {
+        // 6000 IDs a minute: twelve full requests, then nothing.
+        let a = ip("198.51.100.77");
+        for _ in 0..12 {
+            assert!(online_allowed(a, 600));
+        }
+        assert!(!online_allowed(a, 1));
+        // Same /64, same budget; another source is unaffected.
+        let v6 = ip("2001:db8:9:9::1");
+        for _ in 0..12 {
+            assert!(online_allowed(v6, ONLINE_MAX_IDS));
+        }
+        assert!(!online_allowed(ip("2001:db8:9:9::2"), 1));
+        assert!(online_allowed(ip("198.51.100.78"), 10));
+    }
+
     #[test]
     fn listpeers_bad_tokens_keyed_by_ip() {
         let a = ip("192.0.2.201");

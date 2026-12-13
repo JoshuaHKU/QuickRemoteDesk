@@ -655,6 +655,7 @@ class _RemotePageState extends State<RemotePage>
     _waylandKeyboardModeWorker?.dispose();
     // Clear callback reference to prevent memory leaks and stale references
     _ffi.inputModel.onRelativeMouseModeDisabled = null;
+    _ffi.ffiModel.qrdOnToggleToolbar = null;
     // Relative mouse mode cleanup is centralized in FFI.close(closeSession: ...).
     _ffi.textureModel.onRemotePageDispose(closeSession);
     if (closeSession && !isMacOS) {

@@ -53,4 +53,14 @@ void main() {
             ctrl: true, shift: true, alt: false, meta: false, mac: true),
         false);
   });
+
+  test('reset after focus loss: the next plain M reaches the peer (29d [10])',
+      () {
+    final s = QrdToolbarShortcut();
+    expect(ev(s, m, 'down', ctrl: true, shift: true), true);
+    // Focus moved away; the M key-up was never delivered.
+    s.reset();
+    expect(ev(s, m, 'down'), false);
+    expect(ev(s, m, 'up'), false);
+  });
 }

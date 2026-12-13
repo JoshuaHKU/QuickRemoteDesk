@@ -54,3 +54,9 @@ flutter_export_environment.sh
 Flutter-Generated.xcconfig
 key.jks
 macos/rustdesk.xcodeproj/project.xcworkspace/
+
+# Tracked in the public repository (export-public.py, doc 29d G-04)
+!/ios/Runner/bridge_generated.h
+!/lib/generated_bridge.dart
+!/lib/generated_bridge.freezed.dart
+!/macos/Runner/bridge_generated.h

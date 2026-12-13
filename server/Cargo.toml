@@ -100,6 +100,8 @@ rustls-native-certs = "0.6"
 rustls = { version = "0.20", features = ["dangerous_configuration"] }
 tokio-rustls = "0.23"
 tempfile = "3"
+# Paused time for the relay timeout tests (doc 29 A3/A4); same tokio as hbb_common.
+tokio = { version = "1", features = ["test-util"] }
 
 [build-dependencies]
 hbb_common = { path = "libs/hbb_common" }

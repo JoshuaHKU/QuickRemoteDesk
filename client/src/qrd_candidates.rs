@@ -38,6 +38,10 @@ const MAGIC: &[u8; 4] = b"FRC1";
 /// How long a connection to the candidate listener has to present the preamble.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const PREAMBLE_TIMEOUT_MS: u64 = 2000;
+/// QRD (doc 29c C-2): the largest frame read while waiting for the preamble
+/// (which is a few dozen bytes).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const PREAMBLE_MAX_FRAME: usize = 64 << 10;
 /// Connections a candidate listener waits on for a preamble at once.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MAX_PENDING_PREAMBLES: usize = 16;
@@ -514,10 +518,14 @@ where
                 clamp_mss(&stream);
                 let local = stream.local_addr().unwrap_or(addr);
                 let mut s = hbb_common::Stream::from(stream, local);
+                s.set_max_packet_length(PREAMBLE_MAX_FRAME);
                 let r = s.next_timeout(PREAMBLE_TIMEOUT_MS).await;
                 pending.fetch_sub(1, Ordering::SeqCst);
                 match r {
                     Some(Ok(frame)) if preamble_ok(&frame, &secret) => {
+                        // A session sets its own pre-login limit; a spare path
+                        // joins a session that is already logged in.
+                        s.set_max_packet_length(usize::MAX);
                         if won.swap(true, Ordering::SeqCst) {
                             log::debug!(
                                 "candidates: a second valid connection from {} dropped",
@@ -533,6 +541,12 @@ where
                         );
                         on_session(s, addr).await;
                     }
+                    // QRD (doc 29c C-12): since b49 the controller closes
+                    // the path it did not choose without a preamble.
+                    None => log::info!(
+                        "candidates: a connection from {} closed or sent nothing (not chosen)",
+                        mask_ip(addr.ip())
+                    ),
                     _ => {
                         log::warn!(
                             "candidates: dropped a connection from {} without a valid preamble",
@@ -598,8 +612,10 @@ async fn kcp_accept_once<F, Fut>(
             return;
         }
     };
+    s.set_max_packet_length(PREAMBLE_MAX_FRAME);
     match s.next_timeout(PREAMBLE_TIMEOUT_MS).await {
         Some(Ok(frame)) if preamble_ok(&frame, &secret) => {
+            s.set_max_packet_length(usize::MAX);
             log::info!(
                 "candidates: {} connected over KCP (UDP)",
                 mask_ip(from.ip())
@@ -608,6 +624,10 @@ async fn kcp_accept_once<F, Fut>(
             // The KCP endpoint (and its UDP pump) lives as long as the session.
             drop(kcp);
         }
+        None => log::info!(
+            "candidates: a KCP session from {} closed or sent nothing (not chosen)",
+            mask_ip(from.ip())
+        ),
         _ => log::warn!(
             "candidates: dropped a KCP session from {} without a valid preamble",
             mask_ip(from.ip())
@@ -668,6 +688,32 @@ pub type Conn = (
     Option<crate::kcp_stream::KcpStream>,
     &'static str,
 );
+
+/// The path label of a connected path ([`choose_path`] logs it).
+pub trait PathLabel {
+    fn path_label(&self) -> &'static str;
+}
+
+impl PathLabel for Conn {
+    fn path_label(&self) -> &'static str {
+        self.2
+    }
+}
+
+/// QRD (doc 29c C-5): a connected path with the address it went to (`None`
+/// for the relay).
+impl PathLabel
+    for (
+        hbb_common::Stream,
+        Option<crate::kcp_stream::KcpStream>,
+        &'static str,
+        Option<SocketAddr>,
+    )
+{
+    fn path_label(&self) -> &'static str {
+        self.2
+    }
+}
 
 /// `qrd-path-prefer`: `auto` (measure, the default), `relay`, `private`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -735,12 +781,12 @@ pub fn remember_lan_direct(key: &str, ok: bool) {
 ///   days), otherwise it waits up to `grace` for a candidate.
 ///
 /// `qrd-path-prefer=relay|private` still forces one kind.
-pub async fn choose_path<'a>(
-    candidates: Vec<hbb_common::futures::future::BoxFuture<'a, hbb_common::ResultType<Conn>>>,
-    others: Vec<hbb_common::futures::future::BoxFuture<'a, hbb_common::ResultType<Conn>>>,
+pub async fn choose_path<'a, T: PathLabel + Send + 'a>(
+    candidates: Vec<hbb_common::futures::future::BoxFuture<'a, hbb_common::ResultType<T>>>,
+    others: Vec<hbb_common::futures::future::BoxFuture<'a, hbb_common::ResultType<T>>>,
     grace: std::time::Duration,
     peer: &str,
-) -> hbb_common::ResultType<Conn> {
+) -> hbb_common::ResultType<T> {
     use hbb_common::futures::{future::select_ok, FutureExt};
     use hbb_common::tokio::time::timeout;
     if candidates.is_empty() {
@@ -779,7 +825,7 @@ pub async fn choose_path<'a>(
                     if kind == "relay" {
                         log::info!(
                             "path: taking {} at once (the relay won {} s ago)",
-                            ov.2,
+                            ov.path_label(),
                             age.as_secs()
                         );
                         return Ok(ov);
@@ -798,11 +844,8 @@ pub async fn choose_path<'a>(
     }
 }
 
-/// Controller side: connect to one candidate and present the preamble.
-pub async fn connect(
-    addr: SocketAddr,
-    secret: Vec<u8>,
-) -> hbb_common::ResultType<hbb_common::Stream> {
+/// Controller side: TCP to one candidate, without the preamble yet.
+async fn dial(addr: SocketAddr) -> hbb_common::ResultType<hbb_common::Stream> {
     let socket = hbb_common::tokio::net::TcpSocket::new_v4()?;
     let stream = hbb_common::tokio::time::timeout(
         std::time::Duration::from_millis(CONNECT_TIMEOUT_MS),
@@ -813,16 +856,12 @@ pub async fn connect(
     stream.set_nodelay(true).ok();
     clamp_mss(&stream);
     let local = stream.local_addr()?;
-    let mut s = hbb_common::Stream::from(stream, local);
-    s.send_raw(preamble(&secret)).await?;
-    log::debug!("candidates: connected to private address {}", addr);
-    Ok(s)
+    Ok(hbb_common::Stream::from(stream, local))
 }
 
-/// Controller side: KCP over UDP to one candidate, then the preamble.
-pub async fn connect_kcp(
+/// Controller side: KCP over UDP to one candidate, without the preamble yet.
+async fn dial_kcp(
     addr: SocketAddr,
-    secret: Vec<u8>,
 ) -> hbb_common::ResultType<(hbb_common::Stream, crate::kcp_stream::KcpStream)> {
     let udp = hbb_common::tokio::net::UdpSocket::bind(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -833,7 +872,7 @@ pub async fn connect_kcp(
     // legacy 1.9: kcp-sys sends a SYN once; on the lossy VPN of the 99 test
     // one lost SYN or SYN-ACK failed the whole KCP path. Three tries of
     // 400 ms each fit in the same budget as the single 1.5 s one.
-    let (kcp, mut s) = crate::kcp_stream::KcpStream::connect_qrd_data(
+    let (kcp, s) = crate::kcp_stream::KcpStream::connect_qrd_data(
         std::sync::Arc::new(udp),
         std::time::Duration::from_millis(CONNECT_TIMEOUT_MS / 4),
         3,
@@ -841,7 +880,36 @@ pub async fn connect_kcp(
         hbb_common::bytes::Bytes::new(),
     )
     .await?;
-    s.send_raw(preamble(&secret)).await?;
+    Ok((s, kcp))
+}
+
+/// Controller side: the preamble that turns a dialled connection into the
+/// session (the controlled side waits `PREAMBLE_TIMEOUT_MS` for it).
+async fn present(s: &mut hbb_common::Stream, secret: &[u8]) -> hbb_common::ResultType<()> {
+    s.send_raw(preamble(secret)).await
+}
+
+/// Controller side: connect to one candidate and present the preamble
+/// (tests; sessions use [`connect_best`]).
+#[cfg(test)]
+pub async fn connect(
+    addr: SocketAddr,
+    secret: Vec<u8>,
+) -> hbb_common::ResultType<hbb_common::Stream> {
+    let mut s = dial(addr).await?;
+    present(&mut s, &secret).await?;
+    log::debug!("candidates: connected to private address {}", addr);
+    Ok(s)
+}
+
+/// Controller side: KCP over UDP to one candidate, then the preamble (tests).
+#[cfg(test)]
+pub async fn connect_kcp(
+    addr: SocketAddr,
+    secret: Vec<u8>,
+) -> hbb_common::ResultType<(hbb_common::Stream, crate::kcp_stream::KcpStream)> {
+    let (mut s, kcp) = dial_kcp(addr).await?;
+    present(&mut s, &secret).await?;
     log::debug!("candidates: connected to private address {} over KCP", addr);
     Ok((s, kcp))
 }
@@ -850,6 +918,15 @@ pub async fn connect_kcp(
 /// wins outright, or within `KCP_GRACE_MS` of TCP connecting first.
 /// Returns the stream, the KCP endpoint to keep alive, and the path type
 /// ("LAN-UDP" or "LAN").
+///
+/// QRD (doc 29c C-12): both are only dialled while they race; the preamble
+/// goes out on the winner alone. Presenting on each as it connected gave the
+/// controlled side two valid connections for one offer (TCP, then KCP within
+/// the grace), and the one the controller dropped started a second session
+/// that died in the handshake. The loser is now closed without a preamble,
+/// which every controlled side (b47 included) drops after at most
+/// `PREAMBLE_TIMEOUT_MS`. The preamble itself and its deadline are unchanged:
+/// the winner presents within `KCP_GRACE_MS` of connecting.
 pub async fn connect_best(
     addr: SocketAddr,
     secret: Vec<u8>,
@@ -859,23 +936,26 @@ pub async fn connect_best(
     &'static str,
 )> {
     use hbb_common::futures::FutureExt;
-    let tcp_secret = secret.clone();
-    let tcp = async move { connect(addr, tcp_secret).await.map(|s| (s, None, "LAN")) }.boxed();
-    if !kcp_enabled() {
-        return tcp.await;
-    }
-    let kcp = async move {
-        connect_kcp(addr, secret)
-            .await
-            .map(|(s, k)| (s, Some(k), "LAN-UDP"))
-    }
-    .boxed();
-    prefer_candidates(
-        vec![kcp],
-        vec![tcp],
-        std::time::Duration::from_millis(KCP_GRACE_MS),
-    )
-    .await
+    let tcp = async move { dial(addr).await.map(|s| (s, None, "LAN")) }.boxed();
+    let (mut s, kcp, typ) = if !kcp_enabled() {
+        tcp.await?
+    } else {
+        let kcp =
+            async move { dial_kcp(addr).await.map(|(s, k)| (s, Some(k), "LAN-UDP")) }.boxed();
+        prefer_candidates(
+            vec![kcp],
+            vec![tcp],
+            std::time::Duration::from_millis(KCP_GRACE_MS),
+        )
+        .await?
+    };
+    present(&mut s, &secret).await?;
+    log::debug!(
+        "candidates: connected to private address {}{}",
+        addr,
+        if kcp.is_some() { " over KCP" } else { "" }
+    );
+    Ok((s, kcp, typ))
 }
 
 #[cfg(test)]
@@ -1107,6 +1187,54 @@ mod tests {
         drop(silent);
     }
 
+    /// QRD (doc 29c C-2): a connection that announces a huge frame instead of
+    /// the preamble is dropped at once and does not take the offer; the real
+    /// connection behind it gets the session, and past the preamble the
+    /// session reads frames larger than the preamble limit.
+    #[hbb_common::tokio::test]
+    async fn oversized_preamble_frame_is_dropped() {
+        use hbb_common::bytes::BufMut;
+        use hbb_common::tokio::io::AsyncWriteExt;
+        hbb_common::sodiumoxide::init().ok();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let Some(o) = offer_with(5000, move |mut s, addr| {
+            let tx = tx.clone();
+            async move {
+                let first = s
+                    .next_timeout(2000)
+                    .await
+                    .and_then(|r| r.ok())
+                    .map(|b| b.len());
+                let _ = tx.send((addr, first));
+            }
+        })
+        .await
+        else {
+            eprintln!("no private address on this machine; skipped");
+            return;
+        };
+        let target = AddrMangle::decode(&o.candidates[0]);
+        // Header for a ~1 GiB frame, then a little payload.
+        let mut bad = tokio::net::TcpStream::connect(target).await.unwrap();
+        let mut head = hbb_common::bytes::BytesMut::new();
+        head.put_u32_le((0x3FFF_FFFFu32 << 2) | 0x3);
+        bad.write_all(&head).await.unwrap();
+        bad.write_all(&[0u8; 1024]).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv())
+                .await
+                .is_err()
+        );
+        let mut good = connect(target, o.secret.to_vec()).await.unwrap();
+        let big = PREAMBLE_MAX_FRAME * 4;
+        good.send_raw(vec![1u8; big]).await.unwrap();
+        let (_, first) = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, Some(big));
+    }
+
     /// KCP candidate end to end on this machine's private address: KCP is preferred
     /// over TCP to the same candidate, carries the session past the preamble,
     /// and a wrong secret over KCP gets nothing.
@@ -1149,6 +1277,17 @@ mod tests {
             }
         }
         assert!(got, "KCP session did not deliver the first frame");
+        // QRD (doc 29c C-12): one offer, one session -- the TCP connection
+        // the controller did not choose never presented the preamble.
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(PREAMBLE_TIMEOUT_MS + 500),
+                rx.recv()
+            )
+            .await
+            .is_err(),
+            "a second session was started"
+        );
         drop(kcp);
         // A second offer, wrong secret over KCP: no session.
         let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
@@ -1167,6 +1306,62 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// QRD (doc 29c C-12): TCP connects first and KCP comes within the grace:
+    /// only KCP gets the preamble; the TCP connection is closed without one.
+    /// A stand-in controlled side on loopback answers the KCP handshake 200 ms
+    /// late, so the order does not depend on this machine's addresses.
+    #[hbb_common::tokio::test]
+    async fn preamble_only_on_the_chosen_path() {
+        use std::sync::Arc;
+        hbb_common::sodiumoxide::init().ok();
+        let secret = vec![7u8; SECRET_LEN];
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = tcp.local_addr().unwrap();
+        let udp = tokio::net::UdpSocket::bind(target).await.unwrap();
+        // TCP side: the first frame of the first connection, if any.
+        let tcp_side = tokio::spawn(async move {
+            let (st, a) = tcp.accept().await.unwrap();
+            let mut s = hbb_common::Stream::from(st, a);
+            s.next_timeout(PREAMBLE_TIMEOUT_MS)
+                .await
+                .and_then(|r| r.ok())
+                .map(|b| b.to_vec())
+        });
+        // KCP side: answer the first SYN late, then read the first frame.
+        let kcp_side = tokio::spawn(async move {
+            let mut buf = vec![0u8; 1500];
+            let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            udp.connect(from).await.unwrap();
+            let (k, mut s) = crate::kcp_stream::KcpStream::accept_fast(
+                Arc::new(udp),
+                std::time::Duration::from_secs(2),
+                &buf[..n],
+                crate::kcp_stream::QrdKcpOpts::default(),
+            )
+            .await
+            .unwrap();
+            let f = s
+                .next_timeout(PREAMBLE_TIMEOUT_MS)
+                .await
+                .and_then(|r| r.ok())
+                .map(|b| b.to_vec());
+            (f, k)
+        });
+        if !kcp_enabled() {
+            eprintln!("qrd-candidate-kcp is off; skipped");
+            return;
+        }
+        let (s, kcp, typ) = connect_best(target, secret.clone()).await.unwrap();
+        assert_eq!(typ, "LAN-UDP");
+        assert!(kcp.is_some());
+        let (kf, _k) = kcp_side.await.unwrap();
+        assert!(preamble_ok(&kf.expect("no frame over KCP"), &secret));
+        // The TCP loser saw no frame at all.
+        assert_eq!(tcp_side.await.unwrap(), None);
+        drop((s, kcp));
     }
 
     /// KCP candidate under loss (run by hand: `cargo test --lib kcp_under_loss --

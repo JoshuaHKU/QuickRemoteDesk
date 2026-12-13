@@ -43,6 +43,14 @@ pub const HB_EVERY: Duration = Duration::from_secs(30);
 pub const HB_STALE_MS: i64 = 90_000;
 /// Alarm: a heartbeat with an unknown token (recorded, not pushed).
 pub const ALARM_RELAY_TOKEN: i64 = 2013;
+/// Alarm (b50, doc 17 §2.5): controllers reported one relay failing
+/// [`FAIL_COUNT`] times within [`FAIL_WINDOW`] (recorded and pushed).
+pub const ALARM_RELAY_FAILING: i64 = 2016;
+/// Window and count for [`ALARM_RELAY_FAILING`].
+pub const FAIL_WINDOW: Duration = Duration::from_secs(30);
+pub const FAIL_COUNT: usize = 2;
+/// At most one [`ALARM_RELAY_FAILING`] per relay this often.
+pub const FAIL_ALARM_EVERY: Duration = Duration::from_secs(600);
 
 /// One relay as the console shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -786,6 +794,63 @@ pub fn take_alts(requester: SocketAddr) -> Vec<String> {
     }
 }
 
+// ------------------------------------------------------------------ failure reports
+
+/// Failure reports per relay (doc 17 §2.5). A b50+ controller that gives up
+/// on a relay (unreachable, or no pairing within 30 s) names it in
+/// `RequestRelay.qrd_failed_relay` when it asks for the next one.
+#[derive(Default)]
+pub struct FailTracker {
+    recent: HashMap<String, Vec<Instant>>,
+    alarmed: HashMap<String, Instant>,
+}
+
+impl FailTracker {
+    /// Most relays tracked at once (the key is only checked to be one of
+    /// ours, so this bounds memory, not trust).
+    const MAX: usize = 256;
+
+    /// Notes one failure of `relay` at `now`. `Some(n)`: an alarm is due,
+    /// `n` failures within [`FAIL_WINDOW`].
+    pub fn note(&mut self, relay: &str, now: Instant) -> Option<usize> {
+        let key = relay.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        let fresh = |t: &Instant| now.saturating_duration_since(*t) < FAIL_WINDOW;
+        self.recent.retain(|_, v| {
+            v.retain(|t| fresh(t));
+            !v.is_empty()
+        });
+        self.alarmed
+            .retain(|_, t| now.saturating_duration_since(*t) < FAIL_ALARM_EVERY);
+        if !self.recent.contains_key(&key) && self.recent.len() >= Self::MAX {
+            return None;
+        }
+        let v = self.recent.entry(key.clone()).or_default();
+        v.push(now);
+        let n = v.len();
+        if n < FAIL_COUNT || self.alarmed.contains_key(&key) {
+            return None;
+        }
+        self.alarmed.insert(key, now);
+        Some(n)
+    }
+}
+
+lazy_static::lazy_static! {
+    static ref FAILS: std::sync::Mutex<FailTracker> = Default::default();
+}
+
+/// Records a controller's report that `relay` failed; `Some(n)` when
+/// [`ALARM_RELAY_FAILING`] is due (see [`FailTracker::note`]).
+pub fn note_failure(relay: &str) -> Option<usize> {
+    FAILS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note(relay, Instant::now())
+}
+
 // ------------------------------------------------------------------ probes
 
 /// TCP connect time to `addr`, `None` if it fails within [`TCP_TIMEOUT`].
@@ -1104,5 +1169,27 @@ mod tests {
     async fn kcp_probe() {
         assert!(!probe_kcp("127.0.0.1:9").await);
         assert_eq!(probe_tcp("127.0.0.1:9").await, None);
+    }
+
+    /// Doc 17 §2.5: two failure reports for one relay within 30 s raise one
+    /// alarm; then none for that relay for 10 minutes; old reports expire.
+    #[test]
+    fn relay_failure_alarm() {
+        let mut f = FailTracker::default();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        assert_eq!(f.note("rd.example.com:41117", t0), None);
+        assert_eq!(f.note("RD.example.com:41117 ", t0 + s(10)), Some(2));
+        // Throttled.
+        assert_eq!(f.note("rd.example.com:41117", t0 + s(12)), None);
+        assert_eq!(f.note("rd.example.com:41117", t0 + s(300)), None);
+        // Another relay counts on its own; reports 30 s apart do not add up.
+        assert_eq!(f.note("10.0.0.2:41117", t0), None);
+        assert_eq!(f.note("10.0.0.2:41117", t0 + s(31)), None);
+        assert_eq!(f.note("10.0.0.2:41117", t0 + s(40)), Some(2));
+        assert_eq!(f.note("", t0), None);
+        // After the throttle window the first relay can alarm again.
+        assert_eq!(f.note("rd.example.com:41117", t0 + s(700)), None);
+        assert_eq!(f.note("rd.example.com:41117", t0 + s(701)), Some(2));
     }
 }

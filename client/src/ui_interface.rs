@@ -807,15 +807,28 @@ pub fn peer_exists(id: &str) -> bool {
 
 #[inline]
 pub fn get_lan_peers() -> Vec<HashMap<&'static str, String>> {
+    let pins = crate::qrd_lan::PinStore::load();
     config::LanPeers::load()
         .peers
         .iter()
         .map(|peer| {
+            // Doc 30 (b50): where LAN mode connects, and what the card shows.
+            let cap = crate::qrd_lan::parse_misc(&peer.qrd_lan);
+            let pinned = pins.covers(peer);
             HashMap::<&str, String>::from_iter([
                 ("id", peer.id.clone()),
                 ("username", peer.username.clone()),
                 ("hostname", peer.hostname.clone()),
                 ("platform", peer.platform.clone()),
+                ("qrd_lan_target", crate::qrd_lan::target_of(peer)),
+                (
+                    "qrd_lan_cap",
+                    if cap.is_some() { "enc" } else if peer.qrd_manual { "" } else { "plain" }
+                        .to_owned(),
+                ),
+                ("qrd_lan_pinned", if pinned { "Y" } else { "" }.to_owned()),
+                ("qrd_manual", if peer.qrd_manual { "Y" } else { "" }.to_owned()),
+                ("qrd_online", if peer.online { "Y" } else { "" }.to_owned()),
             ])
         })
         .collect()
@@ -1047,10 +1060,11 @@ pub fn video_save_directory(root: bool) -> String {
 
 #[inline]
 pub fn get_api_server() -> String {
-    crate::get_api_server(
+    // S6b (doc 17 §3.3): a backup's API while the primary is unreachable.
+    crate::qrd_id_servers::active_api(crate::get_api_server(
         get_option("api-server"),
         get_option("custom-rendezvous-server"),
-    )
+    ))
 }
 
 #[inline]
@@ -1435,7 +1449,10 @@ pub async fn change_id_shared_(id: String, old_id: String) -> &'static str {
 
     let mut futs = Vec::new();
     let err: Arc<Mutex<&str>> = Default::default();
-    for rendezvous_server in rendezvous_servers {
+    // S6b (doc 17 §3.3): the primary only; the backup learns the new ID
+    // through the cluster mirror, and an unreachable backup must not block
+    // the change.
+    for rendezvous_server in rendezvous_servers.into_iter().take(1) {
         let err = err.clone();
         let id = id.to_owned();
         let uuid = uuid.clone();

@@ -213,6 +213,11 @@ pub struct QrdState {
 }
 
 impl QrdState {
+    /// S6b: the rendezvous peer cache (reloaded after mirrored changes).
+    pub(crate) fn peer_map(&self) -> &PeerMap {
+        &self.pm
+    }
+
     /// Shared state of the device API: database, peer map, server signing key and rate limits.
     pub(crate) async fn new(
         db: Database,
@@ -253,6 +258,11 @@ impl QrdState {
         let mut s = self.clone();
         s.scheme = scheme;
         s
+    }
+
+    /// The server's signing key (the cluster signs with it too).
+    pub(crate) fn sk(&self) -> Option<&sign::SecretKey> {
+        self.sk.as_ref()
     }
 
     /// Console health: whether the server runs with a signing key.
@@ -794,7 +804,10 @@ pub(crate) async fn verify_device(
             .device_nonce
             .try_first_use(&format!("{}\n{nonce}", row.id))
         {
-            Some(true) => {}
+            Some(true) => crate::cluster::note_nonce(
+                crate::cluster::NonceKind::Device,
+                &format!("{}\n{nonce}", row.id),
+            ),
             Some(false) => {
                 log::warn!("qrd: replayed request from device {id} on {path}");
                 return Err((StatusCode::UNAUTHORIZED, "replay"));
@@ -1015,6 +1028,16 @@ pub async fn caps(Extension(state): Extension<QrdState>, uri: Uri) -> Response {
     let relays = crate::relays::caps();
     if !relays.is_empty() {
         body["relays"] = json!(relays);
+    }
+    // S6b (doc 17 §2.2, §3.3): backup ID servers, primary first on the
+    // client side (the client's own configured server). The same list on
+    // the backup (mirrored), so a client that reaches only the backup keeps it.
+    let ids = crate::cluster::idsrv::caps(&state.db).await;
+    if !ids.is_empty() {
+        body["id_servers"] = json!(ids);
+    }
+    if crate::cluster::is_backup() {
+        body["role"] = json!("backup");
     }
     let days = CERT_DAYS_LEFT.load(std::sync::atomic::Ordering::Relaxed);
     if tls_port != 0 && days >= 0 {
@@ -1883,6 +1906,10 @@ pub fn alarm_name(typ: i64) -> &'static str {
         crate::ddns::ALARM_DDNS_FAILED => "DDNS 更新失败",
         crate::ddns::ALARM_DDNS_UPDATED => "DDNS 已更新",
         crate::relays::ALARM_RELAY_TOKEN => "中继报到令牌错误",
+        crate::relays::ALARM_RELAY_FAILING => "中继 30 秒内连续连接失败",
+        crate::cluster::ALARM_PEER_DOWN => "集群对端不可达或已恢复",
+        crate::cluster::ALARM_REFUSED => "集群请求被拒绝",
+        crate::cluster::ALARM_CONFLICT => "集群镜像：同一设备 ID 在两台服务器上是不同的安装",
         ALARM_KEY_CHANGED => "设备公钥被更换，已解除账号绑定（如是重装，请在该设备上重新登录）",
         _ => "安全告警",
     }
@@ -2084,6 +2111,27 @@ pub(crate) const ALARM_KEY_CHANGED: i64 = 2005;
 /// `QrdState::new` (production builds exactly one, tests several -- they
 /// configure no channels, so nothing is delivered).
 static PUSH_STATE: std::sync::OnceLock<QrdState> = std::sync::OnceLock::new();
+
+/// Server alarm 2016 (doc 17 §2.5): controllers reported `relay` failing
+/// `count` times within 30 s (see `relays::note_failure`, which throttles it).
+/// Recorded and pushed to admins; `reporter` is the last controller's IP.
+pub(crate) async fn relay_failing_alarm(relay: String, count: usize, reporter: std::net::IpAddr) {
+    log::warn!("relay {relay}: {count} failure reports within 30 s");
+    let Some(state) = PUSH_STATE.get() else { return };
+    let info = json!({"relay": relay, "count": count, "ip": reporter.to_string()});
+    let text = format!(
+        "【QRDesk】{}：{relay}（30 秒内 {count} 次，最近一次来自 {reporter}）",
+        alarm_name(crate::relays::ALARM_RELAY_FAILING)
+    );
+    record_server_alarm(
+        state,
+        crate::relays::ALARM_RELAY_FAILING,
+        info,
+        text,
+        format!("relay|{relay}"),
+    )
+    .await;
+}
 
 /// Records alarm 2005 for `id` and notifies `user`, the account it was bound to.
 pub(crate) async fn device_key_changed(
@@ -2396,17 +2444,33 @@ pub async fn wake(
         .iter()
         .map(|(pid, _)| json!({"id": pid, "name": names.get(pid).cloned().unwrap_or_default()}))
         .collect();
-    if let Ok(mut c) = state.db.conn().await {
-        let _ = sqlx::query("insert into wake_task(task, user_guid, target_id, proxies, status) values(?,?,?,?, 'queued')")
+    // Doc 29 (29b C5): without its task row no command goes out -- the
+    // proxies would report on a task nobody can follow.
+    let inserted = async {
+        let mut c = state.db.conn().await?;
+        sqlx::query("insert into wake_task(task, user_guid, target_id, proxies, status) values(?,?,?,?, 'queued')")
             .bind(&task)
             .bind(&user.guid)
             .bind(&id)
             .bind(json!(proxies).to_string())
             .execute(c.deref_mut())
-            .await;
+            .await?;
+        Ok::<_, hbb_common::anyhow::Error>(())
+    }
+    .await;
+    if let Err(e) = inserted {
+        return crate::api::db_error(&e);
     }
     for (pid, _) in &chosen {
         if let Err(e) = queue_cmd(&state, pid, CMD_WAKE, &cmd, false).await {
+            // Some proxies may already have it; the task shows as failed.
+            if let Ok(mut c) = state.db.conn().await {
+                sqlx::query("update wake_task set status='failed' where task=?")
+                    .bind(&task)
+                    .execute(c.deref_mut())
+                    .await
+                    .ok();
+            }
             return crate::api::db_error(&e);
         }
     }
@@ -2655,15 +2719,16 @@ pub async fn audit_list(
         .and_then(|s| s.parse().ok())
         .unwrap_or(i64::MAX);
     // Devices the caller may see.
+    // Doc 29 (29b B3): a database error is an error, not an empty list.
     let devices: Vec<(String, Value)> = {
         let rows = if user.is_admin {
-            state.db.list_peers(5000).await.unwrap_or_default()
+            state.db.list_peers(5000).await
         } else {
-            state
-                .db
-                .list_peers_of_user(&user.guid, 5000)
-                .await
-                .unwrap_or_default()
+            state.db.list_peers_of_user(&user.guid, 5000).await
+        };
+        let rows = match rows {
+            Ok(r) => r,
+            Err(e) => return crate::api::db_error(&e),
         };
         rows.into_iter()
             .map(|r| (r.id, serde_json::from_str(&r.info).unwrap_or(json!({}))))
@@ -2681,12 +2746,22 @@ pub async fn audit_list(
         .iter()
         .map(|(id, info)| (id.clone(), display_name(info)))
         .collect();
-    if wanted.is_empty() {
+    // An administrator without a device filter sees every record, also those
+    // of devices no longer (or not yet) in the device table, and is not cut
+    // at the 5000 devices listed above.
+    let all = user.is_admin && q.get("device").map_or(true, |d| d.is_empty());
+    if wanted.is_empty() && !all {
         return Json(json!({"kind": kind, "items": [], "next": null})).into_response();
     }
-    let ph = vec!["?"; wanted.len()].join(",");
-    let Ok(mut c) = state.db.conn().await else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "db");
+    let scope = if all {
+        String::new()
+    } else {
+        format!("device_id in ({}) and ", vec!["?"; wanted.len()].join(","))
+    };
+    let wanted: &[String] = if all { &[] } else { &wanted };
+    let mut c = match state.db.conn().await {
+        Ok(c) => c,
+        Err(e) => return crate::api::db_error(&e.into()),
     };
     let mut items: Vec<Value> = Vec::new();
     let mut next: Option<i64> = None;
@@ -2694,18 +2769,16 @@ pub async fn audit_list(
         "conn" => {
             // Fetch enough events to fill `limit` sessions (about three each).
             let sql = format!(
-                "select id, device_id, conn_id, session_id, action, peer_id, peer_name, ip, conn_type, primary_auth, same_account, created_at from audit_conn where device_id in ({ph}) and id < ? order by id desc limit ?"
+                "select id, device_id, conn_id, session_id, action, peer_id, peer_name, ip, conn_type, primary_auth, same_account, created_at from audit_conn where {scope}id < ? order by id desc limit ?"
             );
             let mut qq = sqlx::query(&sql);
-            for w in &wanted {
+            for w in wanted {
                 qq = qq.bind(w);
             }
-            let rows = qq
-                .bind(before)
-                .bind(limit * 3)
-                .fetch_all(c.deref_mut())
-                .await
-                .unwrap_or_default();
+            let rows = match qq.bind(before).bind(limit * 3).fetch_all(c.deref_mut()).await {
+                Ok(r) => r,
+                Err(e) => return crate::api::db_error(&e.into()),
+            };
             let full = rows.len() as i64 == limit * 3;
             let cr: Vec<ConnRow> = rows.iter().map(conn_row).collect();
             let mut sess = fold_sessions(&cr);
@@ -2726,17 +2799,15 @@ pub async fn audit_list(
         }
         "file" | "alarm" => {
             let (cols, table) = record_query(kind);
-            let sql = format!("select {cols} from {table} where device_id in ({ph}) and id < ? order by id desc limit ?");
+            let sql = format!("select {cols} from {table} where {scope}id < ? order by id desc limit ?");
             let mut qq = sqlx::query(&sql);
-            for w in &wanted {
+            for w in wanted {
                 qq = qq.bind(w);
             }
-            let rows = qq
-                .bind(before)
-                .bind(limit)
-                .fetch_all(c.deref_mut())
-                .await
-                .unwrap_or_default();
+            let rows = match qq.bind(before).bind(limit).fetch_all(c.deref_mut()).await {
+                Ok(r) => r,
+                Err(e) => return crate::api::db_error(&e.into()),
+            };
             for r in &rows {
                 items.push(record_row(kind, r, &names));
             }

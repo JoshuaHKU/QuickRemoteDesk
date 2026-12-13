@@ -60,6 +60,13 @@ const OPT_PENDING: &str = "qrd-update-pending";
 const OPT_SKIP: &str = "qrd-update-skip";
 /// `build|unix_ts` of the last failed attempt: no automatic retry for a day.
 const OPT_FAILED: &str = "qrd-update-failed";
+/// `build|unix_ts` of the last unattended install put off because the night
+/// window ended first (doc 29c C-7). Not a failure: the next night retries.
+const OPT_DEFERRED: &str = "qrd-update-deferred";
+/// How long the root service may take to answer an install request (macOS).
+/// It only copies, hashes, unpacks and checks the signature before answering.
+#[cfg(any(test, target_os = "macos"))]
+const ROOT_INSTALL_WAIT: Duration = Duration::from_secs(180);
 /// The channel this device accepts, `stable` or `test`. Pinned from
 /// the first verified check answer; afterwards only `--option` changes it, so a
 /// compromised server cannot move a stable device to test builds.
@@ -254,6 +261,13 @@ fn first_channel(server: Option<&str>) -> &'static str {
 }
 
 /// Pin the channel on the first verified check answer (see `OPT_CHANNEL`).
+///
+/// Threat model (doc 29c C-4, decision 4 = keep): this runs before the
+/// manifest is verified, on an answer signed with the server's key, so the
+/// server decides the channel of a device that has none pinned yet -- that is
+/// how a new device is put on the test channel. A compromised server can
+/// therefore move a *new* device to `test`, but installing still needs a
+/// package signed with the release key; pinned devices are not affected.
 fn pin_channel(answer: &Value) {
     if !Config::get_option(OPT_CHANNEL).is_empty() {
         return;
@@ -348,6 +362,10 @@ lazy_static::lazy_static! {
     });
 }
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// QRD (doc 29 P3-A): "update now" clicked while a pushed or unattended run
+/// was already under way (it used to be dropped silently); that run installs
+/// as a manual one as soon as its download is ready.
+static MANUAL_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// Sets the phase and error shown by the UI.
 fn set_phase(phase: &'static str, error: &str) {
@@ -480,7 +498,11 @@ pub fn on_heartbeat(hint: Option<Value>, push: Option<Value>) {
                 std::thread::spawn(|| {
                     let _ = check_only();
                 });
-            } else if Config::get_option(OPT_AUTO) == "Y" && auto_window() && !recently_failed(b) {
+            } else if Config::get_option(OPT_AUTO) == "Y"
+                && auto_window()
+                && !recently_failed(b)
+                && !deferred_recently(&LocalConfig::get_option(OPT_DEFERRED), b, now())
+            {
                 spawn_run(Trigger::Auto);
             }
         }
@@ -496,6 +518,15 @@ fn auto_window() -> bool {
     use chrono::Timelike;
     let h = chrono::Local::now().hour();
     (2..5).contains(&h)
+}
+
+/// Whether the unattended install of build `b` was put off within the last
+/// 12 hours, i.e. in this night's window (doc 29c C-7). `v` is `OPT_DEFERRED`.
+fn deferred_recently(v: &str, b: i64, now: i64) -> bool {
+    let mut it = v.split('|');
+    let fb = it.next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+    let ts = it.next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+    fb == b && (0..12 * 3600).contains(&(now - ts))
 }
 
 /// Whether build `b` failed to install within the last day.
@@ -734,18 +765,35 @@ fn after_start(healthy: bool) {
         LocalConfig::set_option_fresh(OPT_PENDING.to_owned(), format!("{to}|{from}|{ts}|ok"));
         // The installed package is no longer needed (23 MB left behind on win-1).
         // Windows: done by secure_once, once the watchdog can no longer run.
+        // Doc 29c C-6: not while a run is downloading (a pushed update can
+        // start before this first healthy heartbeat), and never a partial file.
         #[cfg(not(windows))]
-        if let Ok(d) = download_dir() {
-            if let Ok(rd) = std::fs::read_dir(&d) {
-                for e in rd.flatten() {
-                    let _ = std::fs::remove_file(e.path());
-                }
+        if !BUSY.load(Ordering::SeqCst) {
+            if let Ok(d) = download_dir() {
+                clean_download_dir(&d);
             }
         }
         log::info!("qrd_update: update {from}->{to}: ok");
         std::thread::spawn(move || report_blocking(from, to, "ok", ""));
     } else if reported && now() - ts > 1800 {
         LocalConfig::set_option_fresh(OPT_PENDING.to_owned(), "".to_owned());
+    }
+}
+
+/// Removes finished packages from the download directory, keeping a download
+/// in progress (`<file>.part` and its `<file>.part.sha256` tag).
+#[cfg(any(test, not(windows)))]
+fn clean_download_dir(d: &Path) {
+    let Ok(rd) = std::fs::read_dir(d) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".part") || name.ends_with(".part.sha256") {
+            continue;
+        }
+        let _ = std::fs::remove_file(e.path());
     }
 }
 
@@ -1200,8 +1248,13 @@ pub enum Trigger {
 pub fn spawn_run(t: Trigger) {
     process_start(); // before any install can write the pending record
     if BUSY.swap(true, Ordering::SeqCst) {
+        if t == Trigger::Manual {
+            log::info!("qrd_update: install asked for during a run; that run installs when ready");
+            MANUAL_ASKED.store(true, Ordering::SeqCst);
+        }
         return;
     }
+    MANUAL_ASKED.store(false, Ordering::SeqCst);
     std::thread::spawn(move || {
         let r = run_blocking(t);
         if let Err(e) = &r {
@@ -1221,7 +1274,7 @@ fn idle() -> bool {
 /// for sessions to end before installing; a failure is recorded so automatic
 /// runs skip that build for a day.
 #[tokio::main(flavor = "current_thread")]
-async fn run_blocking(t: Trigger) -> ResultType<()> {
+async fn run_blocking(mut t: Trigger) -> ResultType<()> {
     set_phase("checking", "");
     let Some(rel) = check().await? else {
         set_phase("uptodate", "");
@@ -1232,6 +1285,18 @@ async fn run_blocking(t: Trigger) -> ResultType<()> {
             "build {} failed within the last day; not retrying automatically",
             rel.m.build
         );
+    }
+    // Doc 29c C-8: an install whose outcome is still open (the root service
+    // did not answer) is not started again; `after_start` settles it.
+    if t != Trigger::Manual
+        && pending_undecided(&LocalConfig::get_option(OPT_PENDING), rel.m.build, now())
+    {
+        log::info!(
+            "qrd_update: install of build {} still undecided; not starting another",
+            rel.m.build
+        );
+        set_phase("idle", "");
+        return Ok(());
     }
     if !is_installed() {
         bail!("portable copy: download the installer instead");
@@ -1255,14 +1320,49 @@ async fn run_blocking(t: Trigger) -> ResultType<()> {
             return Err(e);
         }
     };
-    // Push / auto: wait for the sessions to end (at most a day).
+    // Push: wait for the sessions to end (at most a day). Auto: only inside
+    // the night window (doc 29c C-7).
     let started = Instant::now();
-    while t != Trigger::Manual && !idle() {
-        set_phase("waiting", "");
-        if started.elapsed() > Duration::from_secs(86400) {
-            bail!("still busy after a day; giving up");
+    loop {
+        t = take_manual(t, &MANUAL_ASKED);
+        match wait_verdict(t, idle(), started.elapsed(), auto_window()) {
+            WaitVerdict::Install => break,
+            WaitVerdict::Wait => {
+                set_phase("waiting", "");
+                // A minute, cut short by an "update now" (doc 29 P3-A).
+                for _ in 0..60 {
+                    if MANUAL_ASKED.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+            WaitVerdict::Defer => {
+                // Not a failure, and not reported: the server's report
+                // endpoint knows no such state; its record stays at
+                // "downloading" until the next night's run.
+                LocalConfig::set_option_fresh(
+                    OPT_DEFERRED.to_owned(),
+                    format!("{}|{}", rel.m.build, now()),
+                );
+                log::info!(
+                    "qrd_update: build {} ready, but the 02:00-05:00 window ended before \
+                     the sessions did; installing next night",
+                    rel.m.build
+                );
+                set_phase("idle", "");
+                return Ok(());
+            }
+            WaitVerdict::GiveUp => {
+                let e = "still busy after a day; giving up";
+                LocalConfig::set_option_fresh(
+                    OPT_FAILED.to_owned(),
+                    format!("{}|{}", rel.m.build, now()),
+                );
+                report(from, rel.m.build, "failed", e).await;
+                bail!(e);
+            }
         }
-        tokio::time::sleep(Duration::from_secs(60)).await;
     }
     set_phase("installing", "");
     report(from, rel.m.build, "installing", "").await;
@@ -1273,19 +1373,108 @@ async fn run_blocking(t: Trigger) -> ResultType<()> {
     let _ = std::fs::remove_file(health_marker());
     let r = install(&rel, &file, t == Trigger::Manual).await;
     if let Err(e) = &r {
-        LocalConfig::set_option_fresh(OPT_PENDING.to_owned(), "".to_owned());
-        LocalConfig::set_option_fresh(OPT_FAILED.to_owned(), format!("{}|{}", rel.m.build, now()));
-        report(from, rel.m.build, "failed", &e.to_string()).await;
+        if e.decided() {
+            LocalConfig::set_option_fresh(OPT_PENDING.to_owned(), "".to_owned());
+            LocalConfig::set_option_fresh(
+                OPT_FAILED.to_owned(),
+                format!("{}|{}", rel.m.build, now()),
+            );
+            report(from, rel.m.build, "failed", &e.to_string()).await;
+        } else {
+            // Doc 29c C-8: the install may still go ahead. Keep the pending
+            // record: the next start reports `ok`, or this build reports
+            // `rolled_back` once the health window has passed.
+            log::warn!(
+                "qrd_update: {e}; leaving the outcome of {from}->{} to the health check",
+                rel.m.build
+            );
+        }
     }
     // On success this process is about to be replaced.
-    r
+    r.map_err(|e| hbb_common::anyhow::anyhow!(e.to_string()))
+}
+
+/// What the wait before installing does next (doc 29c C-7).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitVerdict {
+    Install,
+    /// Check again in a minute.
+    Wait,
+    /// Unattended run outside its window: try again next night.
+    Defer,
+    /// Pushed run still busy after a day: a failure.
+    GiveUp,
+}
+
+/// The trigger a run goes on with: a manual one once "update now" was asked
+/// for during it (doc 29 P3-A); `asked` is consumed.
+fn take_manual(t: Trigger, asked: &AtomicBool) -> Trigger {
+    if t != Trigger::Manual && asked.swap(false, Ordering::SeqCst) {
+        log::info!("qrd_update: {t:?} run goes on as a manual install");
+        Trigger::Manual
+    } else {
+        t
+    }
+}
+
+fn wait_verdict(t: Trigger, idle: bool, waited: Duration, in_window: bool) -> WaitVerdict {
+    match t {
+        Trigger::Manual => WaitVerdict::Install,
+        Trigger::Auto if !in_window => WaitVerdict::Defer,
+        Trigger::Auto if idle => WaitVerdict::Install,
+        Trigger::Auto => WaitVerdict::Wait,
+        Trigger::Push if idle => WaitVerdict::Install,
+        Trigger::Push if waited > Duration::from_secs(86400) => WaitVerdict::GiveUp,
+        Trigger::Push => WaitVerdict::Wait,
+    }
+}
+
+/// Whether `OPT_PENDING` (`to|from|ts[|ok]`) records an install of build `b`
+/// whose outcome `after_start` has not settled yet (doc 29c C-8).
+fn pending_undecided(v: &str, b: i64, now: i64) -> bool {
+    let parts: Vec<&str> = v.split('|').collect();
+    let num = |i: usize| {
+        parts
+            .get(i)
+            .and_then(|x| x.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    num(0) == b && parts.get(3) != Some(&"ok") && now - num(2) <= HEALTH_SECS as i64 + 600
+}
+
+/// Why `install` did not succeed (doc 29c C-8).
+#[derive(Debug)]
+enum InstallError {
+    /// The installer said no, or could not be asked: nothing was installed.
+    Refused(String),
+    /// The request reached the root service but no answer came back (timeout,
+    /// connection closed): the install may still go ahead.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    NoAnswer(String),
+}
+
+impl InstallError {
+    /// Whether the outcome is known to be "not installed".
+    fn decided(&self) -> bool {
+        matches!(self, Self::Refused(_))
+    }
+}
+
+impl std::fmt::Display for InstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(e) => write!(f, "{e}"),
+            Self::NoAnswer(e) => write!(f, "no answer from the root service: {e}"),
+        }
+    }
 }
 
 /// Hands the verified download to the privileged installer: the root service
 /// on macOS (over the `_service` IPC, or directly when already root), the
 /// SYSTEM process on Windows. `interrupt` lets macOS install while sessions
 /// are active.
-async fn install(rel: &Release, file: &Path, interrupt: bool) -> ResultType<()> {
+async fn install(rel: &Release, file: &Path, interrupt: bool) -> Result<(), InstallError> {
+    use InstallError::*;
     #[cfg(target_os = "macos")]
     {
         let path = file.to_string_lossy().to_string();
@@ -1294,21 +1483,30 @@ async fn install(rel: &Release, file: &Path, interrupt: bool) -> ResultType<()> 
             return tokio::task::spawn_blocking(move || {
                 install_as_root(&raw, &sig, &path, interrupt)
             })
-            .await?
-            .map_err(|e| hbb_common::anyhow::anyhow!(e));
+            .await
+            .map_err(|e| Refused(e.to_string()))?
+            .map_err(Refused);
         }
-        let mut conn = crate::ipc::connect_service(3000).await?;
+        let mut conn = crate::ipc::connect_service(3000)
+            .await
+            .map_err(|e| Refused(format!("cannot reach the root service: {e}")))?;
         conn.send(&crate::ipc::Data::QrdUpdateInstall {
             manifest: rel.raw.clone(),
             sig: rel.sig.clone(),
             path,
             interrupt,
         })
-        .await?;
-        match conn.next_timeout(180_000).await? {
-            Some(crate::ipc::Data::QrdUpdateInstallResult { ok: true, .. }) => Ok(()),
-            Some(crate::ipc::Data::QrdUpdateInstallResult { error, .. }) => bail!(error),
-            _ => bail!("no answer from the root service"),
+        .await
+        .map_err(|e| Refused(format!("cannot send to the root service: {e}")))?;
+        match conn
+            .next_timeout(ROOT_INSTALL_WAIT.as_millis() as u64)
+            .await
+        {
+            Ok(Some(crate::ipc::Data::QrdUpdateInstallResult { ok: true, .. })) => Ok(()),
+            Ok(Some(crate::ipc::Data::QrdUpdateInstallResult { error, .. })) => Err(Refused(error)),
+            Ok(Some(_)) => Err(NoAnswer("unexpected reply".to_owned())),
+            Ok(None) => Err(NoAnswer("connection closed".to_owned())),
+            Err(e) => Err(NoAnswer(e.to_string())),
         }
     }
     #[cfg(windows)]
@@ -1316,13 +1514,14 @@ async fn install(rel: &Release, file: &Path, interrupt: bool) -> ResultType<()> 
         let _ = interrupt; // Windows `--update` has no session guard.
         let (raw, sig, path) = (rel.raw.clone(), rel.sig.clone(), file.to_path_buf());
         tokio::task::spawn_blocking(move || install_windows(&raw, &sig, &path))
-            .await?
-            .map_err(|e| hbb_common::anyhow::anyhow!(e))
+            .await
+            .map_err(|e| Refused(e.to_string()))?
+            .map_err(Refused)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (rel, file, interrupt);
-        bail!("unsupported platform")
+        Err(Refused("unsupported platform".to_owned()))
     }
 }
 
@@ -1594,6 +1793,126 @@ pub async fn gui_command(cmd: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Doc 29 P3-A: "update now" during a pushed or unattended run.
+    #[test]
+    fn manual_request_takes_over_a_waiting_run() {
+        let asked = AtomicBool::new(false);
+        assert_eq!(take_manual(Trigger::Push, &asked), Trigger::Push);
+        asked.store(true, Ordering::SeqCst);
+        assert_eq!(take_manual(Trigger::Auto, &asked), Trigger::Manual);
+        assert!(!asked.load(Ordering::SeqCst), "the request is consumed");
+        asked.store(true, Ordering::SeqCst);
+        assert_eq!(take_manual(Trigger::Push, &asked), Trigger::Manual);
+        // A manual run leaves it alone.
+        asked.store(true, Ordering::SeqCst);
+        assert_eq!(take_manual(Trigger::Manual, &asked), Trigger::Manual);
+        // A busy, out-of-window Auto run now installs instead of deferring.
+        assert_eq!(
+            wait_verdict(Trigger::Manual, false, Duration::ZERO, false),
+            WaitVerdict::Install
+        );
+    }
+
+    // Doc 29c C-7.
+    #[test]
+    fn wait_verdict_table() {
+        use Trigger::*;
+        use WaitVerdict::*;
+        let h = |n: u64| Duration::from_secs(n * 3600);
+        // (trigger, idle, waited, in_window) -> verdict
+        let table = [
+            (Manual, false, h(0), false, Install),
+            (Manual, false, h(30), true, Install),
+            (Auto, true, h(0), true, Install),
+            (Auto, false, h(0), true, Wait),
+            (Auto, false, h(2), true, Wait),
+            // Window over: put off, idle or not, and never a failure.
+            (Auto, true, h(0), false, Defer),
+            (Auto, false, h(3), false, Defer),
+            (Auto, false, h(30), false, Defer),
+            (Push, true, h(0), false, Install),
+            (Push, true, h(30), true, Install),
+            (Push, false, h(0), false, Wait),
+            (Push, false, h(24), false, Wait),
+            (Push, false, h(25), true, GiveUp),
+        ];
+        for (t, idle, waited, win, want) in table {
+            assert_eq!(
+                wait_verdict(t, idle, waited, win),
+                want,
+                "{t:?} idle={idle} waited={waited:?} window={win}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_recently_table() {
+        let now = 1_800_000_000;
+        let table = [
+            ("", 48, false),
+            ("48|1799999000", 48, true),
+            ("48|1799999000", 49, false),
+            (&*format!("48|{}", now - 12 * 3600 + 1), 48, true),
+            (&*format!("48|{}", now - 12 * 3600), 48, false),
+            // A clock that went back: not "recent".
+            (&*format!("48|{}", now + 60), 48, false),
+            ("garbage", 48, false),
+        ];
+        for (v, b, want) in table {
+            assert_eq!(deferred_recently(v, b, now), want, "{v:?} {b}");
+        }
+    }
+
+    // Doc 29c C-8.
+    #[test]
+    fn pending_undecided_table() {
+        let now = 1_800_000_000;
+        let limit = HEALTH_SECS as i64 + 600;
+        let table = [
+            (String::new(), 48, false),
+            (format!("48|47|{}", now - 10), 48, true),
+            (format!("48|47|{}", now - limit), 48, true),
+            (format!("48|47|{}", now - limit - 1), 48, false),
+            (format!("48|47|{}|ok", now - 10), 48, false),
+            (format!("48|47|{}", now - 10), 49, false),
+        ];
+        for (v, b, want) in table {
+            assert_eq!(pending_undecided(&v, b, now), want, "{v:?} {b}");
+        }
+    }
+
+    #[test]
+    fn install_errors_only_refusals_are_decided() {
+        assert!(InstallError::Refused("bad signature".into()).decided());
+        assert!(!InstallError::NoAnswer("deadline has elapsed".into()).decided());
+        assert!(InstallError::NoAnswer("x".into())
+            .to_string()
+            .contains("no answer from the root service"));
+        assert_eq!(ROOT_INSTALL_WAIT, Duration::from_secs(180));
+    }
+
+    // Doc 29c C-6: only a scratch directory, never `download_dir()`.
+    #[test]
+    fn clean_download_dir_keeps_a_download_in_progress() {
+        let d = std::env::temp_dir().join(format!("qrd-update-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["a.zip", "b.zip.part", "b.zip.part.sha256", "c.zip.sha256"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        clean_download_dir(&d);
+        let mut left: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["b.zip.part", "b.zip.part.sha256"]);
+        // A missing directory is not an error.
+        std::fs::remove_dir_all(&d).unwrap();
+        clean_download_dir(&d);
+    }
 
     #[test]
     fn powershell_paths_with_apostrophes_are_quoted() {

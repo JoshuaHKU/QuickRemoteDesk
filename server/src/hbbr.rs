@@ -1,5 +1,6 @@
 use clap::App;
 mod common;
+mod conngate;
 mod relay_server;
 mod relay_udp;
 use flexi_logger::*;

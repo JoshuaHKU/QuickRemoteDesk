@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/qrd_features.dart';
+import 'package:flutter_hbb/common/widgets/qrd_lan.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -213,6 +214,12 @@ class _PeerCardState extends State<_PeerCard>
                               ),
                             ),
                           ),
+                          // Doc 30 (b50): encrypted / plaintext / pinned.
+                          if (widget.tab == PeerTabIndex.lan &&
+                              qrdLanCapLabel(peer).isNotEmpty)
+                            Text(' · ${translate(qrdLanCapLabel(peer))}',
+                                style: greyStyle,
+                                overflow: TextOverflow.ellipsis),
                           if (showNote)
                             Expanded(
                               child: Tooltip(
@@ -1540,7 +1547,9 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
       }
     }
   }
-  connect(context, peer.id,
+  // Doc 30 (b50): in LAN mode a LAN card connects by its address.
+  final target = qrdLanConnectTarget(peer, tab, lanMode: qrdLanMode.value);
+  connect(context, target,
       password: password,
       isSharedPassword: isSharedPassword,
       isFileTransfer: isFileTransfer,

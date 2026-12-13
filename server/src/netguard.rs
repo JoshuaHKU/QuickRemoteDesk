@@ -136,26 +136,40 @@ fn allow_hosts() -> HashSet<String> {
     host_list(&get_arg_or("NOTIFY_ALLOW_HOSTS", String::new()))
 }
 
-/// Our own host names: the relay host(s) of `-r` and `QRD_SELF_HOSTS`.
+/// The host of `host`, `host:port`, `[v6]:port` or `scheme://host:port/...`,
+/// lower-cased without a trailing dot; `None` when empty.
+fn host_of(r: &str) -> Option<String> {
+    let r = r.trim();
+    let r = r.split_once("://").map(|x| x.1).unwrap_or(r);
+    let r = r.split('/').next().unwrap_or("");
+    let h = if let Some(rest) = r.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if r.matches(':').count() == 1 {
+        r.split(':').next().unwrap_or("")
+    } else {
+        r
+    };
+    let h = h.trim_end_matches('.').to_ascii_lowercase();
+    (!h.is_empty() && h != "auto").then_some(h)
+}
+
+/// Our own host names: `QRD_SELF_HOSTS`, the relays of `-r` and (doc 29,
+/// 29b C3) of the relay list in the database (where they are now, for `auto`
+/// ones), and the cluster peer. Since 252 dropped `-r` the database list is
+/// where its own relay host is named.
 fn self_hosts() -> HashSet<String> {
     let mut out = host_list(&get_arg_or("QRD_SELF_HOSTS", String::new()));
     for r in crate::common::get_arg("relay-servers").split(',') {
-        let r = r.trim();
-        if r.is_empty() {
-            continue;
+        out.extend(host_of(r));
+    }
+    for e in crate::relays::entries() {
+        out.extend(host_of(&e.relay.addr));
+        if let Some(a) = &e.addr {
+            out.extend(host_of(a));
         }
-        // host, host:port, [v6]:port
-        let h = if let Some(rest) = r.strip_prefix('[') {
-            rest.split(']').next().unwrap_or("")
-        } else if r.matches(':').count() == 1 {
-            r.split(':').next().unwrap_or("")
-        } else {
-            r
-        };
-        let h = h.trim_end_matches('.').to_ascii_lowercase();
-        if !h.is_empty() {
-            out.insert(h);
-        }
+    }
+    if let Some(p) = crate::cluster::config().peer {
+        out.extend(host_of(&p));
     }
     out
 }
@@ -296,6 +310,17 @@ pub fn log_refused(kind: &str, r: &Refused) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_of_forms() {
+        assert_eq!(host_of("Relay.Example.COM.:41117").as_deref(), Some("relay.example.com"));
+        assert_eq!(host_of("[2001:db8::1]:41117").as_deref(), Some("2001:db8::1"));
+        assert_eq!(host_of("2001:db8::1").as_deref(), Some("2001:db8::1"));
+        assert_eq!(host_of("https://peer.example.net:41120").as_deref(), Some("peer.example.net"));
+        assert_eq!(host_of("relay.example.org").as_deref(), Some("relay.example.org"));
+        assert_eq!(host_of("auto"), None);
+        assert_eq!(host_of(" "), None);
+    }
+
     use super::*;
 
     fn ip(s: &str) -> IpAddr {

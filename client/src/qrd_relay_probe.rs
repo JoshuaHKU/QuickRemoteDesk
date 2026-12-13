@@ -167,8 +167,9 @@ async fn measure(relay: RelayInfo, have_v6: bool) -> Measured {
         at: Instant::now(),
     };
     let target = crate::check_port(m.relay.addr.clone(), hbb_common::config::RELAY_PORT);
-    let addrs: Vec<SocketAddr> = match tokio::net::lookup_host(target.as_str()).await {
-        Ok(a) => a.map(canonical).collect(),
+    // Doc 29c C-10: bounded, so a hanging resolver cannot stall the round.
+    let addrs: Vec<SocketAddr> = match crate::qrd_relay::lookup_host_timeout(&target).await {
+        Ok(a) => a.into_iter().map(canonical).collect(),
         Err(_) => {
             m.note = "bad_addr";
             return m;
@@ -310,6 +311,52 @@ pub fn current_json() -> Value {
     list_json(&RESULTS.lock().unwrap())
 }
 
+/// The read-only list under the relay field in Settings › Network (doc 17
+/// §2.7, b50): every relay the server lists (`relays`, from caps), with
+/// this process's last measurement where there is one, else note
+/// "pending". Relays measured but no longer listed are left out; with no
+/// server list (not fetched yet), the measurements alone.
+pub fn settings_list_json(relays: &[RelayInfo], measured: &[Measured]) -> Value {
+    if relays.is_empty() {
+        return list_json(measured);
+    }
+    let mut v = list_json(
+        &relays
+            .iter()
+            .filter_map(|r| measured.iter().find(|m| m.relay.id == r.id && m.relay.addr == r.addr))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    let mut out = Vec::new();
+    for r in relays {
+        let found = v.as_array_mut().and_then(|a| {
+            a.iter()
+                .position(|m| m["id"] == json!(r.id) && m["addr"] == json!(r.addr))
+                .map(|i| a.remove(i))
+        });
+        out.push(found.unwrap_or_else(|| {
+            json!({
+                "id": r.id,
+                "name": r.name,
+                "addr": r.addr,
+                "ms": null,
+                "udp": null,
+                "note": "pending",
+                "best": false,
+            })
+        }));
+    }
+    json!(out)
+}
+
+/// [`settings_list_json`] for the configured server (cached caps) and this
+/// process's measurements; starts measuring if nothing has yet.
+pub fn settings_json() -> Value {
+    start();
+    let relays = crate::hbbs_http::qrd_api::cached_relays();
+    settings_list_json(&relays, &RESULTS.lock().unwrap())
+}
+
 /// Measures now (settings › network › test) and returns the list.
 pub async fn test_json() -> Value {
     list_json(&measure_now().await)
@@ -360,6 +407,21 @@ mod tests {
         let l = list_json(&[mk(1, Some(40)), mk(2, Some(15)), mk(3, None)]);
         assert_eq!((l[1]["best"].clone(), l[0]["best"].clone()), (json!(true), json!(false)));
         assert_eq!(l[2]["note"], "no_ipv6");
+        // Settings list (doc 17 §2.7): server order, measured or pending.
+        let info = |id, addr: &str| RelayInfo { id, name: format!("r{id}"), addr: addr.into(), udp: true };
+        let mut m1 = mk(1, Some(40));
+        m1.relay = info(1, "a:1");
+        let mut m9 = mk(9, Some(5));
+        m9.relay = info(9, "z:1");
+        let l = settings_list_json(&[info(2, "b:1"), info(1, "a:1")], &[m1.clone(), m9.clone()]);
+        assert_eq!(l.as_array().map(|a| a.len()), Some(2), "unlisted relay 9 left out");
+        assert_eq!((l[0]["id"].clone(), l[0]["note"].clone()), (json!(2), json!("pending")));
+        assert_eq!((l[1]["ms"].clone(), l[1]["best"].clone()), (json!(40), json!(true)));
+        // Same id, new address: not the old measurement.
+        let l = settings_list_json(&[info(1, "a:2")], &[m1]);
+        assert_eq!(l[0]["note"], "pending");
+        // No server list yet: the measurements alone.
+        assert_eq!(settings_list_json(&[], &[m9])[0]["id"], json!(9));
         set_alts("p", vec!["a:1".into()]);
         assert_eq!(take_alts("p"), vec!["a:1"]);
         assert!(take_alts("p").is_empty());

@@ -43,6 +43,10 @@ const SYN_ATTEMPTS: u32 = 2;
 /// Upper bound of the KCP attempt (SYN_ATTEMPTS x SYN_TIMEOUT_MS).
 pub const KCP_BUDGET_MS: u64 = SYN_TIMEOUT_MS * SYN_ATTEMPTS as u64;
 const FORGET_AFTER: Duration = Duration::from_secs(600);
+/// How long `connect_best` still waits for KCP once TCP is ready.
+const KCP_WAIT_AFTER_TCP: Duration = Duration::from_millis(KCP_BUDGET_MS + 300);
+/// Doc 29c C-10: a DNS answer that takes longer is treated as no answer.
+pub const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 lazy_static::lazy_static! {
     /// Relay target -> when its UDP side last failed to answer.
@@ -75,17 +79,24 @@ fn remember_failure(target: &str) {
         .insert(target.to_owned(), Instant::now());
 }
 
-/// KCP leg to the relay at `target` ("host:port"): its IPv4 address if it
-/// has one, else its IPv6 address (b45: relays listen on both; an older
-/// relay does not answer over IPv6 and TCP is used).
-pub async fn connect_kcp(target: &str) -> ResultType<(Stream, KcpStream, u8)> {
-    connect_kcp_with(target, fec_k()).await
+/// `lookup_host` bounded by [`LOOKUP_TIMEOUT`] (doc 29c C-10: a hanging
+/// resolver held up relay legs, the background probe and the settings test).
+pub async fn lookup_host_timeout(target: &str) -> ResultType<Vec<SocketAddr>> {
+    match tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host(target)).await {
+        Ok(r) => Ok(r?.collect()),
+        Err(_) => hbb_common::bail!(
+            "DNS lookup of {} took more than {} s",
+            target,
+            LOOKUP_TIMEOUT.as_secs()
+        ),
+    }
 }
 
-/// The address a KCP leg to `target` goes to: IPv4 first.
-async fn kcp_addr(target: &str) -> ResultType<SocketAddr> {
-    let all: Vec<SocketAddr> = tokio::net::lookup_host(target)
-        .await?
+/// The address a KCP leg goes to among `all` (a lookup's answer): IPv4
+/// first (IPv4-mapped IPv6 counts as IPv4), else the first IPv6 address.
+pub fn pick_udp_addr(all: impl IntoIterator<Item = SocketAddr>) -> Option<SocketAddr> {
+    let all: Vec<SocketAddr> = all
+        .into_iter()
         .map(|a| match a {
             SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
                 Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
@@ -98,15 +109,58 @@ async fn kcp_addr(target: &str) -> ResultType<SocketAddr> {
         .find(|a| a.is_ipv4())
         .or_else(|| all.first())
         .copied()
+}
+
+/// The address a KCP leg to `target` goes to: IPv4 first.
+async fn kcp_addr(target: &str) -> ResultType<SocketAddr> {
+    pick_udp_addr(lookup_host_timeout(target).await?)
         .ok_or_else(|| hbb_common::anyhow::anyhow!("no address for {}", target))
 }
 
+#[cfg(test)]
 async fn connect_kcp_with(target: &str, k: u8) -> ResultType<(Stream, KcpStream, u8)> {
-    let addr = kcp_addr(target).await?;
-    connect_kcp_addr(addr, k).await
+    kcp_leg(target, k).await.map_err(KcpFail::into_inner)
+}
+
+/// Why a KCP leg was not made (doc 29c C-10 / F-06). Only `NoAnswer` says
+/// anything about the relay; the others are this machine's problem.
+#[derive(Debug)]
+enum KcpFail {
+    /// Name lookup, socket bind or connect failed here.
+    Local(hbb_common::anyhow::Error),
+    /// The handshake went out and the relay did not complete it.
+    NoAnswer(hbb_common::anyhow::Error),
+}
+
+impl KcpFail {
+    fn into_inner(self) -> hbb_common::anyhow::Error {
+        match self {
+            Self::Local(e) | Self::NoAnswer(e) => e,
+        }
+    }
+
+    /// Whether the relay should be remembered as not answering over UDP.
+    fn blames_relay(&self) -> bool {
+        matches!(self, Self::NoAnswer(_))
+    }
+}
+
+/// KCP leg to the relay at `target` ("host:port"): its IPv4 address if it
+/// has one, else its IPv6 address (b45: relays listen on both; an older
+/// relay does not answer over IPv6 and TCP is used).
+async fn kcp_leg(target: &str, k: u8) -> Result<(Stream, KcpStream, u8), KcpFail> {
+    let addr = kcp_addr(target).await.map_err(KcpFail::Local)?;
+    let udp = kcp_socket(addr).await.map_err(KcpFail::Local)?;
+    kcp_handshake(udp, k).await.map_err(KcpFail::NoAnswer)
 }
 
 async fn connect_kcp_addr(addr: SocketAddr, k: u8) -> ResultType<(Stream, KcpStream, u8)> {
+    let udp = kcp_socket(addr).await?;
+    kcp_handshake(udp, k).await
+}
+
+/// A UDP socket of `addr`'s family, connected to it.
+async fn kcp_socket(addr: SocketAddr) -> ResultType<UdpSocket> {
     let local = if addr.is_ipv4() {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     } else {
@@ -114,6 +168,10 @@ async fn connect_kcp_addr(addr: SocketAddr, k: u8) -> ResultType<(Stream, KcpStr
     };
     let udp = UdpSocket::bind(local).await?;
     udp.connect(addr).await?;
+    Ok(udp)
+}
+
+async fn kcp_handshake(udp: UdpSocket, k: u8) -> ResultType<(Stream, KcpStream, u8)> {
     let opts = QrdKcpOpts {
         fec_k: k,
         ..Default::default()
@@ -158,8 +216,26 @@ where
         return tcp.await.map(|s| (s, None, "Relay"));
     }
     let tm = Instant::now();
-    let kcp = connect_kcp(target).boxed();
+    let kcp = kcp_leg(target, fec_k()).boxed();
     let tcp = tcp.boxed();
+    // Doc 29c C-10 / F-06: only a relay that got the handshake and did not
+    // answer is remembered; a local failure says nothing about it.
+    let kcp_lost = |e: KcpFail| {
+        if e.blames_relay() {
+            log::info!(
+                "relay {} did not answer over UDP ({:?}), using TCP",
+                target,
+                e
+            );
+            remember_failure(target);
+        } else {
+            log::info!(
+                "relay {}: local error before the UDP handshake ({:?}), using TCP",
+                target,
+                e
+            );
+        }
+    };
     let kcp_won = |r: (Stream, KcpStream, u8)| {
         log::info!(
             "relay leg to {} over KCP (UDP), fec {}, in {:?}",
@@ -172,26 +248,28 @@ where
     match hbb_common::futures::future::select(kcp, tcp).await {
         Either::Left((Ok(r), _tcp)) => kcp_won(r),
         Either::Left((Err(e), tcp)) => {
-            log::info!(
-                "relay {} did not answer over UDP ({}), using TCP",
-                target,
-                e
-            );
-            remember_failure(target);
+            kcp_lost(e);
             tcp.await.map(|s| (s, None, "Relay"))
         }
-        Either::Right((tcp_res, kcp)) => match kcp.await {
-            Ok(r) => kcp_won(r),
-            Err(e) => {
-                log::info!(
-                    "relay {} did not answer over UDP ({}), using TCP",
-                    target,
-                    e
-                );
-                remember_failure(target);
-                tcp_res.map(|s| (s, None, "Relay"))
+        // TCP is ready: the KCP handshake gets what is left of its budget,
+        // plus a margin, and no more (a slow DNS answer could hold it ~3 s).
+        Either::Right((tcp_res, kcp)) => {
+            match tokio::time::timeout(KCP_WAIT_AFTER_TCP, kcp).await {
+                Ok(Ok(r)) => kcp_won(r),
+                Ok(Err(e)) => {
+                    kcp_lost(e);
+                    tcp_res.map(|s| (s, None, "Relay"))
+                }
+                Err(_) => {
+                    log::info!(
+                        "relay {}: no KCP result {:?} after TCP was ready, using TCP",
+                        target,
+                        KCP_WAIT_AFTER_TCP
+                    );
+                    tcp_res.map(|s| (s, None, "Relay"))
+                }
             }
-        },
+        }
     }
 }
 
@@ -360,6 +438,65 @@ mod tests {
         assert!(t.elapsed() < Duration::from_millis(KCP_BUDGET_MS + 400));
         assert!(remembered_failure(&target));
         drop(udp);
+    }
+
+    /// Doc 29c C-10 / F-06: a KCP leg that fails before sending anything
+    /// (here: a target the resolver rejects at once) falls back to TCP
+    /// without marking the relay as UDP-less.
+    #[tokio::test]
+    async fn local_kcp_error_is_not_remembered() {
+        let tcp_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp_l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _keep = tcp_l.accept().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let target = "127.0.0.1"; // no port: lookup_host fails locally
+        let (_s, kcp, typ) = connect_best(target, async {
+            hbb_common::socket_client::connect_tcp(format!("127.0.0.1:{}", port), 3_000).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(typ, "Relay");
+        assert!(kcp.is_none());
+        assert!(!remembered_failure(target));
+        assert!(matches!(
+            kcp_leg(target, 0).await,
+            Err(e) if !e.blames_relay()
+        ));
+    }
+
+    #[test]
+    fn pick_udp_addr_prefers_ipv4() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let table: [(Vec<SocketAddr>, Option<SocketAddr>); 5] = [
+            (vec![], None),
+            (
+                vec![a("[2001:db8::1]:7"), a("192.0.2.1:7")],
+                Some(a("192.0.2.1:7")),
+            ),
+            // Only IPv6 (F-16): used, not dropped.
+            (
+                vec![a("[2001:db8::1]:7"), a("[2001:db8::2]:7")],
+                Some(a("[2001:db8::1]:7")),
+            ),
+            (vec![a("[::ffff:192.0.2.9]:7")], Some(a("192.0.2.9:7"))),
+            (
+                vec![a("192.0.2.1:7"), a("192.0.2.2:7")],
+                Some(a("192.0.2.1:7")),
+            ),
+        ];
+        for (all, want) in table {
+            assert_eq!(pick_udp_addr(all.clone()), want, "{all:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_is_bounded() {
+        assert_eq!(LOOKUP_TIMEOUT, Duration::from_secs(3));
+        let a = lookup_host_timeout("127.0.0.1:5").await.unwrap();
+        assert_eq!(a, vec!["127.0.0.1:5".parse::<SocketAddr>().unwrap()]);
+        assert!(lookup_host_timeout("127.0.0.1").await.is_err());
     }
 }
 

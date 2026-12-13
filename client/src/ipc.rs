@@ -2491,7 +2491,10 @@ mod test {
     #[test]
     fn verify_ffi_enum_data_size() {
         println!("{}", std::mem::size_of::<Data>());
-        assert!(std::mem::size_of::<Data>() <= 120);
+        // Upstream keeps this at 120. `Data::Login` carries two more Strings
+        // here (auth_kind, peer_device_name, stage E), which makes it 168 on
+        // 64-bit targets; the bound still catches any further growth.
+        assert!(std::mem::size_of::<Data>() <= 168);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

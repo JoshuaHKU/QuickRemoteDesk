@@ -69,7 +69,8 @@ const MAX_SESSIONS: usize = 256;
 pub(crate) const PER_IP_NEW: usize = 8;
 const PER_IP_WINDOW: Duration = Duration::from_secs(30);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
-const SESSION_QUEUE: usize = 1024;
+/// Datagrams waiting for one session task; full means dropped (29b A5).
+const SESSION_QUEUE: usize = 256;
 
 // Leg timing. kcp-sys flags: PING 0x20, PONG 0x40 (a PONG is the PING
 // echoed with PONG added).
@@ -247,6 +248,18 @@ pub fn parse_hello(pkt: &[u8]) -> Option<u8> {
         }
     }
     None
+}
+
+/// Sessions opened from `ip`'s source within `PER_IP_WINDOW`. Doc 29 (29b
+/// A5): an IPv6 source is its /64, or a host could take a new address for
+/// every session.
+fn recent_from(entries: impl Iterator<Item = (IpAddr, Instant)>, ip: IpAddr) -> usize {
+    let src = crate::conngate::source_key(ip);
+    entries
+        .filter(|(e, created)| {
+            created.elapsed() < PER_IP_WINDOW && crate::conngate::source_key(*e) == src
+        })
+        .count()
 }
 
 struct Entry {
@@ -514,10 +527,7 @@ pub async fn serve(
             continue;
         }
         sessions.retain(|_, e| !e.tx.is_closed());
-        let recent = sessions
-            .values()
-            .filter(|e| e.ip == ip && e.created.elapsed() < PER_IP_WINDOW)
-            .count();
+        let recent = recent_from(sessions.values().map(|e| (e.ip, e.created)), ip);
         if sessions.len() >= MAX_SESSIONS || recent >= PER_IP_NEW {
             log::warn!(
                 "relay udp: refusing a session from {} ({} live, {} new from it)",
@@ -934,6 +944,21 @@ mod tests {
         srv.send_to(b"ok", from, local).await.unwrap();
         let n = tokio::time::timeout(Duration::from_secs(2), c4.recv(&mut buf)).await.unwrap().unwrap();
         assert_eq!(&buf[..n], b"ok");
+    }
+
+    #[test]
+    fn new_sessions_are_counted_per_64() {
+        let now = Instant::now();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let live: Vec<(IpAddr, Instant)> = (1..=8)
+            .map(|i| (ip(&format!("2001:db8:5:6::{i}")), now))
+            .chain([(ip("2001:db8:5:7::1"), now), (ip("198.51.100.4"), now)])
+            .collect();
+        // A ninth address of the same /64 counts the eight before it.
+        assert_eq!(recent_from(live.iter().copied(), ip("2001:db8:5:6::ffff")), PER_IP_NEW);
+        assert_eq!(recent_from(live.iter().copied(), ip("2001:db8:5:7::2")), 1);
+        assert_eq!(recent_from(live.iter().copied(), ip("::ffff:198.51.100.4")), 1);
+        assert_eq!(recent_from(live.iter().copied(), ip("198.51.100.5")), 0);
     }
 
     /// The same vector is asserted in QRDesk `kcp_stream.rs`

@@ -81,7 +81,7 @@ When renewing with acme.sh, set reloadcmd to `systemctl reload QRDeskServer`: on
 
 ## 5. systemd
 
-The repository's `server/systemd/` contains ready-made unit files written for base port 41116 and relay 41117 (`install.sh` rewrites them from `--port`; when installing by hand, edit them yourself). Change the domain in `-r rd.example.com:41117` in `QRDeskServer.service` and the ports in both units to yours (with this guide's defaults: `-p 21116`, `-r rd.example.com:21117`, and `-p 21117` for the relay), then install:
+The repository's `server/systemd/` contains ready-made unit files written for the default base port 21116 and relay 21117 (`install.sh` rewrites the ports from `--port`; when installing by hand, edit them yourself). Change the domain in `-r rd.example.com:21117` in `QRDeskServer.service` to yours; if your base port is not 21116, also change the ports in both units (`-p P` and `-r your-domain:P+1` in `QRDeskServer.service`, `-p P+1` for the relay), then install:
 
 ```bash
 sudo cp server/systemd/QRDeskServer.service server/systemd/QRDeskRelay.service /etc/systemd/system/

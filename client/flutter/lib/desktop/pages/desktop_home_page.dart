@@ -55,6 +55,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   var watchIsInputMonitoring = false;
   var watchIsCanRecordAudio = false;
   Timer? _updateTimer;
+  bool _polling = false;
   bool isCardClosed = false;
 
   final RxBool _block = false.obs;
@@ -641,12 +642,14 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     void closeCard() async {
       if (closeOption != null) {
         await bind.mainSetLocalOption(key: closeOption, value: 'N');
+        if (!mounted) return;
         if (bind.mainGetLocalOption(key: closeOption) == 'N') {
           setState(() {
             isCardClosed = true;
           });
         }
       } else {
+        if (!mounted) return;
         setState(() {
           isCardClosed = true;
         });
@@ -748,57 +751,73 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
+  Future<void> _pollOnce() async {
+    await gFFI.serverModel.fetchID();
+    if (!mounted) return;
+    final error = await bind.mainGetError();
+    if (!mounted) return;
+    if (systemError != error) {
+      systemError = error;
+      setState(() {});
+    }
+    final v = await mainGetBoolOption(kOptionStopService);
+    if (!mounted) return;
+    if (v != svcStopped.value) {
+      svcStopped.value = v;
+      setState(() {});
+    }
+    if (watchIsCanScreenRecording) {
+      if (bind.mainIsCanScreenRecording(prompt: false)) {
+        watchIsCanScreenRecording = false;
+        setState(() {});
+      }
+    }
+    if (watchIsProcessTrust) {
+      if (bind.mainIsProcessTrusted(prompt: false)) {
+        watchIsProcessTrust = false;
+        setState(() {});
+      }
+    }
+    if (watchIsInputMonitoring) {
+      if (bind.mainIsCanInputMonitoring(prompt: false)) {
+        watchIsInputMonitoring = false;
+        // Do not notify for now.
+        // Monitoring may not take effect until the process is restarted.
+        // rustDeskWinManager.call(
+        //     WindowType.RemoteDesktop, kWindowDisableGrabKeyboard, '');
+        setState(() {});
+      }
+    }
+    if (watchIsCanRecordAudio) {
+      if (isMacOS) {
+        Future.microtask(() async {
+          if ((await osxCanRecordAudio() ==
+              PermissionAuthorizeType.authorized)) {
+            watchIsCanRecordAudio = false;
+            if (mounted) setState(() {});
+          }
+        });
+      } else {
+        watchIsCanRecordAudio = false;
+        setState(() {});
+      }
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     if (!bind.isIncomingOnly()) qrdSelectDefaultNav();
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
-      await gFFI.serverModel.fetchID();
-      final error = await bind.mainGetError();
-      if (systemError != error) {
-        systemError = error;
-        setState(() {});
-      }
-      final v = await mainGetBoolOption(kOptionStopService);
-      if (v != svcStopped.value) {
-        svcStopped.value = v;
-        setState(() {});
-      }
-      if (watchIsCanScreenRecording) {
-        if (bind.mainIsCanScreenRecording(prompt: false)) {
-          watchIsCanScreenRecording = false;
-          setState(() {});
-        }
-      }
-      if (watchIsProcessTrust) {
-        if (bind.mainIsProcessTrusted(prompt: false)) {
-          watchIsProcessTrust = false;
-          setState(() {});
-        }
-      }
-      if (watchIsInputMonitoring) {
-        if (bind.mainIsCanInputMonitoring(prompt: false)) {
-          watchIsInputMonitoring = false;
-          // Do not notify for now.
-          // Monitoring may not take effect until the process is restarted.
-          // rustDeskWinManager.call(
-          //     WindowType.RemoteDesktop, kWindowDisableGrabKeyboard, '');
-          setState(() {});
-        }
-      }
-      if (watchIsCanRecordAudio) {
-        if (isMacOS) {
-          Future.microtask(() async {
-            if ((await osxCanRecordAudio() ==
-                PermissionAuthorizeType.authorized)) {
-              watchIsCanRecordAudio = false;
-              setState(() {});
-            }
-          });
-        } else {
-          watchIsCanRecordAudio = false;
-          setState(() {});
-        }
+      // 29d [08]: the callback is async and can outlast the 1 s period, so
+      // skip a tick while the previous one is still running; and stop
+      // touching state once the page is gone.
+      if (_polling || !mounted) return;
+      _polling = true;
+      try {
+        await _pollOnce();
+      } finally {
+        _polling = false;
       }
     });
     Get.put<RxBool>(svcStopped, tag: 'stop-service');

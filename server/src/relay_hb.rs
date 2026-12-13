@@ -8,6 +8,12 @@
 //! UDP state, live sessions, current Mbit/s and its own stable global IPv6
 //! and public IPv4 addresses to `/api/qrd/relay/hb`. A relay whose console
 //! address is `auto` is handed out at the address this reports.
+//!
+//! b50: `QRD_RELAY_REGISTER` may list several servers, comma-separated
+//! (the main server and a backup ID server, doc 17 §3): relay presence is
+//! not mirrored between them, so an `auto` relay must report to each server
+//! that hands it out. Same token (the relay table is mirrored), CA and key
+//! for all; one heartbeat loop per server ([`configs_from`]).
 
 use hbb_common::{log, tokio};
 use serde_json::{json, Value};
@@ -33,6 +39,34 @@ pub struct Config {
     pub port: u16,
     pub udp: bool,
     pub version: String,
+}
+
+/// [`config_from`] for each server in a comma-separated
+/// `QRD_RELAY_REGISTER` (b50); empty: not configured. Any bad entry fails
+/// the whole list, as a single bad one did.
+pub fn configs_from(
+    get: impl Fn(&str) -> String,
+    port: u16,
+    udp: bool,
+    version: &str,
+) -> Result<Vec<Config>, String> {
+    let all = get("QRD_RELAY_REGISTER");
+    let mut out: Vec<Config> = Vec::new();
+    for one in all.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let one = one.to_owned();
+        let c = config_from(
+            |k| if k == "QRD_RELAY_REGISTER" { one.clone() } else { get(k) },
+            port,
+            udp,
+            version,
+        )?;
+        if let Some(c) = c {
+            if !out.iter().any(|o| o.server == c.server) {
+                out.push(c);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Reads `QRD_RELAY_REGISTER` / `QRD_RELAY_TOKEN` / `QRD_RELAY_CA` through
@@ -136,7 +170,7 @@ fn client(cfg: &Config) -> Result<reqwest::Client, String> {
         .connect_timeout(Duration::from_secs(5))
         .no_proxy();
     if let Some(pk) = &cfg.server_key {
-        return pinned::client(b, cfg.ca_pem.as_deref(), pk);
+        return pinned::client(b, cfg.ca_pem.as_deref(), pk, true);
     }
     if let Some(pem) = &cfg.ca_pem {
         let certs = pem_certs(pem);
@@ -156,7 +190,7 @@ fn client(cfg: &Config) -> Result<reqwest::Client, String> {
 /// certificate. reqwest here is the rustls 0.21 build on Linux, which is the
 /// only platform the relay is deployed on.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-mod pinned {
+pub(crate) mod pinned {
     use rustls021 as rustls;
     use std::sync::Arc;
     use std::time::Duration;
@@ -196,15 +230,21 @@ mod pinned {
         }
     }
 
+    /// `native_roots`: also trust the system's root CAs. The relay does
+    /// (a relay may sit behind a public certificate); the cluster does not
+    /// unless `QRD_CLUSTER_PUBLIC_CA=Y` (doc 29, cluster audit F1).
     pub fn client(
         b: reqwest::ClientBuilder,
         ca_pem: Option<&[u8]>,
         pk: &[u8],
+        native_roots: bool,
     ) -> Result<reqwest::Client, String> {
         let mut roots = rustls::RootCertStore::empty();
-        if let Ok(native) = rustls_native_certs::load_native_certs() {
-            for c in native {
-                let _ = roots.add(&rustls::Certificate(c.0));
+        if native_roots {
+            if let Ok(native) = rustls_native_certs::load_native_certs() {
+                for c in native {
+                    let _ = roots.add(&rustls::Certificate(c.0));
+                }
             }
         }
         if let Some(pem) = ca_pem {
@@ -230,11 +270,12 @@ mod pinned {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-mod pinned {
+pub(crate) mod pinned {
     pub fn client(
         _b: reqwest::ClientBuilder,
         _ca_pem: Option<&[u8]>,
         _pk: &[u8],
+        _native_roots: bool,
     ) -> Result<reqwest::Client, String> {
         Err("QRD_RELAY_SERVER_KEY is supported on Linux only".to_owned())
     }
@@ -340,6 +381,29 @@ mod tests {
         assert_eq!((c.server.as_str(), c.token.as_str(), c.port), ("https://rd.example.com:41120", "t", 41117));
         assert!(config_from(
             env(&[("QRD_RELAY_REGISTER", "https://a:1"), ("QRD_RELAY_TOKEN", "t"), ("QRD_RELAY_CA", "/nonexistent")]),
+            1,
+            true,
+            "1"
+        )
+        .is_err());
+        // b50: several servers, comma-separated; duplicates dropped.
+        let cs = configs_from(
+            env(&[
+                ("QRD_RELAY_REGISTER", "https://a:41120, https://b:41120/,https://a:41120"),
+                ("QRD_RELAY_TOKEN", "t"),
+            ]),
+            41117,
+            true,
+            "1",
+        )
+        .unwrap();
+        assert_eq!(
+            cs.iter().map(|c| c.server.as_str()).collect::<Vec<_>>(),
+            ["https://a:41120", "https://b:41120"]
+        );
+        assert!(configs_from(env(&[]), 1, true, "1").unwrap().is_empty());
+        assert!(configs_from(
+            env(&[("QRD_RELAY_REGISTER", "https://a:1,http://b:1"), ("QRD_RELAY_TOKEN", "t")]),
             1,
             true,
             "1"

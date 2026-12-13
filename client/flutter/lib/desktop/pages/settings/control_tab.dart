@@ -24,6 +24,9 @@ class _ControlState extends State<_Control> {
       if (!isWeb) record(context),
       sessionWindow(),
       other(context),
+      // Doc 30 (b50): pinned LAN devices.
+      if (!isWeb && !bind.isIncomingOnly())
+        _Card(title: 'qrd_lan_pins_title', children: const [QrdLanPinsList()]),
     ]).marginOnly(bottom: _kListViewBottomMargin);
   }
 
@@ -173,7 +176,8 @@ class _ControlState extends State<_Control> {
         kOptionKeepAwakeDuringOutgoingSessions,
         isServer: false,
       ),
-      if (!isWeb)
+      // Relayed only within the account's roster: not in LAN mode.
+      if (!isWeb && qrdShowServerUi(lanMode: qrdLanMode.value))
         _OptionCheckBox(
           context,
           'qrd_clipboard_relay',

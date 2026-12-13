@@ -8,7 +8,9 @@ pub mod api;
 #[cfg(test)]
 mod api_tests;
 pub mod backup;
+pub mod cluster;
 pub mod common;
+pub mod conngate;
 pub mod database;
 pub mod ddns;
 pub mod listener;

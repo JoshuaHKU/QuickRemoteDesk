@@ -53,7 +53,12 @@ class RawKeyFocusScope extends StatelessWidget {
             autofocus: true,
             canRequestFocus: true,
             focusNode: focusNode,
-            onFocusChange: onFocusChange,
+            onFocusChange: (focused) {
+              // 29d [10]: a key-up of M may never arrive after focus moves
+              // away, so forget a pending shortcut press on focus loss.
+              if (!focused) inputModel.qrdToolbarShortcut.reset();
+              onFocusChange?.call(focused);
+            },
             onKey: useRawKeyEvents
                 ? (FocusNode data, RawKeyEvent event) => _shortcut(
                         event.logicalKey,

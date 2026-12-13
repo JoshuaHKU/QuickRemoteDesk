@@ -183,7 +183,8 @@ class _HostState extends State<_Host> with AutomaticKeepAliveClientMixin {
         _OptionCheckBox(
             context, 'qrd_opt_lock_on_end', 'qrd-privacy-lock-on-end',
             enabled: enabled),
-      if (isMacOS)
+      // b50 (doc 32): Windows has the notice screen too.
+      if (isMacOS || isWindows)
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
           child: TextField(
@@ -485,6 +486,8 @@ class _HostState extends State<_Host> with AutomaticKeepAliveClientMixin {
       _OptionCheckBox(context, 'Deny LAN discovery', 'enable-lan-discovery',
           reverse: true, enabled: enabled),
       ...directIp(context),
+      // Doc 30 (b50): the encrypted LAN listener.
+      if (!isWeb) _QrdLanListenTile(enabled: enabled),
       whitelist(),
       idWhitelist(),
       ...autoDisconnect(context),
@@ -532,6 +535,10 @@ class _HostState extends State<_Host> with AutomaticKeepAliveClientMixin {
     return [
       _OptionCheckBox(context, 'Enable direct IP access', kOptionDirectServer,
           update: update, enabled: !locked),
+      // QRD (doc 29c C-1): direct IP sessions are not encrypted.
+      Text(translate('qrd_direct_ip_plaintext_subtitle'),
+              style: const TextStyle(fontSize: 12, color: Colors.grey))
+          .marginOnly(left: _kCheckBoxLeftMargin + 45),
       () {
         // Simple temp wrapper for PR check
         tmpWrapper() {

@@ -36,6 +36,9 @@ const String kPlatformAdditionsSupportedPrivacyModeImpl =
 const String kPrivacyModeImplMag = 'privacy_mode_impl_mag';
 const String kPrivacyModeImplExcludeFromCapture =
     'privacy_mode_impl_exclude_from_capture';
+// b50 (doc 32): Windows black / notice screens, covering every monitor.
+const String kPrivacyModeImplWinBlack = 'privacy_mode_impl_win_black';
+const String kPrivacyModeImplWinNotice = 'privacy_mode_impl_win_notice';
 
 const String kPeerPlatformWindows = "Windows";
 const String kPeerPlatformLinux = "Linux";

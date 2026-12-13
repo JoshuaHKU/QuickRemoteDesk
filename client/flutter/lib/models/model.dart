@@ -3640,7 +3640,8 @@ class QualityMonitorModel with ChangeNotifier {
   int _targetFps = 30;
   DateTime _targetAt = DateTime.fromMillisecondsSinceEpoch(0);
 
-  /// direct | private | relay, '' while connecting.
+  /// direct | ipv6 | private | relay, '' while connecting (see [qrdPathOf];
+  /// the values are listed in `dynamic_key_families`, client/src/lang.rs).
   String get path {
     final m = parent.target?.ffiModel;
     if (m == null || m.direct == null) return '';

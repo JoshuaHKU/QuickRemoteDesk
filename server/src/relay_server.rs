@@ -25,13 +25,24 @@ use std::{
     io::prelude::*,
     io::Error,
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 type Usage = (usize, usize, usize, usize);
 
+/// A leg waiting for its partner, tagged so that only its own wait removes it.
+type Waiting = (u64, Box<dyn StreamTrait>);
+
 lazy_static::lazy_static! {
-    static ref PEERS: Mutex<HashMap<String, Box<dyn StreamTrait>>> = Default::default();
+    static ref PEERS: Mutex<HashMap<String, Waiting>> = Default::default();
+    /// Doc 29 (29b A2): concurrent relay legs and new ones per source.
+    static ref GATE: crate::conngate::ConnGate = crate::conngate::ConnGate::from_env(
+        "relay",
+        "QRD_RELAY_MAX_CONN",
+        4096,
+        "QRD_RELAY_CONN_PER_MIN",
+        120,
+    );
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
@@ -42,6 +53,12 @@ static DOWNGRADE_START_CHECK: AtomicUsize = AtomicUsize::new(1_800_000); // in m
 static LIMIT_SPEED: AtomicUsize = AtomicUsize::new(32 * 1024 * 1024); // in bit/s
 static TOTAL_BANDWIDTH: AtomicUsize = AtomicUsize::new(1024 * 1024 * 1024); // in bit/s
 static SINGLE_BANDWIDTH: AtomicUsize = AtomicUsize::new(128 * 1024 * 1024); // in bit/s
+static PEER_SEQ: AtomicU64 = AtomicU64::new(1);
+static PEERS_FULL_LOG: AtomicU64 = AtomicU64::new(0);
+/// Doc 29 (29b A3): legs waiting for a partner, at most.
+const PEERS_MAX: usize = 2048;
+/// Doc 29 (29b A4): a write to a paired leg that takes longer ends the relay.
+const SEND_TIMEOUT_MS: u64 = 30_000;
 const BLACKLIST_FILE: &str = "blacklist.txt";
 const BLOCKLIST_FILE: &str = "blocklist.txt";
 
@@ -84,15 +101,20 @@ pub async fn start_with_bind(bind_addr: Option<IpAddr>, port: &str, key: &str) -
     );
     let port: u16 = port.parse()?;
     log::info!("Listening on tcp :{}", port);
-    // b45: report to the main server when registration is configured.
-    match qrdeskserver::relay_hb::config_from(
+    // b45: report to the main server when registration is configured;
+    // b50: to each server listed (main and backup ID server).
+    match qrdeskserver::relay_hb::configs_from(
         crate::common::get_arg,
         port,
         crate::relay_udp::enabled(),
         crate::version::VERSION,
     ) {
-        Ok(Some(cfg)) => qrdeskserver::relay_hb::spawn(cfg, std::sync::Arc::new(relay_stats)),
-        Ok(None) => {}
+        Ok(cfgs) => {
+            let stats: qrdeskserver::relay_hb::StatsFn = std::sync::Arc::new(relay_stats);
+            for cfg in cfgs {
+                qrdeskserver::relay_hb::spawn(cfg, stats.clone());
+            }
+        }
         Err(e) => log::error!("relay registration: {e}"),
     }
     let port2 = port + 2;
@@ -328,7 +350,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 .iter()
                 .map(|x| (x.0.clone(), *x.1))
                 .collect();
-            tmp.sort_by(|a, b| ((b.1).1).partial_cmp(&(a.1).1).unwrap());
+            tmp.sort_by(|a, b| (b.1).1.cmp(&(a.1).1));
             for (ip, (elapsed, total, highest, speed)) in tmp {
                 if elapsed == 0 {
                     continue;
@@ -406,11 +428,15 @@ async fn io_loop(
                     log::info!("{} blocked", ip);
                     continue;
                 }
+                let Ok(permit) = GATE.try_admit(acc.addr.ip()) else {
+                    continue;
+                };
                 log::info!("Relay KCP leg from {} (fec {})", acc.addr, acc.fec_k);
                 let key = key.to_owned();
                 let limiter = limiter.clone();
                 let addr = acc.addr;
                 tokio::spawn(async move {
+                    let _permit = permit;
                     make_pair_(KcpLeg { stream: acc.stream, _guard: acc.guard, rtt: acc.rtt }, addr, &key, limiter).await;
                 });
             }
@@ -419,6 +445,9 @@ async fn io_loop(
                     Ok((stream, addr))  => {
                         stream.set_nodelay(true).ok();
                         handle_connection(stream, addr, &limiter, key, false).await;
+                    }
+                    Err(err) if crate::conngate::accept_error_is_transient(&err) => {
+                        crate::conngate::accept_pause("listener", &err).await;
                     }
                     Err(err) => {
                        log::error!("listener.accept failed: {}", err);
@@ -432,6 +461,9 @@ async fn io_loop(
                         stream.set_nodelay(true).ok();
                         handle_connection(stream, addr, &limiter, key, true).await;
                     }
+                    Err(err) if crate::conngate::accept_error_is_transient(&err) => {
+                        crate::conngate::accept_pause("listener2", &err).await;
+                    }
                     Err(err) => {
                        log::error!("listener2.accept failed: {}", err);
                        break;
@@ -443,6 +475,9 @@ async fn io_loop(
                     Ok((stream, addr))  => {
                         stream.set_nodelay(true).ok();
                         handle_connection(stream, addr, &limiter, key, false).await;
+                    }
+                    Err(err) if crate::conngate::accept_error_is_transient(&err) => {
+                        crate::conngate::accept_pause("console listener", &err).await;
                     }
                     Err(err) => {
                        log::error!("console listener.accept failed: {}", err);
@@ -505,7 +540,7 @@ async fn handle_connection(
     ws: bool,
 ) {
     let ip = hbb_common::try_into_v4(addr).ip();
-    if !ws && ip.is_loopback() {
+    if !ws && ip.is_loopback() && crate::common::runtime_console_enabled() {
         let limiter = limiter.clone();
         tokio::spawn(async move {
             let mut stream = stream;
@@ -519,6 +554,9 @@ async fn handle_connection(
         });
         return;
     }
+    let Ok(permit) = GATE.try_admit(addr.ip()) else {
+        return;
+    };
     let ip = ip.to_string();
     if BLOCKLIST.read().await.get(&ip).is_some() {
         log::info!("{} blocked", ip);
@@ -527,45 +565,9 @@ async fn handle_connection(
     let key = key.to_owned();
     let limiter = limiter.clone();
     tokio::spawn(async move {
+        let _permit = permit;
         allow_err!(make_pair(stream, addr, &key, limiter, ws).await);
     });
-}
-
-/// `TRUSTED_PROXIES`: comma/space separated IPs or CIDRs (as for QRDeskServer).
-fn trusted_proxies() -> Vec<ipnetwork::IpNetwork> {
-    crate::common::get_arg("TRUSTED_PROXIES")
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|x| !x.is_empty())
-        .filter_map(|x| x.parse().ok())
-        .collect()
-}
-
-/// The client address of a WebSocket relay connection from `peer`: `X-Real-IP`,
-/// else the rightmost `X-Forwarded-For` entry -- but only when `peer` is in
-/// `trusted`; otherwise, and when the headers hold no address, `peer` itself.
-fn ws_client_ip(
-    peer: IpAddr,
-    real_ip: Option<&str>,
-    xff: Option<&str>,
-    trusted: &[ipnetwork::IpNetwork],
-) -> IpAddr {
-    let canon = match peer {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(peer),
-        v4 => v4,
-    };
-    if !trusted.iter().any(|n| n.contains(canon)) {
-        return peer;
-    }
-    real_ip
-        .and_then(|v| v.trim().parse::<IpAddr>().ok())
-        .or_else(|| {
-            xff.and_then(|v| {
-                v.split(',')
-                    .filter_map(|x| x.trim().parse::<IpAddr>().ok())
-                    .next_back()
-            })
-        })
-        .unwrap_or(peer)
 }
 
 /// Accepts one relay leg (completing the WebSocket handshake first when
@@ -584,17 +586,22 @@ async fn make_pair(
         // peer is a reverse proxy listed in TRUSTED_PROXIES (the same setting
         // the API listeners use). Anyone else reaching this port directly
         // would otherwise pick the address the blocklists and logs see.
-        let trusted = trusted_proxies();
+        let trusted = crate::common::trusted_proxies();
         let callback = |req: &Request, response: Response| {
             let headers = req.headers();
             let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
-            let ip = ws_client_ip(addr.ip(), h("X-Real-IP"), h("X-Forwarded-For"), &trusted);
+            let ip = crate::common::ws_client_ip(addr.ip(), h("X-Real-IP"), h("X-Forwarded-For"), &trusted);
             if ip != addr.ip() {
                 addr = SocketAddr::new(ip, 0);
             }
             Ok(response)
         };
-        let ws_stream = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
+        let ws_stream = tokio_tungstenite::accept_hdr_async_with_config(
+            stream,
+            callback,
+            Some(crate::conngate::ws_config_relay()),
+        )
+        .await?;
         make_pair_(ws_stream, addr, key, limiter).await;
     } else {
         make_pair_(FramedStream::from(stream, addr), addr, key, limiter).await;
@@ -607,6 +614,9 @@ async fn make_pair(
 /// with it and the two are relayed until either side closes.
 async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limiter: Limiter) {
     let mut stream = stream;
+    // Doc 29 (29b A1): before pairing a leg has proven nothing (the key is
+    // public), so only its small RequestRelay is accepted.
+    stream.set_max_frame(crate::conngate::RELAY_PREPAIR_MAX_FRAME);
     if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
@@ -615,8 +625,12 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                     return;
                 }
                 if !rf.uuid.is_empty() {
-                    let mut peer = PEERS.lock().await.remove(&rf.uuid);
-                    if let Some(peer) = peer.as_mut() {
+                    // Take the waiting partner, or wait ourselves, under one
+                    // lock: two legs of one uuid always meet.
+                    let mut m = PEERS.lock().await;
+                    if let Some((_, mut peer)) = m.remove(&rf.uuid) {
+                        drop(m);
+                        let peer = &mut peer;
                         log::info!(
                             "Relayrequest {} from {} got paired ({}<->{})",
                             rf.uuid,
@@ -634,6 +648,10 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             peer.set_raw();
                             stream.set_raw();
                             log::info!("Both are raw");
+                        } else {
+                            // Paired: video frames, possibly large key frames.
+                            stream.set_max_frame(crate::conngate::RELAY_PAIRED_MAX_FRAME);
+                            peer.set_max_frame(crate::conngate::RELAY_PAIRED_MAX_FRAME);
                         }
                         if let Err(err) = relay(addr, &mut stream, peer, limiter, id.clone()).await
                         {
@@ -642,11 +660,30 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             log::info!("Relay of {} closed", addr);
                         }
                         USAGE.write().await.remove(&id);
-                    } else {
+                    } else if m.len() < PEERS_MAX {
+                        let seq = PEER_SEQ.fetch_add(1, Ordering::Relaxed);
+                        m.insert(rf.uuid.clone(), (seq, Box::new(stream)));
+                        drop(m);
                         log::info!("New relay request {} from {}", rf.uuid, addr);
-                        PEERS.lock().await.insert(rf.uuid.clone(), Box::new(stream));
                         sleep(30.).await;
-                        PEERS.lock().await.remove(&rf.uuid);
+                        // Remove only our own wait: the partner may have taken
+                        // it, and another leg may wait under the uuid now.
+                        let mut m = PEERS.lock().await;
+                        if m.get(&rf.uuid).map(|w| w.0) == Some(seq) {
+                            m.remove(&rf.uuid);
+                        }
+                    } else {
+                        drop(m);
+                        let now = hbb_common::get_time() as u64 / 1000;
+                        let last = PEERS_FULL_LOG.load(Ordering::Relaxed);
+                        if now >= last + 60 {
+                            PEERS_FULL_LOG.store(now, Ordering::Relaxed);
+                            log::warn!(
+                                "relay request from {} refused: {} legs already waiting (logged once a minute)",
+                                addr,
+                                PEERS_MAX
+                            );
+                        }
                     }
                 }
             }
@@ -696,7 +733,7 @@ async fn relay(
                     total += nb;
                     total_s += nb;
                     if !bytes.is_empty() {
-                        stream.send_raw(bytes.into()).await?;
+                        timeout(SEND_TIMEOUT_MS, stream.send_raw(bytes.into())).await??;
                     }
                 } else {
                     break;
@@ -715,7 +752,7 @@ async fn relay(
                     total += nb;
                     total_s += nb;
                     if !bytes.is_empty() {
-                        peer.send_raw(bytes.into()).await?;
+                        timeout(SEND_TIMEOUT_MS, peer.send_raw(bytes.into())).await??;
                     }
                 } else {
                     break;
@@ -772,6 +809,10 @@ fn get_server_sk(key: &str) -> String {
     if let Ok(sk) = base64::decode(&key) {
         if sk.len() == sign::SECRETKEYBYTES {
             log::info!("The key is a crypto private key");
+            log::warn!(
+                "-k carries the server's private key: any local user can read it in \
+                 the process list; use -k _ (id_ed25519 in the working directory)"
+            );
             key = base64::encode(&sk[(sign::SECRETKEYBYTES / 2)..]);
         }
     }
@@ -794,6 +835,9 @@ trait StreamTrait: Send + Sync + 'static {
     async fn send_raw(&mut self, bytes: Bytes) -> ResultType<()>;
     fn is_ws(&self) -> bool;
     fn set_raw(&mut self);
+    /// Doc 29 (29b A1): the largest frame this leg may send (framed legs; a
+    /// WebSocket's limit is fixed at its handshake).
+    fn set_max_frame(&mut self, _n: usize) {}
     /// Transport of this leg, for the pairing log.
     fn kind(&self) -> &'static str {
         if self.is_ws() {
@@ -836,6 +880,10 @@ impl StreamTrait for KcpLeg {
         self.stream.set_raw();
     }
 
+    fn set_max_frame(&mut self, n: usize) {
+        self.stream.codec_mut().set_max_packet_length(n);
+    }
+
     fn kind(&self) -> &'static str {
         "kcp"
     }
@@ -867,6 +915,10 @@ impl StreamTrait for FramedStream {
 
     fn set_raw(&mut self) {
         self.set_raw();
+    }
+
+    fn set_max_frame(&mut self, n: usize) {
+        self.codec_mut().set_max_packet_length(n);
     }
 }
 
@@ -904,8 +956,132 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
 }
 
 #[cfg(test)]
+mod pair_tests {
+    //! Doc 29 (29b A1, A3, A4): the frame limit before pairing, the waiting
+    //! table's ownership, and the write timeout of a paired leg.
+    use super::*;
+    use hbb_common::tokio::sync::mpsc;
+    use std::sync::{atomic::AtomicUsize, Arc};
+
+    struct Fake {
+        rx: mpsc::UnboundedReceiver<BytesMut>,
+        stall_send: bool,
+        max: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl StreamTrait for Fake {
+        async fn recv(&mut self) -> Option<Result<BytesMut, Error>> {
+            self.rx.recv().await.map(Ok)
+        }
+        async fn send_raw(&mut self, _bytes: Bytes) -> ResultType<()> {
+            if self.stall_send {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+        fn is_ws(&self) -> bool {
+            false
+        }
+        fn set_raw(&mut self) {}
+        fn set_max_frame(&mut self, n: usize) {
+            self.max.store(n, Ordering::SeqCst);
+        }
+    }
+
+    /// A leg that opens with RequestRelay for `uuid`; the sender feeds it.
+    fn leg(uuid: &str, stall_send: bool) -> (Fake, mpsc::UnboundedSender<BytesMut>, Arc<AtomicUsize>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut m = RendezvousMessage::new();
+        m.set_request_relay(RequestRelay {
+            uuid: uuid.to_owned(),
+            ..Default::default()
+        });
+        tx.send(BytesMut::from(&m.write_to_bytes().unwrap()[..])).unwrap();
+        let max = Arc::new(AtomicUsize::new(usize::MAX));
+        (
+            Fake {
+                rx,
+                stall_send,
+                max: max.clone(),
+            },
+            tx,
+            max,
+        )
+    }
+
+    fn addr() -> SocketAddr {
+        "198.51.100.9:5000".parse().unwrap()
+    }
+
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn waiting(uuid: &str) -> Option<u64> {
+        PEERS.lock().await.get(uuid).map(|w| w.0)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_wait_removes_only_itself() {
+        let limiter = <Limiter>::new(1e9);
+        let u = "pair-test-ownership";
+        let (a, _ta, amax) = leg(u, false);
+        tokio::spawn(make_pair_(a, addr(), "", limiter.clone()));
+        settle().await;
+        assert!(waiting(u).await.is_some(), "the first leg waits");
+        assert_eq!(amax.load(Ordering::SeqCst), crate::conngate::RELAY_PREPAIR_MAX_FRAME);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        // B takes A; C then waits under the same uuid.
+        let (b, _tb, _) = leg(u, false);
+        tokio::spawn(make_pair_(b, addr(), "", limiter.clone()));
+        settle().await;
+        assert!(waiting(u).await.is_none(), "B took A");
+        let (c, _tc, _) = leg(u, false);
+        tokio::spawn(make_pair_(c, addr(), "", limiter.clone()));
+        settle().await;
+        let c_seq = waiting(u).await.expect("C waits");
+        // A's 30 s end: C's wait is not A's to remove.
+        tokio::time::advance(Duration::from_secs(21)).await;
+        settle().await;
+        assert_eq!(waiting(u).await, Some(c_seq));
+        // C's own 30 s end.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        settle().await;
+        assert!(waiting(u).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_partner_ends_the_relay() {
+        let limiter = <Limiter>::new(1e9);
+        let u = "pair-test-stall";
+        let (a, ta, _) = leg(u, false);
+        let first = tokio::spawn(make_pair_(a, addr(), "", limiter.clone()));
+        settle().await;
+        // B never takes what it is sent (a peer that stopped reading).
+        let (b, _tb, _) = leg(u, true);
+        let second = tokio::spawn(make_pair_(b, addr(), "", limiter.clone()));
+        settle().await;
+        ta.send(BytesMut::from(&b"video"[..])).unwrap();
+        // The relay runs in B's task (the second leg); it must end on the
+        // write timeout instead of hanging.
+        tokio::time::timeout(Duration::from_secs(40), second)
+            .await
+            .expect("relay ended by the send timeout")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("first leg done")
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
 mod ws_ip_tests {
     use super::*;
+    use crate::common::ws_client_ip;
 
     #[test]
     fn forwarded_headers_only_from_trusted_proxies() {

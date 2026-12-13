@@ -4,7 +4,8 @@
 //!
 //! 1. `VACUUM INTO` a consistent copy of the database (safe while the server runs);
 //! 2. adds the server key pair, `release.pub`, `.env`, `secret.key` (opens the
-//!    DDNS provider secrets, b44), the TLS files and every
+//!    DDNS provider secrets, b44), the relay's `blacklist.txt` / `blocklist.txt`
+//!    (doc 29 P2-E; the relay runs in the same directory), the TLS files and every
 //!    release's manifest + signature (not the packages: archive those elsewhere and
 //!    re-publish them from there);
 //! 3. `tar czf - | age -R <recipients>`: only the age *public* key is on the
@@ -14,7 +15,9 @@
 //! 4. keeps the newest `keep` files.
 //!
 //! Plaintext only ever exists in a 0700 staging directory that is removed on
-//! every exit path. The finished file is written to a temporary name and renamed.
+//! every exit path. The finished file is written to a temporary name (created
+//! 0600) and renamed; its final mode is `QRD_BACKUP_FILE_MODE` (default 0640,
+//! doc 29 P2-E; 0644 before).
 
 use crate::database::Database;
 use hbb_common::{bail, log, ResultType};
@@ -31,6 +34,22 @@ pub const FILE_PREFIX: &str = "qrdesk-backup-";
 pub const FILE_SUFFIX: &str = ".tar.gz.age";
 /// Backups kept by default; older ones are pruned.
 pub const DEFAULT_KEEP: usize = 14;
+
+/// Mode of a finished backup file: `QRD_BACKUP_FILE_MODE` (octal; 0600, 0640
+/// or 0644), default 0640. 0644 is for a puller that reads the files through
+/// the "other" bits (for example an ACL on the directory alone).
+pub fn file_mode() -> u32 {
+    let v = crate::common::get_arg_or("QRD_BACKUP_FILE_MODE", "0640".to_owned());
+    match v.trim().trim_start_matches('0') {
+        "600" => 0o600,
+        "640" => 0o640,
+        "644" => 0o644,
+        _ => {
+            log::warn!("QRD_BACKUP_FILE_MODE={:?} is not 0600, 0640 or 0644; using 0640", v);
+            0o640
+        }
+    }
+}
 
 /// Options of one backup run.
 pub struct Opts {
@@ -140,6 +159,54 @@ async fn counts(db: &Database) -> Vec<(String, i64)> {
     out
 }
 
+/// Doc 29 (P2-D): a run killed hard (SIGKILL, power loss) leaves its 0700
+/// staging directory -- plaintext database and keys -- and its `.part`
+/// behind. Remove those of runs that are gone: the process no longer exists
+/// (Linux), or, where that cannot be told, older than a day.
+fn sweep_leftovers(out: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(out) else { return };
+    let me = std::process::id();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let staging = name.starts_with(".staging-");
+        let part = name.starts_with('.') && name.ends_with(".part");
+        if !staging && !part {
+            continue;
+        }
+        let gone = if staging {
+            match name.rsplit('-').next().and_then(|p| p.parse::<u32>().ok()) {
+                Some(pid) if pid == me => false,
+                Some(pid) if cfg!(target_os = "linux") => {
+                    !std::path::Path::new(&format!("/proc/{pid}")).exists()
+                }
+                _ => old(&e),
+            }
+        } else {
+            old(&e)
+        };
+        if !gone {
+            continue;
+        }
+        let r = if staging {
+            std::fs::remove_dir_all(e.path())
+        } else {
+            std::fs::remove_file(e.path())
+        };
+        match r {
+            Ok(()) => log::warn!("backup: removed the leftover {name} of an interrupted run"),
+            Err(err) => log::error!("backup: could not remove leftover {name}: {err}"),
+        }
+    }
+}
+
+fn old(e: &std::fs::DirEntry) -> bool {
+    e.metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map_or(false, |d| d > std::time::Duration::from_secs(86400))
+}
+
 /// Makes one backup; returns its path.
 pub async fn run(db: &Database, o: &Opts) -> ResultType<PathBuf> {
     let n_rcpt = check_recipients(&o.recipients)?;
@@ -148,8 +215,9 @@ pub async fn run(db: &Database, o: &Opts) -> ResultType<PathBuf> {
     }
     if !o.out.is_dir() {
         std::fs::create_dir_all(&o.out)?;
-        std::fs::set_permissions(&o.out, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&o.out, std::fs::Permissions::from_mode(0o750))?;
     }
+    sweep_leftovers(&o.out);
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let staging = Staging(o.out.join(format!(".staging-{ts}-{}", std::process::id())));
     std::fs::create_dir(&staging.0)?;
@@ -170,7 +238,16 @@ pub async fn run(db: &Database, o: &Opts) -> ResultType<PathBuf> {
 
     // 2. Keys, settings, TLS, release manifests.
     let mut files = vec!["db_v2.sqlite3".to_owned()];
-    for f in ["id_ed25519", "id_ed25519.pub", "release.pub", ".env", crate::secret::KEY_FILE] {
+    for f in [
+        "id_ed25519",
+        "id_ed25519.pub",
+        "release.pub",
+        ".env",
+        crate::secret::KEY_FILE,
+        // The relay's lists (QRDeskRelay runs in the data directory too).
+        "blacklist.txt",
+        "blocklist.txt",
+    ] {
         if copy_into(&o.data.join(f), &st)? {
             files.push(f.to_owned());
         }
@@ -218,6 +295,16 @@ pub async fn run(db: &Database, o: &Opts) -> ResultType<PathBuf> {
     let name = format!("{FILE_PREFIX}{ts}{FILE_SUFFIX}");
     let tmp = o.out.join(format!(".{name}.part"));
     let _ = std::fs::remove_file(&tmp);
+    // Created 0600 before age writes it (age truncates, keeping the mode), so
+    // the partial file is never readable by others.
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+    }
     let mut tar = Command::new("tar")
         .arg("-C")
         .arg(&st)
@@ -244,7 +331,7 @@ pub async fn run(db: &Database, o: &Opts) -> ResultType<PathBuf> {
         let _ = std::fs::remove_file(&tmp);
         bail!("backup produced an empty file");
     }
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(file_mode()))?;
     let fin = o.out.join(&name);
     std::fs::rename(&tmp, &fin)?;
     drop(staging);
@@ -288,6 +375,24 @@ pub fn prune(out: &Path, keep: usize) -> ResultType<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn leftovers_of_dead_runs_are_swept() {
+        let d = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let dead = d.path().join(".staging-20260101-000000-4194999");
+        let mine = d.path().join(format!(".staging-20260101-000000-{me}"));
+        std::fs::create_dir(&dead).unwrap();
+        std::fs::write(dead.join("id_ed25519"), b"k").unwrap();
+        std::fs::create_dir(&mine).unwrap();
+        std::fs::write(d.path().join("keep.tar.age"), b"x").unwrap();
+        sweep_leftovers(d.path());
+        assert!(mine.exists(), "a running backup's staging stays");
+        assert!(d.path().join("keep.tar.age").exists());
+        if cfg!(target_os = "linux") {
+            assert!(!dead.exists());
+        }
+    }
+
     use super::*;
     use crate::database::OpenMode;
     use hbb_common::tokio;
@@ -363,6 +468,7 @@ mod tests {
         std::fs::write(data.join("id_ed25519"), "sk").unwrap();
         std::fs::write(data.join("id_ed25519.pub"), "pk").unwrap();
         std::fs::write(data.join("secret.key"), [7u8; 32]).unwrap();
+        std::fs::write(data.join("blacklist.txt"), "203.0.113.7\n").unwrap();
         let tls = d.path().join("tls");
         std::fs::create_dir_all(&tls).unwrap();
         std::fs::write(tls.join("fullchain.pem"), "cert").unwrap();
@@ -391,7 +497,11 @@ mod tests {
         let f = run(&db, &o).await.unwrap();
         assert_eq!(
             std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
-            0o644
+            0o640
+        );
+        assert_eq!(
+            std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o750
         );
         let list = Command::new("tar").arg("tzf").arg(&f).output().unwrap();
         let list = String::from_utf8_lossy(&list.stdout);
@@ -400,6 +510,7 @@ mod tests {
             "id_ed25519",
             "id_ed25519.pub",
             "secret.key",
+            "blacklist.txt",
             "tls/key.pem",
             "tls/fullchain.pem",
             "releases/macos-arm64/86/manifest.json",

@@ -139,6 +139,9 @@ bool FlutterWindow::OnCreate() {
         bool succeeded = Win32Desktop::BumpMouse(dx, dy);
 
         result->Success(succeeded);
+      } else {
+        // Every call needs an answer, or the Dart future never completes.
+        result->NotImplemented();
       }
     });
 

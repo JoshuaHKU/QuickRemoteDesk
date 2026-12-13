@@ -22,6 +22,15 @@ pub const OPT_ACCESS_TOKEN: &str = "access_token";
 /// `rdv_proof`, or caps feature `p1` seen by qrd_api); "p2" (1.0 b35) when
 /// it also takes proofs that name this device (caps feature `p2`).
 pub const OPT_RDV_PROOF: &str = "qrd-rdv-proof";
+/// The proof formats the configured server takes, from its signed caps
+/// ("p1", "p1,p2", or "none"), recorded by `qrd_api` whenever caps arrive.
+/// The format to send is worked out from this at send time
+/// (`effective_proof_mode`), not stored: `OPT_RDV_PROOF` is written at login
+/// from the login answer (which only knows "p1"), so a controller that signed
+/// in again kept sending p1 proofs -- which do not name it, so a server with
+/// QRD_RDV_P1=N refused same-account and asked for the password -- until the
+/// cached caps expired (b50 fix).
+pub const OPT_RDV_CAPS: &str = "qrd-rdv-caps";
 /// ListPeers proofs name this target.
 pub const LIST_TARGET: &str = "*list";
 
@@ -33,7 +42,7 @@ pub const LIST_TARGET: &str = "*list";
 /// every message sent: a proof must not be resent.
 pub fn rdv_credential(target: &str) -> String {
     let rdv = LocalConfig::get_option(OPT_RDV_TOKEN);
-    let mode = LocalConfig::get_option(OPT_RDV_PROOF);
+    let mode = effective_proof_mode(&rdv);
     if !rdv.is_empty() && (mode == "p1" || mode == "p2") {
         let nonce = hex(&hbb_common::sodiumoxide::randombytes::randombytes(16));
         let ts = hbb_common::get_time() / 1000;
@@ -51,8 +60,47 @@ pub fn rdv_credential(target: &str) -> String {
 /// Whether this controller's proofs name it (p2), so a target may require
 /// `same_login_sig` before it skips the password.
 pub fn proofs_name_this_device() -> bool {
-    LocalConfig::get_option(OPT_RDV_PROOF) == "p2"
-        && !LocalConfig::get_option(OPT_RDV_TOKEN).is_empty()
+    let rdv = LocalConfig::get_option(OPT_RDV_TOKEN);
+    !rdv.is_empty() && effective_proof_mode(&rdv) == "p2"
+}
+
+/// The proof format to send now: from the server's recorded caps when known,
+/// else the value stored at login / by older builds.
+fn effective_proof_mode(rdv: &str) -> String {
+    proof_mode_for(
+        &LocalConfig::get_option(OPT_RDV_CAPS),
+        &LocalConfig::get_option(OPT_RDV_PROOF),
+        !rdv.is_empty(),
+    )
+}
+
+/// `effective_proof_mode` without the config: p2 when the server takes it,
+/// else p1, else none; with no caps recorded yet, `stored`.
+pub(crate) fn proof_mode_for(caps: &str, stored: &str, has_rdv: bool) -> String {
+    if caps.is_empty() {
+        return stored.to_owned();
+    }
+    if !has_rdv {
+        return String::new();
+    }
+    let has = |f: &str| caps.split(',').any(|c| c.trim() == f);
+    if has("p2") {
+        "p2".to_owned()
+    } else if has("p1") {
+        "p1".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// The `OPT_RDV_CAPS` value for a server's caps features.
+pub(crate) fn proof_caps_value(p1: bool, p2: bool) -> &'static str {
+    match (p1, p2) {
+        (_, true) if p1 => "p1,p2",
+        (_, true) => "p2",
+        (true, false) => "p1",
+        _ => "none",
+    }
 }
 
 /// The signalling credential to use: the split `rdv` token when the server
@@ -445,5 +493,21 @@ mod tests {
         let mut req = r#"{"password":"<password>"}"#.to_owned();
         assert!(seal_login_request(&mut req, "not-a-key", 1).is_err());
         assert!(req.is_empty());
+    }
+
+    #[test]
+    fn proof_format_follows_the_server_not_the_login_answer() {
+        use super::{proof_caps_value, proof_mode_for};
+        // Signed in again: the login answer stored "p1", the server takes p2.
+        assert_eq!(proof_mode_for(proof_caps_value(true, true), "p1", true), "p2");
+        assert_eq!(proof_mode_for(proof_caps_value(true, true), "", true), "p2");
+        assert_eq!(proof_mode_for(proof_caps_value(true, false), "", true), "p1");
+        // Server without proofs: the raw token.
+        assert_eq!(proof_mode_for(proof_caps_value(false, false), "p1", true), "");
+        // Not signed in: nothing to prove.
+        assert_eq!(proof_mode_for(proof_caps_value(true, true), "p2", false), "");
+        // Caps not seen yet (first start after upgrade): the stored value.
+        assert_eq!(proof_mode_for("", "p2", true), "p2");
+        assert_eq!(proof_mode_for("", "p1", true), "p1");
     }
 }

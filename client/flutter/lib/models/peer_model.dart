@@ -22,6 +22,13 @@ class Peer {
   String device_group_name;
   String note;
   bool? sameServer;
+  // Doc 30 (b50), LAN list only (from get_lan_peers): the address LAN mode
+  // connects to, "enc" / "plain" / "" (announced capability, unsigned),
+  // whether its key is pinned, and whether it was added by hand.
+  String lanTarget = '';
+  String lanCap = '';
+  bool lanPinned = false;
+  bool lanManual = false;
 
   String getId() {
     if (alias != '') {
@@ -45,7 +52,13 @@ class Peer {
         loginName = json['loginName'] ?? '',
         device_group_name = json['device_group_name'] ?? '',
         note = json['note'] is String ? json['note'] : '',
-        sameServer = json['same_server'];
+        sameServer = json['same_server'] {
+    lanTarget = (json['qrd_lan_target'] ?? '').toString();
+    lanCap = (json['qrd_lan_cap'] ?? '').toString();
+    lanPinned = json['qrd_lan_pinned'] == 'Y';
+    lanManual = json['qrd_manual'] == 'Y';
+    online = json['qrd_online'] == 'Y';
+  }
 
   Map<String, dynamic> toJson() {
     return <String, dynamic>{
@@ -163,6 +176,10 @@ class Peer {
         note: other.note,
         sameServer: other.sameServer);
     peer.online = other.online;
+    peer.lanTarget = other.lanTarget;
+    peer.lanCap = other.lanCap;
+    peer.lanPinned = other.lanPinned;
+    peer.lanManual = other.lanManual;
     return peer;
   }
 }
@@ -261,7 +278,9 @@ class Peers extends ChangeNotifier {
 
     for (var peer in peers) {
       final state = onlineStates[peer.id];
-      peer.online = state != null && state != false;
+      // Doc 30 (b50): a LAN entry new to the list keeps the online state
+      // discovery gave it (no server to ask without one).
+      peer.online = state == null ? peer.online : state != false;
     }
     event = UpdateEvent.load;
     notifyListeners();

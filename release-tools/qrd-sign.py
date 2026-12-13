@@ -19,6 +19,9 @@ Manifest and signature format: docs/architecture.md section 6.1. The signature
 is Ed25519 over b"QRD1U\\n" + hex(sha256(manifest.json bytes)), base64.
 
 Rules the client enforces, so check before you publish:
+  * --channel defaults to stable: every client on the stable channel installs
+    the build. Sign with --channel test to try a build on test devices first.
+    The channel is printed in capitals after signing (CHANNEL=stable / test);
   * build numbers strictly increase; never reuse one, even a withdrawn one;
   * the manifest carries `issued_at` (unix seconds, the signing time). Clients
     refuse a manifest without it (build 35 and later), one older than 180 days,
@@ -191,6 +194,9 @@ def cmd_sign(a):
     print(f"signed {p.name}: {a.platform} {a.version} build {a.build} [{a.channel}]")
     print(f"  sha256 {m['sha256']}\n  -> {out}/manifest.json, {out}/manifest.sig")
     print(f"  on the server: QRDesk-utils release add manifest.json manifest.sig {p.name}")
+    print(f"\n*** CHANNEL={a.channel.upper()} ***" + (
+        "  every client on the stable channel will install this build"
+        " (use --channel test to try it first)" if a.channel == "stable" else ""))
 
 
 def cmd_verify(a):
@@ -223,7 +229,8 @@ def main():
     s.add_argument("--platform", required=True)
     s.add_argument("--version", required=True)
     s.add_argument("--build", type=int, required=True)
-    s.add_argument("--channel", default="stable", choices=["stable", "test"])
+    s.add_argument("--channel", default="stable", choices=["stable", "test"],
+                   help="update channel (default stable: all stable clients install it)")
     s.add_argument("--min-from", type=int, default=0)
     s.add_argument("--notes-zh", default="")
     s.add_argument("--notes-en", default="")

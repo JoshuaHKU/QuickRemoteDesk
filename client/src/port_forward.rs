@@ -122,14 +122,30 @@ async fn connect_and_login(
     } else {
         ConnType::PORT_FORWARD
     };
-    let ((mut stream, direct, _pk, _kcp, _stream_type), (feedback, rendezvous_server)) =
+    let ((mut stream, direct, _pk, _kcp, _stream_type, _first_addr), (feedback, rendezvous_server)) =
         Client::start(id, key, token, conn_type, interface.clone()).await?;
     interface.update_direct(Some(direct));
-    if !stream.is_secured() && !crate::common::is_direct_ip_access(id) {
-        if !confirm_insecure_connection(&interface, ui_receiver).await {
-            *close_port_forward = true;
-            return Ok(None);
+    match crate::client::QrdInsecure::of(
+        stream.is_secured(),
+        crate::common::is_direct_ip_access(id),
+    ) {
+        None => {}
+        // QRD (doc 29c C-1): not asked here (as before); logged so that a
+        // plaintext forward can at least be found afterwards.
+        Some(crate::client::QrdInsecure::DirectIp) => {
+            log::warn!("qrd-insecure: port forward to {id} over direct IP is not encrypted")
         }
+        Some(kind) => {
+            if !confirm_insecure_connection(&interface, ui_receiver, kind).await {
+                *close_port_forward = true;
+                return Ok(None);
+            }
+        }
+    }
+    // Doc 30 (b50): a LAN device seen for the first time.
+    if !crate::client::confirm_lan_device(&interface, ui_receiver).await {
+        *close_port_forward = true;
+        return Ok(None);
     }
     let mut buffer = Vec::new();
     let mut received = false;

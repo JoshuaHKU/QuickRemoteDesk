@@ -18,7 +18,8 @@ class _AccountState extends State<_Account> {
     return ListView(
       controller: scrollController,
       children: [
-        if (!bind.isDisableAccount())
+        // Doc 30 (b50): no account without a server.
+        if (!bind.isDisableAccount() && !qrdLanMode.value)
           _Card(
               title: 'Account',
               children: [accountAction(), changePasswordAction(), useInfo()]),

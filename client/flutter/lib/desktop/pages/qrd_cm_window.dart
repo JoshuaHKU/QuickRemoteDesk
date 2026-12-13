@@ -18,6 +18,7 @@ import '../../common.dart';
 import '../../consts.dart';
 import '../../models/platform_model.dart';
 import '../../models/qrd_cm_activity.dart';
+import '../../models/qrd_cm_close.dart';
 import '../../models/server_model.dart';
 import '../../utils/platform_channel.dart';
 
@@ -32,7 +33,7 @@ Size get kQrdCmBarSize => isMacOS ? const Size(300, 44) : const Size(300, 40);
 
 /// Whether any incoming connection is still open.
 bool qrdHasActiveConnections() =>
-    gFFI.serverModel.clients.any((c) => !c.disconnected);
+    qrdAnyActive(gFFI.serverModel.clients.map((c) => c.disconnected));
 
 bool _isCm() => desktopType == DesktopType.cm;
 
@@ -242,7 +243,8 @@ class QrdCmCollapsedBar extends StatelessWidget {
         onTap: qrdExpandCm,
         child: Container(
           decoration: BoxDecoration(
-            border: Border(left: BorderSide(color: MyTheme.accent, width: 4)),
+            border: Border(
+                left: BorderSide(color: MyTheme.accentFg(context), width: 4)),
           ),
           padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Row(
@@ -267,7 +269,7 @@ class QrdCmCollapsedBar extends StatelessWidget {
               ),
               QrdActivityIcons(
                 activeKinds: qrdAllClientsActiveKinds,
-                activeColor: MyTheme.accent,
+                activeColor: MyTheme.accentFg(context),
                 idleColor: Colors.grey.withOpacity(0.45),
               ),
               Tooltip(
@@ -275,7 +277,7 @@ class QrdCmCollapsedBar extends StatelessWidget {
                 child: InkWell(
                   onTap: qrdExpandCm,
                   child: Icon(Icons.open_in_full_rounded,
-                      size: 16, color: MyTheme.accent),
+                      size: 16, color: MyTheme.accentFg(context)),
                 ),
               ).marginOnly(left: 4),
             ],

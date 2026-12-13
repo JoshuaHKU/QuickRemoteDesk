@@ -16,6 +16,7 @@ import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/qrd/qrd_api.dart';
+import 'package:flutter_hbb/common/qrd/qrd_serial_queue.dart';
 import 'package:flutter_hbb/common/widgets/qrd_features.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
@@ -153,24 +154,33 @@ class _Build {
   bool get outdated => build > 0 && latest > build;
 }
 
-/// `/api/qrd/update/device` answers, cached 10 minutes.
+/// `/api/qrd/update/device` answers, cached 10 minutes. The requests run one
+/// at a time (doc 29d [02]): each holds an frb worker until the server answers,
+/// and session input needs those workers too.
 class _Builds {
   static final Map<String, _Build> _cache = {};
-  static final Set<String> _inflight = {};
+  static final _queue = QrdSerialQueue();
   static final rev = 0.obs;
 
+  static bool _fresh(_Build? b) =>
+      b != null && DateTime.now().difference(b.at).inMinutes < 10;
+
+  /// The cached answer for [id]; queues a fetch when it is missing or old.
   static _Build? of(String id) {
     final b = _cache[id];
-    if (b == null || DateTime.now().difference(b.at).inMinutes >= 10) {
-      _fetch(id);
-    }
+    if (!_fresh(b)) _fetch(id);
     return b;
   }
 
-  static Future<void> _fetch(String id) async {
-    if (_inflight.contains(id) || gFFI.userModel.userName.value.isEmpty) return;
-    _inflight.add(id);
-    try {
+  /// The cached answer only, for sorting: a comparator runs n log n times
+  /// and must not start requests.
+  static _Build? cached(String id) => _cache[id];
+
+  static void _fetch(String id) {
+    if (gFFI.userModel.userName.value.isEmpty) return;
+    _queue.add(id, () async {
+      // Answered while this one waited in the queue.
+      if (_fresh(_cache[id])) return;
       final r = parseQrdAnswer(await qrdUserApi(
           'GET', '/api/qrd/update/device?id=${Uri.encodeQueryComponent(id)}'));
       final d = r.data;
@@ -186,16 +196,15 @@ class _Builds {
       } else {
         _cache[id] = _Build(0, 0, '', DateTime.now());
       }
-    } finally {
-      _inflight.remove(id);
-    }
+    });
   }
 }
 
 /// The device's build comes from the server roster (every device, signed
 /// in or not); the update check adds the latest build for "can upgrade".
-_Build? _buildOf(ServerPeer p) {
-  final b = _Builds.of(p.id);
+/// [fetch] false reads the cache only (sorting).
+_Build? _buildOf(ServerPeer p, {bool fetch = true}) {
+  final b = fetch ? _Builds.of(p.id) : _Builds.cached(p.id);
   if (p.build <= 0) return b;
   return _Build(
       p.build, b?.latest ?? 0, b?.latestVersion ?? '', b?.at ?? DateTime.now());
@@ -272,8 +281,7 @@ class _MyDevicesViewState extends State<MyDevicesView> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _header(
-                    context, model, model.peers.length, otherCount, own.length),
+                _header(context, model, model.peers.length, otherCount),
                 const SizedBox(height: 12),
                 Expanded(
                   child: _other
@@ -289,16 +297,16 @@ class _MyDevicesViewState extends State<MyDevicesView> {
   }
 
   Widget _header(BuildContext context, ServerPeersModel model, int ownCount,
-      int otherCount, int shown) {
+      int otherCount) {
     Widget seg(String label, bool on, VoidCallback tap) => InkWell(
           onTap: tap,
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            color: on ? MyTheme.accentTint : null,
+            color: on ? MyTheme.tint(context) : null,
             child: Text(label,
                 style: TextStyle(
                     fontSize: 13,
-                    color: on ? MyTheme.accentTintText : null,
+                    color: on ? MyTheme.tintText(context) : null,
                     fontWeight: on ? FontWeight.w600 : FontWeight.normal)),
           ),
         );
@@ -485,12 +493,20 @@ class _MyDevicesViewState extends State<MyDevicesView> {
       case _Sort.path:
         c = (_paths[a.id]?.path ?? '~').compareTo(_paths[b.id]?.path ?? '~');
       case _Sort.version:
-        c = (_buildOf(a)?.build ?? 0).compareTo(_buildOf(b)?.build ?? 0);
+        c = (_buildOf(a, fetch: false)?.build ?? 0)
+            .compareTo(_buildOf(b, fetch: false)?.build ?? 0);
     }
     return _asc ? c : -c;
   }
 
   Widget _table(BuildContext context, List<ServerPeer> own) {
+    // Sorting by version needs every device's answer, not only the visible
+    // rows': queue them here (cheap, de-duplicated), sort on the cache.
+    if (_sort == _Sort.version) {
+      for (final p in own) {
+        _Builds.of(p.id);
+      }
+    }
     final rows = [...own]..sort(_cmp);
     final head = TextStyle(
         fontSize: 12, color: Theme.of(context).textTheme.bodySmall?.color);
@@ -607,10 +623,11 @@ Widget _chip(BuildContext context, String text, {Color? bg, Color? fg}) =>
       margin: const EdgeInsets.only(left: 6),
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
       decoration: BoxDecoration(
-          color: bg ?? MyTheme.accentTint,
+          color: bg ?? MyTheme.tint(context),
           borderRadius: BorderRadius.circular(9)),
       child: Text(text,
-          style: TextStyle(fontSize: 11, color: fg ?? MyTheme.accentTintText)),
+          style:
+              TextStyle(fontSize: 11, color: fg ?? MyTheme.tintText(context))),
     );
 
 /// The buttons next to a device: online = Connect (+ Files), offline

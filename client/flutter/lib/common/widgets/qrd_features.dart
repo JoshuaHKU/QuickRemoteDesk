@@ -344,10 +344,13 @@ void showRemoteWakeDialog(String id, String name) async {
   var status = 'queued';
   var by = proxies;
   Timer? timer;
-  // The poll timer must stop however the dialog is closed.
+  // The poll timer must stop however the dialog is closed, and a poll that
+  // was in flight then must not touch the closed dialog (doc 29d [03]).
+  var closed = false;
   await gFFI.dialogManager.show((setState, close, ctx) {
     timer ??= Timer.periodic(const Duration(seconds: 3), (t) async {
       final r = parseQrdAnswer(await qrdUserApi('GET', '/api/qrd/wake/$task'));
+      if (closed) return;
       final b = r.data;
       if (b is Map && b['status'] is String) {
         setState(() {
@@ -395,7 +398,7 @@ void showRemoteWakeDialog(String id, String name) async {
         close();
       },
     );
-  });
+  }).whenComplete(() => closed = true);
   timer?.cancel();
 }
 

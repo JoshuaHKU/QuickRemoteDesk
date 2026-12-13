@@ -50,10 +50,11 @@ NoNewPrivileges=yes
 # No capabilities at all: the ports are above 1024 and nothing needs root.
 CapabilityBoundingSet=
 AmbientCapabilities=
-# IPv4/IPv6 for the service, AF_UNIX for logging and name resolution. If the
-# server runs with --mask (LAN address detection via local_ip_address), add
-# AF_NETLINK.
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# IPv4/IPv6 for the service, AF_UNIX for logging and name resolution,
+# AF_NETLINK for reading the host's own addresses: DDNS (b44+, ddns/addr.rs)
+# and --mask need it -- without it DDNS sees no address and updates nothing.
+# (QRDeskRelay does not need AF_NETLINK; leaving it in is harmless.)
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 RestrictNamespaces=yes
 RestrictSUIDSGID=yes
 RestrictRealtime=yes

@@ -1,0 +1,375 @@
+//! QRDesk S6b (doc 17 §3.3): primary and backup ID servers on the client.
+//!
+//! `custom-rendezvous-server` stays the primary; the option
+//! [`QRD_ID_SERVERS`] lists the backups, from the server's signed caps
+//! (`id_servers`, `src: "s"`) and from the settings page (`src: "m"`).
+//!
+//! * Registration and connection: `Config::get_rendezvous_servers` returns
+//!   the primary followed by the backups. The service registers with each
+//!   (one going down does not stop the others); a connection tries the
+//!   primary for 3 s, then the backups.
+//! * Account API: [`active_api`] is the primary's API base unless the primary
+//!   failed (connection error or 5xx) and a backup answers; then the backup's,
+//!   until the primary answers again (checked every 60 s). Tokens are mirrored
+//!   between the two servers, so nobody signs in again.
+
+use hbb_common::{
+    config::{qrd_addr_key, qrd_parse_id_servers, Config, QrdIdServer, QRD_ID_SERVERS},
+    log,
+};
+use std::{
+    sync::{Condvar, Mutex, Once, RwLock},
+    time::{Duration, Instant},
+};
+
+/// How often the primary is retried while a backup is in use.
+const RETRY_PRIMARY: Duration = Duration::from_secs(60);
+/// At most one check this often, however many requests fail.
+const MIN_CHECK_GAP: Duration = Duration::from_secs(10);
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(4);
+
+lazy_static::lazy_static! {
+    /// `(primary API base, backup API base)` while the backup is in use.
+    static ref ACTIVE: RwLock<Option<(String, String)>> = Default::default();
+    static ref WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+}
+
+/// The option as this process sees it (the service owns `Config`; the UI
+/// keeps its own copy of the options).
+fn option(k: &str) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if !crate::is_server() {
+        return crate::ui_interface::get_option(k);
+    }
+    Config::get_option(k)
+}
+
+/// The backups, primary excluded.
+pub fn backups() -> Vec<QrdIdServer> {
+    let primary = option("custom-rendezvous-server");
+    if primary.is_empty() {
+        return vec![];
+    }
+    let pk = qrd_addr_key(&primary);
+    qrd_parse_id_servers(&option(QRD_ID_SERVERS))
+        .into_iter()
+        .filter(|s| qrd_addr_key(&s.addr) != pk)
+        .collect()
+}
+
+/// The API base of a backup: its own, else HTTPS on its port + 4.
+pub fn api_of(s: &QrdIdServer) -> String {
+    let a = s.api.trim().trim_end_matches('/');
+    if !a.is_empty() {
+        return a.to_owned();
+    }
+    let addr = s.addr.trim();
+    let s4 = crate::increase_port(addr, 4);
+    if s4 == addr {
+        format!(
+            "https://{}:{}",
+            addr,
+            hbb_common::config::RENDEZVOUS_PORT + 4
+        )
+    } else {
+        format!("https://{s4}")
+    }
+}
+
+/// The API bases of the backups (for `is_api_url`: the same strict client).
+pub fn backup_api_bases() -> Vec<String> {
+    backups().iter().map(api_of).collect()
+}
+
+/// The account API base to use now for `primary` (the configured one).
+pub fn active_api(primary: String) -> String {
+    if primary.is_empty() {
+        return primary;
+    }
+    let active = ACTIVE.read().ok().and_then(|g| g.clone());
+    match active {
+        Some((p, b)) if p == primary && backup_api_bases().contains(&b) => b,
+        _ => primary,
+    }
+}
+
+/// Whether a backup is in use; its API base.
+pub fn using_backup() -> Option<String> {
+    ACTIVE.read().ok().and_then(|g| g.as_ref().map(|x| x.1.clone()))
+}
+
+/// An account API request to `url` failed to connect or got a 5xx: check
+/// whether to switch servers (no-op without backups).
+pub fn note_api_failure(url: &str) {
+    if backups().is_empty() {
+        return;
+    }
+    log::debug!("qrd_id_servers: API request to {url} failed");
+    ensure_monitor();
+    let (m, cv) = &*WAKE;
+    if let Ok(mut w) = m.lock() {
+        *w = true;
+        cv.notify_all();
+    }
+}
+
+fn primary_api() -> String {
+    crate::common::get_api_server(
+        option("api-server"),
+        option("custom-rendezvous-server"),
+    )
+}
+
+fn ensure_monitor() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let r = std::thread::Builder::new()
+            .name("qrd-id-servers".into())
+            .spawn(monitor);
+        if let Err(e) = r {
+            log::error!("qrd_id_servers: cannot start the monitor: {e}");
+        }
+    });
+}
+
+fn monitor() {
+    let rt = match hbb_common::tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            log::error!("qrd_id_servers: no runtime: {e}");
+            return;
+        }
+    };
+    let mut last: Option<Instant> = None;
+    loop {
+        // Wait for a failure, or (on a backup) for the next primary retry.
+        {
+            let (m, cv) = &*WAKE;
+            let Ok(mut w) = m.lock() else { return };
+            let on_backup = using_backup().is_some();
+            while !*w {
+                if on_backup {
+                    match cv.wait_timeout(w, RETRY_PRIMARY) {
+                        Ok((g, t)) => {
+                            w = g;
+                            if t.timed_out() {
+                                break;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                } else {
+                    match cv.wait(w) {
+                        Ok(g) => w = g,
+                        Err(_) => return,
+                    }
+                }
+            }
+            *w = false;
+        }
+        if let Some(t) = last {
+            if t.elapsed() < MIN_CHECK_GAP {
+                std::thread::sleep(MIN_CHECK_GAP - t.elapsed());
+            }
+        }
+        last = Some(Instant::now());
+        rt.block_on(check());
+    }
+}
+
+/// Primary answers: use it. Otherwise the first backup that answers.
+async fn check() {
+    let primary = primary_api();
+    if primary.is_empty() {
+        set_active(None);
+        return;
+    }
+    if healthy(&primary).await {
+        set_active(None);
+        return;
+    }
+    for b in backup_api_bases() {
+        if healthy(&b).await {
+            set_active(Some((primary, b)));
+            return;
+        }
+    }
+    // Nothing answers: stay on (or go back to) the primary.
+    set_active(None);
+}
+
+fn set_active(v: Option<(String, String)>) {
+    if let Ok(mut g) = ACTIVE.write() {
+        if *g != v {
+            match &v {
+                Some((p, b)) => log::warn!("account API: {p} unreachable, using the backup {b}"),
+                None => log::info!("account API: back on the primary server"),
+            }
+            *g = v;
+        }
+    }
+}
+
+async fn healthy(base: &str) -> bool {
+    let url = format!("{base}/api/health");
+    let Ok(c) = crate::hbbs_http::create_api_client_async(&url) else {
+        return false;
+    };
+    matches!(
+        c.get(&url).timeout(HEALTH_TIMEOUT).send().await,
+        Ok(r) if r.status().is_success()
+    )
+}
+
+/// Whether an answer means "try another server": no answer, or a 5xx.
+pub fn is_server_failure(status: Option<u16>) -> bool {
+    match status {
+        None => true,
+        Some(s) => s >= 500,
+    }
+}
+
+/// Merges the server's `id_servers` (signed caps) into the stored list:
+/// entries from the server are replaced, hand-added ones kept. `None` when
+/// nothing changes.
+pub fn merge_caps(stored: &str, from_caps: &[QrdIdServer], primary: &str) -> Option<String> {
+    let old = qrd_parse_id_servers(stored);
+    let pk = qrd_addr_key(primary);
+    let mut out: Vec<QrdIdServer> = old.iter().filter(|s| s.src != "s").cloned().collect();
+    for c in from_caps {
+        let k = qrd_addr_key(&c.addr);
+        if k == pk || out.iter().any(|s| qrd_addr_key(&s.addr) == k) {
+            continue;
+        }
+        out.push(QrdIdServer {
+            src: "s".into(),
+            ..c.clone()
+        });
+    }
+    if out == old {
+        return None;
+    }
+    Some(if out.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&out).unwrap_or_default()
+    })
+}
+
+/// Parses the caps `id_servers` field.
+pub fn parse_caps(v: &serde_json::Value) -> Vec<QrdIdServer> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    let addr = x["addr"].as_str()?.trim().to_owned();
+                    if addr.is_empty() || addr.len() > 255 {
+                        return None;
+                    }
+                    Some(QrdIdServer {
+                        addr,
+                        api: x["api"].as_str().unwrap_or("").trim().to_owned(),
+                        name: x["name"].as_str().unwrap_or("").chars().take(64).collect(),
+                        src: "s".into(),
+                    })
+                })
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The service process stores the server's list (from signed caps).
+pub fn note_caps(list: &[QrdIdServer]) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if !crate::is_server() {
+        return;
+    }
+    let primary = Config::get_option("custom-rendezvous-server");
+    if primary.is_empty() {
+        return;
+    }
+    if let Some(v) = merge_caps(&Config::get_option(QRD_ID_SERVERS), list, &primary) {
+        log::info!("ID servers from the server: {} backup(s)", list.len());
+        Config::set_option(QRD_ID_SERVERS.to_owned(), v);
+    }
+}
+
+/// Settings page: the backups with a TCP check of each (`ms`, or -1).
+pub fn status_json() -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let list = backups();
+        let res = std::thread::spawn(move || {
+            let rt = hbb_common::tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            Some(rt.block_on(async move {
+                let futs = list.into_iter().map(|s| async move {
+                    let t = Instant::now();
+                    let ok = hbb_common::socket_client::connect_tcp(
+                        crate::check_port(&s.addr, hbb_common::config::RENDEZVOUS_PORT),
+                        3_000,
+                    )
+                    .await
+                    .is_ok();
+                    serde_json::json!({
+                        "addr": s.addr, "api": api_of(&s), "name": s.name, "src": s.src,
+                        "ms": if ok { t.elapsed().as_millis() as i64 } else { -1 },
+                    })
+                });
+                hbb_common::futures::future::join_all(futs).await
+            }))
+        })
+        .join()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+        return serde_json::json!({"items": res, "active_api": using_backup()}).to_string();
+    }
+    #[allow(unreachable_code)]
+    "{}".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(addr: &str, src: &str) -> QrdIdServer {
+        QrdIdServer {
+            addr: addr.into(),
+            src: src.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn caps_merge_keeps_manual_entries() {
+        let stored = serde_json::to_string(&vec![s("m.example:41116", "m"), s("old.example:41116", "s")]).unwrap();
+        let caps = vec![s("rd2.example:41116", "s"), s("rd.example:41116", "s"), s("m.example:41116", "s")];
+        let v = merge_caps(&stored, &caps, "rd.example:41116").unwrap();
+        let got = qrd_parse_id_servers(&v);
+        assert_eq!(got, vec![s("m.example:41116", "m"), s("rd2.example:41116", "s")]);
+        assert_eq!(merge_caps(&v, &caps, "rd.example:41116"), None);
+        // The server dropped its list: only the manual entry stays.
+        let v2 = merge_caps(&v, &[], "rd.example:41116").unwrap();
+        assert_eq!(qrd_parse_id_servers(&v2), vec![s("m.example:41116", "m")]);
+        assert_eq!(merge_caps("", &[], "rd.example:41116"), None);
+    }
+
+    #[test]
+    fn caps_field_parses() {
+        let v = serde_json::json!([{"id": 1, "name": "st", "addr": "[2409::1]:41116", "api": "https://[2409::1]:41120"},
+            {"addr": ""}, {"name": "x"}]);
+        let l = parse_caps(&v);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].src, "s");
+        assert_eq!(api_of(&l[0]), "https://[2409::1]:41120");
+        assert_eq!(api_of(&s("rd2.example.com:41116", "m")), "https://rd2.example.com:41120");
+        assert!(is_server_failure(None) && is_server_failure(Some(502)) && !is_server_failure(Some(401)));
+    }
+}

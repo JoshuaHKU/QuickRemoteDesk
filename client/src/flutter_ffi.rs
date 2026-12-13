@@ -2906,6 +2906,17 @@ pub fn main_get_common(key: String) -> String {
         #[cfg(not(target_os = "macos"))]
         return "".to_owned();
     }
+    // Doc 30 (b50): pinned LAN devices; this device's LAN listener.
+    if key == "qrd-lan-pins" {
+        return crate::qrd_lan::pins_json();
+    }
+    if key == "qrd-lan-status" {
+        return crate::qrd_lan::status_json();
+    }
+    // S6b (doc 17 §3.3): backup ID servers with a TCP check each.
+    if key == "qrd-id-servers-status" {
+        return crate::qrd_id_servers::status_json();
+    }
     if key == "is-printer-installed" {
         #[cfg(target_os = "windows")]
         {
@@ -2982,6 +2993,10 @@ pub fn main_get_common(key: String) -> String {
         // 11 #9: About page, "Server: QRDeskServer x.y.z".
         #[cfg(not(target_os = "ios"))]
         return crate::hbbs_http::qrd_api::cached_server_version();
+    } else if key == "qrd-relay-list" {
+        // b50 (doc 17 §2.7): the read-only relay list in Settings › Network.
+        #[cfg(not(target_os = "ios"))]
+        return crate::qrd_relay_probe::settings_json().to_string();
     } else if key == "qrd-caps-refresh" {
         // legacy 1.8 (signed server caps): once per window start, in the
         // background; see qrd_api::refresh_caps_in_background.
@@ -3137,6 +3152,22 @@ pub fn main_set_common(_key: String, _value: String) {
     // its time to the first picture from here.
     if _key == "qrd-connect-click" {
         crate::qrd_ttff::mark_click(&_value);
+        return;
+    }
+    // Doc 30 (b50): "Forget this device" (fingerprint hex) and "Add LAN
+    // device" ({"addr","name"}).
+    if _key == "qrd-lan-forget" {
+        crate::qrd_lan::forget(&_value);
+        return;
+    }
+    if _key == "qrd-lan-add" {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&_value) {
+            let addr = v["addr"].as_str().unwrap_or_default();
+            let name = v["name"].as_str().unwrap_or_default();
+            if crate::qrd_lan::add_manual(addr, name) {
+                main_load_lan_peers();
+            }
+        }
         return;
     }
     #[cfg(target_os = "windows")]

@@ -2545,3 +2545,82 @@ async fn heartbeat_version_is_cut_to_32_bytes() {
     let line = rows.iter().find(|r| r.contains(&d.id)).unwrap();
     assert!(!line.contains('\u{1b}'));
 }
+
+/// Doc 29 (29b B3): an administrator's unfiltered audit view includes
+/// records of devices no longer in the device table, and a database error is
+/// reported, not shown as "no records".
+#[tokio::test]
+async fn audit_list_admin_sees_all_and_errors_are_errors() {
+    let _e = Env::lock();
+    let t = setup().await;
+    add_user(&t.db, "t29-root", PW, true).await;
+    let root = format!(
+        "Bearer {}",
+        login_plain(&t, "t29-root", PW, "192.0.2.91").await["access_token"]
+            .as_str()
+            .unwrap()
+    );
+    sqlx::query("insert into audit_alarm(device_id, typ, info, nonce) values('999000111', 1001, 'x', 'gone-1')")
+        .execute(t.db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
+    let (s, v) = get_json(&t, "/api/qrd/audit?kind=alarm", &root).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let items = v["items"].as_array().unwrap();
+    assert!(
+        items.iter().any(|x| x.to_string().contains("999000111")),
+        "{v}"
+    );
+    // The table gone: an error, not an empty list.
+    sqlx::query("drop table audit_alarm")
+        .execute(t.db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
+    let (s, v) = get_json(&t, "/api/qrd/audit?kind=alarm", &root).await;
+    assert_ne!(s, StatusCode::OK, "{v}");
+    assert!(v.get("items").is_none(), "{v}");
+}
+
+/// S6b (doc 17 §3.1–3.3): a backup refuses password changes (only the
+/// primary can revoke the old tokens on both servers), still signs in, does
+/// not offer updates, and both roles list the backup ID servers in caps.
+#[tokio::test]
+async fn backup_role_api() {
+    let _e = Env::lock();
+    let t = setup().await;
+    crate::cluster::idsrv::add(&t.db, "st-server", "rd2.example.com:41116", "").await.unwrap();
+    let (_s, _h, b) = send(&t.app, request("GET", "/api/qrd/caps", None, "192.0.2.61", &[])).await;
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(
+        v["id_servers"],
+        json!([{"id": 1, "name": "st-server", "addr": "rd2.example.com:41116", "api": "https://rd2.example.com:41120"}])
+    );
+    assert!(v.get("role").is_none());
+    assert!(v["features"].as_array().unwrap().iter().any(|f| f == "update"));
+
+    crate::cluster::set_test_role(Some(crate::cluster::Role::Backup));
+    add_user(&t.db, "dora", PW, false).await;
+    let api = login_plain(&t, "dora", PW, "192.0.2.62").await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let auth = format!("Bearer {api}");
+    let (_, r) = post_json(
+        &t.app,
+        "/api/password",
+        &json!({"old_password": PW, "new_password": "long enough pw"}),
+        "192.0.2.62",
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert!(r["error"].as_str().unwrap().contains("primary server"), "{r}");
+    // The token still works: nothing changed.
+    let (s, _) = post_json(&t.app, "/api/currentUser", &json!({}), "192.0.2.62", &[("authorization", &auth)]).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_s, _h, b) = send(&t.app, request("GET", "/api/qrd/caps", None, "192.0.2.61", &[])).await;
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["role"], "backup");
+    assert!(!v["features"].as_array().unwrap().iter().any(|f| f == "update"), "{v}");
+    assert_eq!(v["id_servers"][0]["name"], "st-server");
+    crate::cluster::set_test_role(None);
+}

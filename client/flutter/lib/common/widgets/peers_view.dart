@@ -572,10 +572,6 @@ class AddressBookPeersView extends BasePeersView {
   }
 }
 
-/// Is `id` one of the signed-in account's devices (the roster)?
-bool isOwnAccountDevice(String id) =>
-    gFFI.serverPeersModel.peers.any((p) => p.id == id);
-
 /// "Other devices" (03 §5): an address-book entry that is neither this
 /// device nor one of the signed-in account's devices. Pure, for tests
 /// (11 §二 #7); [qrdIsOtherDeviceNow] feeds it the live values.

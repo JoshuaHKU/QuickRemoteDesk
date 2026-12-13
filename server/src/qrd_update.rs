@@ -50,8 +50,10 @@ pub const RENEWAL_CHECK_SECS: u64 = 86400;
 const VERSION_MAX: usize = 32;
 
 /// `QRD_UPDATE=N` turns distribution off (caps stops advertising it).
+/// S6b (doc 17 §9 item 2): a backup server never distributes updates.
 pub fn enabled() -> bool {
-    crate::common::get_arg_or("QRD_UPDATE", "Y".to_owned()).to_uppercase() != "N"
+    !crate::cluster::is_backup()
+        && crate::common::get_arg_or("QRD_UPDATE", "Y".to_owned()).to_uppercase() != "N"
 }
 
 /// Release store: `QRD_RELEASE_DIR` or `./releases`.
@@ -1503,8 +1505,11 @@ pub async fn device_builds(db: &Database) -> std::collections::HashMap<String, i
             .fetch_all(c.deref_mut())
             .await
     {
+        // try_get: the roster must not abort the server on one odd row.
         for r in rows {
-            out.insert(r.get::<String, _>(0), r.get::<i64, _>(1));
+            if let (Ok(id), Ok(b)) = (r.try_get::<String, _>(0), r.try_get::<i64, _>(1)) {
+                out.insert(id, b);
+            }
         }
     }
     out

@@ -1,7 +1,6 @@
 use crate::ui_interface::get_option;
 #[cfg(windows)]
 use crate::{
-    display_service,
     ipc::{connect, Data},
     platform::is_installed,
 };
@@ -22,6 +21,11 @@ mod win_input;
 pub mod win_mag;
 #[cfg(windows)]
 pub mod win_topmost_window;
+// b50 (doc 32 plan A): black / notice screens drawn by the server process
+// itself. The pure layout helpers are built everywhere so they are tested on
+// every platform.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod win_screen;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -41,6 +45,113 @@ pub const PRIVACY_MODE_IMPL_WIN_MAG: &str = "privacy_mode_impl_mag";
 pub const PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE: &str =
     "privacy_mode_impl_exclude_from_capture";
 pub const PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY: &str = "privacy_mode_impl_virtual_display";
+/// b50 (doc 32): Windows black screen, drawn in-process (needs Win10 2004).
+pub const PRIVACY_MODE_IMPL_WIN_BLACK: &str = "privacy_mode_impl_win_black";
+/// b50 (doc 32): as black, with the notice text in the middle of each screen.
+pub const PRIVACY_MODE_IMPL_WIN_NOTICE: &str = "privacy_mode_impl_win_notice";
+// macOS keys, spelled out so the pure key mapping below builds everywhere.
+const PRIVACY_MODE_IMPL_MACOS_BLACK: &str = "privacy_mode_impl_macos";
+const PRIVACY_MODE_IMPL_MACOS_NOTICE: &str = "privacy_mode_impl_macos_notice";
+
+/// Toolbar labels. The Windows black / notice modes reuse the macOS keys on
+/// purpose: b49 and older controllers already translate them ("黑屏",
+/// "显示提示文字"), and they show whatever label the controlled side sends.
+/// The virtual display keeps its upstream key, retranslated in b50 from
+/// "Mode 2" to "Virtual display", so old controllers still show a real word.
+const TIP_BLACK: &str = "privacy_mode_impl_macos_tip";
+const TIP_NOTICE: &str = "privacy_mode_impl_macos_notice_tip";
+const TIP_VIRTUAL_DISPLAY: &str = "privacy_mode_impl_virtual_display_tip";
+
+/// Notice text shown on the controlled side's own screens (macOS and, from
+/// b50, Windows). Empty means the translated default.
+pub const OPT_NOTICE_TEXT: &str = "qrd-privacy-notice";
+/// Used when no translation is available for the controlled side's language.
+const DEFAULT_NOTICE: &str = "This computer is under remote maintenance. Please do not use it.";
+const NOTICE_KEY: &str = "qrd_privacy_notice_default";
+
+/// The notice text: the user's own text if set, else the translation, else
+/// the English default.
+fn choose_notice_text(option: &str, translated: &str) -> String {
+    if !option.trim().is_empty() {
+        return option.trim().to_owned();
+    }
+    if translated.trim().is_empty() || translated == NOTICE_KEY {
+        return DEFAULT_NOTICE.to_owned();
+    }
+    translated.to_owned()
+}
+
+/// Shown on the controlled computer, so in that computer's UI language.
+pub fn privacy_notice_text() -> String {
+    choose_notice_text(
+        &hbb_common::config::Config::get_option(OPT_NOTICE_TEXT),
+        &crate::lang::translate(NOTICE_KEY.to_owned()),
+    )
+}
+
+/// What a Windows controlled side lists. `black_ok`: Win10 2004 or later
+/// (WDA_EXCLUDEFROMCAPTURE); `vd_ok`: the virtual display mode can run.
+/// The upstream "Mode 1" (injected WindowInjection.dll, or the magnifier on
+/// older systems) is no longer offered: we never shipped the DLL.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_impls(black_ok: bool, vd_ok: bool) -> Vec<(&'static str, &'static str)> {
+    let mut v = Vec::new();
+    if black_ok {
+        v.push((PRIVACY_MODE_IMPL_WIN_BLACK, TIP_BLACK));
+        v.push((PRIVACY_MODE_IMPL_WIN_NOTICE, TIP_NOTICE));
+    }
+    if vd_ok {
+        v.push((PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY, TIP_VIRTUAL_DISPLAY));
+    }
+    v
+}
+
+/// The mode used when the controller names none (or one we do not have).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_default_impl(black_ok: bool, installed: bool) -> &'static str {
+    if black_ok {
+        PRIVACY_MODE_IMPL_WIN_BLACK
+    } else if installed {
+        PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+    } else {
+        ""
+    }
+}
+
+/// Keys an older controller may still send (saved per peer from earlier
+/// sessions) mapped to what this side offers, so they work instead of failing.
+fn map_legacy_impl_key<'a>(key: &'a str, windows: bool, win_black_ok: bool) -> &'a str {
+    if windows {
+        if !win_black_ok {
+            return key;
+        }
+        match key {
+            PRIVACY_MODE_IMPL_WIN_MAG
+            | PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE
+            | PRIVACY_MODE_IMPL_MACOS_BLACK => PRIVACY_MODE_IMPL_WIN_BLACK,
+            PRIVACY_MODE_IMPL_MACOS_NOTICE => PRIVACY_MODE_IMPL_WIN_NOTICE,
+            _ => key,
+        }
+    } else {
+        match key {
+            PRIVACY_MODE_IMPL_WIN_BLACK => PRIVACY_MODE_IMPL_MACOS_BLACK,
+            PRIVACY_MODE_IMPL_WIN_NOTICE => PRIVACY_MODE_IMPL_MACOS_NOTICE,
+            _ => key,
+        }
+    }
+}
+
+#[inline]
+fn map_legacy_impl_key_here(key: &str) -> &str {
+    #[cfg(windows)]
+    {
+        map_legacy_impl_key(key, true, win_screen::is_supported())
+    }
+    #[cfg(not(windows))]
+    {
+        map_legacy_impl_key(key, false, false)
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
@@ -92,19 +203,7 @@ lazy_static::lazy_static! {
     pub static ref DEFAULT_PRIVACY_MODE_IMPL: String = {
         #[cfg(windows)]
         {
-            if win_exclude_from_capture::is_supported() {
-                PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE
-            } else {
-                if display_service::is_privacy_mode_mag_supported() {
-                    PRIVACY_MODE_IMPL_WIN_MAG
-                } else {
-                    if is_installed() {
-                        PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
-                    } else {
-                        ""
-                    }
-                }
-            }.to_owned()
+            windows_default_impl(win_screen::is_supported(), is_installed()).to_owned()
         }
         #[cfg(not(windows))]
         {
@@ -120,7 +219,8 @@ lazy_static::lazy_static! {
     };
 
     static ref PRIVACY_MODE: Arc<Mutex<Option<Box<dyn PrivacyMode>>>> = {
-        let mut cur_impl = get_option("privacy-mode-impl-key".to_owned());
+        let cur_impl = get_option("privacy-mode-impl-key".to_owned());
+        let mut cur_impl = map_legacy_impl_key_here(&cur_impl).to_owned();
         if !get_supported_privacy_mode_impl().iter().any(|(k, _)| k == &cur_impl) {
             cur_impl = DEFAULT_PRIVACY_MODE_IMPL.to_owned();
         }
@@ -152,13 +252,15 @@ lazy_static::lazy_static! {
         let mut map: HashMap<&'static str, PrivacyModeCreator> = HashMap::new();
         #[cfg(windows)]
         {
-            if win_exclude_from_capture::is_supported() {
-                map.insert(win_exclude_from_capture::PRIVACY_MODE_IMPL, |impl_key: &str| {
-                    Box::new(win_exclude_from_capture::PrivacyModeImpl::new(impl_key))
+            // b50 (doc 32): the upstream "Mode 1" (win_exclude_from_capture /
+            // win_mag, which need WindowInjection.dll) is kept in the tree but
+            // no longer created; its keys map to the black screen.
+            if win_screen::is_supported() {
+                map.insert(PRIVACY_MODE_IMPL_WIN_BLACK, |impl_key: &str| {
+                    Box::new(win_screen::PrivacyModeImpl::new(impl_key))
                 });
-            } else {
-                map.insert(win_mag::PRIVACY_MODE_IMPL, |impl_key: &str| {
-                    Box::new(win_mag::PrivacyModeImpl::new(impl_key))
+                map.insert(PRIVACY_MODE_IMPL_WIN_NOTICE, |impl_key: &str| {
+                    Box::new(win_screen::PrivacyModeImpl::new(impl_key))
                 });
             }
 
@@ -194,14 +296,22 @@ pub fn switch(impl_key: &str) {
     }
 }
 
+/// The implementation a request for `impl_key` really gets (b50: also what
+/// the reply names, so the controller marks the right menu item).
+pub fn resolve_impl_key(impl_key: &str) -> String {
+    get_supported_impl(impl_key)
+}
+
 fn get_supported_impl(impl_key: &str) -> String {
+    let impl_key = map_legacy_impl_key_here(impl_key);
     let supported_impls = get_supported_privacy_mode_impl();
     if supported_impls.iter().any(|(k, _)| k == &impl_key) {
         return impl_key.to_owned();
     };
     // TODO: Is it a good idea to use fallback here? Because user do not know the fallback.
     // fallback
-    let mut cur_impl = get_option("privacy-mode-impl-key".to_owned());
+    let cur_impl = get_option("privacy-mode-impl-key".to_owned());
+    let mut cur_impl = map_legacy_impl_key_here(&cur_impl).to_owned();
     if !get_supported_privacy_mode_impl()
         .iter()
         .any(|(k, _)| k == &cur_impl)
@@ -331,38 +441,18 @@ async fn set_privacy_mode_state(
 pub fn get_supported_privacy_mode_impl() -> Vec<(&'static str, &'static str)> {
     #[cfg(target_os = "windows")]
     {
-        let mut vec_impls = Vec::new();
-
-        if win_exclude_from_capture::is_supported() {
-            vec_impls.push((
-                PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE,
-                "privacy_mode_impl_mag_tip",
-            ));
-        } else {
-            if display_service::is_privacy_mode_mag_supported() {
-                vec_impls.push((PRIVACY_MODE_IMPL_WIN_MAG, "privacy_mode_impl_mag_tip"));
-            }
-        }
-
-        if is_installed() && crate::platform::windows::is_self_service_running() {
-            vec_impls.push((
-                PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY,
-                "privacy_mode_impl_virtual_display_tip",
-            ));
-        }
-
-        vec_impls
+        windows_impls(
+            win_screen::is_supported(),
+            is_installed() && crate::platform::windows::is_self_service_running(),
+        )
     }
     #[cfg(target_os = "macos")]
     {
         // legacy 1.6.0: two modes now, so the toolbar shows a choice; both
         // tips are translated in lang/cn.rs and en.rs.
         vec![
-            (macos::PRIVACY_MODE_IMPL, "privacy_mode_impl_macos_tip"),
-            (
-                macos::PRIVACY_MODE_IMPL_NOTICE,
-                "privacy_mode_impl_macos_notice_tip",
-            ),
+            (macos::PRIVACY_MODE_IMPL, TIP_BLACK),
+            (macos::PRIVACY_MODE_IMPL_NOTICE, TIP_NOTICE),
         ]
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -437,4 +527,115 @@ pub fn is_in_privacy_mode() -> bool {
         .as_ref()
         .map(|pm| pm.pre_conn_id() != INVALID_PRIVACY_MODE_CONN_ID)
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod qrd_privacy_tests {
+    use super::*;
+
+    #[test]
+    fn windows_list_per_version() {
+        // Win10 2004+, virtual display running: black, notice, virtual display.
+        let v = windows_impls(true, true);
+        let keys: Vec<_> = v.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            keys,
+            vec![
+                PRIVACY_MODE_IMPL_WIN_BLACK,
+                PRIVACY_MODE_IMPL_WIN_NOTICE,
+                PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+            ]
+        );
+        assert_eq!(v[0].1, "privacy_mode_impl_macos_tip");
+        assert_eq!(v[1].1, "privacy_mode_impl_macos_notice_tip");
+        assert_eq!(v[2].1, "privacy_mode_impl_virtual_display_tip");
+        // The DLL modes are never listed.
+        for b in [true, false] {
+            for vd in [true, false] {
+                assert!(!windows_impls(b, vd).iter().any(|(k, _)| *k
+                    == PRIVACY_MODE_IMPL_WIN_MAG
+                    || *k == PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE));
+            }
+        }
+        // Below 2004: only the virtual display, if it can run.
+        assert_eq!(
+            windows_impls(false, true),
+            vec![(
+                PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY,
+                "privacy_mode_impl_virtual_display_tip"
+            )]
+        );
+        assert!(windows_impls(false, false).is_empty());
+        assert_eq!(windows_impls(true, false).len(), 2);
+    }
+
+    #[test]
+    fn windows_default() {
+        assert_eq!(windows_default_impl(true, true), PRIVACY_MODE_IMPL_WIN_BLACK);
+        assert_eq!(windows_default_impl(true, false), PRIVACY_MODE_IMPL_WIN_BLACK);
+        assert_eq!(
+            windows_default_impl(false, true),
+            PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+        );
+        assert_eq!(windows_default_impl(false, false), "");
+    }
+
+    #[test]
+    fn legacy_keys() {
+        let w = |k| map_legacy_impl_key(k, true, true);
+        assert_eq!(w(PRIVACY_MODE_IMPL_WIN_MAG), PRIVACY_MODE_IMPL_WIN_BLACK);
+        assert_eq!(
+            w(PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE),
+            PRIVACY_MODE_IMPL_WIN_BLACK
+        );
+        assert_eq!(w("privacy_mode_impl_macos"), PRIVACY_MODE_IMPL_WIN_BLACK);
+        assert_eq!(
+            w("privacy_mode_impl_macos_notice"),
+            PRIVACY_MODE_IMPL_WIN_NOTICE
+        );
+        assert_eq!(w(PRIVACY_MODE_IMPL_WIN_NOTICE), PRIVACY_MODE_IMPL_WIN_NOTICE);
+        assert_eq!(
+            w(PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY),
+            PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+        );
+        assert_eq!(w(""), "");
+        // Below 2004 nothing is mapped (the fallback picks the default).
+        assert_eq!(
+            map_legacy_impl_key(PRIVACY_MODE_IMPL_WIN_MAG, true, false),
+            PRIVACY_MODE_IMPL_WIN_MAG
+        );
+        // A Mac host given the Windows keys.
+        let m = |k| map_legacy_impl_key(k, false, false);
+        assert_eq!(m(PRIVACY_MODE_IMPL_WIN_BLACK), "privacy_mode_impl_macos");
+        assert_eq!(
+            m(PRIVACY_MODE_IMPL_WIN_NOTICE),
+            "privacy_mode_impl_macos_notice"
+        );
+        assert_eq!(m("privacy_mode_impl_macos"), "privacy_mode_impl_macos");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keys_match() {
+        assert_eq!(macos::PRIVACY_MODE_IMPL, PRIVACY_MODE_IMPL_MACOS_BLACK);
+        assert_eq!(macos::PRIVACY_MODE_IMPL_NOTICE, PRIVACY_MODE_IMPL_MACOS_NOTICE);
+    }
+
+    #[test]
+    fn notice_text() {
+        assert_eq!(choose_notice_text("  Hi  ", "x"), "Hi");
+        assert_eq!(choose_notice_text("", "此电脑正在远程维护中"), "此电脑正在远程维护中");
+        assert_eq!(choose_notice_text(" ", NOTICE_KEY), DEFAULT_NOTICE);
+        assert_eq!(choose_notice_text("", ""), DEFAULT_NOTICE);
+    }
+
+    #[test]
+    fn default_notice_translated() {
+        // The key the notice falls back to exists in the languages we ship.
+        for lang in ["en", "zh-cn", "zh-tw", "de"] {
+            let t = crate::lang::translate_locale(NOTICE_KEY.to_owned(), lang);
+            assert_ne!(t, NOTICE_KEY, "{lang}");
+            assert!(!t.trim().is_empty(), "{lang}");
+        }
+    }
 }

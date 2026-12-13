@@ -26,6 +26,9 @@ lazy_static::lazy_static! {
 }
 /// Window, in seconds, over which a device's IP changes are counted.
 pub const IP_CHANGE_DUR: u64 = 180;
+/// Most devices tracked in `IP_CHANGES`; past it, expired windows are
+/// dropped and, if still full, new devices are not tracked.
+pub const IP_CHANGES_MAX: usize = 20_000;
 /// `IP_CHANGES` entries older than this many seconds are dropped.
 pub const IP_CHANGE_DUR_X2: u64 = IP_CHANGE_DUR * 2;
 /// One day in seconds: the window for distinct IDs per source IP.
@@ -325,6 +328,53 @@ impl PeerMap {
         None
     }
 
+    /// S6b (doc 29 cluster audit F14): the cluster mirror rewrote the rows
+    /// of `ids` (`None`: every device in memory, after a snapshot). Entries
+    /// held in memory take the row's guid, uuid, key and stored info; the
+    /// live address and registration time stay. An entry whose row is gone
+    /// loses its guid and key, so the device's next registration is asked for
+    /// its key again (`request_pk`) and re-creates the row. Without this a
+    /// guid replaced by the mirror made the next key update miss its row.
+    pub(crate) async fn reload_from_db(&self, ids: Option<&[String]>) {
+        let held: Vec<(String, LockPeer)> = {
+            let map = self.map.read().await;
+            match ids {
+                Some(ids) => ids
+                    .iter()
+                    .filter_map(|id| map.get(id).map(|p| (id.clone(), p.clone())))
+                    .collect(),
+                None => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            }
+        };
+        for (id, p) in held {
+            let row = match self.db.get_peer(&id).await {
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!("cluster: cannot reload device {id}: {e}");
+                    continue;
+                }
+            };
+            let mut w = p.write().await;
+            match row {
+                Some(v) => {
+                    w.guid = v.guid;
+                    w.uuid = v.uuid.into();
+                    w.pk = v.pk.into();
+                    let ip = std::mem::take(&mut w.info.ip);
+                    w.info = serde_json::from_str::<PeerInfo>(&v.info).unwrap_or_default();
+                    if !ip.is_empty() {
+                        w.info.ip = ip;
+                    }
+                }
+                None => {
+                    w.guid = Vec::new();
+                    w.uuid = Bytes::new();
+                    w.pk = Bytes::new();
+                }
+            }
+        }
+    }
+
     /// Device `id` as `get` finds it, else a fresh empty entry inserted into
     /// memory (not yet persisted).
     #[inline]
@@ -398,10 +448,17 @@ impl PeerMap {
         exclude: &str,
         reg_timeout_ms: i64,
     ) -> Vec<PeerBrief> {
-        let mem = self.map.read().await.clone();
+        // Only the entries for these rows, not a clone of the whole map
+        // (29b C8): the lock is held for one lookup per row.
+        let mem: HashMap<String, LockPeer> = {
+            let map = self.map.read().await;
+            rows.iter()
+                .filter_map(|r| map.get(&r.id).map(|p| (r.id.clone(), p.clone())))
+                .collect()
+        };
         let builds = crate::qrd_update::device_builds(&self.db).await;
-        // First pass: liveness and the stored info of every row; the second
-        // pass needs all of them to decide who can proxy a wake for whom.
+        // First pass: liveness, stored info and parsed NICs of every row
+        // (each row's NICs are parsed once).
         let mut live = Vec::with_capacity(rows.len());
         for row in rows {
             let stored: PeerInfo = serde_json::from_str(&row.info).unwrap_or_default();
@@ -419,34 +476,45 @@ impl PeerMap {
                 // Never seen since startup: known to exist, but not online.
                 None => (false, -1, stored.ip.clone()),
             };
-            live.push((row, stored, online, last_reg_ms, ip));
+            let nics = crate::qrd::parse_nics(&serde_json::Value::Array(stored.nics.clone()));
+            live.push((row, stored, nics, online, last_reg_ms, ip));
+        }
+        // Wake-proxy candidates per account, computed once (29b C8): the
+        // online devices of that account. Same rule as POST /api/qrd/wake:
+        // proxies are online devices of the target's account that advertise
+        // wake_proxy.
+        let mut cands_of: HashMap<&[u8], Vec<crate::qrd::Candidate>> = HashMap::new();
+        for (r, st, nics, on, _, rip) in live.iter() {
+            let (true, Some(user)) = (*on, r.user.as_deref()) else {
+                continue;
+            };
+            cands_of.entry(user).or_default().push(crate::qrd::Candidate {
+                id: r.id.clone(),
+                public_ip: rip.clone(),
+                nics: nics.clone(),
+                can_proxy: st
+                    .caps
+                    .as_array()
+                    .map(|a| a.iter().any(|x| x.as_str() == Some("wake_proxy")))
+                    .unwrap_or(false),
+            });
         }
         let mut out = Vec::with_capacity(live.len());
-        for (row, stored, online, last_reg_ms, ip) in live.iter() {
+        for (row, stored, nics, online, last_reg_ms, ip) in live.iter() {
             if row.id == exclude {
                 continue;
             }
             let build = builds.get(&row.id).copied().unwrap_or(0);
-            let nics = crate::qrd::parse_nics(&serde_json::Value::Array(stored.nics.clone()));
-            // Same rule as POST /api/qrd/wake: proxies are online devices of
-            // the target's account that advertise wake_proxy.
-            let wakeable = !online && !nics.is_empty() && row.user.is_some() && {
-                let cands: Vec<crate::qrd::Candidate> = live
-                    .iter()
-                    .filter(|(r, _, on, _, _)| *on && r.id != row.id && r.user == row.user)
-                    .map(|(r, st, _, _, rip)| crate::qrd::Candidate {
-                        id: r.id.clone(),
-                        public_ip: rip.clone(),
-                        nics: crate::qrd::parse_nics(&serde_json::Value::Array(st.nics.clone())),
-                        can_proxy: st
-                            .caps
-                            .as_array()
-                            .map(|a| a.iter().any(|x| x.as_str() == Some("wake_proxy")))
-                            .unwrap_or(false),
-                    })
-                    .collect();
-                !crate::qrd::select_proxies(&nics, &stored.ip, &cands).is_empty()
-            };
+            // Only offline devices are judged, and candidates are online, so
+            // a device is never its own candidate.
+            let wakeable = !online
+                && !nics.is_empty()
+                && row
+                    .user
+                    .as_deref()
+                    .and_then(|u| cands_of.get(u))
+                    .map(|cands| !crate::qrd::select_proxies(nics, &stored.ip, cands).is_empty())
+                    .unwrap_or(false);
             out.push(PeerBrief {
                 id: row.id.clone(),
                 online: *online,
@@ -512,5 +580,74 @@ mod qrd_brief_tests {
                 "aa:bb:cc:dd:ee:02".to_owned()
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod qrd_wakeable_tests {
+    use super::*;
+
+    /// 29b C8: wake-proxy candidates are worked out per account once; an
+    /// offline device is wakeable only through an online wake_proxy device of
+    /// its own account on its LAN, and the map is not cloned whole.
+    #[tokio::test]
+    async fn wakeable_uses_only_online_proxies_of_the_same_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = dir.path().join("db_v2.sqlite3");
+        let db = database::Database::open(url.to_str().unwrap(), database::OpenMode::Create)
+            .await
+            .unwrap();
+        let ua = db.insert_user("wa", "x", false).await.unwrap();
+        let ub = db.insert_user("wb", "x", false).await.unwrap();
+        let nic = |ip: &str| {
+            serde_json::json!({"mac": "aa:bb:cc:dd:ee:01", "ipv4": ip, "prefix": 24})
+        };
+        let info = |ip: &str, proxy: bool| {
+            serde_json::to_string(&PeerInfo {
+                ip: "203.0.113.9".into(),
+                nics: vec![nic(ip)],
+                caps: if proxy {
+                    serde_json::json!(["wake_proxy"])
+                } else {
+                    serde_json::Value::Null
+                },
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        // target (offline, account A), proxy of A (online), proxy of B (online),
+        // a second offline device of A, an offline device of B with no proxy.
+        for (id, user, inf) in [
+            ("t1", &ua, info("10.0.0.5", false)),
+            ("pa", &ua, info("10.0.0.6", true)),
+            ("pb", &ub, info("10.1.0.6", true)),
+            ("t2", &ua, info("10.0.0.7", false)),
+            ("t3", &ub, info("10.0.0.8", false)),
+        ] {
+            db.insert_peer(id, b"u", &[1u8; 32], &inf).await.unwrap();
+            db.set_peer_user(id, Some(user)).await.unwrap();
+        }
+        let pm = PeerMap::from_db(db);
+        for id in ["pa", "pb"] {
+            let p = pm.get_or(id).await;
+            p.write().await.last_reg_time = Instant::now();
+        }
+        // pb is behind another public address, so only a shared subnet could
+        // make it a proxy.
+        pm.get_or("pb").await.write().await.info.ip = "198.51.100.1".into();
+        let briefs = pm.list_briefs("", 100, 30_000).await;
+        let by = |id: &str| briefs.iter().find(|b| b.id == id).unwrap().clone();
+        assert_eq!(briefs.len(), 5);
+        assert!(by("pa").online && !by("pa").wakeable);
+        assert!(!by("t1").online && by("t1").wakeable);
+        assert!(by("t2").wakeable);
+        // t3 shares pa's subnet but not its account; pb (its own account) is
+        // on another subnet and public address.
+        assert!(!by("t3").wakeable);
+        assert_eq!(by("t1").subnets, vec!["10.0.0.5/24".to_owned()]);
+        // Excluding the caller's own machine.
+        let briefs = pm.list_briefs_of_user(&ua, "t1", 100, 30_000).await;
+        assert_eq!(briefs.len(), 2);
+        assert!(briefs.iter().all(|b| b.id != "t1"));
     }
 }

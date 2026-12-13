@@ -71,6 +71,8 @@ pub mod tls;
 pub mod verifier;
 // QRDesk b47 (doc 22): server-key-bound TLS certificates.
 pub mod qrd_tlspin;
+// QRDesk doc 29 P0-1: the same-account grant signed by the ID server.
+pub mod qrd_grant;
 pub use async_recursion;
 #[cfg(target_os = "linux")]
 pub use users;

@@ -24,6 +24,10 @@ mod qrd_relay;
 #[cfg(not(target_os = "ios"))]
 mod qrd_relay_probe;
 pub mod qrd_ttff;
+// S6b: primary / backup ID servers (doc 17 §3.3).
+pub mod qrd_id_servers;
+// Doc 30 (b50): LAN mode and the encrypted LAN channel.
+pub mod qrd_lan;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;
 #[cfg(not(any(target_os = "ios")))]

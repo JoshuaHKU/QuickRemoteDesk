@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:debounce_throttle/debounce_throttle.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -188,12 +190,19 @@ List<Widget> ServerConfigImportExportWidgets(
     });
   }
 
-  export() {
+  export() async {
+    // S6b: the backup ID servers travel along (`ids`).
+    List<Map<String, String>>? ids;
+    try {
+      ids = ServerConfig.fromOptions(jsonDecode(await bind.mainGetOptions()))
+          .ids;
+    } catch (_) {}
     final text = ServerConfig(
             idServer: controllers[0].text.trim(),
             relayServer: controllers[1].text.trim(),
             apiServer: controllers[2].text.trim(),
-            key: controllers[3].text.trim())
+            key: controllers[3].text.trim(),
+            ids: ids)
         .encode();
     debugPrint("ServerConfig export: $text");
     Clipboard.setData(ClipboardData(text: text));

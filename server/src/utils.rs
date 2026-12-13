@@ -84,6 +84,19 @@ Available Commands:
                                                  (-r relays in the service file are listed by
                                                  the console only)
 
+  Primary / backup mirror (QRD_ROLE, QRD_CLUSTER_PEER in the service file):
+    cluster status                               Role, peer, last pull, log size
+    cluster resync                               Backup: take a full snapshot from the
+                                                 primary at the next pull. Primary: skip
+                                                 the backup's older changes
+    idsrv list                                   Backup ID servers handed to clients (S6b)
+    idsrv add <name> <host:port> [https://api]   Add (enabled; API default: port + 4)
+    idsrv edit <name> <host:port> [https://api]
+    idsrv enable|disable|rm <name>
+                                                 On a backup server (QRD_ROLE=backup) account,
+                                                 release, relay and idsrv changes are refused:
+                                                 make them on the primary
+
   Console whitelist (LAN addresses / ranges; loopback is always allowed):
     admin-allow list
     admin-allow add <address|range> [note]
@@ -194,8 +207,14 @@ fn doctor_ip(server_ip_address: std::net::IpAddr, server_address: Option<&str>, 
 
     // reverse dns lookup
     // TODO: (check) doesn't seem to do reverse lookup on OSX...
-    let reverse = lookup_addr(&server_ip_address).unwrap();
-    if let Some(server_address) = server_address {
+    let reverse = match lookup_addr(&server_ip_address) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("Reverse DNS lookup failed: {e}");
+            String::new()
+        }
+    };
+    if let (Some(server_address), false) = (server_address, reverse.is_empty()) {
         if reverse == server_address {
             println!("Reverse DNS lookup: '{reverse}' MATCHES server address");
         } else {
@@ -260,7 +279,13 @@ fn doctor(server_address_unclean: &str, base: u16) {
         doctor_ip(server_ipaddr, None, base);
     } else {
         // the passed string is not an ip address
-        let ips: Vec<std::net::IpAddr> = lookup_host(server_address).unwrap();
+        let ips: Vec<std::net::IpAddr> = match lookup_host(server_address) {
+            Ok(v) => v,
+            Err(e) => {
+                println!("DNS lookup of {server_address} failed: {e}");
+                return;
+            }
+        };
         println!("Found {} IP addresses: ", ips.len());
 
         ips.iter().for_each(|ip| println!(" - {ip}"));
@@ -600,6 +625,18 @@ fn admin_guard(e: hbb_common::anyhow::Error, name: &str, what: &str) -> CliError
     }
 }
 
+/// S6b (doc 17 §3.1): on a backup server (its recorded role is `B`) the
+/// changes only the primary makes are refused here too -- accounts,
+/// releases, relays and ID servers come from the primary's mirror.
+async fn primary_only(db: &qrdeskserver::database::Database) -> Result<(), CliError> {
+    match qrdeskserver::cluster::store::meta_get(db, "origin").await {
+        Ok(Some(o)) if o == "B" => Err(fail(
+            "this is the backup server (QRD_ROLE=backup); make this change on the primary server",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// A password source: prompts in real use, a fixed value in tests.
 type PasswordFn<'a> = &'a (dyn Fn(Option<&String>) -> Result<String, String> + Sync);
 
@@ -618,6 +655,9 @@ async fn user_run(
     use qrdeskserver::account;
 
     let sub = args.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
+    if matches!(sub.as_str(), "add" | "passwd" | "disable" | "enable" | "delete" | "admin") {
+        primary_only(db).await?;
+    }
     match sub.as_str() {
         "list" => {
             let users = db.list_users().await.map_err(fail)?;
@@ -896,18 +936,8 @@ async fn doctor_local(args: &[String]) {
 
     // HTTPS API.
     // Rollout check: certificate (and CA) in place before any legacy 1.8 client.
-    let cert = flag("--cert").unwrap_or_else(|| {
-        qrdeskserver::common::get_arg_or(
-            "QRD_TLS_CERT",
-            qrdeskserver::listener::DEFAULT_TLS_CERT.to_owned(),
-        )
-    });
-    let key = flag("--key").unwrap_or_else(|| {
-        qrdeskserver::common::get_arg_or(
-            "QRD_TLS_KEY",
-            qrdeskserver::listener::DEFAULT_TLS_KEY.to_owned(),
-        )
-    });
+    let cert = flag("--cert").unwrap_or_else(qrdeskserver::listener::tls_cert_path);
+    let key = flag("--key").unwrap_or_else(qrdeskserver::listener::tls_key_path);
     // b47: --host takes a domain or an IP address (--domain kept as an alias).
     let host = flag("--host").or_else(|| flag("--domain"));
     let host_is_ip = host
@@ -1123,6 +1153,9 @@ async fn qrd_run(db: &qrdeskserver::database::Database, args: &[String]) -> CliR
     };
     let cmd = args.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
     let sub = args.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
+    if cmd == "release" && !matches!(sub.as_str(), "list" | "status") {
+        primary_only(db).await?;
+    }
     match (cmd.as_str(), sub.as_str()) {
         ("audit", "list") => {
             let kind = flag("--kind").unwrap_or_else(|| "conn".to_owned());
@@ -1234,6 +1267,63 @@ async fn ddns_command(args: &[String]) {
 }
 
 #[tokio::main(flavor = "current_thread")]
+async fn cluster_command(args: &[String]) {
+    let db = open_db().await;
+    finish(cluster_run(&db, args).await);
+}
+
+async fn cluster_run(db: &qrdeskserver::database::Database, args: &[String]) -> CliResult {
+    use qrdeskserver::cluster::{net::CURSOR_KEY, store};
+    let sub = args.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
+    match sub.as_str() {
+        "status" => {
+            let st: serde_json::Value = store::meta_get(db, "status")
+                .await
+                .map_err(fail)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(serde_json::json!({}));
+            let role = store::meta_get(db, "origin").await.map_err(fail)?;
+            let cursor = store::meta_get(db, CURSOR_KEY).await.map_err(fail)?;
+            let (last, rows) = store::log_stats(db).await.map_err(fail)?;
+            let ms = |k: &str| ms_time(st[k].as_i64());
+            let mut lines = vec![
+                format!(
+                    "role:         {}",
+                    match role.as_deref() {
+                        Some("B") => "backup",
+                        Some("P") => "primary",
+                        _ => "primary (not started since the upgrade)",
+                    }
+                ),
+                format!("peer:         {}", st["peer"].as_str().unwrap_or("(none: single server)")),
+                format!("state:        {}  (as of {})", st["state"].as_str().unwrap_or("-"), ms("since")),
+                format!("last pull ok: {}", ms("last_ok")),
+                format!("last change:  {}", ms("last_change")),
+                format!("applied:      {}", st["applied"].as_u64().unwrap_or(0)),
+                format!("snapshot:     {}", ms("snapshot")),
+                format!("conflicts:    {}", st["conflicts"].as_u64().unwrap_or(0)),
+                format!("cursor:       {}", cursor.as_deref().unwrap_or("(none)")),
+                format!("local log:    {rows} entries, last #{last}"),
+            ];
+            if let Some(e) = st["last_error"].as_str() {
+                if st["state"] != "ok" {
+                    lines.push(format!("last error:   {e}"));
+                }
+            }
+            Ok(Done::lines(lines, ""))
+        }
+        "resync" => {
+            store::meta_del(db, &[CURSOR_KEY]).await.map_err(fail)?;
+            Ok(Done::say(
+                "cursor cleared: a backup takes a full snapshot from the primary at its next pull \
+                 (within 25 s); a primary starts reading the backup's log from now on",
+            ))
+        }
+        _ => Err(usage("cluster status|resync")),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
 async fn relay_command(args: &[String]) {
     let db = open_db().await;
     finish(relay_run(&db, args).await);
@@ -1249,6 +1339,9 @@ async fn relay_run(db: &qrdeskserver::database::Database, args: &[String]) -> Cl
             .cloned()
             .ok_or_else(|| fail(format!("no relay called {name}")))
     };
+    if matches!(sub.as_str(), "add" | "addr" | "enable" | "disable" | "rm") {
+        primary_only(db).await?;
+    }
     match sub.as_str() {
         "list" => {
             let all = relays::load(db).await.map_err(fail)?;
@@ -1335,6 +1428,85 @@ async fn relay_run(db: &qrdeskserver::database::Database, args: &[String]) -> Cl
             }
         }
         _ => Err(usage("Unknown command")),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn idsrv_command(args: &[String]) {
+    let db = open_db().await;
+    finish(idsrv_run(&db, args).await);
+}
+
+/// `idsrv list|add|edit|enable|disable|rm` (S6b, doc 17 §3.3).
+async fn idsrv_run(db: &qrdeskserver::database::Database, args: &[String]) -> CliResult {
+    use qrdeskserver::cluster::idsrv;
+    let sub = args.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
+    let name = args.get(3).cloned().unwrap_or_default();
+    if sub != "list" {
+        primary_only(db).await?;
+    }
+    let why = |e: &str| {
+        fail(match e {
+            "bad_name" => "the name must be 1-64 characters".to_owned(),
+            "bad_api" => "the API address must be https://host:port".to_owned(),
+            _ => "the address must be host:port or [ipv6]:port".to_owned(),
+        })
+    };
+    match sub.as_str() {
+        "list" => {
+            let all = idsrv::list(db).await.map_err(fail)?;
+            if all.is_empty() {
+                return Ok(Done::lines(vec!["(no backup ID servers)".into()], ""));
+            }
+            Ok(Done::lines(
+                all.iter()
+                    .map(|s| {
+                        format!(
+                            "{:<16} {:<40} {:<40} {}",
+                            qrdeskserver::qrd::cli_safe(&s.name),
+                            s.addr,
+                            s.api_base(),
+                            if s.enabled { "enabled" } else { "disabled" }
+                        )
+                    })
+                    .collect(),
+                "",
+            ))
+        }
+        "add" | "edit" => {
+            let Some(a) = args.get(4) else {
+                return Err(usage("idsrv add|edit needs <name> <host:port> [https://api]"));
+            };
+            let api = args.get(5).cloned().unwrap_or_default();
+            let (n, addr, api) = idsrv::check(&name, a, &api).map_err(why)?;
+            let existing = idsrv::by_name(db, &n).await.map_err(fail)?;
+            if sub == "add" {
+                if existing.is_some() {
+                    return Err(fail(format!("{n} already exists")));
+                }
+                idsrv::add(db, &n, &addr, &api).await.map_err(fail)?;
+                Ok(Done::notify(format!("OK: {n} {addr} added")))
+            } else {
+                let Some(r) = existing else {
+                    return Err(fail(format!("no ID server called {n}")));
+                };
+                idsrv::update(db, r.id, &n, &addr, &api).await.map_err(fail)?;
+                Ok(Done::notify(format!("OK: {n} -> {addr}")))
+            }
+        }
+        "enable" | "disable" | "rm" => {
+            let Some(r) = idsrv::by_name(db, &name).await.map_err(fail)? else {
+                return Err(fail(format!("no ID server called {name}")));
+            };
+            match sub.as_str() {
+                "rm" => idsrv::remove(db, r.id).await,
+                "enable" => idsrv::set_enabled(db, r.id, true).await,
+                _ => idsrv::set_enabled(db, r.id, false).await,
+            }
+            .map_err(fail)?;
+            Ok(Done::notify(format!("OK: {} {sub}", r.name)))
+        }
+        _ => Err(usage("idsrv list|add|edit|enable|disable|rm")),
     }
 }
 
@@ -1648,6 +1820,14 @@ fn main() {
             enter_service_context(&mut args);
             relay_command(&args);
         }
+        "cluster" => {
+            enter_service_context(&mut args);
+            cluster_command(&args);
+        }
+        "idsrv" => {
+            enter_service_context(&mut args);
+            idsrv_command(&args);
+        }
         "doctor" => match args.get(2).map(|s| s.as_str()) {
             // Local checks run as whoever calls them: ownership is what they inspect.
             None | Some("local") => doctor_local(&args),
@@ -1913,6 +2093,22 @@ mod tests {
         assert_eq!(ports(65531)[6], 65535);
         assert_eq!(doctor_base_port(&args("doctor rd.example.com")), 21116);
         assert_eq!(doctor_base_port(&args("doctor rd.example.com --port 41116")), 41116);
+    }
+
+    #[tokio::test]
+    async fn cluster_commands() {
+        let (_d, db) = db().await;
+        let db = &db;
+        let r = |s: &'static str| async move { cluster_run(db, &args(s)).await };
+        let out = r("cluster status").await.unwrap();
+        assert!(out.lines.iter().any(|l| l.contains("single server")), "{:?}", out.lines);
+        qrdeskserver::cluster::store::meta_set(&db, qrdeskserver::cluster::net::CURSOR_KEY, "abc:5")
+            .await
+            .unwrap();
+        assert!(r("cluster status").await.unwrap().lines.iter().any(|l| l.contains("abc:5")));
+        r("cluster resync").await.unwrap();
+        assert!(r("cluster status").await.unwrap().lines.iter().any(|l| l.contains("cursor:       (none)")));
+        assert!(is_usage(&r("cluster nope").await));
     }
 
     #[tokio::test]

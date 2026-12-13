@@ -88,6 +88,10 @@ message PunchHole {
   // requester (p1 proof), which the server only accepts while QRD_RDV_P1=Y.
   string qrd_requester_id = 21;
   bytes qrd_requester_pk = 22;
+  // QRDesk doc 29 P0-1: the server's signature over (target, requester ID,
+  // requester key, time); see hbb_common::qrd_grant. Without a valid one the
+  // target ignores same_account and asks for the password.
+  bytes qrd_grant = 1006;
   // QRD b45: other relays to try, best first, if `relay_server` fails.
   repeated string qrd_relay_alts = 1005;
 }
@@ -212,6 +216,15 @@ message RequestRelay {
   // server, whatever the requester put there.
   string qrd_requester_id = 22;
   bytes qrd_requester_pk = 23;
+  // QRDesk doc 29 P0-1: the server's signature over (target, requester ID,
+  // requester key, time); see hbb_common::qrd_grant. Without a valid one the
+  // target ignores same_account and asks for the password.
+  bytes qrd_grant = 1006;
+  // QRDesk b50 (doc 17 §2.5): the relay the controller just gave up on
+  // (unreachable, or no pairing within 30 s) before asking for this one.
+  // The server counts these for alarm 2016 and clears the field before
+  // forwarding. Empty from older clients.
+  string qrd_failed_relay = 1007;
 }
 
 message RelayResponse {
@@ -252,6 +265,10 @@ message FetchLocalAddr {
   // See PunchHole.qrd_requester_id / qrd_requester_pk.
   string qrd_requester_id = 21;
   bytes qrd_requester_pk = 22;
+  // QRDesk doc 29 P0-1: the server's signature over (target, requester ID,
+  // requester key, time); see hbb_common::qrd_grant. Without a valid one the
+  // target ignores same_account and asks for the password.
+  bytes qrd_grant = 1006;
 }
 
 message LocalAddr {

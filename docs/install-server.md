@@ -81,7 +81,7 @@ Key 绑定证书的两个文件不需要备份（加密备份里也没有它们�
 
 ## 5. systemd
 
-仓库的 `server/systemd/` 里有现成的单元文件，写的是基准端口 41116、中继 41117（`install.sh` 安装时会按 `--port` 改写，手工安装则要自己改）。先把 `QRDeskServer.service` 里 `-r rd.example.com:41117` 的域名和两个单元里的端口改成你的（按本文的默认值就是 `-p 21116`、`-r rd.example.com:21117` 和中继的 `-p 21117`），然后安装：
+仓库的 `server/systemd/` 里有现成的单元文件，写的是默认基准端口 21116、中继 21117（`install.sh` 安装时会按 `--port` 改写端口，手工安装则要自己改）。先把 `QRDeskServer.service` 里 `-r rd.example.com:21117` 的域名改成你的；基准端口不是 21116 时，再改两个单元里的端口（`QRDeskServer.service` 的 `-p P`、`-r 你的域名:P+1` 和中继的 `-p P+1`），然后安装：
 
 ```bash
 sudo cp server/systemd/QRDeskServer.service server/systemd/QRDeskRelay.service /etc/systemd/system/

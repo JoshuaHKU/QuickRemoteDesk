@@ -38,6 +38,24 @@ impl Stream {
         }
     }
 
+    /// QRD (doc 29c C-2): limit the frame length the peer may announce
+    /// (`usize::MAX` = no limit). Only the length-prefixed TCP framing (which
+    /// KCP streams use too) needs it: WebSocket frames are bounded by
+    /// tungstenite's own message limit, WebRTC is not built, and a migrating
+    /// stream exists only after login, when no limit applies.
+    #[inline]
+    pub fn set_max_packet_length(&mut self, n: usize) {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Stream::WebRTC(_) => {}
+            Stream::WebSocket(_) => {}
+            Stream::Tcp(s) => s.set_max_packet_length(n),
+            Stream::Mig(_) => {
+                crate::log::warn!("set_max_packet_length on a migrating stream ignored")
+            }
+        }
+    }
+
     #[inline]
     pub async fn send_bytes(&mut self, bytes: bytes::Bytes) -> ResultType<()> {
         match self {

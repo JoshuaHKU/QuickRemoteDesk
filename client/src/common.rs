@@ -1237,13 +1237,15 @@ fn same_origin_prefix(url: &str, base: &str) -> bool {
 /// downgrade, no TCP-proxy fallback. Checks both the service-side and the UI-side
 /// view of the options, since only one of them is populated per process.
 pub fn is_api_url(url: &str) -> bool {
-    let bases = [
+    let mut bases = vec![
         get_api_server(
             Config::get_option("api-server"),
             Config::get_option("custom-rendezvous-server"),
         ),
         ui_get_api_server(),
     ];
+    // S6b: the backup ID servers' APIs get the same strict client.
+    bases.extend(crate::qrd_id_servers::backup_api_bases());
     bases
         .iter()
         .any(|b| !is_public(b) && same_origin_prefix(url, b))
@@ -1746,8 +1748,15 @@ async fn post_request_api(url: &str, body: String, header: &str) -> ResultType<(
         .body(body)
         .timeout(std::time::Duration::from_secs(12))
         .send()
-        .await?;
+        .await
+        .map_err(|e| {
+            crate::qrd_id_servers::note_api_failure(url);
+            e
+        })?;
     let status = resp.status().as_u16();
+    if crate::qrd_id_servers::is_server_failure(Some(status)) {
+        crate::qrd_id_servers::note_api_failure(url);
+    }
     Ok((status, resp.text().await?))
 }
 
@@ -1782,7 +1791,14 @@ async fn http_request_api(
     let response = req
         .timeout(std::time::Duration::from_secs(12))
         .send()
-        .await?;
+        .await
+        .map_err(|e| {
+            crate::qrd_id_servers::note_api_failure(url);
+            e
+        })?;
+    if crate::qrd_id_servers::is_server_failure(Some(response.status().as_u16())) {
+        crate::qrd_id_servers::note_api_failure(url);
+    }
     let mut response_headers = Map::new();
     for (key, value) in response.headers() {
         response_headers.insert(key.to_string(), json!(value.to_str().unwrap_or("")));
@@ -2487,7 +2503,19 @@ pub fn get_dst_align_rgba() -> usize {
     1
 }
 
+/// QRDesk (doc 29, 29a §2.6): upstream's "custom client" configuration is
+/// not accepted. It was verified with upstream RustDesk's signing key, so a
+/// `custom.txt` signed by upstream, put next to the program, could change
+/// QRDesk's server or even its name. QRDesk is configured by its own setup
+/// wizard and installer options instead.
 pub fn read_custom_client(config: &str) {
+    if !config.trim().is_empty() {
+        log::warn!("custom client configuration ignored: not supported by QRDesk");
+    }
+}
+
+#[allow(dead_code)]
+fn read_custom_client_upstream(config: &str) {
     let Ok(data) = decode64(config) else {
         log::error!("Failed to decode custom client config");
         return;
@@ -3434,5 +3462,18 @@ mod qrd_protocol_version_tests {
             too_high.is_empty(),
             "raise PROTOCOL_VERSION ({PROTOCOL_VERSION}) above: {too_high:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod qrd_custom_client_tests {
+    /// Doc 29 (29a §2.6): an upstream "custom client" blob changes nothing.
+    #[test]
+    fn custom_client_config_is_ignored() {
+        let name = crate::get_app_name();
+        // Any base64; with the old code a blob signed by upstream would set
+        // app-name and the server here.
+        super::read_custom_client("eyJhcHAtbmFtZSI6IkV2aWwifQ==");
+        assert_eq!(crate::get_app_name(), name);
     }
 }

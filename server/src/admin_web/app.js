@@ -672,6 +672,31 @@
       { k: 'col_detail', v: r => String(r[1]), cls: 'mono' },
     ], Object.keys(d.switches).map(k => [k, d.switches[k]])));
 
+    // Cluster mirror (doc 17 §3.2).
+    const cl = d.cluster || {};
+    c.appendChild(el('h2', null, t('cluster')));
+    if (!cl.peer) {
+      c.appendChild(el('p', 'sub', t('cluster_off')));
+    } else {
+      const ago = ms => ms ? fmtTime(ms) : '—';
+      c.appendChild(table([
+        { k: 'col_item', v: r => t(r[0]) },
+        { k: 'col_detail', v: r => r[1], cls: 'mono' },
+      ], [
+        ['cluster_role', t('cluster_role_' + cl.role)],
+        ['cluster_peer', cl.peer],
+        ['cluster_state', t('cluster_state_' + cl.state) + (cl.fails ? ' (' + cl.fails + ')' : '')],
+        ['cluster_last_ok', ago(cl.last_ok)],
+        ['cluster_last_change', ago(cl.last_change)],
+        ['cluster_applied', String(cl.applied || 0)],
+        ['cluster_snapshot', ago(cl.snapshot)],
+        ['cluster_conflicts', String(cl.conflicts || 0)],
+        ['cluster_inbound', ago(cl.inbound)],
+        ['cluster_log', (cl.log_rows === null || cl.log_rows === undefined) ? '—' : cl.log_rows + ' / #' + cl.log_last],
+      ]));
+      if (cl.last_error && cl.state !== 'ok') c.appendChild(el('p', 'error', cl.last_error));
+    }
+
     c.appendChild(el('h2', null, t('latest_backup')));
     if (d.backup) {
       c.appendChild(el('p', 'mono', d.backup.file + ' · ' + fmtTime(d.backup.at) + ' · ' + fmtBytes(d.backup.size)));
@@ -1112,6 +1137,39 @@
     ], d.items));
     s.appendChild(testOut);
     c.appendChild(s);
+    await idServersSection(c);
+  }
+
+  // S6b (doc 17 §3.3): backup ID servers handed to clients in the signed caps.
+  async function idServersSection(c) {
+    const d = await api('/admin/api/idsrv');
+    const s = section('idsrv_title');
+    s.appendChild(el('p', 'sub', t('idsrv_note')));
+    const ro = d.role === 'backup';
+    if (ro) s.appendChild(el('p', 'sub', t('backup_readonly_note')));
+    else {
+      const add = el('button', 'btn', t('idsrv_add'));
+      add.type = 'button';
+      add.addEventListener('click', () => actionDialog('idsrv_add', 'idsrv_add', '',
+        [{ name: 'name', label: 'relay_name' }, { name: 'addr', label: 'idsrv_addr' }, { name: 'api', label: 'idsrv_api' }], {}));
+      s.appendChild(add);
+    }
+    s.appendChild(table([
+      { k: 'relay_name', v: r => r.name },
+      { k: 'idsrv_addr', v: r => r.addr, cls: 'mono' },
+      { k: 'idsrv_api', v: r => r.api, cls: 'mono' },
+      { k: 'col_status', v: r => r.enabled ? tag(t('idsrv_on'), 'ok') : tag(t('relay_disabled'), 'off') },
+      {
+        k: 'actions', v: r => ro ? '—' : rowButtons([
+          smallBtn(t('relay_edit'), () => actionDialog('idsrv_edit', 'idsrv_edit', r.name,
+            [{ name: 'name', label: 'relay_name', value: r.name }, { name: 'addr', label: 'idsrv_addr', value: r.addr },
+              { name: 'api', label: 'idsrv_api', value: r.api_set }], { id: r.id })),
+          smallBtn(t(r.enabled ? 'relay_disable' : 'relay_enable'), () => actionDialog(r.enabled ? 'idsrv_disable' : 'idsrv_enable', r.enabled ? 'relay_disable' : 'relay_enable', r.name, [], { id: r.id })),
+          smallBtn(t('relay_remove'), () => actionDialog('idsrv_remove', 'relay_remove', r.name, [], { id: r.id })),
+        ]),
+      },
+    ], d.items));
+    c.appendChild(s);
   }
 
   async function viewSettings() {
@@ -1158,6 +1216,10 @@
       const me = await api('/admin/api/me');
       document.getElementById('who').textContent = me.name;
       CSRF = me.csrf || '';
+      if (me.role === 'backup') {
+        // S6b: say so on every page; primary-only writes answer backup_readonly.
+        document.getElementById('who').textContent = me.name + ' · ' + t('backup_badge');
+      }
       const v = views[page];
       if (v) await v();
     } catch (e) {

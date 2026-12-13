@@ -7,7 +7,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 /// Codes the UI has messages for (`qrd_err_<code>` translation keys). Anything
-/// else is shown as `server_error`.
+/// else is shown as `server_error`. Keep in step with `dynamic_key_families`
+/// in client/src/lang.rs and test/qrd_error_codes_test.dart.
 const kQrdErrorCodes = <String>{
   'not_logged_in',
   'forbidden',
@@ -31,6 +32,7 @@ const kQrdErrorCodes = <String>{
   'disabled',
   'stale_request',
   'self_connect',
+  'insecure_api_server',
 };
 
 /// The translation key for an error code.

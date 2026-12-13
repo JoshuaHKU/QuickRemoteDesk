@@ -48,9 +48,13 @@ int qrdMacMissingPermissions() {
 void showQrdMacPermissionDialog({VoidCallback? onChanged}) {
   final perms = qrdMacPermissions();
   Timer? timer;
+  // A click on the mask closes the dialog without onCancel (doc 29d [03]);
+  // the Future of show() completes on every close, so the timer stops there.
+  var closed = false;
   var states = perms.map((p) => p.check(prompt: false)).toList();
   gFFI.dialogManager.show((setState, close, context) {
     timer ??= Timer.periodic(const Duration(seconds: 2), (_) {
+      if (closed) return;
       final now = perms.map((p) => p.check(prompt: false)).toList();
       if (now.join() != states.join()) {
         setState(() => states = now);
@@ -109,5 +113,8 @@ void showQrdMacPermissionDialog({VoidCallback? onChanged}) {
       actions: [dialogButton('Close', onPressed: done)],
       onCancel: done,
     );
-  }, backDismiss: true, clickMaskDismiss: true);
+  }, backDismiss: true, clickMaskDismiss: true).whenComplete(() {
+    closed = true;
+    timer?.cancel();
+  });
 }

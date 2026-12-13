@@ -1,5 +1,5 @@
 target
-id*
+/id_ed25519*
 db*
 debian-build
 debian/.debhelper
@@ -13,3 +13,6 @@ test.*
 # Vendored dependencies: 912 MB of third-party source, shipped to the offline
 # build host as a tarball rather than tracked here.
 /vendor/
+
+# Tracked in the public repository (export-public.py, doc 29d G-04)
+!/db_v2.sqlite3

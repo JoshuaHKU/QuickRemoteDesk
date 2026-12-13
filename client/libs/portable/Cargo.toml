@@ -1,5 +1,5 @@
 [package]
-name = "rustdesk-portable-packer"
+name = "qrdesk-portable-packer"
 version = "1.0.0"
 edition = "2021"
 description = "QRDesk Remote Desktop"
@@ -26,7 +26,7 @@ windows = { version = "0.61", features = [
 native-windows-gui = {version = "1.0", default-features = false, features = ["animation-timer", "image-decoder"]}
 
 [package.metadata.winres]
-LegalCopyright = "Copyright © 2026 QuickRemoteDesk Ltd. All rights reserved."
+LegalCopyright = "Copyright © 2026 QuickRemoteDesk Ltd. Based on RustDesk, Copyright © Purslane Tech Pte. Ltd. Licensed under AGPL-3.0."
 ProductName = "QRDesk"
 OriginalFilename = "QRDesk.exe"
 FileDescription = "QRDesk Remote Desktop Installer"

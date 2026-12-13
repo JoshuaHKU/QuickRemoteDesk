@@ -121,6 +121,12 @@ fn load(dir: &Path, sk: &sign::SecretKey, now: u64) -> Option<Pinned> {
     let cert = crate::listener::load_certs(&dir.join(CERT_FILE)).ok()?.into_iter().next()?;
     let key = crate::listener::load_key(&dir.join(KEY_FILE)).ok()?;
     let not_after = qrd_tlspin::verify(&cert, &public_key(sk), now + RENEW_DAYS * 86400).ok()?;
+    // Doc 29 P0-3: a pair left mismatched (a crash between the two renames of
+    // `store`, a hand edit) is made anew rather than served.
+    if let Err(e) = crate::listener::key_matches(&cert, &key) {
+        log::warn!("key-bound TLS certificate in {} not used: {e}", dir.display());
+        return None;
+    }
     Some(Pinned {
         cert,
         key,
@@ -256,6 +262,37 @@ mod tests {
         store(dir.path(), &old).unwrap();
         let d = ensure(dir.path(), &sk2).unwrap();
         assert_ne!(d.cert, old.cert);
+    }
+
+    /// Doc 29 P0-3: a stored certificate whose key file holds another key is
+    /// replaced, not served; a matching pair is reused as before.
+    #[test]
+    fn mismatched_key_file_is_regenerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, sk) = sign::gen_keypair();
+        let a = ensure(dir.path(), &sk).unwrap();
+        let other = generate(&sk, now_secs()).unwrap();
+        let bad = Pinned {
+            cert: a.cert.clone(),
+            key: other.key.clone(),
+            not_after: a.not_after,
+        };
+        assert!(crate::listener::key_matches(&bad.cert, &bad.key).is_err());
+        assert!(crate::listener::key_matches(&a.cert, &a.key).is_ok());
+        store(dir.path(), &bad).unwrap();
+        let b = ensure(dir.path(), &sk).unwrap();
+        assert_ne!(b.cert, a.cert, "a mismatched pair is made anew");
+        assert!(crate::listener::key_matches(&b.cert, &b.key).is_ok());
+        assert_eq!(ensure(dir.path(), &sk).unwrap().cert, b.cert);
+        // The serving paths refuse the mismatched pair as well.
+        assert!(crate::listener::certified_key(vec![bad.cert.clone()], bad.key.clone()).is_err());
+        assert!(crate::listener::certified_key(vec![b.cert.clone()], b.key.clone()).is_ok());
+        let (c, k) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+        std::fs::write(&c, pem("CERTIFICATE", &bad.cert)).unwrap();
+        std::fs::write(&k, pem("PRIVATE KEY", &bad.key)).unwrap();
+        assert!(crate::listener::server_config(&c, &k).is_err());
+        std::fs::write(&k, pem("PRIVATE KEY", &a.key)).unwrap();
+        assert!(crate::listener::server_config(&c, &k).is_ok());
     }
 }
 

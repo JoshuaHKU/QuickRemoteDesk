@@ -17,7 +17,11 @@ const APP_METADATA: &[u8] = include_bytes!("../app_metadata.toml");
 const APP_METADATA: &[u8] = &[];
 const APP_METADATA_CONFIG: &str = "meta.toml";
 const META_LINE_PREFIX_TIMESTAMP: &str = "timestamp = ";
-const APP_PREFIX: &str = "rustdesk";
+// QRDesk (doc 29, 29a): unpacked to %LOCALAPPDATA%\qrdesk, no longer the
+// upstream name (which a real RustDesk installer also uses).
+const APP_PREFIX: &str = "qrdesk";
+/// Where builds up to 47 unpacked to; removed when it is ours.
+const LEGACY_APP_PREFIX: &str = "rustdesk";
 const APPNAME_RUNTIME_ENV_KEY: &str = "RUSTDESK_APPNAME";
 #[cfg(windows)]
 const SET_FOREGROUND_WINDOW_ENV_KEY: &str = "SET_FOREGROUND_WINDOW";
@@ -50,6 +54,22 @@ fn is_timestamp_matches(dir: &Path, ts: &mut u64) -> bool {
     false
 }
 
+/// Removes the unpack directory of builds up to 47 -- only when it is ours:
+/// it has our `meta.toml` and our executable, so a real RustDesk user's
+/// directory of the same name is left alone.
+fn remove_legacy_dir(legacy: &Path, exe: &str) {
+    if legacy_dir_is_ours(legacy, exe) {
+        let _ = std::fs::remove_dir_all(legacy);
+    }
+}
+
+fn legacy_dir_is_ours(legacy: &Path, exe: &str) -> bool {
+    !exe.is_empty()
+        && !exe.to_ascii_lowercase().contains("rustdesk")
+        && legacy.join(APP_METADATA_CONFIG).is_file()
+        && legacy.join(exe).is_file()
+}
+
 fn write_meta(dir: &Path, ts: u64) {
     let meta_file = dir.join(APP_METADATA_CONFIG);
     if ts != 0 {
@@ -71,6 +91,7 @@ fn setup(
     } else {
         // home dir
         if let Some(dir) = dirs::data_local_dir() {
+            remove_legacy_dir(&dir.join(LEGACY_APP_PREFIX), &reader.exe);
             dir.join(APP_PREFIX)
         } else {
             eprintln!("not found data local dir");
@@ -216,7 +237,9 @@ mod win {
 
     // Used for privacy mode(magnifier impl).
     pub const RUNTIME_BROKER_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
-    pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_rustdesk.exe";
+    // Keep in sync with src/privacy_mode/win_topmost_window.rs (doc 29 T2).
+    pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_qrdesk.exe";
+    pub const LEGACY_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_rustdesk.exe";
 
     pub(super) fn copy_runtime_broker(dir: &Path) {
         let src = RUNTIME_BROKER_EXE;
@@ -231,10 +254,13 @@ mod win {
                 }
             }
         }
-        let _allow_err = Command::new("taskkill")
-            .args(&["/F", "/IM", "RuntimeBroker_rustdesk.exe"])
-            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
-            .output();
+        for exe in [WIN_TOPMOST_INJECTED_PROCESS_EXE, LEGACY_INJECTED_PROCESS_EXE] {
+            let _allow_err = Command::new("taskkill")
+                .args(&["/F", "/IM", exe])
+                .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+                .output();
+        }
+        let _allow_err = fs::remove_file(dir.join(LEGACY_INJECTED_PROCESS_EXE));
         let _allow_err = std::fs::copy(src, &format!("{}\\{}", dir.to_string_lossy(), tgt));
     }
 
@@ -244,5 +270,27 @@ mod win {
     pub(super) fn is_quick_support_exe(exe: &str) -> bool {
         let exe = exe.to_lowercase();
         exe.contains("-qs-") || exe.contains("-qs.exe") || exe.contains("_qs.exe")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_our_legacy_dir_is_removed() {
+        let d = std::env::temp_dir().join(format!("qrd-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // A real RustDesk directory: no QRDesk.exe.
+        std::fs::write(d.join(APP_METADATA_CONFIG), "timestamp = 1").unwrap();
+        std::fs::write(d.join("rustdesk.exe"), b"x").unwrap();
+        assert!(!legacy_dir_is_ours(&d, "QRDesk.exe"));
+        assert!(!legacy_dir_is_ours(&d, "rustdesk.exe"));
+        // Ours: meta.toml and QRDesk.exe.
+        std::fs::write(d.join("QRDesk.exe"), b"x").unwrap();
+        assert!(legacy_dir_is_ours(&d, "QRDesk.exe"));
+        remove_legacy_dir(&d, "QRDesk.exe");
+        assert!(!d.exists());
     }
 }

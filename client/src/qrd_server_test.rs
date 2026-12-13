@@ -189,14 +189,21 @@ async fn test_relay_udp(relay_addr: &str) -> Item {
         .rsplit_once(':')
         .and_then(|(_, p)| p.parse::<u16>().ok())
         .unwrap_or(RELAY_PORT as u16);
-    let target = match tokio::net::lookup_host(relay_addr).await {
-        Ok(mut it) => match it.find(|a| a.is_ipv4()).or(None) {
+    // Doc 29c C-10: bounded lookup; IPv4 first, else IPv6 (F-16: an
+    // IPv6-only relay was reported as "no IPv4 address"), as relay legs do.
+    let target = match crate::qrd_relay::lookup_host_timeout(relay_addr).await {
+        Ok(all) => match crate::qrd_relay::pick_udp_addr(all) {
             Some(a) => a,
-            None => return Item::new("relay_udp", State::Warn, "udp_blocked", "no IPv4 address"),
+            None => return Item::new("relay_udp", State::Warn, "udp_blocked", "no address"),
         },
         Err(e) => return Item::new("relay_udp", State::Warn, "udp_blocked", e.to_string()),
     };
-    let sock = match UdpSocket::bind("0.0.0.0:0").await {
+    let local = if target.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let sock = match UdpSocket::bind(local).await {
         Ok(s) => s,
         Err(e) => return Item::new("relay_udp", State::Warn, "udp_blocked", e.to_string()),
     };

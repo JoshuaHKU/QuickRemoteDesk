@@ -1,0 +1,20 @@
+QRDesk (QuickRemoteDesk) -- where to get the source code
+=========================================================
+
+QRDesk is free software under the GNU Affero General Public License v3.0
+(see LICENSE.txt). It comes with ABSOLUTELY NO WARRANTY, to the extent
+permitted by applicable law.
+
+The complete corresponding source code of the client (QRDesk) and the
+server (QRDeskServer, QRDeskRelay, QRDesk-utils), including the build
+scripts and the patches applied to third-party libraries such as FFmpeg
+(client/res/vcpkg), is available at:
+
+    https://github.com/JoshuaHKU/QuickRemoteDesk
+
+Each release is tagged there (v1.0.0, v1.0.1, ...); the release notes of a
+tag name the program version and build it contains. The program version of
+this copy is shown in the app under Settings > About.
+
+QRDesk is a modified version of RustDesk (https://github.com/rustdesk/rustdesk).
+Third-party components and their licences: THIRD_PARTY_LICENSES.txt.

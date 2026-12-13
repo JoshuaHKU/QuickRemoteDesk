@@ -1,0 +1,18 @@
+QuickRemoteDesk (QRDesk client, QRDeskServer)
+
+This product is a modified version of RustDesk
+(https://github.com/rustdesk/rustdesk and https://github.com/rustdesk/rustdesk-server),
+Copyright © Purslane Tech Pte. Ltd. and the RustDesk contributors.
+
+Modifications Copyright © 2026 QuickRemoteDesk Ltd.
+
+QuickRemoteDesk is distributed under the GNU Affero General Public License,
+version 3 (see LICENCE). It comes with ABSOLUTELY NO WARRANTY, to the extent
+permitted by applicable law.
+
+"RustDesk" is a trademark of its owner. QuickRemoteDesk is not affiliated with
+or endorsed by the RustDesk project; the name appears here only to credit the
+work this product is based on.
+
+Third-party components keep their own licences; see THIRD_PARTY_LICENSES.txt
+in the release packages.

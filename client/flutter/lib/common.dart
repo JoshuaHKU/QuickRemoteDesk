@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/qrd/qrd_app_lock.dart';
+import 'package:flutter_hbb/common/widgets/qrd_lan.dart';
 import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/main.dart';
@@ -263,6 +264,26 @@ class MyTheme {
   static const Color accentTint = Color(0xFFE8F0FE);
   static const Color accentTintText = Color(0xFF1447A6);
   static const Color accentDark = Color(0xFF4C95FF);
+  // Tint on dark themes: the primary at 18 % over the dark surface.
+  static const Color accentTintDarkBg = Color(0x2E1A66E0);
+
+  // Doc 29d [11]: the theme follows the system unless the user picked one, so
+  // QRDesk's own widgets take their accent colours from these, never from the
+  // constants above directly. Light results are scheme A unchanged.
+  static bool isDarkOf(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark;
+
+  /// Accent for text and icons on the page background.
+  static Color accentFg(BuildContext context) =>
+      isDarkOf(context) ? accentDark : accent;
+
+  /// Background of selected items and small labels.
+  static Color tint(BuildContext context) =>
+      isDarkOf(context) ? accentTintDarkBg : accentTint;
+
+  /// Text on [tint].
+  static Color tintText(BuildContext context) =>
+      isDarkOf(context) ? accentDark : accentTintText;
 
   /// Filled accent buttons: primary, darker on hover, darker still when pressed.
   static WidgetStateProperty<Color?> accentButtonBackground(
@@ -1206,6 +1227,34 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     VoidCallback? onSubmit,
     int? submitTimeout}) {
   dialogManager.dismissAll();
+  // Doc 30 (b50): connecting by ID failed, the device is on the LAN with
+  // the encrypted port: offer to connect there ([link] = its address).
+  if (type == 'qrd-lan-offer' && link.isNotEmpty) {
+    dialogManager.show(
+      (setState, close, context) => CustomAlertDialog(
+        title: null,
+        content: SelectionArea(child: msgboxContent('error', title, text)),
+        actions: [
+          dialogButton('Cancel', onPressed: () {
+            dialogManager.dismissAll();
+            closeConnection();
+          }, isOutline: true),
+          dialogButton('qrd_lan_offer_connect', onPressed: () {
+            dialogManager.dismissAll();
+            connect(context, link,
+                isFileTransfer: desktopType == DesktopType.fileTransfer);
+            closeConnection();
+          }),
+        ],
+        onCancel: () {
+          dialogManager.dismissAll();
+          closeConnection();
+        },
+      ),
+      tag: '$sessionId-$type-$link',
+    );
+    return;
+  }
   if (type.contains('insecure-connection')) {
     Future<void> closeSession() async {
       await bind.sessionSetCommon(
@@ -2982,12 +3031,32 @@ class ServerConfig {
   late String apiServer;
   late String key;
 
+  /// S6b (doc 17 §3.3): backup ID servers (`ids` in the shared string),
+  /// each `{"host": ..., "api": ...}`. Null: not given (left as it is).
+  List<Map<String, String>>? ids;
+
   ServerConfig(
-      {String? idServer, String? relayServer, String? apiServer, String? key}) {
+      {String? idServer,
+      String? relayServer,
+      String? apiServer,
+      String? key,
+      this.ids}) {
     this.idServer = idServer?.trim() ?? '';
     this.relayServer = relayServer?.trim() ?? '';
     this.apiServer = apiServer?.trim() ?? '';
     this.key = key?.trim() ?? '';
+  }
+
+  static List<Map<String, String>>? _parseIds(dynamic v) {
+    if (v is! List) return null;
+    return v
+        .whereType<Map>()
+        .map((e) => {
+              'host': (e['host'] ?? e['addr'] ?? '').toString().trim(),
+              'api': (e['api'] ?? '').toString().trim(),
+            })
+        .where((e) => e['host']!.isNotEmpty)
+        .toList();
   }
 
   /// decode from shared string (from user shared or rustdesk-server generated)
@@ -3007,16 +3076,19 @@ class ServerConfig {
     relayServer = json['relay'] ?? '';
     apiServer = json['api'] ?? '';
     key = json['key'] ?? '';
+    ids = _parseIds(json['ids']);
   }
 
   /// encode to shared string
   /// also see [ServerConfig.decode]
   String encode() {
-    Map<String, String> config = {};
+    Map<String, dynamic> config = {};
     config['host'] = idServer.trim();
     config['relay'] = relayServer.trim();
     config['api'] = apiServer.trim();
     config['key'] = key.trim();
+    // Only with backups: a single-server string stays exactly as before.
+    if (ids != null && ids!.isNotEmpty) config['ids'] = ids;
     return base64UrlEncode(Uint8List.fromList(jsonEncode(config).codeUnits))
         .split('')
         .reversed
@@ -3028,7 +3100,43 @@ class ServerConfig {
       : idServer = options['custom-rendezvous-server'] ?? "",
         relayServer = options['relay-server'] ?? "",
         apiServer = options['api-server'] ?? "",
-        key = options['key'] ?? "";
+        key = options['key'] ?? "" {
+    try {
+      final raw = (options[kOptionQrdIdServers] ?? '').toString();
+      if (raw.isNotEmpty) ids = _parseIds(jsonDecode(raw));
+    } catch (_) {}
+  }
+}
+
+/// S6b: option holding the backup ID servers (see `QRD_ID_SERVERS` in Rust).
+const kOptionQrdIdServers = 'qrd-id-servers';
+
+/// Writes [ids] as the hand-added backups; entries the server sent are kept
+/// when the primary did not change (the server re-sends them anyway).
+Future<void> qrdSaveIdServers(List<Map<String, String>> ids,
+    {bool keepServerEntries = true}) async {
+  List<dynamic> cur = [];
+  try {
+    final raw = await bind.mainGetOption(key: kOptionQrdIdServers);
+    if (raw.isNotEmpty) cur = jsonDecode(raw) as List<dynamic>;
+  } catch (_) {}
+  final out = <Map<String, String>>[];
+  final seen = <String>{};
+  for (final e in ids) {
+    final h = e['host'] ?? '';
+    if (h.isEmpty || !seen.add(h.toLowerCase())) continue;
+    out.add({'addr': h, 'api': e['api'] ?? '', 'name': '', 'src': 'm'});
+  }
+  if (keepServerEntries) {
+    for (final e in cur.whereType<Map>()) {
+      final h = (e['addr'] ?? '').toString();
+      if (e['src'] == 's' && h.isNotEmpty && seen.add(h.toLowerCase())) {
+        out.add(e.map((k, v) => MapEntry(k.toString(), v.toString())));
+      }
+    }
+  }
+  await bind.mainSetOption(
+      key: kOptionQrdIdServers, value: out.isEmpty ? '' : jsonEncode(out));
 }
 
 Widget dialogButton(String text,
@@ -3639,6 +3747,11 @@ importConfig(List<TextEditingController>? controllers, List<RxString>? errMsgs,
   }
 }
 
+/// Bumped whenever [setServerConfig] has written the server options, so
+/// widgets that show the server (the nav rail's account box) refresh without
+/// calling FFI from `build` (29d [12]).
+final RxInt qrdServerConfigRev = 0.obs;
+
 Future<bool> setServerConfig(
   List<TextEditingController>? controllers,
   List<RxString>? errMsgs,
@@ -3703,6 +3816,20 @@ Future<bool> setServerConfig(
   await bind.mainSetOption(key: 'relay-server', value: config.relayServer);
   await bind.mainSetOption(key: 'api-server', value: config.apiServer);
   await bind.mainSetOption(key: 'key', value: config.key);
+  // Doc 30 (b50): a server ends LAN mode; the LAN listener then follows its
+  // own switch (off by default in server mode).
+  if (config.idServer.isNotEmpty &&
+      bind.mainGetOptionSync(key: 'qrd-lan-mode') == 'Y') {
+    await bind.mainSetOption(key: 'qrd-lan-mode', value: '');
+    qrdRefreshLanMode();
+  }
+  // S6b: a pasted / imported configuration with `ids` sets the backups.
+  if (config.ids != null) {
+    await qrdSaveIdServers(config.ids!
+        .where((e) => e['host'] != config.idServer)
+        .toList());
+  }
+  qrdServerConfigRev.value++;
   final newApiServer = await bind.mainGetApiServer();
   // legacy 1.8 (HTTPS API): an explicit plain-HTTP API server is used as is.
   if (newApiServer.toLowerCase().startsWith('http://')) {

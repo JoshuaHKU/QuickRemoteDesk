@@ -396,6 +396,11 @@ message CursorPosition {
 message Hash {
   string salt = 1;
   string challenge = 2;
+  // QRDesk doc 30 (b50): set only on the encrypted LAN port. The controller
+  // then proves the password with h2' = sha256("QRD1B" || h1 || challenge ||
+  // H(handshake)) instead of sha256(h1 || challenge), binding it to this
+  // connection's handshake.
+  bool qrd_lan_bind = 1001;
 }
 
 enum ClipboardFormat {
@@ -784,7 +789,12 @@ message PublicKey {
   bytes symmetric_value = 2;
 }
 
-message SignedId { bytes id = 1; }
+message SignedId {
+  bytes id = 1;
+  // QRDesk doc 30 (b50): the device's ed25519 public key, sent only on the
+  // encrypted LAN port (no server to vouch for it; the controller pins it).
+  bytes qrd_device_pk = 1001;
+}
 
 message AudioFormat {
   uint32 sample_rate = 1;

@@ -21,7 +21,7 @@ use hbb_common::{
         self,
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
-        sync::{mpsc, Mutex},
+        sync::{mpsc, Mutex, OwnedSemaphorePermit},
         time::{interval, Duration},
     },
     tokio_util::codec::Framed,
@@ -108,6 +108,16 @@ const RELAY_REFUSED_KEY: &str = "Key mismatch";
 const RELAY_REFUSAL_LOG_SECS: u64 = 60;
 
 lazy_static::lazy_static! {
+    /// Doc 29 (29b A2): concurrent signalling connections (41115, 41116,
+    /// 41118) and new ones per source. Each device keeps one 41116
+    /// connection, so the cap is far above the device count.
+    static ref SIGNAL_GATE: crate::conngate::ConnGate = crate::conngate::ConnGate::from_env(
+        "signalling",
+        "QRD_SIGNAL_MAX_CONN",
+        8192,
+        "QRD_SIGNAL_CONN_PER_MIN",
+        240,
+    );
     static ref RELAY_REFUSAL_LOGGED: std::sync::Mutex<HashMap<String, (Instant, u32)>> =
         Default::default();
 }
@@ -245,8 +255,23 @@ struct PunchReqEntry {
     to_ip: String,
     to_id: String,
 }
-static PUNCH_REQS: Lazy<TokioMutex<Vec<PunchReqEntry>>> = Lazy::new(|| TokioMutex::new(Vec::new()));
+static PUNCH_REQS: Lazy<TokioMutex<std::collections::VecDeque<PunchReqEntry>>> =
+    Lazy::new(|| TokioMutex::new(Default::default()));
 const PUNCH_REQ_DEDUPE_SEC: u64 = 60;
+/// Doc 29 (29b B2): the console's punch-request log keeps at most this many
+/// entries, none older than a day.
+const PUNCH_REQS_MAX: usize = 10_000;
+const PUNCH_REQS_MAX_AGE: Duration = Duration::from_secs(86_400);
+
+/// Appends to the punch-request log, dropping what is too old or too many.
+fn push_punch_req(log: &mut std::collections::VecDeque<PunchReqEntry>, e: PunchReqEntry) {
+    log.push_back(e);
+    while log.len() > PUNCH_REQS_MAX
+        || log.front().is_some_and(|f| f.tm.elapsed() > PUNCH_REQS_MAX_AGE)
+    {
+        log.pop_front();
+    }
+}
 
 #[derive(Clone)]
 struct Inner {
@@ -546,8 +571,12 @@ impl RendezvousServer {
                 res = listener2.accept() => {
                     match res {
                         Ok((stream, addr))  => {
+                            let Ok(permit) = SIGNAL_GATE.try_admit(addr.ip()) else { continue };
                             stream.set_nodelay(true).ok();
-                            self.handle_listener2(stream, addr, key).await;
+                            self.handle_listener2(stream, addr, key, permit).await;
+                        }
+                        Err(err) if crate::conngate::accept_error_is_transient(&err) => {
+                            crate::conngate::accept_pause("listener2", &err).await;
                         }
                         Err(err) => {
                            log::error!("listener2.accept failed: {}", err);
@@ -559,7 +588,10 @@ impl RendezvousServer {
                     match res {
                         Ok((stream, addr))  => {
                             stream.set_nodelay(true).ok();
-                            self.handle_listener2(stream, addr, key).await;
+                            self.handle_listener2(stream, addr, key, None).await;
+                        }
+                        Err(err) if crate::conngate::accept_error_is_transient(&err) => {
+                            crate::conngate::accept_pause("console listener", &err).await;
                         }
                         Err(err) => {
                            log::error!("console listener.accept failed: {}", err);
@@ -570,8 +602,12 @@ impl RendezvousServer {
                 res = listener3.accept() => {
                     match res {
                         Ok((stream, addr))  => {
+                            let Ok(permit) = SIGNAL_GATE.try_admit(addr.ip()) else { continue };
                             stream.set_nodelay(true).ok();
-                            self.handle_listener(stream, addr, key, true).await;
+                            self.handle_listener(stream, addr, key, true, permit).await;
+                        }
+                        Err(err) if crate::conngate::accept_error_is_transient(&err) => {
+                            crate::conngate::accept_pause("listener3", &err).await;
                         }
                         Err(err) => {
                            log::error!("listener3.accept failed: {}", err);
@@ -582,9 +618,13 @@ impl RendezvousServer {
                 res = listener.accept() => {
                     match res {
                         Ok((stream, addr)) => {
+                            let Ok(permit) = SIGNAL_GATE.try_admit(addr.ip()) else { continue };
                             stream.set_nodelay(true).ok();
-                            self.handle_listener(stream, addr, key, false).await;
+                            self.handle_listener(stream, addr, key, false, permit).await;
                         }
+                       Err(err) if crate::conngate::accept_error_is_transient(&err) => {
+                           crate::conngate::accept_pause("listener", &err).await;
+                       }
                        Err(err) => {
                            log::error!("listener.accept failed: {}", err);
                            return LoopFailure::Listener;
@@ -707,10 +747,17 @@ impl RendezvousServer {
                                 ips.insert(ip.clone(), 1);
                             }
                         } else {
-                            lock.insert(
-                                id.clone(),
-                                (Instant::now(), HashMap::from([(ip.clone(), 1)])),
-                            );
+                            // Doc 29 P2-B: only the console reads (and used to
+                            // prune) this; keep it bounded on its own.
+                            if lock.len() >= IP_CHANGES_MAX {
+                                lock.retain(|_, v| v.0.elapsed().as_secs() < IP_CHANGE_DUR);
+                            }
+                            if lock.len() < IP_CHANGES_MAX {
+                                lock.insert(
+                                    id.clone(),
+                                    (Instant::now(), HashMap::from([(ip.clone(), 1)])),
+                                );
+                            }
                         }
                     }
                     if changed {
@@ -858,6 +905,10 @@ impl RendezvousServer {
                             return true;
                         }
                     };
+                    // b50 (doc 17 §2.5): the relay this controller just gave
+                    // up on; counted for alarm 2016, never forwarded.
+                    let failed = std::mem::take(&mut rf.qrd_failed_relay);
+                    self.note_relay_failure(&failed, addr);
                     {
                         let mut msg_out = RendezvousMessage::new();
                         rf.socket_addr = AddrMangle::encode(addr).into();
@@ -867,11 +918,15 @@ impl RendezvousServer {
                             .await;
                         rf.same_account = sa.granted;
                         // Always overwritten: the requester must not choose them.
+                        rf.qrd_grant = self.qrd_grant(&sa, &rf.id);
                         rf.qrd_requester_id = sa.requester_id;
                         rf.qrd_requester_pk = sa.requester_pk.into();
                         // 这个消息是**原样转发**给被控端的，所以令牌必须在这里清掉 ——
                         // 它是持有即可用的凭证，没有理由让被控端拿到。
                         rf.account_token = Default::default();
+                        // Doc 29 P0-1: permissions are the target's own settings,
+                        // never the requester's say.
+                        rf.control_permissions = Default::default();
                         msg_out.set_request_relay(rf);
                         let peer_addr = peer.read().await.socket_addr;
                         self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
@@ -1196,6 +1251,22 @@ impl RendezvousServer {
         };
         // 目标未绑定账号时 peer.user 是 None，下面的比较自然为假。
         if peer.user.as_deref() != Some(user.guid.as_slice()) {
+            // Doc 29 (29b B5): probing which devices belong to an account
+            // costs the source like a bad credential.
+            crate::ratelimit::signalling_proof_failed(ip);
+            // b50: say why (was silent); the bad-credential budget above
+            // bounds how often a prober can make this line.
+            log::info!(
+                "same-account to {target_id} refused: the target is not bound to the requester's account{}",
+                if peer.user.is_none() { " (not bound to any)" } else { "" }
+            );
+            return SameAccount::default();
+        }
+        // ...and a good credential is not a licence for unlimited grants.
+        if !crate::ratelimit::SAME_ACCOUNT_GRANTS
+            .allow(&crate::rdvproof::credential_key(account_token))
+        {
+            log::warn!("same-account to {target_id} refused: grant rate of this credential exceeded");
             return SameAccount::default();
         }
         // The mac checked out, so a p2 proof's `from` is authentic.
@@ -1233,9 +1304,56 @@ impl RendezvousServer {
         }
     }
 
+    /// The signed same-account grant for `target` (doc 29 P0-1, see
+    /// `hbb_common::qrd_grant`): empty unless the grant names the requesting
+    /// device and its key, and this server has a signing key. Targets from b48
+    /// skip the password only with a grant that verifies against their `key=`.
+    fn qrd_grant(&self, sa: &SameAccount, target: &str) -> Bytes {
+        match &self.inner.sk {
+            Some(sk) if sa.granted && !sa.requester_id.is_empty() && sa.requester_pk.len() == 32 => {
+                hbb_common::qrd_grant::sign_grant(
+                    sk,
+                    target,
+                    &sa.requester_id,
+                    &sa.requester_pk,
+                    chrono::Utc::now().timestamp(),
+                )
+                .into()
+            }
+            _ => Bytes::new(),
+        }
+    }
+
+    /// A controller's report (RequestRelay.qrd_failed_relay) that `failed`
+    /// did not work for it. Only this server's relays count (the rest is
+    /// ignored); two reports for one relay within 30 s raise alarm 2016.
+    fn note_relay_failure(&self, failed: &str, addr: SocketAddr) {
+        if failed.is_empty() || failed.len() > 255 {
+            return;
+        }
+        if self.relay_servers0.is_empty()
+            || !relay_is_ours(failed, &self.relay_servers0, &self.inner.local_ip)
+        {
+            return;
+        }
+        log::info!(
+            "relay {} failed for {}",
+            crate::qrd::cli_safe(failed),
+            masked_ip(addr.ip())
+        );
+        if let Some(n) = crate::relays::note_failure(failed) {
+            tokio::spawn(crate::qrd::relay_failing_alarm(
+                crate::qrd::cli_safe(failed),
+                n,
+                addr.ip(),
+            ));
+        }
+    }
+
     /// Whether a RequestRelay from `addr` may be forwarded: the licence key
-    /// (when the client sends one -- clients up to b38 do not put it in this
-    /// message, only in the one they send to the relay itself), the relay it
+    /// (when the client sends one -- clients up to b47 do not put it in this
+    /// message, only in the one they send to the relay itself; with
+    /// `QRD_RELAY_REQUIRE_KEY=Y` an empty one is refused too), the relay it
     /// names (see `relay_is_ours`; an empty one is filled with this server's)
     /// and the target's online state, as for PunchHoleRequest. `Ok`: the
     /// target; `Err`: the reason to send back.
@@ -1262,6 +1380,9 @@ impl RendezvousServer {
         };
         if !key.is_empty() && !rf.licence_key.is_empty() && rf.licence_key != key {
             return refuse(RELAY_REFUSED_KEY, "invalid key");
+        }
+        if !key.is_empty() && rf.licence_key.is_empty() && crate::switches::relay_require_key() {
+            return refuse(RELAY_REFUSED_KEY, "no key (QRD_RELAY_REQUIRE_KEY=Y)");
         }
         let peer_addr = match self.pm.get_in_memory(&rf.id).await {
             Some(peer) => {
@@ -1358,12 +1479,15 @@ impl RendezvousServer {
                     }
                 }
                 if !dup {
-                    lock.push(PunchReqEntry {
-                        tm: Instant::now(),
-                        from_ip,
-                        to_ip,
-                        to_id: to_id_clone,
-                    });
+                    push_punch_req(
+                        &mut lock,
+                        PunchReqEntry {
+                            tm: Instant::now(),
+                            from_ip,
+                            to_ip,
+                            to_id: to_id_clone,
+                        },
+                    );
                 }
             }
 
@@ -1415,6 +1539,7 @@ impl RendezvousServer {
                 .same_account_of(&ph.account_token, &id, addr.ip())
                 .await;
             let same_account = sa.granted;
+            let qrd_grant = self.qrd_grant(&sa, &id);
             if same_account {
                 log::info!(
                     "same-account access to {} from {}, password not required",
@@ -1435,6 +1560,7 @@ impl RendezvousServer {
                     same_account,
                     qrd_requester_id: sa.requester_id,
                     qrd_requester_pk: sa.requester_pk.into(),
+                    qrd_grant,
                     socket_addr_v6,
                     ..Default::default()
                 });
@@ -1468,6 +1594,7 @@ impl RendezvousServer {
                     same_account,
                     qrd_requester_id: sa.requester_id,
                     qrd_requester_pk: sa.requester_pk.into(),
+                    qrd_grant,
                     udp_port,
                     force_relay: ph.force_relay,
                     socket_addr_v6,
@@ -1604,9 +1731,18 @@ impl RendezvousServer {
         &mut self,
         stream: &mut FramedStream,
         peers: Vec<String>,
+        ip: IpAddr,
     ) -> ResultType<()> {
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
-        for (i, peer_id) in peers.iter().enumerate() {
+        // Doc 29 (29b B4): unauthenticated, so bounded: 500 IDs per request,
+        // and per source a request rate and an ID budget. Past them the
+        // answer is "offline", never an error older clients would show.
+        let answered = if crate::ratelimit::online_allowed(ip, peers.len()) {
+            peers.len().min(crate::ratelimit::ONLINE_MAX_IDS)
+        } else {
+            0
+        };
+        for (i, peer_id) in peers.iter().enumerate().take(answered) {
             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
                 let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i64;
                 // bytes index from left to right
@@ -1942,12 +2078,18 @@ impl RendezvousServer {
 
     /// A connection on the NAT-test port: from loopback, one console command;
     /// otherwise one TestNat, Online or ListPeers request.
-    async fn handle_listener2(&self, stream: TcpStream, addr: SocketAddr, key: &str) {
+    async fn handle_listener2(
+        &self,
+        stream: TcpStream,
+        addr: SocketAddr,
+        key: &str,
+        permit: Option<OwnedSemaphorePermit>,
+    ) {
         let mut rs = self.clone();
         // Needed by the ListPeers handler below, which must verify it.
         let key = key.to_owned();
         let ip = try_into_v4(addr).ip();
-        if ip.is_loopback() {
+        if ip.is_loopback() && crate::common::runtime_console_enabled() {
             tokio::spawn(async move {
                 let mut stream = stream;
                 let mut buffer = [0; 1024];
@@ -1960,8 +2102,12 @@ impl RendezvousServer {
             });
             return;
         }
-        let stream = FramedStream::from(stream, addr);
+        let mut stream = FramedStream::from(stream, addr);
+        stream
+            .codec_mut()
+            .set_max_packet_length(crate::conngate::SIGNAL_MAX_FRAME);
         tokio::spawn(async move {
+            let _permit = permit;
             let mut stream = stream;
             if let Some(Ok(bytes)) = stream.next_timeout(30_000).await {
                 if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
@@ -1975,7 +2121,7 @@ impl RendezvousServer {
                             stream.send(&msg_out).await.ok();
                         }
                         Some(rendezvous_message::Union::OnlineRequest(or)) => {
-                            allow_err!(rs.handle_online_request(&mut stream, or.peers).await);
+                            allow_err!(rs.handle_online_request(&mut stream, or.peers, addr.ip()).await);
                         }
                         Some(rendezvous_message::Union::ListPeersRequest(lp)) => {
                             allow_err!(
@@ -1992,11 +2138,19 @@ impl RendezvousServer {
 
     /// A connection on the signalling (or WebSocket, `ws`) port, served in its
     /// own task.
-    async fn handle_listener(&self, stream: TcpStream, addr: SocketAddr, key: &str, ws: bool) {
+    async fn handle_listener(
+        &self,
+        stream: TcpStream,
+        addr: SocketAddr,
+        key: &str,
+        ws: bool,
+        permit: Option<OwnedSemaphorePermit>,
+    ) {
         log::debug!("Tcp connection from {:?}, ws: {}", addr, ws);
         let mut rs = self.clone();
         let key = key.to_owned();
         tokio::spawn(async move {
+            let _permit = permit;
             allow_err!(rs.handle_listener_inner(stream, addr, &key, ws).await);
         });
     }
@@ -2012,31 +2166,31 @@ impl RendezvousServer {
         let mut sink;
         if ws {
             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+            // Doc 29 (P2-C): X-Real-IP / X-Forwarded-For are believed only
+            // from a reverse proxy listed in TRUSTED_PROXIES, as on the relay
+            // and API ports; anyone reaching this port directly would
+            // otherwise choose the address the rate limits and logs see.
+            let trusted = crate::common::trusted_proxies();
             let callback = |req: &Request, response: Response| {
                 let headers = req.headers();
-                // X-Real-IP / X-Forwarded-For are trusted as-is so that the real
-                // client IP is preserved when the WebSocket port runs behind a
-                // reverse proxy (WSS). They are NOT validated: anyone who can reach
-                // this port directly can spoof an arbitrary IP, bypassing IP-based
-                // rate limiting / blocking and corrupting logged IPs. Do not expose
-                // the WebSocket port directly to untrusted networks; only the
-                // reverse proxy, which overwrites these headers, should be able to
-                // connect to it.
-                // https://github.com/rustdesk/rustdesk-server/issues/634
-                let real_ip = headers
-                    .get("X-Real-IP")
-                    .or_else(|| headers.get("X-Forwarded-For"))
-                    .and_then(|header_value| header_value.to_str().ok());
-                if let Some(ip) = real_ip {
-                    if ip.contains('.') {
-                        addr = format!("{ip}:0").parse().unwrap_or(addr);
-                    } else {
-                        addr = format!("[{ip}]:0").parse().unwrap_or(addr);
-                    }
+                let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
+                let ip = crate::common::ws_client_ip(
+                    addr.ip(),
+                    h("X-Real-IP"),
+                    h("X-Forwarded-For"),
+                    &trusted,
+                );
+                if ip != addr.ip() {
+                    addr = SocketAddr::new(ip, 0);
                 }
                 Ok(response)
             };
-            let ws_stream = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
+            let ws_stream = tokio_tungstenite::accept_hdr_async_with_config(
+                stream,
+                callback,
+                Some(crate::conngate::ws_config_signal()),
+            )
+            .await?;
             let (a, mut b) = ws_stream.split();
             sink = Some(Sink::Ws(a));
             while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
@@ -2047,7 +2201,9 @@ impl RendezvousServer {
                 }
             }
         } else {
-            let (a, mut b) = Framed::new(stream, BytesCodec::new()).split();
+            let mut codec = BytesCodec::new();
+            codec.set_max_packet_length(crate::conngate::SIGNAL_MAX_FRAME);
+            let (a, mut b) = Framed::new(stream, codec).split();
             sink = Some(Sink::TcpStream(a));
             while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
@@ -2101,6 +2257,10 @@ impl RendezvousServer {
         if let Ok(sk) = base64::decode(&key) {
             if sk.len() == sign::SECRETKEYBYTES {
                 log::info!("The key is a crypto private key");
+                log::warn!(
+                    "-k carries the server's private key: any local user can read it in \
+                     the process list; use -k _ (id_ed25519 in the working directory)"
+                );
                 key = base64::encode(&sk[(sign::SECRETKEYBYTES / 2)..]);
                 let mut tmp = [0u8; sign::SECRETKEYBYTES];
                 tmp[..].copy_from_slice(&sk);
@@ -2655,6 +2815,43 @@ mod tests {
         crate::rdvproof::make(rdv, target, crate::common::now() as i64, &nonce)
     }
 
+    /// Doc 29 (29b B5): one credential gets at most 60 grants a minute.
+    #[hbb_common::tokio::test]
+    async fn same_account_grants_are_rate_limited_per_credential() {
+        use crate::database::TokenKind;
+        let (_d, rs) = test_server().await;
+        let db = rs.pm.db.clone();
+        let exp = (chrono::Utc::now() + chrono::Duration::days(1))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let g = db.insert_user("sa-rate", "x", false).await.unwrap();
+        db.insert_token("sa-rate-rdv", TokenKind::Rdv, "sa-rate", &g, "d", &exp)
+            .await
+            .unwrap();
+        for id in ["330000001", "330000002"] {
+            db.insert_peer(id, b"u", &[3u8; 32], "{}").await.unwrap();
+            db.set_peer_user(id, Some(g.as_slice())).await.unwrap();
+        }
+        let grant = |n: usize| {
+            let rs = &rs;
+            async move {
+                let _ = n;
+                rs.same_account_with(
+                    &proof2("sa-rate-rdv", "330000002", "330000001"),
+                    "330000001",
+                    "198.51.100.200".parse().unwrap(),
+                    false,
+                )
+                .await
+                .granted
+            }
+        };
+        for n in 0..60 {
+            assert!(grant(n).await, "grant {n}");
+        }
+        assert!(!grant(60).await, "61st within the minute");
+    }
+
     /// Only one-time proofs here: raw tokens depend on `QRD_RDV_RAW`, which
     /// api_tests changes under its own lock.
     #[hbb_common::tokio::test]
@@ -2866,6 +3063,80 @@ mod tests {
         );
     }
 
+    #[test]
+    fn punch_request_log_is_bounded() {
+        let e = |tm: Instant, n: usize| PunchReqEntry {
+            tm,
+            from_ip: format!("198.51.100.{}", n % 250),
+            to_ip: String::new(),
+            to_id: n.to_string(),
+        };
+        let mut log = std::collections::VecDeque::new();
+        // A day-old entry goes with the next push.
+        if let Some(old) = Instant::now().checked_sub(PUNCH_REQS_MAX_AGE + Duration::from_secs(5)) {
+            push_punch_req(&mut log, e(old, 0));
+            push_punch_req(&mut log, e(Instant::now(), 1));
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].to_id, "1");
+        }
+        for n in 0..PUNCH_REQS_MAX + 5 {
+            push_punch_req(&mut log, e(Instant::now(), n + 10));
+        }
+        assert_eq!(log.len(), PUNCH_REQS_MAX);
+        assert_eq!(log.back().unwrap().to_id, (PUNCH_REQS_MAX + 14).to_string());
+    }
+
+    /// Doc 29 (29b A1): a signalling connection announcing a frame above
+    /// SIGNAL_MAX_FRAME is closed at the header, before the body is buffered;
+    /// an ordinary frame is still served.
+    #[hbb_common::tokio::test]
+    async fn oversized_signalling_frame_closes_the_connection() {
+        use hbb_common::tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+        };
+        let (_dir, rs) = test_server().await;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        let serve = |rs: RendezvousServer| {
+            let l = &l;
+            async move {
+                let (s, addr) = l.accept().await.unwrap();
+                let mut rs = rs;
+                hbb_common::tokio::spawn(async move {
+                    rs.handle_listener_inner(s, addr, "", false).await.ok();
+                })
+            }
+        };
+        // 1 MiB announced (4-byte header: length << 2 | 3).
+        let mut c = TcpStream::connect(a).await.unwrap();
+        let task = serve(rs.clone()).await;
+        let n: u32 = (1 << 20) << 2 | 3;
+        c.write_all(&n.to_le_bytes()).await.unwrap();
+        c.write_all(&[0u8; 1024]).await.ok();
+        let mut buf = [0u8; 16];
+        let r = timeout(5_000, c.read(&mut buf)).await.expect("closed at once");
+        assert!(matches!(r, Ok(0) | Err(_)), "{r:?}");
+        timeout(5_000, task).await.unwrap().unwrap();
+        // The boundary itself, on the codec the listener uses.
+        use hbb_common::tokio_util::codec::{Decoder, Encoder};
+        let frame = |n: usize| {
+            let mut enc = BytesCodec::new();
+            let mut b = BytesMut::new();
+            enc.encode(Bytes::from(vec![7u8; n]), &mut b).unwrap();
+            b
+        };
+        let mut codec = BytesCodec::new();
+        codec.set_max_packet_length(crate::conngate::SIGNAL_MAX_FRAME);
+        let mut b = frame(crate::conngate::SIGNAL_MAX_FRAME);
+        assert_eq!(
+            codec.decode(&mut b).unwrap().map(|f| f.len()),
+            Some(crate::conngate::SIGNAL_MAX_FRAME)
+        );
+        let mut b = frame(crate::conngate::SIGNAL_MAX_FRAME + 1);
+        assert!(codec.decode(&mut b).is_err());
+    }
+
     /// RequestRelay is forwarded with the requester fields the server
     /// derived (never the requester's own) and without the credential.
     #[hbb_common::tokio::test]
@@ -2883,6 +3154,15 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel::<Data>();
         let mut rs = server_on(db.clone());
         rs.tx = tx;
+        let (spk, ssk) = sign::gen_keypair();
+        rs.inner = Arc::new(Inner {
+            serial: 0,
+            version: String::new(),
+            software_url: String::new(),
+            mask: None,
+            local_ip: String::new(),
+            sk: Some(ssk),
+        });
         let mut u = udp().await;
         let target = "330000001";
         let requester = "330000002";
@@ -2909,6 +3189,9 @@ mod tests {
                 account_token: token,
                 qrd_requester_id: "999999999".to_owned(),
                 qrd_requester_pk: vec![9u8; 32].into(),
+                qrd_grant: vec![1u8; hbb_common::qrd_grant::LEN].into(),
+                control_permissions: Some(Default::default()).into(),
+                qrd_failed_relay: "rd.example.com:41117".to_owned(),
                 ..Default::default()
             });
             m.write_to_bytes().unwrap()
@@ -2931,7 +3214,10 @@ mod tests {
         let rf = forwarded(&mut rx);
         assert!(!rf.same_account);
         assert!(rf.qrd_requester_id.is_empty() && rf.qrd_requester_pk.is_empty());
+        assert!(rf.qrd_grant.is_empty(), "a forged grant is wiped");
+        assert!(rf.control_permissions.is_none(), "requester permissions are wiped");
         assert!(rf.account_token.is_empty());
+        assert!(rf.qrd_failed_relay.is_empty(), "the failure report is not forwarded");
 
         // A p2 proof from the requester: the server fills in its id and key.
         let p = proof2("rr-rdv", requester, target);
@@ -2941,6 +3227,28 @@ mod tests {
         assert_eq!(rf.qrd_requester_id, requester);
         assert_eq!(rf.qrd_requester_pk.to_vec(), key.to_vec());
         assert!(rf.account_token.is_empty());
+        // ...and signs the grant, which the target checks with the server key.
+        let now = chrono::Utc::now().timestamp();
+        assert_eq!(
+            hbb_common::qrd_grant::verify_grant(
+                &spk.0,
+                &rf.qrd_grant,
+                target,
+                requester,
+                &key,
+                now
+            ),
+            Ok(())
+        );
+        assert!(hbb_common::qrd_grant::verify_grant(
+            &spk.0,
+            &rf.qrd_grant,
+            "999999999",
+            requester,
+            &key,
+            now
+        )
+        .is_err());
     }
 
     #[test]
@@ -3072,6 +3380,18 @@ mod tests {
         assert!(forwarded(&mut rx).is_some());
         send(&mut rs, msg(target, "rd.example.com:41117", "OTHER"), "KEY").await;
         assert!(forwarded(&mut rx).is_none());
+        // QRD_RELAY_REQUIRE_KEY=Y (29c §5-10): an empty key is refused too,
+        // the right one still passes; a server without a key is unaffected.
+        // (Only this test sends a keyless RequestRelay to a keyed server.)
+        std::env::set_var("QRD_RELAY_REQUIRE_KEY", "Y");
+        send(&mut rs, msg(target, "rd.example.com:41117", ""), "KEY").await;
+        let refused = forwarded(&mut rx).is_none();
+        send(&mut rs, msg(target, "rd.example.com:41117", "KEY"), "KEY").await;
+        let right_key = forwarded(&mut rx).is_some();
+        send(&mut rs, msg(target, "rd.example.com:41117", ""), "").await;
+        let keyless_server = forwarded(&mut rx).is_some();
+        std::env::remove_var("QRD_RELAY_REQUIRE_KEY");
+        assert!(refused && right_key && keyless_server);
         // Unknown target: refused.
         send(&mut rs, msg("330000012", "rd.example.com:41117", ""), "").await;
         assert!(forwarded(&mut rx).is_none());

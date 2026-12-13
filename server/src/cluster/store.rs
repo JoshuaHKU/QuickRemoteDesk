@@ -1,0 +1,1274 @@
+//! Change capture and application for the cluster mirror (doc 17 §3.2).
+//!
+//! Every mirrored table has insert / update / delete triggers that append
+//! "which row changed" to `qrd_changelog`. The log never carries row data:
+//! [`collect`] reads the *current* row when it ships an entry, so applying
+//! the same entry twice is harmless and an interrupted pull simply resumes.
+//!
+//! While [`apply`] writes a peer's rows it puts a row in `qrd_repl_ctx`;
+//! the triggers see it and stay quiet, so a change never bounces back.
+//!
+//! Account tables (`user`, `user_token`, `peer`) carry `updated_at` (ms) and
+//! `origin` (`P` primary / `B` backup), both filled by the triggers. Conflicts
+//! go to the newer `updated_at`; at the same millisecond the primary wins.
+//! Deletes leave a tombstone (`qrd_tombstone`, kept 30 days) so a late
+//! update from the other side cannot bring the row back.
+
+use crate::database::{Database, DbConn};
+use hbb_common::{bail, log, ResultType};
+use serde_json::{json, Map, Value};
+use sqlx::Row;
+use std::collections::{HashMap, HashSet};
+use std::ops::DerefMut;
+
+/// Now in unix milliseconds, as SQL.
+const NOW: &str = "cast((julianday('now') - 2440587.5) * 86400000 as integer)";
+/// This node's origin letter, as SQL.
+/// How far ahead of our clock a peer's change time may be (doc 29, cluster
+/// audit F2/F4); also caps the trigger's `old.updated_at + 1`.
+pub(crate) const AT_AHEAD_MS: i64 = 600_000;
+const ORIGIN: &str = "coalesce((select v from qrd_cluster_meta where k='origin'), 'P')";
+/// Triggers fire only for local writes.
+const GUARD: &str = "not exists (select 1 from qrd_repl_ctx)";
+
+/// Changelog entries are kept this long; a peer further behind takes a snapshot.
+pub const LOG_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
+/// Tombstones are kept this long.
+pub const TOMB_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
+/// Most entries one `changes` answer carries.
+pub const BATCH: i64 = 500;
+
+/// How a mirrored table is keyed and replicated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Account data with `updated_at` / `origin`, both directions.
+    Account,
+    /// Append-only audit records, deduplicated by `(device_id, nonce)`.
+    Audit,
+    /// Cluster configuration, primary -> backup only.
+    Config,
+}
+
+/// One mirrored table.
+#[derive(Clone, Copy, Debug)]
+pub struct Table {
+    pub name: &'static str,
+    pub kind: Kind,
+    /// SQL for the changelog key of `new.` / `old.` rows; `{r}` is the row alias.
+    pk_sql: &'static str,
+    /// The conflict target of the upsert.
+    conflict: &'static str,
+    /// Extra trigger condition on the row (`{r}` alias), e.g. skip web sessions.
+    cond: Option<&'static str>,
+    /// Delete condition (`old.`), if different from `cond`.
+    del_cond: Option<&'static str>,
+}
+
+pub const TABLES: [Table; 8] = [
+    Table {
+        name: "user",
+        kind: Kind::Account,
+        pk_sql: "hex({r}.guid)",
+        conflict: "guid",
+        cond: None,
+        del_cond: None,
+    },
+    Table {
+        name: "user_token",
+        kind: Kind::Account,
+        pk_sql: "{r}.token",
+        conflict: "token",
+        // Web-console sessions belong to one server.
+        cond: Some("{r}.kind <> 'web'"),
+        // Expired tokens are purged on each side by itself.
+        del_cond: Some("old.kind <> 'web' and old.expires_at > current_timestamp"),
+    },
+    Table {
+        name: "peer",
+        kind: Kind::Account,
+        // Keyed by device ID: each server gives a new device its own guid.
+        pk_sql: "{r}.id",
+        conflict: "id",
+        cond: None,
+        del_cond: None,
+    },
+    Table {
+        name: "audit_conn",
+        kind: Kind::Audit,
+        pk_sql: "{r}.device_id || char(10) || {r}.nonce",
+        conflict: "device_id, nonce",
+        cond: None,
+        del_cond: None,
+    },
+    Table {
+        name: "audit_file",
+        kind: Kind::Audit,
+        pk_sql: "{r}.device_id || char(10) || {r}.nonce",
+        conflict: "device_id, nonce",
+        cond: None,
+        del_cond: None,
+    },
+    Table {
+        name: "audit_alarm",
+        kind: Kind::Audit,
+        pk_sql: "{r}.device_id || char(10) || {r}.nonce",
+        conflict: "device_id, nonce",
+        cond: None,
+        del_cond: None,
+    },
+    Table {
+        name: "qrd_relay",
+        kind: Kind::Config,
+        pk_sql: "cast({r}.id as text)",
+        conflict: "id",
+        cond: None,
+        del_cond: None,
+    },
+    Table {
+        name: "qrd_idsrv",
+        kind: Kind::Config,
+        pk_sql: "cast({r}.id as text)",
+        conflict: "id",
+        cond: None,
+        del_cond: None,
+    },
+];
+
+pub fn table(name: &str) -> Option<&'static Table> {
+    TABLES.iter().find(|t| t.name == name)
+}
+
+impl Table {
+    fn pk(&self, r: &str) -> String {
+        self.pk_sql.replace("{r}", r)
+    }
+    fn cond(&self, r: &str) -> String {
+        self.cond.map(|c| format!(" and {}", c.replace("{r}", r))).unwrap_or_default()
+    }
+    fn del_cond(&self) -> String {
+        match self.del_cond {
+            Some(c) => format!(" and {c}"),
+            None => self.cond("old"),
+        }
+    }
+    /// The primary-key column of the base table (for the trigger's own update).
+    fn key_col(&self) -> &'static str {
+        match self.name {
+            "user" | "peer" => "guid",
+            "user_token" => "token",
+            _ => "id",
+        }
+    }
+}
+
+// ------------------------------------------------------------------ schema
+
+/// Schema step 6 (doc 17 §1.1 / §3.2). Run inside the migration transaction.
+pub(crate) async fn migrate_step(c: &mut DbConn) -> Result<(), sqlx::Error> {
+    for t in ["user", "user_token", "peer"] {
+        let have: Vec<String> = sqlx::query(&format!("pragma table_info({t})"))
+            .fetch_all(c.deref_mut())
+            .await?
+            .iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect();
+        for col in [
+            "updated_at integer not null default 0",
+            "origin varchar(1) not null default 'P'",
+        ] {
+            // Idempotent: the step may run again on a database whose
+            // schema_version was rolled back by hand.
+            if have.iter().any(|h| col.starts_with(&format!("{h} "))) {
+                continue;
+            }
+            sqlx::query(&format!("alter table {t} add column {col}"))
+                .execute(c.deref_mut())
+                .await?;
+        }
+    }
+    for sql in [
+        "create table if not exists qrd_changelog (
+            seq integer primary key autoincrement,
+            tbl varchar(16) not null,
+            pk text not null,
+            op varchar(1) not null,
+            at integer not null,
+            origin varchar(1) not null)",
+        "create index if not exists idx_qrd_changelog_at on qrd_changelog(at)",
+        "create table if not exists qrd_tombstone (
+            tbl varchar(16) not null,
+            pk text not null,
+            at integer not null,
+            origin varchar(1) not null,
+            primary key(tbl, pk)) without rowid",
+        "create table if not exists qrd_repl_ctx (applying integer)",
+        "create table if not exists qrd_cluster_meta (
+            k varchar(32) primary key not null,
+            v text not null) without rowid",
+        "create table if not exists qrd_idsrv (
+            id integer primary key autoincrement,
+            name varchar(64) not null unique,
+            addr varchar(255) not null,
+            api varchar(255) not null default '',
+            enabled integer not null default 1,
+            created_at integer not null,
+            updated_at integer not null)",
+    ] {
+        sqlx::query(sql).execute(c.deref_mut()).await?;
+    }
+    Ok(())
+}
+
+/// The trigger statements for every mirrored table.
+pub fn trigger_sql() -> Vec<(String, String)> {
+    let mut out = vec![];
+    for t in TABLES.iter() {
+        let n = t.name;
+        let log = |op: &str, r: &str| {
+            format!(
+                "insert into qrd_changelog(tbl, pk, op, at, origin) values('{n}', {}, '{op}', {NOW}, {ORIGIN});",
+                t.pk(r)
+            )
+        };
+        let untomb = |r: &str| format!("delete from qrd_tombstone where tbl='{n}' and pk={};", t.pk(r));
+        let tomb = format!(
+            "insert or replace into qrd_tombstone(tbl, pk, at, origin) values('{n}', {}, {NOW}, {ORIGIN});",
+            t.pk("old")
+        );
+        match t.kind {
+            Kind::Account => {
+                let k = t.key_col();
+                out.push((
+                    format!("qrd_cl_{n}_i"),
+                    format!(
+                        "create trigger qrd_cl_{n}_i after insert on {n} when {GUARD}{} begin
+                           update {n} set updated_at={NOW}, origin={ORIGIN} where {k}=new.{k};
+                           {} {} end",
+                        t.cond("new"),
+                        untomb("new"),
+                        log("U", "new")
+                    ),
+                ));
+                // Fires only when the statement left updated_at alone, so the
+                // trigger's own update (and an applied row) never re-logs.
+                out.push((
+                    format!("qrd_cl_{n}_u"),
+                    format!(
+                        "create trigger qrd_cl_{n}_u after update on {n}
+                         when {GUARD} and new.updated_at = old.updated_at{} begin
+                           update {n} set updated_at=max({NOW}, min(coalesce(cast(old.updated_at as integer), 0), {NOW} + {AT_AHEAD_MS}) + 1), origin={ORIGIN}
+                             where {k}=new.{k};
+                           {} {} end",
+                        t.cond("new"),
+                        untomb("new"),
+                        log("U", "new")
+                    ),
+                ));
+                out.push((
+                    format!("qrd_cl_{n}_d"),
+                    format!(
+                        "create trigger qrd_cl_{n}_d after delete on {n} when {GUARD}{} begin
+                           {tomb} {} end",
+                        t.del_cond(),
+                        log("D", "old")
+                    ),
+                ));
+            }
+            Kind::Audit => {
+                out.push((
+                    format!("qrd_cl_{n}_i"),
+                    format!(
+                        "create trigger qrd_cl_{n}_i after insert on {n} when {GUARD} begin {} end",
+                        log("U", "new")
+                    ),
+                ));
+                if n == "audit_alarm" {
+                    out.push((
+                        format!("qrd_cl_{n}_u"),
+                        format!(
+                            "create trigger qrd_cl_{n}_u after update of handled_at, handled_by on {n}
+                             when {GUARD} begin {} end",
+                            log("U", "new")
+                        ),
+                    ));
+                }
+            }
+            Kind::Config => {
+                out.push((
+                    format!("qrd_cl_{n}_i"),
+                    format!(
+                        "create trigger qrd_cl_{n}_i after insert on {n} when {GUARD} begin {} {} end",
+                        untomb("new"),
+                        log("U", "new")
+                    ),
+                ));
+                out.push((
+                    format!("qrd_cl_{n}_u"),
+                    format!(
+                        "create trigger qrd_cl_{n}_u after update on {n} when {GUARD} begin {} {} end",
+                        untomb("new"),
+                        log("U", "new")
+                    ),
+                ));
+                out.push((
+                    format!("qrd_cl_{n}_d"),
+                    format!(
+                        "create trigger qrd_cl_{n}_d after delete on {n} when {GUARD} begin {tomb} {} end",
+                        log("D", "old")
+                    ),
+                ));
+            }
+        }
+    }
+    // A device that changes its ID (key replacement under a new ID) leaves
+    // the old ID behind on the other side unless it is deleted there too.
+    out.push((
+        "qrd_cl_peer_rn".to_owned(),
+        format!(
+            "create trigger qrd_cl_peer_rn after update of id on peer
+             when {GUARD} and old.id <> new.id begin
+               insert or replace into qrd_tombstone(tbl, pk, at, origin) values('peer', old.id, {NOW}, {ORIGIN});
+               insert into qrd_changelog(tbl, pk, op, at, origin) values('peer', old.id, 'D', {NOW}, {ORIGIN});
+             end"
+        ),
+    ));
+    out
+}
+
+/// (Re)creates the triggers and this database's log id. Idempotent; run at
+/// every open once the schema is at step 6 or later.
+pub(crate) async fn install_triggers(c: &mut DbConn) -> Result<(), sqlx::Error> {
+    let want = trigger_sql();
+    let have: HashMap<String, String> = sqlx::query(
+        "select name, sql from sqlite_master where type='trigger' and name like 'qrd_cl_%'",
+    )
+    .fetch_all(c.deref_mut())
+    .await?
+    .iter()
+    .map(|r| (r.get::<String, _>(0), r.get::<Option<String>, _>(1).unwrap_or_default()))
+    .collect();
+    let wanted: HashSet<&str> = want.iter().map(|(n, _)| n.as_str()).collect();
+    let same = have.len() == want.len()
+        && want.iter().all(|(n, s)| have.get(n).map(|h| h == s).unwrap_or(false));
+    let has_id: i64 = sqlx::query("select count(*) from qrd_cluster_meta where k='log_id'")
+        .fetch_one(c.deref_mut())
+        .await?
+        .get(0);
+    if same && has_id > 0 {
+        return Ok(());
+    }
+    sqlx::query("begin immediate").execute(c.deref_mut()).await?;
+    let r = async {
+        for n in have.keys() {
+            if !wanted.contains(n.as_str()) || !same {
+                sqlx::query(&format!("drop trigger if exists {n}"))
+                    .execute(c.deref_mut())
+                    .await?;
+            }
+        }
+        if !same {
+            for (_, s) in &want {
+                sqlx::query(s).execute(c.deref_mut()).await?;
+            }
+        }
+        sqlx::query("insert or ignore into qrd_cluster_meta(k, v) values('log_id', ?)")
+            .bind(&crate::account::generate_token()[..16])
+            .execute(c.deref_mut())
+            .await?;
+        Ok::<_, sqlx::Error>(())
+    }
+    .await;
+    crate::database::finish_tx(c, r).await.map_err(|e| sqlx::Error::Protocol(e.to_string()))
+}
+
+// ------------------------------------------------------------------ meta
+
+pub async fn meta_get(db: &Database, k: &str) -> ResultType<Option<String>> {
+    let k = k.to_owned();
+    db.with_conn(|mut c| async move {
+        Ok(sqlx::query("select v from qrd_cluster_meta where k=?")
+            .bind(&k)
+            .fetch_optional(c.deref_mut())
+            .await?
+            .map(|r| r.get::<String, _>(0)))
+    })
+    .await
+}
+
+pub async fn meta_set(db: &Database, k: &str, v: &str) -> ResultType<()> {
+    let (k, v) = (k.to_owned(), v.to_owned());
+    db.with_conn(|mut c| async move {
+        sqlx::query("insert into qrd_cluster_meta(k, v) values(?, ?) on conflict(k) do update set v=excluded.v")
+            .bind(&k)
+            .bind(&v)
+            .execute(c.deref_mut())
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn meta_del(db: &Database, keys: &[&str]) -> ResultType<()> {
+    let keys: Vec<String> = keys.iter().map(|s| s.to_string()).collect();
+    db.with_conn(|mut c| async move {
+        for k in &keys {
+            sqlx::query("delete from qrd_cluster_meta where k=?")
+                .bind(k)
+                .execute(c.deref_mut())
+                .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// This database's log id (random, made once): a peer whose stored id differs
+/// is looking at a replaced or restored database and must start over.
+pub async fn log_id(db: &Database) -> ResultType<String> {
+    Ok(meta_get(db, "log_id").await?.unwrap_or_default())
+}
+
+// ------------------------------------------------------------------ columns
+
+/// Column names of `t` and whether each is a blob (shipped as hex).
+async fn columns(c: &mut DbConn, t: &str) -> Result<Vec<(String, bool)>, sqlx::Error> {
+    let rows = sqlx::query(&format!("pragma table_info({t})"))
+        .fetch_all(c.deref_mut())
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let name: String = r.get("name");
+            let ty: String = r.try_get("type").unwrap_or_default();
+            (name, ty.to_ascii_lowercase().contains("blob"))
+        })
+        .filter(|(n, _)| !(t.starts_with("audit_") && n == "id"))
+        .collect())
+}
+
+/// `json_object(...)` over the columns, blobs as hex (NULL stays NULL).
+fn json_expr(cols: &[(String, bool)]) -> String {
+    let parts: Vec<String> = cols
+        .iter()
+        .map(|(n, blob)| {
+            if *blob {
+                format!("'{n}', case when \"{n}\" is null then null else hex(\"{n}\") end")
+            } else {
+                format!("'{n}', \"{n}\"")
+            }
+        })
+        .collect();
+    format!("json_object({})", parts.join(", "))
+}
+
+/// The WHERE clause and binds that find the row a changelog key names.
+fn key_where(t: &Table, pk: &str) -> Option<(String, Vec<KeyBind>)> {
+    match t.name {
+        "user" => Some(("guid=?".into(), vec![KeyBind::Blob(unhex(pk)?)])),
+        "user_token" => Some(("token=?".into(), vec![KeyBind::Text(pk.to_owned())])),
+        "peer" => Some(("id=?".into(), vec![KeyBind::Text(pk.to_owned())])),
+        _ if t.kind == Kind::Audit => {
+            let (d, n) = pk.split_once('\n')?;
+            Some((
+                "device_id=? and nonce=?".into(),
+                vec![KeyBind::Text(d.to_owned()), KeyBind::Text(n.to_owned())],
+            ))
+        }
+        _ => Some(("id=?".into(), vec![KeyBind::Int(pk.parse().ok()?)])),
+    }
+}
+
+enum KeyBind {
+    Text(String),
+    Blob(Vec<u8>),
+    Int(i64),
+}
+
+type Q<'q> = sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>;
+
+fn bind_keys<'q>(mut q: Q<'q>, keys: &'q [KeyBind]) -> Q<'q> {
+    for k in keys {
+        q = match k {
+            KeyBind::Text(s) => q.bind(s.as_str()),
+            KeyBind::Blob(b) => q.bind(b.as_slice()),
+            KeyBind::Int(i) => q.bind(*i),
+        };
+    }
+    q
+}
+
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+// ------------------------------------------------------------------ collect
+
+/// One shipped change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub tbl: String,
+    pub pk: String,
+    /// `U` (row is the current row) or `D` (deleted at `at`).
+    pub op: String,
+    pub at: i64,
+    pub origin: String,
+    pub row: Option<Value>,
+}
+
+impl Change {
+    pub fn to_json(&self) -> Value {
+        json!({"tbl": self.tbl, "pk": self.pk, "op": self.op, "at": self.at,
+               "origin": self.origin, "row": self.row})
+    }
+    pub fn from_json(v: &Value) -> Option<Change> {
+        Some(Change {
+            tbl: v["tbl"].as_str()?.to_owned(),
+            pk: v["pk"].as_str()?.to_owned(),
+            op: v["op"].as_str()?.to_owned(),
+            at: v["at"].as_i64()?,
+            origin: v["origin"].as_str()?.to_owned(),
+            row: v.get("row").filter(|r| r.is_object()).cloned(),
+        })
+    }
+}
+
+/// What a `changes` request gets.
+#[derive(Debug, Default)]
+pub struct Batch {
+    pub changes: Vec<Change>,
+    /// Continue from here.
+    pub next: i64,
+    /// Highest sequence number ever assigned.
+    pub last: i64,
+    pub more: bool,
+    /// The cursor cannot be served (log purged, or from another database).
+    pub reset: bool,
+}
+
+/// Highest sequence number ever assigned (survives deleted rows).
+async fn last_seq(c: &mut DbConn) -> Result<i64, sqlx::Error> {
+    Ok(sqlx::query("select coalesce((select seq from sqlite_sequence where name='qrd_changelog'), 0)")
+        .fetch_one(c.deref_mut())
+        .await?
+        .get(0))
+}
+
+/// Entries after `since`, each with its current row, deduplicated.
+pub async fn collect(db: &Database, since: i64) -> ResultType<Batch> {
+    db.with_conn(|mut c| async move {
+        // One read transaction: the rows match the log they are shipped with.
+        sqlx::query("begin").execute(c.deref_mut()).await?;
+        let r = collect_in(&mut c, since).await;
+        let _ = sqlx::query("commit").execute(c.deref_mut()).await;
+        Ok(r?)
+    })
+    .await
+}
+
+async fn collect_in(c: &mut DbConn, since: i64) -> Result<Batch, sqlx::Error> {
+    let last = last_seq(c).await?;
+    let min: Option<i64> = sqlx::query("select min(seq) from qrd_changelog")
+        .fetch_one(c.deref_mut())
+        .await?
+        .get(0);
+    let first_kept = min.unwrap_or(last + 1);
+    if since > last || since + 1 < first_kept {
+        return Ok(Batch {
+            next: last,
+            last,
+            reset: true,
+            ..Default::default()
+        });
+    }
+    let rows = sqlx::query(
+        "select seq, tbl, pk, op, at, origin from qrd_changelog where seq > ? order by seq limit ?",
+    )
+    .bind(since)
+    .bind(BATCH)
+    .fetch_all(c.deref_mut())
+    .await?;
+    // 29b C9: decoded with try_get, so a log row of the wrong type (a hand
+    // edit, a damaged file) is skipped instead of aborting the server.
+    let next = rows
+        .last()
+        .and_then(|r| r.try_get::<i64, _>(0).ok())
+        .unwrap_or(since);
+    let log: Vec<(String, String, i64, String)> = rows
+        .iter()
+        .filter_map(|r| {
+            let v = (r.try_get(1).ok()?, r.try_get(2).ok()?, r.try_get(4).ok()?, r.try_get(5).ok()?);
+            Some(v)
+        })
+        .collect();
+    if log.len() != rows.len() {
+        log::warn!("cluster: {} changelog row(s) unreadable, skipped", rows.len() - log.len());
+    }
+    // Latest entry per row; each row is shipped once, in log order.
+    let mut latest: HashMap<(String, String), usize> = HashMap::new();
+    for (i, (tbl, pk, _, _)) in log.iter().enumerate() {
+        latest.insert((tbl.clone(), pk.clone()), i);
+    }
+    let mut picks: Vec<usize> = latest.into_values().collect();
+    picks.sort_unstable();
+    let mut cols: HashMap<String, String> = HashMap::new();
+    let mut changes = vec![];
+    for i in picks {
+        let (tbl, pk, at, origin) = log[i].clone();
+        let Some(t) = table(&tbl) else { continue };
+        let Some((wh, keys)) = key_where(t, &pk) else { continue };
+        if !cols.contains_key(&tbl) {
+            let cs = columns(c, &tbl).await?;
+            cols.insert(tbl.clone(), json_expr(&cs));
+        }
+        let sql = format!("select {} from {} where {wh}", cols[&tbl], t.name);
+        let row: Option<String> = bind_keys(sqlx::query(&sql), &keys)
+            .fetch_optional(c.deref_mut())
+            .await?
+            .map(|r| r.get(0));
+        if let Some(row) = row {
+            let row: Value = serde_json::from_str(&row).unwrap_or(Value::Null);
+            let (at, origin) = match t.kind {
+                Kind::Account => (
+                    row["updated_at"].as_i64().unwrap_or(at),
+                    row["origin"].as_str().unwrap_or(&origin).to_owned(),
+                ),
+                _ => (at, origin),
+            };
+            changes.push(Change { tbl, pk, op: "U".into(), at, origin, row: Some(row) });
+            continue;
+        }
+        // Gone: ship the delete only when a tombstone says so (rows removed
+        // by a snapshot or expiry have none, and must not delete anything).
+        let tomb = sqlx::query("select at, origin from qrd_tombstone where tbl=? and pk=?")
+            .bind(&tbl)
+            .bind(&pk)
+            .fetch_optional(c.deref_mut())
+            .await?;
+        if let Some(tr) = tomb {
+            changes.push(Change { tbl, pk, op: "D".into(), at: tr.get(0), origin: tr.get(1), row: None });
+        }
+    }
+    Ok(Batch {
+        more: next < last && rows.len() as i64 >= BATCH,
+        changes,
+        next,
+        last,
+        reset: false,
+    })
+}
+
+// ------------------------------------------------------------------ apply
+
+/// Who this node is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Primary,
+    Backup,
+}
+
+impl Role {
+    pub fn letter(self) -> &'static str {
+        match self {
+            Role::Primary => "P",
+            Role::Backup => "B",
+        }
+    }
+}
+
+/// What applying a batch did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub written: usize,
+    pub deleted: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    /// Tables whose rows changed (the caller reloads what depends on them).
+    pub tables: Vec<String>,
+    /// Same device ID, different installation on the two sides.
+    pub conflicts: Vec<String>,
+    /// Device IDs whose `peer` row was written or deleted (the rendezvous
+    /// cache reloads them, doc 29 cluster audit F14).
+    pub peers: Vec<String>,
+}
+
+fn note_peer(t: &Table, ch: &Change, out: &mut Applied) {
+    if t.name == "peer" {
+        out.peers.push(ch.pk.clone());
+    }
+}
+
+/// Does the remote version (`r_at`, `r_o`) beat the local one?
+pub fn remote_wins(r_at: i64, r_o: &str, l_at: i64, l_o: &str) -> bool {
+    r_at > l_at || (r_at == l_at && r_o == "P" && l_o != "P")
+}
+
+/// Applies `changes` and stores `cursor` under the meta key `cursor_key`, in
+/// one transaction.
+pub async fn apply(
+    db: &Database,
+    me: Role,
+    changes: Vec<Change>,
+    cursor: Option<(String, String)>,
+) -> ResultType<Applied> {
+    db.with_conn_detached(move |mut c| async move {
+        sqlx::query("begin immediate").execute(c.deref_mut()).await?;
+        let r = async {
+            sqlx::query("insert into qrd_repl_ctx(applying) values(1)")
+                .execute(c.deref_mut())
+                .await?;
+            let mut out = Applied::default();
+            let mut cols: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+            for ch in &changes {
+                let Some(t) = table(&ch.tbl) else {
+                    out.skipped += 1;
+                    continue;
+                };
+                if !cols.contains_key(t.name) {
+                    cols.insert(t.name.to_owned(), columns(&mut c, t.name).await?);
+                }
+                match apply_one(&mut c, me, t, ch, &cols[t.name], &mut out).await {
+                    Ok(()) => {}
+                    Err(e) => {
+                        // A constraint failure aborts that statement only.
+                        log::warn!("cluster: cannot apply {} {}: {e}", ch.tbl, short(&ch.pk));
+                        out.failed += 1;
+                    }
+                }
+            }
+            sqlx::query("delete from qrd_repl_ctx").execute(c.deref_mut()).await?;
+            if let Some((k, v)) = &cursor {
+                sqlx::query("insert into qrd_cluster_meta(k, v) values(?, ?) on conflict(k) do update set v=excluded.v")
+                    .bind(k)
+                    .bind(v)
+                    .execute(c.deref_mut())
+                    .await?;
+            }
+            out.tables.sort();
+            out.tables.dedup();
+            Ok::<_, sqlx::Error>(out)
+        }
+        .await;
+        crate::database::finish_tx(&mut c, r).await
+    })
+    .await
+}
+
+/// Key for logs: never a whole token hash.
+fn short(pk: &str) -> String {
+    pk.chars().take(12).collect::<String>().replace('\n', "/")
+}
+
+async fn apply_one(
+    c: &mut DbConn,
+    me: Role,
+    t: &Table,
+    ch: &Change,
+    cols: &[(String, bool)],
+    out: &mut Applied,
+) -> Result<(), sqlx::Error> {
+    if t.kind == Kind::Config && (me != Role::Backup || ch.origin != "P") {
+        // Cluster configuration only flows from the primary.
+        out.skipped += 1;
+        return Ok(());
+    }
+    let Some((wh, keys)) = key_where(t, &ch.pk) else {
+        out.skipped += 1;
+        return Ok(());
+    };
+    if let Err(why) = change_sane(t, ch, crate::qrd::now_ms() as i64) {
+        log::warn!("cluster: change to {}/{} skipped: {why}", t.name, short(&ch.pk));
+        out.skipped += 1;
+        return Ok(());
+    }
+    // S6b, doc 29 cluster audit F4: the backup never creates or deletes
+    // accounts, nor changes their password, name, status or admin flag (it
+    // refuses those writes). The primary keeps its own values of those columns
+    // whatever a backup row says, and ignores account creation and deletion
+    // from the backup: a tampered or confused backup cannot make an admin.
+    let filtered;
+    let ch = if me == Role::Primary && ch.origin == "B" && t.name == "user" {
+        let cols_json = PRIMARY_ONLY_USER_COLS
+            .iter()
+            .map(|k| format!("'{k}', \"{k}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let local: Option<Value> = bind_keys(
+            sqlx::query(&format!("select json_object({cols_json}) from {} where {wh}", t.name)),
+            &keys,
+        )
+        .fetch_optional(c.deref_mut())
+        .await?
+        .and_then(|r| r.try_get::<String, _>(0).ok())
+        .and_then(|s| serde_json::from_str(&s).ok());
+        let exists = local.is_some();
+        if ch.op == "D" || !exists {
+            log::warn!(
+                "cluster: the backup {} account {}; ignored (only the primary does that)",
+                if ch.op == "D" { "deleted" } else { "created" },
+                short(&ch.pk)
+            );
+            out.skipped += 1;
+            return Ok(());
+        }
+        let mut c2 = ch.clone();
+        // Overwritten with the local values (not left out: the upsert's
+        // insert half needs every NOT NULL column).
+        if let (Some(Value::Object(m)), Some(Value::Object(l))) = (c2.row.as_mut(), local) {
+            for k in PRIMARY_ONLY_USER_COLS {
+                match l.get(*k) {
+                    Some(v) => m.insert((*k).to_owned(), v.clone()),
+                    None => m.remove(*k),
+                };
+            }
+        }
+        filtered = c2;
+        &filtered
+    } else {
+        ch
+    };
+    if t.kind == Kind::Account {
+        let local = bind_keys(
+            sqlx::query(&format!("select updated_at, origin from {} where {wh}", t.name)),
+            &keys,
+        )
+        .fetch_optional(c.deref_mut())
+        .await?
+        .map(|r| at_origin(&r, t.name, &ch.pk));
+        let tomb = sqlx::query("select at, origin from qrd_tombstone where tbl=? and pk=?")
+            .bind(t.name)
+            .bind(&ch.pk)
+            .fetch_optional(c.deref_mut())
+            .await?
+            .map(|r| at_origin(&r, "qrd_tombstone", &ch.pk));
+        if ch.op == "D" {
+            if let Some((l_at, l_o)) = &local {
+                if !remote_wins(ch.at, &ch.origin, *l_at, l_o) {
+                    out.skipped += 1;
+                    return Ok(());
+                }
+                bind_keys(sqlx::query(&format!("delete from {} where {wh}", t.name)), &keys)
+                    .execute(c.deref_mut())
+                    .await?;
+                out.deleted += 1;
+                out.tables.push(t.name.to_owned());
+                note_peer(t, ch, out);
+            }
+            if tomb.map(|(a, o)| remote_wins(ch.at, &ch.origin, a, &o)).unwrap_or(true) {
+                sqlx::query("insert or replace into qrd_tombstone(tbl, pk, at, origin) values(?, ?, ?, ?)")
+                    .bind(t.name)
+                    .bind(&ch.pk)
+                    .bind(ch.at)
+                    .bind(&ch.origin)
+                    .execute(c.deref_mut())
+                    .await?;
+            }
+            return Ok(());
+        }
+        if let Some((a, o)) = &tomb {
+            if !remote_wins(ch.at, &ch.origin, *a, o) {
+                out.skipped += 1;
+                return Ok(());
+            }
+        }
+        if let Some((l_at, l_o)) = &local {
+            if !remote_wins(ch.at, &ch.origin, *l_at, l_o) {
+                out.skipped += 1;
+                return Ok(());
+            }
+        }
+        if t.name == "peer" {
+            if let Some(skip) = peer_conflict(c, ch, out).await? {
+                if skip {
+                    out.skipped += 1;
+                    return Ok(());
+                }
+            }
+        }
+        if t.name == "user_token" && ch.row.as_ref().map(|r| r["kind"] == "web").unwrap_or(false) {
+            out.skipped += 1;
+            return Ok(());
+        }
+    } else if ch.op == "D" {
+        bind_keys(sqlx::query(&format!("delete from {} where {wh}", t.name)), &keys)
+            .execute(c.deref_mut())
+            .await?;
+        out.deleted += 1;
+        out.tables.push(t.name.to_owned());
+        note_peer(t, ch, out);
+        return Ok(());
+    }
+    let Some(row) = ch.row.as_ref().and_then(|r| r.as_object()) else {
+        out.skipped += 1;
+        return Ok(());
+    };
+    upsert(c, t, row, cols).await?;
+    if t.kind != Kind::Audit {
+        sqlx::query("delete from qrd_tombstone where tbl=? and pk=?")
+            .bind(t.name)
+            .bind(&ch.pk)
+            .execute(c.deref_mut())
+            .await?;
+    }
+    out.written += 1;
+    out.tables.push(t.name.to_owned());
+    note_peer(t, ch, out);
+    Ok(())
+}
+
+/// `user` columns only the primary changes (doc 29 cluster audit F4).
+pub const PRIMARY_ONLY_USER_COLS: &[&str] =
+    &["name", "password", "email", "status", "is_admin", "created_at"];
+
+/// `(updated_at|at, origin)` of a local row. A value of the wrong type (left
+/// by an older build or a bad peer) reads as `(0, "")` -- the remote change
+/// wins -- instead of panicking (doc 29, cluster audit F2).
+fn at_origin(r: &sqlx::sqlite::SqliteRow, tbl: &str, pk: &str) -> (i64, String) {
+    let at = r.try_get::<Option<i64>, _>(0);
+    let o = r.try_get::<Option<String>, _>(1);
+    if at.is_err() || o.is_err() {
+        log::warn!("cluster: {tbl}/{} has a malformed updated_at/origin", short(pk));
+    }
+    (
+        at.ok().flatten().unwrap_or(0),
+        o.ok().flatten().unwrap_or_default(),
+    )
+}
+
+/// Whether a peer's change is well-formed enough to apply: a known origin, a
+/// time not in the future (beyond [`AT_AHEAD_MS`]), and row values of types
+/// our columns hold -- an `updated_at` that is an integer (the change's own
+/// time, for account rows), a peer `created_at` that is text, no number SQLite
+/// would store as a float or that does not fit an i64.
+pub(crate) fn change_sane(t: &Table, ch: &Change, now_ms: i64) -> Result<(), String> {
+    if ch.origin != "P" && ch.origin != "B" {
+        return Err(format!("origin {:?}", ch.origin));
+    }
+    if ch.at < 0 || ch.at > now_ms + AT_AHEAD_MS {
+        return Err(format!("time {} out of range", ch.at));
+    }
+    if ch.op != "U" && ch.op != "D" {
+        return Err(format!("op {:?}", ch.op));
+    }
+    let Some(row) = ch.row.as_ref().and_then(|r| r.as_object()) else {
+        return Ok(());
+    };
+    for (k, v) in row {
+        match (k.as_str(), v) {
+            ("updated_at", Value::Number(n)) => match n.as_i64() {
+                Some(a) if t.kind != Kind::Account || a == ch.at => {}
+                _ => return Err(format!("updated_at {n}")),
+            },
+            ("updated_at", Value::Null) if t.kind != Kind::Account => {}
+            ("updated_at", other) => return Err(format!("updated_at {other}")),
+            // peer.created_at is a datetime text; it decides conflicts.
+            ("created_at", Value::String(_) | Value::Null) if t.name == "peer" => {}
+            ("created_at", other) if t.name == "peer" => {
+                return Err(format!("created_at {other}"))
+            }
+            ("origin", Value::String(o)) if o == "P" || o == "B" => {}
+            ("origin", Value::Null) => {}
+            ("origin", other) => return Err(format!("origin {other}")),
+            (_, Value::Number(n)) if n.as_i64().is_none() => {
+                // Only `mbps` style measurements are floats; none of them
+                // is a key or a time.
+                if !n.as_f64().map_or(false, f64::is_finite) || k.ends_with("_at") {
+                    return Err(format!("{k} {n}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The same device ID with a different installation (uuid) on the two
+/// sides: the one registered first stays. `Some(true)`: keep the local row.
+async fn peer_conflict(c: &mut DbConn, ch: &Change, out: &mut Applied) -> Result<Option<bool>, sqlx::Error> {
+    let Some(row) = &ch.row else { return Ok(None) };
+    let local = sqlx::query("select hex(uuid), hex(pk), created_at from peer where id=?")
+        .bind(&ch.pk)
+        .fetch_optional(c.deref_mut())
+        .await?;
+    let Some(l) = local else { return Ok(None) };
+    let (l_uuid, l_pk, l_created): (String, String, String) = (
+        l.try_get::<Option<String>, _>(0).ok().flatten().unwrap_or_default(),
+        l.try_get::<Option<String>, _>(1).ok().flatten().unwrap_or_default(),
+        l.try_get::<Option<String>, _>(2).ok().flatten().unwrap_or_default(),
+    );
+    let r_uuid = row["uuid"].as_str().unwrap_or("");
+    let r_pk = row["pk"].as_str().unwrap_or("");
+    if l_uuid.eq_ignore_ascii_case(r_uuid) || l_pk.eq_ignore_ascii_case(r_pk) || l_uuid.is_empty() {
+        return Ok(None);
+    }
+    let r_created = row["created_at"].as_str().unwrap_or("");
+    out.conflicts.push(ch.pk.clone());
+    Ok(Some(!r_created.is_empty() && l_created.as_str() <= r_created))
+}
+
+/// Insert or update `row` by the table's conflict target.
+async fn upsert(
+    c: &mut DbConn,
+    t: &Table,
+    row: &Map<String, Value>,
+    cols: &[(String, bool)],
+) -> Result<(), sqlx::Error> {
+    let use_cols: Vec<&(String, bool)> = cols.iter().filter(|(n, _)| row.contains_key(n)).collect();
+    if use_cols.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = use_cols.iter().map(|(n, _)| format!("\"{n}\"")).collect();
+    let marks = vec!["?"; use_cols.len()].join(", ");
+    let action = match t.kind {
+        Kind::Audit if t.name == "audit_alarm" => "do update set
+            handled_at=coalesce(audit_alarm.handled_at, excluded.handled_at),
+            handled_by=coalesce(audit_alarm.handled_by, excluded.handled_by)"
+            .to_owned(),
+        Kind::Audit => "do nothing".to_owned(),
+        _ => format!(
+            "do update set {}",
+            names
+                .iter()
+                .map(|n| format!("{n}=excluded.{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    if t.kind == Kind::Config {
+        // A name may have moved to another id on the primary.
+        if let (Some(name), Some(id)) = (row.get("name").and_then(|v| v.as_str()), row.get("id").and_then(|v| v.as_i64())) {
+            sqlx::query(&format!("delete from {} where name=? and id<>?", t.name))
+                .bind(name)
+                .bind(id)
+                .execute(c.deref_mut())
+                .await?;
+        }
+    }
+    let sql = format!(
+        "insert into {}({}) values({marks}) on conflict({}) {action}",
+        t.name,
+        names.join(", "),
+        t.conflict
+    );
+    let mut q = sqlx::query(&sql);
+    for (n, blob) in use_cols {
+        let v = &row[n.as_str()];
+        q = match v {
+            Value::Null => q.bind(None::<String>),
+            Value::String(s) if *blob => q.bind(unhex(s).unwrap_or_default()),
+            Value::String(s) => q.bind(s.clone()),
+            Value::Bool(b) => q.bind(*b as i64),
+            Value::Number(x) => match x.as_i64() {
+                Some(i) => q.bind(i),
+                None => q.bind(x.as_f64().unwrap_or(0.0)),
+            },
+            other => q.bind(other.to_string()),
+        };
+    }
+    q.execute(c.deref_mut()).await?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------ snapshot
+
+/// Every mirrored row of the account and configuration tables, with the log
+/// position it matches. Audit history is not included: it mirrors from here on.
+pub async fn snapshot(db: &Database) -> ResultType<Value> {
+    // Doc 29 cluster audit F13: only the raw rows are read inside the read
+    // transaction (one pooled connection); parsing them into one big JSON
+    // value happens after it ends.
+    let (last, raw, tombs) = db
+        .with_conn(|mut c| async move {
+            sqlx::query("begin").execute(c.deref_mut()).await?;
+            let r = async {
+                let last = last_seq(&mut c).await?;
+                let mut raw: Vec<(&'static str, Vec<String>)> = vec![];
+                for t in TABLES.iter().filter(|t| t.kind != Kind::Audit) {
+                    let cs = columns(&mut c, t.name).await?;
+                    let wh = t.cond.map(|w| format!(" where {}", w.replace("{r}.", ""))).unwrap_or_default();
+                    let rows: Vec<String> = sqlx::query(&format!("select {} from {}{wh}", json_expr(&cs), t.name))
+                        .fetch_all(c.deref_mut())
+                        .await?
+                        .iter()
+                        .filter_map(|r| r.try_get::<String, _>(0).ok())
+                        .collect();
+                    raw.push((t.name, rows));
+                }
+                let tombs: Vec<Value> = sqlx::query("select tbl, pk, at, origin from qrd_tombstone")
+                    .fetch_all(c.deref_mut())
+                    .await?
+                    .iter()
+                    .filter_map(|r| {
+                        Some(json!([
+                            r.try_get::<String, _>(0).ok()?,
+                            r.try_get::<String, _>(1).ok()?,
+                            r.try_get::<i64, _>(2).ok()?,
+                            r.try_get::<String, _>(3).ok()?
+                        ]))
+                    })
+                    .collect();
+                Ok::<_, sqlx::Error>((last, raw, tombs))
+            }
+            .await;
+            let _ = sqlx::query("commit").execute(c.deref_mut()).await;
+            Ok(r?)
+        })
+        .await?;
+    let mut tables = Map::new();
+    for (name, rows) in raw {
+        let rows: Vec<Value> = rows.iter().filter_map(|r| serde_json::from_str(r).ok()).collect();
+        tables.insert(name.to_owned(), Value::Array(rows));
+    }
+    Ok(json!({"seq": last, "tables": tables, "tombstones": tombs}))
+}
+
+/// Rows of a snapshot table that pass the same checks as single changes
+/// (doc 29 cluster audit F2, F13: done before the write transaction, so the
+/// backup's write lock is held for the writes only).
+fn sane_snapshot_rows(t: &Table, rows: &[Value], now_ms: i64) -> Vec<Map<String, Value>> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut bad = 0usize;
+    for row in rows {
+        let Some(o) = row.as_object() else {
+            bad += 1;
+            continue;
+        };
+        let ch = Change {
+            tbl: t.name.to_owned(),
+            pk: String::new(),
+            op: "U".into(),
+            at: if t.kind == Kind::Account { o.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(-1) } else { 0 },
+            origin: o.get("origin").and_then(|v| v.as_str()).unwrap_or("P").to_owned(),
+            row: Some(row.clone()),
+        };
+        if change_sane(t, &ch, now_ms).is_ok() {
+            out.push(o.clone());
+        } else {
+            bad += 1;
+        }
+    }
+    if bad > 0 {
+        log::warn!("cluster: snapshot: {bad} malformed {} row(s) skipped", t.name);
+    }
+    out
+}
+
+/// Replaces the mirrored tables with a snapshot (backup only). Web-console
+/// sessions of accounts that no longer exist go too; the local changelog is
+/// cleared, so the primary resets its cursor instead of re-reading rows the
+/// snapshot replaced.
+pub async fn apply_snapshot(db: &Database, snap: Value, cursor: (String, String)) -> ResultType<usize> {
+    let Some(tables) = snap["tables"].as_object().cloned() else {
+        bail!("snapshot without tables");
+    };
+    for t in ["user", "user_token", "peer"] {
+        if !tables.get(t).map(|v| v.is_array()).unwrap_or(false) {
+            bail!("snapshot without {t}");
+        }
+    }
+    let tombs = snap["tombstones"].as_array().cloned().unwrap_or_default();
+    let now = crate::qrd::now_ms() as i64;
+    let checked: Vec<(&'static Table, Vec<Map<String, Value>>)> = TABLES
+        .iter()
+        .filter(|t| t.kind != Kind::Audit)
+        .filter_map(|t| {
+            let rows = tables.get(t.name)?.as_array()?;
+            Some((t, sane_snapshot_rows(t, rows, now)))
+        })
+        .collect();
+    drop(tables);
+    let started = std::time::Instant::now();
+    let r = db.with_conn_detached(move |mut c| async move {
+        sqlx::query("begin immediate").execute(c.deref_mut()).await?;
+        let r = async {
+            sqlx::query("insert into qrd_repl_ctx(applying) values(1)")
+                .execute(c.deref_mut())
+                .await?;
+            let mut n = 0usize;
+            for (t, rows) in &checked {
+                let wh = t.cond.map(|w| format!(" where {}", w.replace("{r}.", ""))).unwrap_or_default();
+                sqlx::query(&format!("delete from {}{wh}", t.name))
+                    .execute(c.deref_mut())
+                    .await?;
+                let cs = columns(&mut c, t.name).await?;
+                for o in rows {
+                    upsert(&mut c, t, o, &cs).await?;
+                    n += 1;
+                }
+            }
+            sqlx::query("delete from user_token where kind='web' and user_guid not in (select guid from user)")
+                .execute(c.deref_mut())
+                .await?;
+            sqlx::query("delete from qrd_tombstone").execute(c.deref_mut()).await?;
+            for tb in &tombs {
+                if let (Some(t), Some(pk), Some(at), Some(o)) =
+                    (tb[0].as_str(), tb[1].as_str(), tb[2].as_i64(), tb[3].as_str())
+                {
+                    sqlx::query("insert or replace into qrd_tombstone(tbl, pk, at, origin) values(?, ?, ?, ?)")
+                        .bind(t)
+                        .bind(pk)
+                        .bind(at)
+                        .bind(o)
+                        .execute(c.deref_mut())
+                        .await?;
+                }
+            }
+            sqlx::query("delete from qrd_changelog").execute(c.deref_mut()).await?;
+            sqlx::query("delete from qrd_repl_ctx").execute(c.deref_mut()).await?;
+            sqlx::query("insert into qrd_cluster_meta(k, v) values(?, ?) on conflict(k) do update set v=excluded.v")
+                .bind(&cursor.0)
+                .bind(&cursor.1)
+                .execute(c.deref_mut())
+                .await?;
+            Ok::<_, sqlx::Error>(n)
+        }
+        .await;
+        crate::database::finish_tx(&mut c, r).await
+    })
+    .await;
+    log::info!("cluster: snapshot written in {} ms (write lock held)", started.elapsed().as_millis());
+    r
+}
+
+// ------------------------------------------------------------------ upkeep
+
+/// Drops changelog entries older than 7 days and tombstones older than 30.
+pub async fn purge(db: &Database, now_ms: i64) -> ResultType<(u64, u64)> {
+    db.with_conn(|mut c| async move {
+        let a = sqlx::query("delete from qrd_changelog where at < ?")
+            .bind(now_ms - LOG_KEEP_MS)
+            .execute(c.deref_mut())
+            .await?
+            .rows_affected();
+        let b = sqlx::query("delete from qrd_tombstone where at < ?")
+            .bind(now_ms - TOMB_KEEP_MS)
+            .execute(c.deref_mut())
+            .await?
+            .rows_affected();
+        Ok((a, b))
+    })
+    .await
+}
+
+/// Log position and size, for status pages.
+pub async fn log_stats(db: &Database) -> ResultType<(i64, i64)> {
+    db.with_conn(|mut c| async move {
+        let last = last_seq(&mut c).await?;
+        let n: i64 = sqlx::query("select count(*) from qrd_changelog")
+            .fetch_one(c.deref_mut())
+            .await?
+            .get(0);
+        Ok((last, n))
+    })
+    .await
+}
+
+/// Writes this node's origin letter (read by the triggers).
+pub async fn set_origin(db: &Database, me: Role) -> ResultType<()> {
+    meta_set(db, "origin", me.letter()).await
+}

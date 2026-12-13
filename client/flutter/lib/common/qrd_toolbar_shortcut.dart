@@ -24,6 +24,10 @@ bool qrdIsToolbarShortcut(LogicalKeyboardKey key,
 class QrdToolbarShortcut {
   bool _down = false;
 
+  /// Forget a pending press, e.g. when the session window loses focus and
+  /// the key-up of M may never be delivered (29d [10]).
+  void reset() => _down = false;
+
   /// `down`: a first key-down; `up`: a key-up (neither: a repeat). Returns
   /// true when the event is consumed here; calls `fire` once per press.
   bool handle(LogicalKeyboardKey key,

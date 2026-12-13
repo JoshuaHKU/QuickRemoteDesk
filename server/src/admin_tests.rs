@@ -236,8 +236,12 @@ async fn pages_carry_security_headers() {
     assert!(h["content-type"].to_str().unwrap().starts_with("text/html"));
     let html = String::from_utf8(b).unwrap();
     assert!(html.contains("data-page=\"audit\""));
-    // Nothing inline for the CSP to block, nothing external.
-    assert!(!html.contains("<script>") && !html.contains("style=") && !html.contains("http"));
+    // Nothing inline for the CSP to block, nothing external: the only URLs
+    // are the footer's plain links to the source and the licence (AGPL §13).
+    let rest = html
+        .replace("https://github.com/JoshuaHKU/QuickRemoteDesk", "")
+        .replace("https://www.gnu.org/licenses/agpl-3.0.html", "");
+    assert!(!html.contains("<script>") && !html.contains("style=") && !rest.contains("http"));
     let (s, _, b) = get(&t, "/admin/static/i18n.json", None).await;
     assert_eq!(s, StatusCode::OK);
     let v: Value = serde_json::from_slice(&b).unwrap();
@@ -1124,6 +1128,15 @@ fn helpers() {
             assert!(v[l][format!("nav_{p}")].is_string(), "{l} nav_{p}");
         }
     }
+    // AGPL §13 (doc 31 §3): every console page links to the source.
+    for html in [
+        include_str!("admin_web/shell.html"),
+        include_str!("admin_web/login.html"),
+    ] {
+        assert!(html.contains("https://github.com/JoshuaHKU/QuickRemoteDesk"));
+        assert!(html.contains("AGPL-3.0"));
+    }
+    assert!(v["zh"]["source_code"].is_string() && v["en"]["source_code"].is_string());
 }
 
 // ------------------------------------------------------------------ console writes added in b31
@@ -1724,5 +1737,62 @@ fn lan_entries() {
     assert_eq!(admin::lan_entry("fe80::1").unwrap().to_string(), "fe80::1/128");
     for bad in ["172.32.0.1", "172.0.0.0/8", "100.64.0.1", "2408::1", "fc00::/6", "192.168.1.1/33", ""] {
         assert!(admin::lan_entry(bad).is_none(), "{bad}");
+    }
+}
+
+/// S6b (doc 17 §3.3): backup ID servers are edited on the primary; on a
+/// backup the console refuses primary-only writes but still binds devices.
+#[tokio::test]
+async fn idsrv_actions_and_backup_refusals() {
+    let _e = Env::on();
+    let t = setup().await;
+    let (c, x) = session(&t).await;
+    let a = |v: Value| act(&t, Some(&c), Some(&x), v);
+    let (s, v) = a(json!({"action": "idsrv_add", "password": PW, "name": "st-server", "addr": "[2409:8a55::1]:41116"})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = a(json!({"action": "idsrv_add", "password": PW, "name": "x", "addr": "2409:8a55::1"})).await;
+    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_addr")));
+    let (s, v) = a(json!({"action": "idsrv_add", "password": PW, "name": "st-server", "addr": "b.example.com:1"})).await;
+    assert_eq!((s, v["error"].as_str()), (StatusCode::CONFLICT, Some("idsrv_exists")));
+    let (s, _, b) = get(&t, "/admin/api/idsrv", Some(&c)).await;
+    assert_eq!(s, StatusCode::OK);
+    let d: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(d["items"][0]["api"], "https://[2409:8a55::1]:41120");
+    assert_eq!(d["role"], "primary");
+    let id = d["items"][0]["id"].as_i64().unwrap();
+    let (s, _) = a(json!({"action": "idsrv_disable", "password": PW, "id": id})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(crate::cluster::idsrv::caps(&t.db).await.is_empty());
+
+    crate::cluster::set_test_role(Some(crate::cluster::Role::Backup));
+    let (_s, _, b) = get(&t, "/admin/api/me", Some(&c)).await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["role"], "backup");
+    for body in [
+        json!({"action": "idsrv_enable", "id": id}),
+        json!({"action": "user_create", "name": "eve", "new_password": "long enough pw 1"}),
+        json!({"action": "user_passwd", "name": "boss", "new_password": "long enough pw 1"}),
+        json!({"action": "relay_add", "name": "r", "addr": "r.example.com:41117"}),
+        json!({"action": "release_promote", "platform": "windows", "build": 1}),
+    ] {
+        let mut b = body.clone();
+        b["password"] = json!(PW);
+        let (s, v) = a(b).await;
+        assert_eq!((s, v["error"].as_str()), (StatusCode::CONFLICT, Some("backup_readonly")), "{body}");
+    }
+    assert!(t.db.get_user_by_name("eve").await.unwrap().is_none());
+    // Per-server and mirrored-but-allowed writes still work.
+    let (s, v) = a(json!({"action": "allow_add", "password": PW, "cidr": "192.168.7.0/24"})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    crate::cluster::set_test_role(None);
+}
+
+#[test]
+fn primary_only_actions() {
+    for a in ["user_create", "user_passwd", "user_enable", "user_disable", "release_promote",
+        "release_withdraw", "device_channel", "device_update_push", "relay_add", "relay_token", "idsrv_remove"] {
+        assert!(admin::primary_only_action(a), "{a}");
+    }
+    for a in ["device_bind", "device_unbind", "device_macs", "alarm_handle", "relay_test", "ddns_save", "allow_add"] {
+        assert!(!admin::primary_only_action(a), "{a}");
     }
 }

@@ -45,9 +45,15 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();
-  // Remove possible trailing whitespace from command line arguments
+  // Utf8FromUtf16 converts with length -1, so each argument ends with the
+  // '\0' it copied. '\0' is not in the set below, so find_last_not_of finds
+  // that '\0' and erase(p) removes it (and nothing else): do not change this
+  // to erase(p + 1), which keeps the '\0' and breaks the "--cm" match below.
+  // A failed conversion gives an empty string and npos, and erase(npos)
+  // would throw (and terminate, exceptions are off): skip it (doc 29d [16]).
   for (auto& argument : command_line_arguments) {
-    argument.erase(argument.find_last_not_of(" \n\r\t"));
+    const auto p = argument.find_last_not_of(" \n\r\t");
+    if (p != std::string::npos) argument.erase(p);
   }
 
   int args_len = 0;

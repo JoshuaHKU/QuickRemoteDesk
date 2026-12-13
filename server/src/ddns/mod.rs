@@ -852,6 +852,29 @@ async fn check_family(db: &Database, c: &Config, family: u8, s: &mut State) -> O
                 log_line(&c.name, family, "warn", n);
             }
             let ip = p.ip.to_string();
+            // Inbound check (§4.4, step three): the cluster peer connects to
+            // the address from outside. Again when the address changed, when
+            // it was never checked, and every 10th check after a failure.
+            let port = crate::cluster::net::probe_port();
+            let changed = s.last_ip.as_deref() != Some(ip.as_str());
+            let due = changed || s.in_ok.is_none() || (s.in_ok == Some(false) && s.since_compare % 10 == 0);
+            if crate::cluster::enabled() && port > 0 && due {
+                let before = s.in_ok;
+                if changed {
+                    s.in_ok = None;
+                }
+                if let Some(ok) = crate::cluster::probe_inbound(p.ip, port).await {
+                    s.in_ok = Some(ok);
+                    if !ok && before != Some(false) {
+                        log_line(
+                            &c.name,
+                            family,
+                            "warn",
+                            &format!("the cluster peer cannot connect to {ip}:{port}; the firewall may not let it in"),
+                        );
+                    }
+                }
+            }
             if !needs_sync(s, &ip, c.compare_every) {
                 s.since_compare += 1;
                 s.next_try = None;

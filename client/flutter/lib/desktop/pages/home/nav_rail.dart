@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/common/widgets/qrd_features.dart';
+import 'package:flutter_hbb/common/widgets/qrd_lan.dart';
+import 'package:flutter_hbb/common/widgets/qrd_server_setup.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
@@ -52,10 +54,15 @@ bool _navTouched = false;
 /// has already picked a page.
 void qrdSelectDefaultNav() {
   final signedIn = gFFI.userModel.userName.value.isNotEmpty;
-  qrdSelectNav(signedIn ? QrdNav.devices : QrdNav.home);
-  if (!signedIn) {
+  // Doc 30 (b50): LAN mode opens on the LAN page.
+  final lanMode = qrdRefreshLanMode();
+  qrdSelectNav(qrdDefaultNavFor(lanMode: lanMode, signedIn: signedIn));
+  if (!signedIn && !lanMode) {
     once(gFFI.userModel.userName, (String v) {
-      if (!_navTouched && v.isNotEmpty && qrdNav.value == QrdNav.home) {
+      if (!_navTouched &&
+          v.isNotEmpty &&
+          qrdNav.value == QrdNav.home &&
+          !qrdLanMode.value) {
         qrdSelectNav(QrdNav.devices);
       }
     });
@@ -73,6 +80,11 @@ class QrdNavRail extends StatelessWidget {
   Widget build(BuildContext context) {
     final lanEnabled = !isWeb &&
         bind.mainGetLocalOption(key: "disable-discovery-panel") != "Y";
+    return Obx(() => _build(context, lanEnabled, qrdLanMode.value));
+  }
+
+  Widget _build(BuildContext context, bool lanPanel, bool lanMode) {
+    final navs = qrdVisibleNavs(lanMode: lanMode, lanPanel: lanPanel);
     return Container(
       width: width,
       color: Theme.of(context).colorScheme.surfaceContainerLow,
@@ -89,23 +101,26 @@ class QrdNavRail extends StatelessWidget {
           ]).paddingOnly(left: 8, bottom: 14),
           _item(context, QrdNav.home, Icons.home_outlined, Icons.home,
               'qrd_nav_home'),
-          _item(context, QrdNav.devices, Icons.devices_outlined, Icons.devices,
-              'qrd_nav_devices'),
+          if (navs.contains(QrdNav.devices))
+            _item(context, QrdNav.devices, Icons.devices_outlined,
+                Icons.devices, 'qrd_nav_devices'),
           _item(context, QrdNav.recent, Icons.history, Icons.history,
               'Recent sessions'),
           _item(context, QrdNav.favorites, Icons.star_outline, Icons.star,
               'Favorites'),
-          if (lanEnabled)
+          if (navs.contains(QrdNav.lan))
             _item(context, QrdNav.lan, Icons.lan_outlined, Icons.lan,
                 'qrd_nav_lan'),
           const SizedBox(height: 4),
           _button(context, Icons.settings_outlined, 'Settings',
               () => DesktopTabPage.onAddSetting()),
           const Spacer(),
-          CompositedTransformTarget(
-            link: qrdUpdatePillLink,
-            child: const QrdUpdatePill(),
-          ),
+          // Updates come from the server: none in LAN mode.
+          if (qrdShowServerUi(lanMode: lanMode))
+            CompositedTransformTarget(
+              link: qrdUpdatePillLink,
+              child: const QrdUpdatePill(),
+            ),
           const Divider(height: 1),
           const _AccountBox(),
         ],
@@ -138,18 +153,12 @@ class QrdNavRail extends StatelessWidget {
       BuildContext context, IconData icon, String label, VoidCallback onTap,
       {bool selected = false}) {
     final fg = selected
-        ? (MyTheme.currentThemeMode() == ThemeMode.dark
-            ? MyTheme.accentDark
-            : MyTheme.accentTintText)
+        ? MyTheme.tintText(context)
         : Theme.of(context).textTheme.bodyMedium?.color;
     return Padding(
       padding: const EdgeInsets.only(bottom: 2),
       child: Material(
-        color: selected
-            ? (MyTheme.currentThemeMode() == ThemeMode.dark
-                ? MyTheme.accent.withOpacity(0.18)
-                : MyTheme.accentTint)
-            : Colors.transparent,
+        color: selected ? MyTheme.tint(context) : Colors.transparent,
         borderRadius: BorderRadius.circular(8),
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
@@ -159,7 +168,9 @@ class QrdNavRail extends StatelessWidget {
             child: Row(children: [
               Icon(icon,
                   size: 18,
-                  color: selected ? MyTheme.accent : Colors.grey.shade500),
+                  color: selected
+                      ? MyTheme.accentFg(context)
+                      : Colors.grey.shade500),
               const SizedBox(width: 10),
               Expanded(
                 child: Text(translate(label),
@@ -187,11 +198,21 @@ class _AccountBox extends StatefulWidget {
 
 class _AccountBoxState extends State<_AccountBox> {
   String _server = '';
+  Worker? _serverWorker;
 
   @override
   void initState() {
     super.initState();
     _load();
+    // 29d [12]: refresh after the wizard / settings save a server, instead
+    // of calling FFI on every build.
+    _serverWorker = ever(qrdServerConfigRev, (_) => _load());
+  }
+
+  @override
+  void dispose() {
+    _serverWorker?.dispose();
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -202,7 +223,6 @@ class _AccountBoxState extends State<_AccountBox> {
 
   @override
   Widget build(BuildContext context) {
-    _load();
     final small = TextStyle(
         fontSize: 12, color: Theme.of(context).textTheme.bodySmall?.color);
     return Padding(
@@ -217,19 +237,20 @@ class _AccountBoxState extends State<_AccountBox> {
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                       fontWeight: FontWeight.w600, fontSize: 13))
-            else if (!bind.isDisableAccount())
+            else if (!bind.isDisableAccount() &&
+                qrdShowServerUi(lanMode: qrdLanMode.value))
               InkWell(
                 onTap: () => loginDialog(),
                 child: Text(
                     '${translate('qrd_not_signed_in')} · ${translate('Login')}',
                     style: TextStyle(
                         fontSize: 13,
-                        color: MyTheme.accent,
+                        color: MyTheme.accentFg(context),
                         decoration: TextDecoration.underline)),
               ),
             Text(
                 _server.isEmpty
-                    ? translate('qrd_server_not_configured')
+                    ? qrdNoServerStatus()
                     : _server,
                 overflow: TextOverflow.ellipsis,
                 style: small),

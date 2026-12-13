@@ -100,6 +100,11 @@ pub const SEC30: Duration = Duration::from_secs(30);
 /// b45: prefix of a `request_relay` error meaning the relay could not be
 /// reached (as opposed to the server refusing), so another relay may work.
 const RELAY_UNREACHABLE: &str = "relay unreachable";
+/// b50 (doc 17 §2.5): how long a relay may take to pair us with the peer
+/// (the peer's first frame arriving) before the next relay the server
+/// offered is tried. Only used while there is a next one; the last relay
+/// keeps the handshake's own `READ_TIMEOUT`.
+const RELAY_PAIR_TIMEOUT_MS: u64 = 30_000;
 const RESTART_REMOTE_DEVICE_GRACE: Duration = Duration::from_secs(5 * 60);
 pub const VIDEO_QUEUE_SIZE: usize = 120;
 const MAX_DECODE_FAIL_COUNTER: usize = 3;
@@ -204,6 +209,7 @@ impl Client {
             Option<Vec<u8>>,
             Option<KcpStream>,
             &'static str,
+            Option<SocketAddr>,
         ),
         (i32, String),
     )> {
@@ -249,6 +255,7 @@ impl Client {
             Option<Vec<u8>>,
             Option<KcpStream>,
             &'static str,
+            Option<SocketAddr>,
         ),
         (i32, String),
         bool,
@@ -256,16 +263,64 @@ impl Client {
         if config::is_incoming_only() {
             bail!("Incoming only mode");
         }
+        interface.get_lch().write().unwrap().qrd_lan = None;
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
+            let mut addr = check_port(peer, RELAY_PORT + 1);
+            // Doc 30 (b50): the encrypted LAN port first. Without a typed
+            // port, nothing secure answering falls back to the plaintext
+            // 21118 (decision 4A; the C-1 prompt follows).
+            let mut secure_failed = false;
+            if let Some((target, explicit)) = crate::qrd_lan::secure_target(peer) {
+                let ms = if explicit {
+                    CONNECT_TIMEOUT
+                } else {
+                    crate::qrd_lan::PROBE_MS
+                };
+                match crate::qrd_lan::connect_secure(&target, ms).await {
+                    Ok(crate::qrd_lan::Probe::Secure(stream, lan)) => {
+                        if let crate::qrd_lan::PinCheck::Changed { .. } = lan.check {
+                            bail!("{QRD_LAN_KEY_CHANGED} {{{}}}", lan.id);
+                        }
+                        log::info!("qrd_lan: encrypted LAN connection to {target}");
+                        let pk = lan.device_pk.to_vec();
+                        let first = target.parse::<SocketAddr>().ok();
+                        interface.get_lch().write().unwrap().qrd_lan = Some(lan);
+                        return Ok((
+                            (stream, true, Some(pk), None, "TCP", first),
+                            (0, "".to_owned()),
+                            false,
+                        ));
+                    }
+                    Ok(crate::qrd_lan::Probe::Plain) => {
+                        log::info!("qrd_lan: {target} is a plaintext direct-access port");
+                        addr = target;
+                    }
+                    Err(e) => {
+                        if explicit {
+                            return Err(qrd_lan_unreachable(&target, e));
+                        }
+                        log::info!("qrd_lan: {target}: {e}; trying the plaintext port");
+                        secure_failed = true;
+                    }
+                }
+            }
             return Ok((
                 (
-                    connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT)
-                        .await?,
+                    connect_tcp_local(addr.clone(), None, CONNECT_TIMEOUT)
+                        .await
+                        .map_err(|e| {
+                            if secure_failed {
+                                qrd_lan_unreachable(peer, e)
+                            } else {
+                                qrd_direct_unreachable(&addr, e)
+                            }
+                        })?,
                     true,
                     None,
                     None,
                     "TCP",
+                    addr.parse::<SocketAddr>().ok(),
                 ),
                 (0, "".to_owned()),
                 false,
@@ -275,11 +330,14 @@ impl Client {
         if hbb_common::is_domain_port_str(peer) {
             return Ok((
                 (
-                    connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?,
+                    connect_tcp_local(peer, None, CONNECT_TIMEOUT)
+                        .await
+                        .map_err(|e| qrd_direct_unreachable(peer, e))?,
                     true,
                     None,
                     None,
                     "TCP",
+                    None,
                 ),
                 (0, "".to_owned()),
                 false,
@@ -304,6 +362,13 @@ impl Client {
         };
         if rendezvous_server.is_empty() {
             bail!("No ID server configured");
+        }
+        // QRD (doc 29c C-3): without the server key the peer cannot be
+        // verified; QRDeskServer would refuse the request anyway
+        // (LICENSE_MISMATCH), so say what is actually wrong. The direct IP
+        // cases returned above.
+        if qrd_server_key_missing(false, key) {
+            bail!("qrd_no_server_key");
         }
 
         if crate::get_ipv6_punch_enabled() {
@@ -431,24 +496,39 @@ impl Client {
             Option<Vec<u8>>,
             Option<KcpStream>,
             &'static str,
+            Option<SocketAddr>,
         ),
         (i32, String),
         bool,
     )> {
         let mut start = Instant::now();
-        let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
+        // QRDesk S6b (doc 17 §3.3): with backup ID servers the primary gets
+        // QRD_PRIMARY_TIMEOUT, then each backup the same, then the primary
+        // once more with the full timeout (a slow but working primary still
+        // wins over a backup this device cannot reach, e.g. IPv6 only).
+        let first_timeout = if servers.is_empty() {
+            CONNECT_TIMEOUT
+        } else {
+            QRD_PRIMARY_TIMEOUT
+        };
+        let mut socket = connect_tcp(&*rendezvous_server, first_timeout).await;
         debug_assert!(!servers.contains(&rendezvous_server));
         let rtt = start.elapsed();
         log::debug!("TCP connection establishment time used: {:?}", rtt);
         if socket.is_err() && !servers.is_empty() {
             log::info!("try the other servers: {:?}", servers);
+            let primary = rendezvous_server.clone();
             for server in servers {
                 let server = check_port(server, RENDEZVOUS_PORT);
-                socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
+                socket = connect_tcp(&*server, QRD_PRIMARY_TIMEOUT).await;
                 if socket.is_ok() {
+                    log::info!("ID server {primary} unreachable, using the backup {server}");
                     rendezvous_server = server;
                     break;
                 }
+            }
+            if socket.is_err() {
+                socket = connect_tcp(&*primary, CONNECT_TIMEOUT).await;
             }
             crate::refresh_rendezvous_server();
         } else if !contained {
@@ -677,8 +757,13 @@ impl Client {
                             if addr.port() > 0 {
                                 log::debug!("IPv6: peer answered with {} (relay offered)", addr);
                                 if s.connect(addr).await.is_ok() {
-                                    v6_future =
-                                        Some(udp_nat_connect(s, "IPv6", CONNECT_TIMEOUT).boxed());
+                                    v6_future = Some(
+                                        with_addr(
+                                            udp_nat_connect(s, "IPv6", CONNECT_TIMEOUT),
+                                            Some(addr),
+                                        )
+                                        .boxed(),
+                                    );
                                 }
                             } else {
                                 log::info!(
@@ -708,7 +793,7 @@ impl Client {
                         for c in rr_candidates {
                             let secret = rr.qrd_candidate_secret.to_vec();
                             candidate_futures.push(
-                                async move { crate::qrd_candidates::connect_best(c, secret).await }
+                                with_addr(crate::qrd_candidates::connect_best(c, secret), Some(c))
                                     .boxed(),
                             );
                         }
@@ -723,13 +808,13 @@ impl Client {
                         connect_futures.push(
                             async move {
                                 let (conn, kcp, typ) = fut.await?;
-                                Ok((conn, kcp, if use_ws() { "WebSocket" } else { typ }))
+                                Ok((conn, kcp, if use_ws() { "WebSocket" } else { typ }, None))
                             }
                             .boxed(),
                         );
                         // Run all connection attempts concurrently; a private
                         // candidate is preferred over the relay (legacy 1.9).
-                        let (conn, kcp, typ) = match crate::qrd_candidates::choose_path(
+                        let (conn, kcp, typ, first_addr) = match crate::qrd_candidates::choose_path(
                             candidate_futures,
                             connect_futures,
                             std::time::Duration::from_millis(if has_v6 {
@@ -741,8 +826,8 @@ impl Client {
                         )
                         .await
                         {
-                            Ok(conn) => (Ok(conn.0), conn.1, conn.2),
-                            Err(e) => (Err(e), None, ""),
+                            Ok(conn) => (Ok(conn.0), conn.1, conn.2, conn.3),
+                            Err(e) => (Err(e), None, "", None),
                         };
                         let mut conn = conn?;
                         feedback = rr.feedback;
@@ -756,6 +841,7 @@ impl Client {
                                 pk,
                                 kcp,
                                 typ,
+                                first_addr,
                             ),
                             (feedback, rendezvous_server),
                             false,
@@ -838,6 +924,7 @@ impl Client {
         Option<Vec<u8>>,
         Option<KcpStream>,
         &'static str,
+        Option<SocketAddr>,
     )> {
         let direct_failures = interface.get_lch().read().unwrap().direct_failures;
         let mut connect_timeout = 0;
@@ -902,7 +989,7 @@ impl Client {
         connect_futures.push(
             async move {
                 let conn = fut.await?;
-                Ok((conn, None, "TCP"))
+                Ok((conn, None, "TCP", Some(peer)))
             }
             .boxed(),
         );
@@ -917,16 +1004,22 @@ impl Client {
             connect_futures.push(
                 async move {
                     let conn = fut.await?;
-                    Ok((conn, None, "TCP"))
+                    Ok((conn, None, "TCP", Some(peer)))
                 }
                 .boxed(),
             );
         }
         if let Some(udp_socket_nat) = udp_socket_nat {
-            connect_futures.push(udp_nat_connect(udp_socket_nat, "UDP", connect_timeout).boxed());
+            let a = udp_socket_nat.peer_addr().ok();
+            connect_futures.push(
+                with_addr(udp_nat_connect(udp_socket_nat, "UDP", connect_timeout), a).boxed(),
+            );
         }
         if let Some(udp_socket_v6) = udp_socket_v6 {
-            connect_futures.push(udp_nat_connect(udp_socket_v6, "IPv6", connect_timeout).boxed());
+            let a = udp_socket_v6.peer_addr().ok();
+            connect_futures.push(
+                with_addr(udp_nat_connect(udp_socket_v6, "IPv6", connect_timeout), a).boxed(),
+            );
         }
         // legacy 1.9: the peer's private addresses race the rest;
         // over a VPN or between exits of one network the first to answer is
@@ -941,15 +1034,15 @@ impl Client {
         for c in candidates {
             let secret = candidate_secret.clone();
             connect_futures
-                .push(async move { crate::qrd_candidates::connect_best(c, secret).await }.boxed());
+                .push(with_addr(crate::qrd_candidates::connect_best(c, secret), Some(c)).boxed());
         }
         // Run all connection attempts concurrently, return the first successful one
-        let (mut conn, mut kcp, mut typ) = if skip_lan {
-            (Err(anyhow!("LAN address unreachable recently")), None, "")
+        let (mut conn, mut kcp, mut typ, mut first_addr) = if skip_lan {
+            (Err(anyhow!("LAN address unreachable recently")), None, "", None)
         } else {
             match select_ok(connect_futures).await {
-                Ok(conn) => (Ok(conn.0 .0), conn.0 .1, conn.0 .2),
-                Err(e) => (Err(e), None, ""),
+                Ok(conn) => (Ok(conn.0 .0), conn.0 .1, conn.0 .2, conn.0 .3),
+                Err(e) => (Err(e), None, "", None),
             }
         };
         if is_local && !skip_lan && !interface.is_force_relay() {
@@ -957,6 +1050,9 @@ impl Client {
         }
 
         let mut direct = !conn.is_err();
+        // The peer's first frame, when the relay fallback below already read
+        // it to see that the relay paired us.
+        let mut first_frame = None;
         if interface.is_force_relay() || conn.is_err() {
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
@@ -968,6 +1064,9 @@ impl Client {
                 let alts: Vec<String> = Vec::new();
                 let mut tries = std::iter::once(relay_server.to_owned()).chain(alts).peekable();
                 let mut res = Err(anyhow!("no relay"));
+                // b50: the relay given up on last, reported with the next
+                // request (server alarm 2016).
+                let mut failed_relay = String::new();
                 while let Some(rs) = tries.next() {
                     res = Self::request_relay(
                         peer_id,
@@ -978,11 +1077,32 @@ impl Client {
                         token,
                         conn_type,
                         &switch_code,
+                        &failed_relay,
                     )
                     .await;
-                    match &res {
-                        Err(e) if tries.peek().is_some() && e.to_string().starts_with(RELAY_UNREACHABLE) => {
+                    let more = tries.peek().is_some();
+                    match res {
+                        Err(ref e) if more && e.to_string().starts_with(RELAY_UNREACHABLE) => {
                             log::warn!("relay {rs} failed ({e}), trying the next one");
+                            failed_relay = rs;
+                        }
+                        // b50 (doc 17 §2.5): with a secure handshake the peer
+                        // speaks first, so its first frame shows the relay
+                        // paired us. None within 30 s: try the next relay.
+                        Ok((mut c, k, t)) if more && !signed_id_pk.is_empty() => {
+                            let why = match timeout(RELAY_PAIR_TIMEOUT_MS, c.next()).await {
+                                Ok(Some(Ok(bytes))) => {
+                                    first_frame = Some(bytes);
+                                    res = Ok((c, k, t));
+                                    break;
+                                }
+                                Err(_) => "no pairing within 30 s".to_owned(),
+                                Ok(None) => "closed before pairing".to_owned(),
+                                Ok(Some(Err(e))) => format!("read error before pairing: {e}"),
+                            };
+                            log::warn!("relay {rs}: {why}, trying the next one");
+                            res = Err(anyhow!("{RELAY_UNREACHABLE}: {why}"));
+                            failed_relay = rs;
                         }
                         _ => break,
                     }
@@ -992,6 +1112,7 @@ impl Client {
                         conn = Ok(c);
                         kcp = k;
                         typ = t;
+                        first_addr = None;
                     }
                     Err(e) => {
                         // this direct is mainly used by on_establish_connection_error, so we update it here before bail
@@ -1010,7 +1131,8 @@ impl Client {
             start.elapsed(),
             punch_type
         );
-        let res = Self::secure_connection(peer_id, signed_id_pk, key, &mut conn).await;
+        let res =
+            Self::secure_connection_with(peer_id, signed_id_pk, key, &mut conn, first_frame).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
             Err(e) => {
@@ -1020,7 +1142,7 @@ impl Client {
             }
         };
         log::debug!("{} punch secure_connection ok", punch_type);
-        Ok((conn, direct, pk, kcp, typ))
+        Ok((conn, direct, pk, kcp, typ, first_addr))
     }
 
     /// Establish secure connection with the server.
@@ -1029,6 +1151,18 @@ impl Client {
         signed_id_pk: Vec<u8>,
         key: &str,
         conn: &mut Stream,
+    ) -> ResultType<Option<Vec<u8>>> {
+        Self::secure_connection_with(peer_id, signed_id_pk, key, conn, None).await
+    }
+
+    /// [`Self::secure_connection`]; `first`: the peer's first frame, if the
+    /// caller has already read it from `conn`.
+    async fn secure_connection_with(
+        peer_id: &str,
+        signed_id_pk: Vec<u8>,
+        key: &str,
+        conn: &mut Stream,
+        first: Option<bytes::BytesMut>,
     ) -> ResultType<Option<Vec<u8>>> {
         let rs_pk = get_rs_pk(if key.is_empty() {
             config::RS_PUB_KEY
@@ -1041,6 +1175,7 @@ impl Client {
             if let Some(rs_pk) = rs_pk {
                 if let Ok((id, pk)) = decode_id_pk(&signed_id_pk, &rs_pk) {
                     if id == peer_id {
+                        crate::qrd_lan::note_server_key(&id, &pk);
                         sign_pk = Some(sign::PublicKey(pk));
                         option_pk = Some(pk.to_vec());
                     }
@@ -1058,7 +1193,11 @@ impl Client {
                 return Ok(option_pk);
             }
         };
-        match timeout(READ_TIMEOUT, conn.next()).await? {
+        let first = match first {
+            Some(bytes) => Some(Ok(bytes)),
+            None => timeout(READ_TIMEOUT, conn.next()).await?,
+        };
+        match first {
             Some(res) => {
                 let bytes = res?;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
@@ -1113,6 +1252,7 @@ impl Client {
         token: &str,
         conn_type: ConnType,
         switch_code: &str,
+        failed_relay: &str,
     ) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
         let mut succeed = false;
         let mut uuid = "".to_owned();
@@ -1148,6 +1288,12 @@ impl Client {
                 switch_code: switch_code.to_owned(),
                 // 见上：打洞失败改走中继时，同组判定同样要成立
                 account_token: crate::hbbs_http::qrd_auth::rdv_credential(peer),
+                // Doc 29 (29c): from b48 the key goes with this request too,
+                // so the server can later refuse ones without it.
+                licence_key: key.to_owned(),
+                // b50 (doc 17 §2.5): the relay that just failed, for the
+                // server's alarm; servers before b50 ignore it.
+                qrd_failed_relay: failed_relay.to_owned(),
                 ..Default::default()
             });
             socket.send(&msg_out).await?;
@@ -2043,6 +2189,9 @@ const IPV6_GRACE_MS: u64 = 1200;
 /// QRD: how long the UDP-punch attempt runs alone before the plain TCP
 /// attempt joins it (see `_start`). A punch reply takes 50-170 ms here.
 const SECOND_ATTEMPT_DELAY_MS: u64 = 1000;
+/// QRDesk S6b (doc 17 §3.3): how long the primary ID server gets before a
+/// connection tries the backups (only when backups are configured).
+const QRD_PRIMARY_TIMEOUT: u64 = 3_000;
 /// QRD: direct-connect timeout when the server says the peer is on our LAN.
 const LAN_DIRECT_TIMEOUT_MS: u64 = 500;
 // The LAN attempt must give up (and go to the relay) before the TCP timer.
@@ -2183,6 +2332,9 @@ pub struct LoginConfigHandler {
     pub enable_trusted_devices: bool,
     pub record_state: bool,
     pub record_permission: bool,
+    /// Doc 30 (b50): this round came up over the encrypted LAN port: the
+    /// device's key, its pin state and H(handshake) for the login proof.
+    pub qrd_lan: Option<crate::qrd_lan::LanSession>,
 }
 
 impl Deref for LoginConfigHandler {
@@ -4160,10 +4312,7 @@ pub async fn handle_hash(
         interface.msgbox("input-password", "Password Required", "", "");
         Vec::new()
     } else {
-        let mut hasher = Sha256::new();
-        hasher.update(&password);
-        hasher.update(&hash.challenge);
-        hasher.finalize()[..].into()
+        qrd_h2(&lc.read().unwrap(), &password, &hash)
     };
 
     let is_terminal = lc.read().unwrap().conn_type.eq(&ConnType::TERMINAL);
@@ -4178,6 +4327,19 @@ pub async fn handle_hash(
 
     send_login(lc.clone(), os_username, os_password, password, peer).await;
     lc.write().unwrap().hash = hash;
+}
+
+/// The login proof from h1: sha256(h1 ‖ challenge), or on the encrypted LAN
+/// port when the peer asks for it, the proof bound to the handshake
+/// (doc 30 §2.2 E2).
+fn qrd_h2(lc: &LoginConfigHandler, h1: &[u8], hash: &Hash) -> Vec<u8> {
+    if let (Some(lan), true) = (lc.qrd_lan.as_ref(), hash.qrd_lan_bind) {
+        return crate::qrd_lan::bound_h2(h1, hash.challenge.as_bytes(), &lan.bind).to_vec();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(h1);
+    hasher.update(&hash.challenge);
+    hasher.finalize()[..].into()
 }
 
 #[inline]
@@ -4265,10 +4427,10 @@ pub async fn handle_login_from_ui(
         res[..].into()
     };
     lc.write().unwrap().password = hash_password.clone();
-    let mut hasher2 = Sha256::new();
-    hasher2.update(&hash_password[..]);
-    hasher2.update(&lc.read().unwrap().hash.challenge);
-    hash_password = hasher2.finalize()[..].to_vec();
+    hash_password = {
+        let lc = lc.read().unwrap();
+        qrd_h2(&lc, &hash_password, &lc.hash)
+    };
 
     send_login(lc.clone(), os_username, os_password, hash_password, peer).await;
 }
@@ -4367,6 +4529,17 @@ pub trait Interface: Send + Clone + 'static + Sized {
             return;
         }
 
+        // Doc 30 (b50), server mode: the device is in the LAN discovery
+        // cache with the encrypted port: offer it (never automatic).
+        if !received {
+            if let Some(addr) = crate::qrd_lan::offer_for(&self.get_id()) {
+                log::info!("qrd_lan: connection by ID failed ({err}); offering {addr}");
+                let why = err.replace(['{', '}'], "");
+                self.msgbox("qrd-lan-offer", title, &format!("qrd_lan_offer_text {{{why}}}"), &addr);
+                return;
+            }
+        }
+
         let mut relay_hint = false;
         let mut relay_hint_type = "relay-hint";
         // force relay
@@ -4427,25 +4600,168 @@ pub enum Data {
     TakeScreenshot((i32, String)),
 }
 
+/// QRD (doc 29c C-1, decision 2): why a session has no end-to-end encryption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QrdInsecure {
+    /// Connected by IP or domain:port, without the server: never encrypted.
+    DirectIp,
+    /// Through the server with its key set, but the peer's key could not be
+    /// verified (no signed key from the server, a bad signature, or a peer
+    /// that signed with another key): a man-in-the-middle is possible.
+    Unverified,
+}
+
+impl QrdInsecure {
+    /// Which prompt a connection needs, if any.
+    pub fn of(secured: bool, direct_ip: bool) -> Option<Self> {
+        match (secured, direct_ip) {
+            (true, _) => None,
+            (false, true) => Some(Self::DirectIp),
+            (false, false) => Some(Self::Unverified),
+        }
+    }
+
+    pub fn tip(self) -> &'static str {
+        match self {
+            Self::DirectIp => "qrd_direct_ip_plaintext_tip",
+            Self::Unverified => "qrd_e2ee_unverified_tip",
+        }
+    }
+}
+
+/// Unverified fallbacks since this process started (decision 2: count them
+/// for a while before deciding whether to refuse them outright).
+static QRD_UNVERIFIED_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Ask whether to go on without end-to-end encryption. The Flutter dialog's
+/// default (Enter, Esc, closing it) is "Disconnect"; "Continue" is the
+/// outlined secondary button.
 pub async fn confirm_insecure_connection(
     interface: &impl Interface,
     receiver: &mut UnboundedReceiver<Data>,
+    kind: QrdInsecure,
 ) -> bool {
+    let id = interface.get_id();
+    match kind {
+        QrdInsecure::DirectIp => {
+            log::warn!("qrd-insecure: direct IP connection to {id} is not encrypted; asking")
+        }
+        QrdInsecure::Unverified => {
+            let n = QRD_UNVERIFIED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            log::warn!(
+                "qrd-insecure: end-to-end encryption with {id} could not be verified \
+                 (#{n} since start); asking"
+            );
+        }
+    }
     interface.msgbox(
         "insecure-connection-nocancel-hasclose",
         "Insecure Connection",
-        "conn-e2ee-unavailable-tip",
+        kind.tip(),
         "",
     );
+    let mut go_on = false;
     while let Some(data) = receiver.recv().await {
         match data {
-            Data::ContinueInsecureConnection => return true,
-            Data::RejectInsecureConnection => return false,
-            Data::Close => return false,
+            Data::ContinueInsecureConnection => {
+                go_on = true;
+                break;
+            }
+            Data::RejectInsecureConnection => break,
+            Data::Close => break,
             _ => {}
         }
     }
-    false
+    log::info!(
+        "qrd-insecure: {:?} connection to {id}: {}",
+        kind,
+        if go_on { "continued" } else { "disconnected" }
+    );
+    go_on
+}
+
+/// QRD (doc 29c C-3): connecting through a server needs its key; without one
+/// there is no way to verify the peer and the connection would be plaintext.
+/// Direct IP connections never reach the server and are not affected.
+/// Error key shown when a direct IP (or host:port) connection gets no answer.
+pub const QRD_DIRECT_UNREACHABLE: &str = "qrd_direct_ip_unreachable";
+
+/// A direct connection failed before any data: most often the other device
+/// has "Enable direct IP access" off (nothing listens), the address is wrong,
+/// or a firewall drops the port. The message says so instead of "try later";
+/// `{addr}` becomes the translation's placeholder.
+pub fn qrd_direct_unreachable(addr: &str, e: impl std::fmt::Display) -> hbb_common::anyhow::Error {
+    log::warn!("direct connection to {addr} failed: {e}");
+    anyhow!("{QRD_DIRECT_UNREACHABLE} {{{addr}}}")
+}
+
+/// Doc 30 (b50): nothing secure (nor plaintext, without a typed port)
+/// answered at a LAN address.
+pub const QRD_LAN_UNREACHABLE: &str = "qrd_lan_unreachable";
+/// Doc 30 (b50): the device presented another key than the one pinned for
+/// its ID; `{id}` follows.
+pub const QRD_LAN_KEY_CHANGED: &str = "qrd_lan_key_changed";
+
+pub fn qrd_lan_unreachable(addr: &str, e: impl std::fmt::Display) -> hbb_common::anyhow::Error {
+    log::warn!("LAN connection to {addr} failed: {e}");
+    anyhow!("{QRD_LAN_UNREACHABLE} {{{addr}}}")
+}
+
+/// Doc 30 (b50) TOFU: a LAN device seen for the first time is used only
+/// after the user compared its fingerprint (default: disconnect); a known
+/// one is refreshed. True to go on.
+pub async fn confirm_lan_device(
+    interface: &impl Interface,
+    receiver: &mut UnboundedReceiver<Data>,
+) -> bool {
+    let Some(lan) = interface.get_lch().read().unwrap().qrd_lan.clone() else {
+        return true;
+    };
+    match lan.check {
+        crate::qrd_lan::PinCheck::Known => {
+            lan.remember();
+            return true;
+        }
+        crate::qrd_lan::PinCheck::Changed { .. } => return false,
+        crate::qrd_lan::PinCheck::New => {}
+    }
+    log::info!(
+        "qrd_lan: new device {} at {}, asking about fingerprint {}",
+        lan.id,
+        lan.addr,
+        crate::qrd_lan::fp_hex(&lan.device_pk)
+    );
+    interface.msgbox(
+        "insecure-connection-qrd-lan-fp",
+        &format!("qrd_lan_fp_title {{{}}}", lan.id),
+        &format!("qrd_lan_fp_new {{{}}}", lan.fingerprint()),
+        "",
+    );
+    let mut go_on = false;
+    while let Some(data) = receiver.recv().await {
+        match data {
+            Data::ContinueInsecureConnection => {
+                go_on = true;
+                break;
+            }
+            Data::RejectInsecureConnection | Data::Close => break,
+            _ => {}
+        }
+    }
+    if go_on {
+        lan.remember();
+    }
+    log::info!(
+        "qrd_lan: device {} {}",
+        lan.id,
+        if go_on { "pinned" } else { "not trusted, disconnected" }
+    );
+    go_on
+}
+
+pub fn qrd_server_key_missing(direct_ip: bool, key: &str) -> bool {
+    !direct_ip && key.trim().is_empty()
 }
 
 /// Keycode for key events.
@@ -4604,7 +4920,14 @@ pub fn check_if_retry(msgtype: &str, title: &str, text: &str, retry_for_relay: b
                 && !text.to_lowercase().contains("mismatch")
                 && !text.to_lowercase().contains("manually")
                 && !text.to_lowercase().contains("restricted")
-                && !text.to_lowercase().contains("not allowed")))
+                && !text.to_lowercase().contains("not allowed")
+                // QRD (doc 29c C-3): retrying cannot help until a key is set.
+                && !text.contains("qrd_no_server_key")
+                // QRD (b49): nothing answers at that address; the user has to act.
+                && !text.contains(QRD_DIRECT_UNREACHABLE)
+                // Doc 30 (b50): the same for the LAN port, and a changed key.
+                && !text.contains(QRD_LAN_UNREACHABLE)
+                && !text.contains(QRD_LAN_KEY_CHANGED)))
 }
 
 pub async fn hc_connection(
@@ -4990,6 +5313,45 @@ async fn test_udp_uat(
 mod qrd_udp_uat_tests {
     use super::*;
 
+    #[test]
+    fn qrd_insecure_prompt_table() {
+        // (secured, direct_ip) -> prompt
+        let table = [
+            (true, false, None),
+            (true, true, None),
+            (false, true, Some(QrdInsecure::DirectIp)),
+            (false, false, Some(QrdInsecure::Unverified)),
+        ];
+        for (secured, direct, want) in table {
+            assert_eq!(QrdInsecure::of(secured, direct), want, "{secured} {direct}");
+        }
+    }
+
+    #[test]
+    fn qrd_server_key_missing_table() {
+        let table = [
+            (false, "", true),
+            (false, "   ", true),
+            (false, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", false),
+            (true, "", false),
+            (true, "x", false),
+        ];
+        for (direct, key, want) in table {
+            let got = qrd_server_key_missing(direct, key);
+            assert_eq!(got, want, "{direct} {key:?}");
+        }
+        // Shown without an automatic retry.
+        let title = "Connection Error";
+        assert!(!check_if_retry("error", title, "qrd_no_server_key", false));
+        let e = qrd_direct_unreachable("192.168.1.9:21118", "Failed to connect");
+        let text = e.to_string();
+        assert_eq!(text, "qrd_direct_ip_unreachable {192.168.1.9:21118}");
+        assert!(!text.starts_with("Failed"), "must not get the generic 'Please try later'");
+        assert!(!check_if_retry("error", title, &text, false));
+        assert!(!check_if_retry("error", title, &text, true));
+        assert!(check_if_retry("error", title, "Timeout", false));
+    }
+
     /// b36: a server that is slower than the 20 ms retry tick (here: one that
     /// never answers) used to abort the process on the second loop turn.
     #[tokio::test]
@@ -5039,6 +5401,16 @@ mod qrd_udp_uat_tests {
         .unwrap();
         assert_eq!(*port.lock().unwrap(), 43210);
     }
+}
+
+/// QRD (doc 29c C-5): a connection attempt that also says which address it
+/// went to, so the path finder can class the session's first path by its
+/// address (a private one is same-subnet or routed, not "direct").
+async fn with_addr(
+    f: impl std::future::Future<Output = ResultType<(Stream, Option<KcpStream>, &'static str)>>,
+    addr: Option<SocketAddr>,
+) -> ResultType<(Stream, Option<KcpStream>, &'static str, Option<SocketAddr>)> {
+    f.await.map(|(s, k, t)| (s, k, t, addr))
 }
 
 #[inline]

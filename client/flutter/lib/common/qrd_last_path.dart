@@ -16,7 +16,7 @@ const _kKeep = 50;
 /// How the last session to a device was connected: [path], median latency
 /// [ms] and when it ended ([ts], unix seconds).
 class QrdLastPathEntry {
-  final String path; // direct | private | relay
+  final String path; // direct | ipv6 | private | relay
   final int ms;
   final int ts;
   QrdLastPathEntry(this.path, this.ms, this.ts);
@@ -30,6 +30,8 @@ class _Live {
 final Map<String, _Live> _live = {};
 
 /// `connection_ready`: direct = not relayed; LAN types are the private network.
+/// The values name translation keys (`qrd_path_*`, `qrd_hint_path_*`): a new
+/// one must be added to `dynamic_key_families` in client/src/lang.rs.
 String qrdPathOf(bool direct, String streamType) {
   if (!direct) return 'relay';
   if (streamType == 'IPv6') return 'ipv6';

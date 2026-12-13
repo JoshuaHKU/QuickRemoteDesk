@@ -14,7 +14,7 @@ type Pool = deadpool::managed::Pool<DbPool>;
 pub type DbConn = deadpool::managed::Object<DbPool>;
 
 /// The newest schema this binary knows. See `Database::migrate`.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// How long any one `get()` may wait for a slot, a new connection or a recycle.
 /// Without a bound, one stuck holder used to freeze every request (the legacy 1.7.0
@@ -359,6 +359,10 @@ impl Database {
     ///   alarms an admin has dealt with).
     /// * v3 -- audit record nonces are unique per device, `(device_id, nonce)`,
     ///   not globally (a device could pre-empt a server alarm's nonce).
+    /// * v4 -- DDNS, console whitelist, write-only secrets.
+    /// * v5 -- relay list and relay state.
+    /// * v6 -- cluster mirror: `updated_at` / `origin` columns, changelog,
+    ///   tombstones, `qrd_idsrv`; triggers are (re)installed at every open.
     ///
     /// A later schema change adds a step to `apply_step` and bumps
     /// `SCHEMA_VERSION`; it never edits the baseline tables in place.
@@ -419,6 +423,10 @@ impl Database {
         }
         if current > SCHEMA_VERSION {
             log::warn!("database schema v{current} is newer than this binary (v{SCHEMA_VERSION})");
+        }
+        if current >= 6 {
+            // Cluster change capture (doc 17 §3.2): recreated when they differ.
+            crate::cluster::store::install_triggers(&mut c).await?;
         }
         Ok(current)
     }
@@ -1439,7 +1447,7 @@ fn user_from_row(r: &sqlx::sqlite::SqliteRow) -> User {
 }
 
 /// COMMIT on Ok, ROLLBACK on Err; the original error wins over a rollback error.
-async fn finish_tx<T>(c: &mut DbConn, r: Result<T, SqlxError>) -> ResultType<T> {
+pub(crate) async fn finish_tx<T>(c: &mut DbConn, r: Result<T, SqlxError>) -> ResultType<T> {
     match r {
         Ok(v) => {
             sqlx::query("commit").execute(c.deref_mut()).await?;
@@ -1601,7 +1609,14 @@ async fn apply_step(c: &mut DbConn, v: i64) -> Result<(), SqlxError> {
                 sqlx::query(sql).execute(c.deref_mut()).await?;
             }
         }
-        _ => {}
+        6 => {
+            // Cluster mirror (doc 17 §3.2): updated_at / origin on the account
+            // tables, the changelog, tombstones and the backup-server list.
+            crate::cluster::store::migrate_step(c).await?;
+        }
+        // Doc 29 (29b C4): a version without a step is a programming error;
+        // recording it as done would leave the schema behind its number.
+        _ => return Err(SqlxError::Protocol(format!("no migration step for v{v}"))),
     }
     Ok(())
 }
@@ -1619,6 +1634,16 @@ pub(crate) mod tests {
             .await
             .unwrap();
         (dir, db)
+    }
+
+    /// Doc 29 (29b C4): a version without a migration step fails instead of
+    /// being recorded as applied.
+    #[tokio::test]
+    async fn unknown_migration_step_is_an_error() {
+        let (_dir, db) = temp_db().await;
+        let mut c = db.conn().await.unwrap();
+        assert!(apply_step(&mut c, SCHEMA_VERSION + 1).await.is_err());
+        assert!(apply_step(&mut c, 0).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

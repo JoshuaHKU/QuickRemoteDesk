@@ -33,6 +33,13 @@ pub const DEFAULT_ADMIN_NAME: &str = "admin";
 /// but an older deployment may still have it: then it is accepted from loopback
 /// only.
 pub const DEFAULT_ADMIN_PASSWORD: &str = "admin";
+
+/// Whether `password` is the legacy default and `ip` is not the server
+/// itself: such a password is refused for logins and (doc 29, 29b B6) for the
+/// re-entered password of admin console writes.
+pub fn default_password_refused(password: &str, ip: std::net::IpAddr) -> bool {
+    password == DEFAULT_ADMIN_PASSWORD && !crate::switches::is_loopback(ip)
+}
 /// Where a new database's generated admin password is written (0600), relative
 /// to the data directory. Deleted after that account's first password change.
 pub const INITIAL_ADMIN_FILE: &str = "initial-admin-password";
@@ -289,6 +296,16 @@ pub async fn issue_tokens(db: &Database, user: &User, device_id: &str) -> Result
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_password_only_from_the_server_itself() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert!(default_password_refused("admin", ip("192.168.1.5")));
+        assert!(default_password_refused("admin", ip("2001:db8::1")));
+        assert!(!default_password_refused("admin", ip("127.0.0.1")));
+        assert!(!default_password_refused("admin", ip("::1")));
+        assert!(!default_password_refused("Admin", ip("192.168.1.5")));
+    }
+
     use super::*;
 
     #[test]

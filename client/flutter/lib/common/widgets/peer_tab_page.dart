@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/server_devices.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
+import 'package:flutter_hbb/common/widgets/qrd_lan.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
@@ -565,6 +566,18 @@ class _PeerTabPageState extends State<PeerTabPage>
     final model = Provider.of<PeerTabModel>(context);
     return [
       const PeerSearchBar().marginOnly(right: 13),
+      // Doc 30 (b50): add a LAN device by address.
+      if (!isWeb)
+        Offstage(
+          offstage: model.currentTab != PeerTabIndex.lan.index,
+          child: Tooltip(
+            message: translate('qrd_lan_add'),
+            child: IconButton(
+              icon: const Icon(Icons.add, size: 18),
+              onPressed: qrdShowAddLanDeviceDialog,
+            ),
+          ),
+        ),
       _createRefresh(
           index: PeerTabIndex.ab, loading: gFFI.abModel.currentAbLoading),
       _createRefresh(

@@ -229,10 +229,20 @@ pub fn status_json(s: &mut State, now: i64, unlocked: bool) -> String {
 /// A file that exists but cannot be read keeps the lock on (fail closed);
 /// only a missing file means "no password".
 pub fn load_from(path: &Path) -> State {
+    // Doc 29c C-18: say where the file is, so it can be removed by hand
+    // (installation and operations manual 09); there is no way around it in
+    // the GUI on purpose.
+    let corrupt = |why: String| {
+        log::error!(
+            "qrd_app_lock: {} is unreadable ({why}); the app stays locked until it is repaired or removed",
+            path.display()
+        );
+        corrupt_state()
+    };
     match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| corrupt_state()),
+        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| corrupt(e.to_string())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
-        Err(_) => corrupt_state(),
+        Err(e) => corrupt(e.to_string()),
     }
 }
 
@@ -256,7 +266,9 @@ pub fn save_to(path: &Path, s: &State) -> bool {
     let Ok(text) = serde_json::to_string(s) else {
         return false;
     };
-    let tmp = path.with_extension("json.tmp");
+    // QRD (doc 29c C-14): per process, so two processes saving at once
+    // do not write into one temp file.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let res = (|| -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;

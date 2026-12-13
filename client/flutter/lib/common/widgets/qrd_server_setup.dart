@@ -5,12 +5,14 @@
 // advanced relay / API) with a connection test, ② sign in (optional). The
 // headless service never shows it; it only logs "no ID server configured".
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
+import 'package:flutter_hbb/common/widgets/qrd_lan.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/home/nav_rail.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -85,6 +87,7 @@ class QrdRelayRow {
   /// "23 ms · UDP · fastest", or why it cannot be reached.
   String get summary {
     if (ms == null) {
+      if (note == 'pending') return translate('qrd_relay_pending');
       return translate(
           note == 'no_ipv6' ? 'qrd_test_relay_no_ipv6' : 'qrd_test_relay_down');
     }
@@ -93,6 +96,81 @@ class QrdRelayRow {
       if (udp) 'UDP',
       if (best) translate('qrd_test_relay_best'),
     ].join(' · ');
+  }
+}
+
+/// Settings › Network › ID/Relay Server (doc 17 §2.7, b50): the relays the
+/// server lists, read-only, under the relay field: name, address, this
+/// device's last measurement (or why there is none), UDP, the fastest
+/// marked. Refreshed every few seconds while shown; hidden when the server
+/// lists none (no server yet, or one before b45).
+class QrdRelayListView extends StatefulWidget {
+  const QrdRelayListView({Key? key}) : super(key: key);
+
+  @override
+  State<QrdRelayListView> createState() => _QrdRelayListViewState();
+}
+
+class _QrdRelayListViewState extends State<QrdRelayListView> {
+  List<QrdRelayRow> _rows = const [];
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _load());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    List<QrdRelayRow> rows = const [];
+    try {
+      rows = QrdRelayRow.parseList(
+          jsonDecode(await bind.mainGetCommon(key: 'qrd-relay-list')));
+    } catch (_) {}
+    if (mounted) setState(() => _rows = rows);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_rows.isEmpty) return const SizedBox.shrink();
+    final small = TextStyle(
+        fontSize: 12, color: Theme.of(context).textTheme.bodySmall?.color);
+    return Padding(
+      padding: const EdgeInsets.only(top: 4, bottom: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(translate('qrd_relay_list_title'),
+              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500)),
+          ..._rows.map((r) => Padding(
+                padding: const EdgeInsets.only(left: 8, top: 2),
+                child: Text.rich(TextSpan(children: [
+                  TextSpan(
+                      text: r.name.isEmpty ? '${r.addr}  ' : '${r.name}  ',
+                      style: const TextStyle(fontSize: 12.5)),
+                  if (r.name.isNotEmpty)
+                    TextSpan(text: '${r.addr}  ', style: small),
+                  TextSpan(
+                      text: r.summary,
+                      style: TextStyle(
+                          fontSize: 12,
+                          color: r.best ? Colors.green : null,
+                          fontWeight: r.best ? FontWeight.w500 : null)),
+                ])),
+              )),
+          Text(translate('qrd_relay_list_tip'), style: small)
+              .marginOnly(top: 2),
+        ],
+      ),
+    );
   }
 }
 
@@ -245,9 +323,15 @@ Future<void> showQrdServerTestDialog() async {
   final config = ServerConfig.fromOptions(options);
   QrdTestResult? result;
   var running = true;
+  var started = false;
+  // A click on the mask closes without onCancel (doc 29d [03]); the Future
+  // of show() completes on every close, so the late answer is dropped.
+  var closed = false;
   gFFI.dialogManager.show((setState, close, context) {
-    if (running && result == null) {
+    if (!started) {
+      started = true;
       qrdTestServer(config).then((r) {
+        if (closed) return;
         result = r;
         running = false;
         setState(() {});
@@ -273,18 +357,28 @@ Future<void> showQrdServerTestDialog() async {
       actions: [dialogButton('Close', onPressed: close)],
       onCancel: close,
     );
-  }, clickMaskDismiss: true, backDismiss: true);
+  },
+      clickMaskDismiss: true,
+      backDismiss: true).whenComplete(() => closed = true);
 }
 
 bool _wizardShown = false;
 
-/// Open the wizard once per launch when no ID server is configured.
+/// Status text when no ID server is configured: "LAN mode" when the user
+/// chose it (doc 30, b50; the b49 "no server, IP only" choice became it).
+String qrdNoServerStatus() => translate(
+    qrdLanMode.value ? 'qrd_lan_mode_status' : 'qrd_server_not_configured');
+
+/// Open the wizard once per launch when no ID server is configured, unless
+/// the user chose LAN mode.
 Future<void> maybeShowQrdFirstRunWizard() async {
   if (_wizardShown || isWeb) return;
+  await qrdMigrateNoServer();
   if (bind.isDisableSettings() ||
       bind.mainGetBuildinOption(key: kOptionHideServerSetting) == 'Y') {
     return;
   }
+  if (qrdLanMode.value) return;
   if (!await bind.mainIsUsingPublicServer()) return;
   showQrdFirstRunWizard();
 }
@@ -307,12 +401,19 @@ void showQrdFirstRunWizard() async {
   var advanced = cur.relayServer.isNotEmpty || cur.apiServer.isNotEmpty;
   var busy = false;
   QrdTestResult? result;
+  // Doc 29d [07]: editing a field clears the shown result and bumps testSeq,
+  // so a test that was running when the field changed is discarded.
+  var testSeq = 0;
+  var closed = false;
+  // S6b: backup ID servers from a pasted configuration (`ids`).
+  List<Map<String, String>>? pastedIds;
 
   ServerConfig form() => ServerConfig(
       idServer: hostCtrl.text,
       relayServer: relayCtrl.text,
       apiServer: apiCtrl.text,
-      key: keyCtrl.text);
+      key: keyCtrl.text,
+      ids: pastedIds);
 
   gFFI.dialogManager.show((setState, close, context) {
     void finish() {
@@ -324,15 +425,22 @@ void showQrdFirstRunWizard() async {
     }
 
     Future<void> runTest() async {
+      final seq = ++testSeq;
       setState(() {
         busy = true;
         result = null;
       });
       final r = await qrdTestServer(form());
+      if (closed) return;
       setState(() {
         busy = false;
-        result = r;
+        if (seq == testSeq) result = r;
       });
+    }
+
+    void fieldChanged() {
+      ++testSeq;
+      if (result != null) setState(() => result = null);
     }
 
     Future<void> paste() async {
@@ -345,11 +453,13 @@ void showQrdFirstRunWizard() async {
       try {
         final sc = ServerConfig.decode(text);
         if (sc.idServer.isEmpty) throw 'empty';
+        ++testSeq;
         setState(() {
           hostCtrl.text = sc.idServer;
           keyCtrl.text = sc.key;
           relayCtrl.text = sc.relayServer;
           apiCtrl.text = sc.apiServer;
+          pastedIds = sc.ids;
           advanced = sc.relayServer.isNotEmpty || sc.apiServer.isNotEmpty;
           result = null;
         });
@@ -363,8 +473,12 @@ void showQrdFirstRunWizard() async {
         setState(() => errMsgs[0].value = translate('qrd_test_no_host'));
         return;
       }
-      if (result == null) await runTest();
-      if (result != null && !result!.ok) {
+      if (result == null) {
+        await runTest();
+        // Closed, or a field changed while the test ran: nothing to save yet.
+        if (closed || result == null) return;
+      }
+      if (!result!.ok) {
         final go = await gFFI.dialogManager
             .show<bool>((setState2, close2, context2) => CustomAlertDialog(
                   title: Text(translate('qrd_test_connection')),
@@ -376,10 +490,11 @@ void showQrdFirstRunWizard() async {
                   ],
                   onCancel: () => close2(false),
                 ));
-        if (go != true) return;
+        if (go != true || closed) return;
       }
       setState(() => busy = true);
       final ok = await setServerConfig(null, errMsgs, form());
+      if (closed) return;
       setState(() => busy = false);
       if (!ok) return;
       if (bind.isDisableAccount()) {
@@ -397,7 +512,7 @@ void showQrdFirstRunWizard() async {
             ? Obx(() => TextField(
                   controller: c,
                   autofocus: autofocus,
-                  onChanged: (_) => result = null,
+                  onChanged: (_) => fieldChanged(),
                   decoration: InputDecoration(
                     labelText: translate(label),
                     hintText: hint,
@@ -408,7 +523,7 @@ void showQrdFirstRunWizard() async {
                 ).workaroundFreezeLinuxMint())
             : TextField(
                 controller: c,
-                onChanged: (_) => result = null,
+                onChanged: (_) => fieldChanged(),
                 decoration: InputDecoration(
                     labelText: translate(label), hintText: hint, isDense: true),
               ).workaroundFreezeLinuxMint(),
@@ -446,6 +561,17 @@ void showQrdFirstRunWizard() async {
         if (busy) const LinearProgressIndicator().marginOnly(top: 4),
         if (result != null)
           QrdTestResultView(result: result!).marginOnly(top: 8),
+        const SizedBox(height: 8),
+        TextButton(
+          onPressed: busy
+              ? null
+              : () async {
+                  if (!await qrdConfirmLanMode()) return;
+                  await qrdSetLanMode(true);
+                  if (!closed) finish();
+                },
+          child: Text(translate('qrd_lan_choice')),
+        ),
       ],
     );
 
@@ -483,5 +609,5 @@ void showQrdFirstRunWizard() async {
             ],
       onCancel: finish,
     );
-  });
+  }).whenComplete(() => closed = true);
 }

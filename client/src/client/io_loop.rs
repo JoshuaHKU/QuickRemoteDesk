@@ -112,6 +112,8 @@ pub struct Remote<T: InvokeUiSession> {
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
     /// QRDesk 1.0 b32: label of the path the session started on.
     qrd_stream_type: &'static str,
+    /// QRD (doc 29c C-5): the address that path went to (None: relay, or unknown).
+    qrd_first_addr: Option<std::net::SocketAddr>,
     is_connected: bool,
     first_frame: bool,
     // LOCAL FORK (fast.5): see LoginConfigHandler::video_ack_enabled.
@@ -227,6 +229,7 @@ impl<T: InvokeUiSession> Remote<T> {
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             last_update_jobs_status: (Instant::now(), Default::default()),
             qrd_stream_type: "",
+            qrd_first_addr: None,
             is_connected: false,
             first_frame: false,
             video_ack: None,
@@ -301,8 +304,12 @@ impl<T: InvokeUiSession> Remote<T> {
         )
         .await
         {
-            Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+            Ok((
+                (mut peer, direct, pk, kcp, stream_type, first_addr),
+                (feedback, rendezvous_server),
+            )) => {
                 self.qrd_stream_type = stream_type;
+                self.qrd_first_addr = first_addr;
                 self.handler
                     .lc
                     .write()
@@ -317,10 +324,24 @@ impl<T: InvokeUiSession> Remote<T> {
                 let is_secured = peer.is_secured();
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
-                if !is_secured
-                    && !crate::common::is_direct_ip_access(&self.handler.get_id())
-                    && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
-                {
+
+                // QRD (doc 29c C-1): a direct IP connection is plaintext too;
+                // upstream skipped the prompt for it.
+                let insecure = client::QrdInsecure::of(
+                    is_secured,
+                    crate::common::is_direct_ip_access(&self.handler.get_id()),
+                );
+                let go_on = match insecure {
+                    None => true,
+                    Some(kind) => {
+                        client::confirm_insecure_connection(&self.handler, &mut self.receiver, kind)
+                            .await
+                    }
+                };
+                // Doc 30 (b50): a LAN device seen for the first time.
+                let go_on = go_on
+                    && client::confirm_lan_device(&self.handler, &mut self.receiver).await;
+                if !go_on {
                     self.send_close_reason(&mut peer, "").await;
                     if kcp.is_some() {
                         tokio::time::sleep(KCP_CLOSE_REASON_FLUSH_DELAY).await;
@@ -1615,6 +1636,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     ctl,
                                     self.handler.get_id(),
                                     self.qrd_stream_type.to_owned(),
+                                    self.qrd_first_addr,
                                     pin_relay,
                                     Some(Box::new(move |kind, path| {
                                         ui.qrd_path_changed(kind, path)

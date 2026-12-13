@@ -327,6 +327,59 @@ pub const PID_FILE: &str = "QRDeskServer.pid";
 // posted a host fingerprint to the upstream vendor's version API and compared
 // against upstream's version numbers, which mean nothing for this fork.
 
+/// `TRUSTED_PROXIES`: comma/space separated IPs or CIDRs (as for QRDeskServer).
+pub fn trusted_proxies() -> Vec<ipnetwork::IpNetwork> {
+    crate::common::get_arg("TRUSTED_PROXIES")
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|x| !x.is_empty())
+        .filter_map(|x| x.parse().ok())
+        .collect()
+}
+
+/// The client address of a WebSocket connection (relay leg or signalling) from `peer`: `X-Real-IP`,
+/// else the rightmost `X-Forwarded-For` entry -- but only when `peer` is in
+/// `trusted`; otherwise, and when the headers hold no address, `peer` itself.
+pub fn ws_client_ip(
+    peer: IpAddr,
+    real_ip: Option<&str>,
+    xff: Option<&str>,
+    trusted: &[ipnetwork::IpNetwork],
+) -> IpAddr {
+    let canon = match peer {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(peer),
+        v4 => v4,
+    };
+    if !trusted.iter().any(|n| n.contains(canon)) {
+        return peer;
+    }
+    real_ip
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        .or_else(|| {
+            xff.and_then(|v| {
+                v.split(',')
+                    .filter_map(|x| x.trim().parse::<IpAddr>().ok())
+                    .next_back()
+            })
+        })
+        .unwrap_or(peer)
+}
+
+
+/// Doc 29 (29b C1): whether loopback connections to the signalling (41115)
+/// and relay (41117) ports are taken as runtime console commands
+/// (`QRD_RUNTIME_CONSOLE`, default `N`). When off they are served like any
+/// other connection; the admin console and QRDesk-utils cover what the
+/// runtime console was used for.
+pub fn runtime_console_enabled() -> bool {
+    matches!(
+        get_arg_or("QRD_RUNTIME_CONSOLE", "N".to_owned())
+            .trim()
+            .to_ascii_uppercase()
+            .as_str(),
+        "Y" | "YES" | "1" | "TRUE" | "ON"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -30,12 +30,12 @@ serde_derive = "1.0"
 serde = "1.0"
 serde_json = "1.0"
 lazy_static = "1.5"
-confy = { git = "https://github.com/rustdesk-org/confy" }
+confy = { git = "https://github.com/rustdesk-org/confy", rev = "83db9ec19a2f97e9718aef69e4fc5611bb382479" }
 dirs-next = "2.0"
 filetime = "0.2"
 sodiumoxide = "0.2"
 regex = "1.11"
-tokio-socks = { git = "https://github.com/rustdesk-org/tokio-socks" }
+tokio-socks = { git = "https://github.com/rustdesk-org/tokio-socks", rev = "bdb9aa3de5bac41602d0742b8ef6bbc6bfebd127" }
 chrono = "0.4"
 backtrace = "0.3"
 libc = "0.2"
@@ -70,8 +70,8 @@ libloading = "0.8"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 mac_address = "1.1"
-default_net = { git = "https://github.com/rustdesk-org/default_net" }
-machine-uid = { git = "https://github.com/rustdesk-org/machine-uid" }
+default_net = { git = "https://github.com/rustdesk-org/default_net", rev = "78f8f70cd85151a3a2c4a3230d80d5272703c02e" }
+machine-uid = { git = "https://github.com/rustdesk-org/machine-uid", rev = "381ff579c1dc3a6c54db9dfec47c44bcb0246542" }
 
 [build-dependencies]
 protobuf-codegen = { version = "3.7" }

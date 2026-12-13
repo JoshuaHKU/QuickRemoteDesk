@@ -187,6 +187,13 @@ impl FramedStream {
         self.2 = None;
     }
 
+    /// QRD (doc 29c C-2): the largest frame the peer may announce; a bigger
+    /// header fails the read with `InvalidData` before anything is buffered.
+    /// `usize::MAX` (the default) means no limit.
+    pub fn set_max_packet_length(&mut self, n: usize) {
+        self.0.codec_mut().set_max_packet_length(n);
+    }
+
     pub fn is_secured(&self) -> bool {
         self.2.is_some()
     }

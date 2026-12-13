@@ -14,9 +14,6 @@ src/version.rs
 *tgz
 cert.pfx
 *.bak
-*png
-*svg
-*jpg
 sciter.dll
 **pdb
 src/bridge_generated.rs
@@ -58,3 +55,9 @@ libsciter.dylib
 flutter/web/
 # libdrmtap is cloned at build time by build.py (not a submodule)
 /third_party/libdrmtap/
+
+# Tracked in the public repository (export-public.py, doc 29d G-04)
+!/libs/enigo/.vscode/
+!/libs/enigo/.vscode/launch.json
+!/src/bridge_generated.io.rs
+!/src/bridge_generated.rs

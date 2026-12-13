@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/widgets/qrd_id_servers.dart';
+import 'package:flutter_hbb/common/widgets/qrd_server_setup.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:get/get.dart';
@@ -159,6 +161,12 @@ void showServerSettingsWithValue(
                   if (!isIOS && !isWeb) ...[
                     buildField(translate('Relay Server'), relayCtrl,
                         relayServerMsg.value),
+                    // b50 (doc 17 §2.7): the server's relays, read-only.
+                    if (isDesktop)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 128),
+                        child: const QrdRelayListView(),
+                      ),
                     SizedBox(height: 8),
                   ],
                   buildField(
@@ -177,6 +185,9 @@ void showServerSettingsWithValue(
                   ),
                   SizedBox(height: 8),
                   buildField('Key', keyCtrl, ''),
+                  // S6b (doc 17 §3.3): backup ID servers.
+                  if (!isWeb && serverConfig.idServer.isNotEmpty)
+                    QrdIdServersEditor(keyCtrl: keyCtrl).marginOnly(top: 8),
                   if (isInProgress)
                     Padding(
                       padding: EdgeInsets.only(top: 8),

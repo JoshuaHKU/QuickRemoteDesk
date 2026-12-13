@@ -102,6 +102,9 @@ pub struct ConnectionMeta {
     /// 1.9 routed-path fallback: the session came in over a routed private path (VPN) from
     /// this public address; see `qrd_candidates::on_capture_downscale`.
     pub qrd_routed_peer: Option<std::net::IpAddr>,
+    /// Doc 30 (b50): came in on the encrypted LAN port; H(handshake), to
+    /// which the login proof must be bound (`Hash.qrd_lan_bind`).
+    pub qrd_lan_bind: Option<[u8; 32]>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -241,6 +244,10 @@ async fn accept_connection_(
     Ok(())
 }
 
+/// QRD (doc 29c C-2): the largest frame accepted from a peer that has not
+/// logged in yet. Every pre-login message is a few KB at most.
+pub const PRE_AUTH_MAX_FRAME: usize = 1 << 20;
+
 pub async fn create_tcp_connection(
     server: ServerPtr,
     stream: Stream,
@@ -249,6 +256,11 @@ pub async fn create_tcp_connection(
     meta: ConnectionMeta,
 ) -> ResultType<()> {
     let mut stream = stream;
+    // QRD (doc 29c C-2): until the peer has logged in it may only send small
+    // frames (handshake, login, hash, test delay: a few KB). Without a limit a
+    // single header announcing ~1 GiB made this process buffer it. Connection
+    // lifts the limit once the login is accepted.
+    stream.set_max_packet_length(PRE_AUTH_MAX_FRAME);
     let id = server.write().unwrap().get_new_id();
     let (sk, pk) = Config::get_key_pair();
     if secure && pk.len() == sign::PUBLICKEYBYTES && sk.len() == sign::SECRETKEYBYTES {
@@ -302,6 +314,12 @@ pub async fn create_tcp_connection(
         }
     }
 
+    wake_macos();
+    Connection::start(addr, stream, id, Arc::downgrade(&server), meta).await;
+    Ok(())
+}
+
+fn wake_macos() {
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
@@ -314,6 +332,32 @@ pub async fn create_tcp_connection(
         }
         log::info!("wake up macos");
     }
+}
+
+/// QRDesk doc 30 (b50): a connection on the encrypted LAN port. Like
+/// [`create_tcp_connection`] with `secure`, but the device key goes along
+/// in `SignedId`, a plaintext answer is refused, and the login proof is
+/// bound to the handshake (`ConnectionMeta::qrd_lan_bind`). `handshake_done`
+/// runs once the handshake has ended either way.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub async fn create_lan_connection(
+    server: ServerPtr,
+    stream: Stream,
+    addr: SocketAddr,
+    handshake_done: impl FnOnce(),
+) -> ResultType<()> {
+    let mut stream = stream;
+    stream.set_max_packet_length(PRE_AUTH_MAX_FRAME);
+    let (sk, pk) = Config::get_key_pair();
+    let r = crate::qrd_lan::server_handshake(&mut stream, &sk, &pk, Config::get_id()).await;
+    handshake_done();
+    let bind = r?;
+    let id = server.write().unwrap().get_new_id();
+    wake_macos();
+    let meta = ConnectionMeta {
+        qrd_lan_bind: Some(bind),
+        ..Default::default()
+    };
     Connection::start(addr, stream, id, Arc::downgrade(&server), meta).await;
     Ok(())
 }

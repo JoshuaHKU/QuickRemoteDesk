@@ -8,7 +8,7 @@
 # Creates the service account and /home/QRDServer/{bin,data,tls,logs,backup},
 # copies the three binaries (keeping a .prev copy of any it replaces), installs
 # the systemd units with your domain and ports, the logrotate rule and the
-# backup units (timer left disabled: it needs backup-recipients.txt first),
+# backup units (the timer is enabled once data/backup-recipients.txt exists),
 # then starts both services. Safe to run again for an upgrade: data/, tls/ and
 # any drop-ins are never overwritten, and a running relay is only restarted
 # with --restart-relay (that drops every relayed session: check first).
@@ -101,7 +101,13 @@ done
 UPGRADE=0; [ -f "$ROOT/bin/QRDeskRelay" ] && UPGRADE=1
 echo "== binaries"
 for b in QRDeskServer QRDeskRelay QRDesk-utils; do
-  if [ -f "$ROOT/bin/$b" ]; then run cp -p "$ROOT/bin/$b" "$ROOT/bin/$b.prev"; fi
+  # Doc 29 (P2-E): keep the rollback copy only when the binary changes --
+  # installing the same package twice must not overwrite .prev with it.
+  if [ -f "$ROOT/bin/$b" ] && ! cmp -s "$ROOT/bin/$b" "$BIN/$b"; then
+    run cp -p "$ROOT/bin/$b" "$ROOT/bin/$b.prev"
+  elif [ -f "$ROOT/bin/$b" ]; then
+    echo "  $b unchanged; $b.prev kept"
+  fi
   run install -o root -g root -m 0755 "$BIN/$b" "$ROOT/bin/$b"
 done
 
@@ -128,6 +134,26 @@ run install -m 0644 "$HERE/systemd/qrdesk-backup.service" "$HERE/systemd/qrdesk-
 run install -m 0755 "$HERE/systemd/qrdesk-backup-serve" /usr/local/bin/qrdesk-backup-serve
 run systemctl daemon-reload
 
+# Doc 29 (P2-E): backups are on as soon as there is somewhere to encrypt them
+# to; without a recipients file the timer stays off, said loudly. A timer
+# already enabled is never disabled here.
+BACKUP_STATE="not enabled: no $ROOT/data/backup-recipients.txt (docs/operations.md section 6.1)"
+if [ -f "$ROOT/data/backup-recipients.txt" ]; then
+  if command -v age >/dev/null 2>&1; then
+    if [ "$START" = 1 ]; then
+      run systemctl enable --now qrdesk-backup.timer
+    else
+      run systemctl enable qrdesk-backup.timer
+    fi
+    BACKUP_STATE="enabled (daily 03:30)"
+  else
+    BACKUP_STATE="not enabled: backup-recipients.txt is there but age is not installed (apt install age)"
+  fi
+elif [ "$DRY" != 1 ] && systemctl is-enabled --quiet qrdesk-backup.timer 2>/dev/null; then
+  BACKUP_STATE="enabled, but $ROOT/data/backup-recipients.txt is missing: every run will fail"
+fi
+echo "== backups: qrdesk-backup.timer $BACKUP_STATE"
+
 if [ "$START" = 1 ]; then
   echo "== start"
   run systemctl enable QRDeskServer QRDeskRelay
@@ -139,6 +165,16 @@ if [ "$START" = 1 ]; then
   fi
   [ "$DRY" = 1 ] || sleep 3
   run systemctl --no-pager --lines=0 status QRDeskServer QRDeskRelay || true
+  if [ "$DRY" != 1 ]; then
+    for u in QRDeskServer QRDeskRelay; do
+      if ! systemctl is-active --quiet "$u"; then
+        echo "WARNING: $u is not running -- see: journalctl -u $u -n 50; roll back with the .prev binaries" >&2
+      fi
+    done
+    if [ "$UPGRADE" = 1 ] && [ "$RELAY" = 0 ] && ! cmp -s "$ROOT/bin/QRDeskRelay" "/proc/$(systemctl show -p MainPID --value QRDeskRelay)/exe" 2>/dev/null; then
+      echo "note: the running QRDeskRelay is the previous binary until it is restarted"
+    fi
+  fi
 fi
 
 cat <<EOF
@@ -152,8 +188,8 @@ Done. Next:
                        Do NOT open the WebSocket ports $((PORT + 2))/$((PORT + 3)) to the internet: they
                        are for a reverse proxy (WSS) on this host or LAN only, and its
                        address must be in TRUSTED_PROXIES for X-Real-IP/X-Forwarded-For to count
-  Backups:             docs/operations.md (English: docs/operations.en.md) section 6;
-                       qrdesk-backup.timer is installed but not enabled yet
+  Backups:             qrdesk-backup.timer $BACKUP_STATE
+                       docs/operations.md (English: docs/operations.en.md) section 6
   Plain HTTP API:      off by default ($((PORT - 2)) not listening); QRD_PLAIN_API=updates|full to enable
   Web console:         QRD_ADMIN_WEB=Y in a drop-in; loopback only unless
                        QRD_ADMIN_WEB_ALLOW=<LAN CIDR> (e.g. 192.168.0.0/16) is set too

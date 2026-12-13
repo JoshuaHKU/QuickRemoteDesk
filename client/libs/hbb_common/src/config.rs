@@ -43,6 +43,70 @@ use crate::{
 
 pub const RENDEZVOUS_TIMEOUT: u64 = 12_000;
 pub const CONNECT_TIMEOUT: u64 = 18_000;
+
+/// QRDesk S6b (doc 17 §3.3): option holding the backup ID servers, a JSON
+/// list of `{"addr", "api", "name", "src"}` (`src`: `m` added by hand, `s`
+/// from the server's signed caps). `custom-rendezvous-server` stays the
+/// primary; one Key covers them all.
+pub const QRD_ID_SERVERS: &str = "qrd-id-servers";
+
+/// One backup ID server of [`QRD_ID_SERVERS`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QrdIdServer {
+    /// Signalling address (`host:port`, `[v6]:port`).
+    #[serde(default)]
+    pub addr: String,
+    /// HTTPS API base; empty: derived from `addr` (port + 4).
+    #[serde(default)]
+    pub api: String,
+    #[serde(default)]
+    pub name: String,
+    /// `m` (manual) or `s` (from the server).
+    #[serde(default)]
+    pub src: String,
+}
+
+/// The backup list stored in [`QRD_ID_SERVERS`]; bad JSON reads as empty.
+pub fn qrd_parse_id_servers(json: &str) -> Vec<QrdIdServer> {
+    if json.trim().is_empty() {
+        return vec![];
+    }
+    serde_json::from_str::<Vec<QrdIdServer>>(json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !s.addr.trim().is_empty())
+        .collect()
+}
+
+/// `host` with the default rendezvous port when it has none, lower case,
+/// for comparing addresses.
+pub fn qrd_addr_key(host: &str) -> String {
+    let h = host.trim().to_ascii_lowercase();
+    let has_port = if h.starts_with('[') {
+        h.contains("]:")
+    } else {
+        h.matches(':').count() == 1
+    };
+    if has_port {
+        h
+    } else {
+        format!("{h}:{RENDEZVOUS_PORT}")
+    }
+}
+
+/// The primary followed by the distinct backups.
+pub fn qrd_rendezvous_list(primary: &str, backups_json: &str) -> Vec<String> {
+    let mut out = vec![primary.to_owned()];
+    let mut seen = vec![qrd_addr_key(primary)];
+    for b in qrd_parse_id_servers(backups_json) {
+        let k = qrd_addr_key(&b.addr);
+        if !seen.contains(&k) {
+            seen.push(k);
+            out.push(b.addr.trim().to_owned());
+        }
+    }
+    out
+}
 pub const READ_TIMEOUT: u64 = 18_000;
 // https://github.com/quic-go/quic-go/issues/525#issuecomment-294531351
 // https://datatracker.ietf.org/doc/html/draft-hamilton-early-deployment-quic-00#section-6.10
@@ -979,7 +1043,10 @@ impl Config {
         }
         let s = Self::get_option("custom-rendezvous-server");
         if !s.is_empty() {
-            return vec![s];
+            // QRDesk S6b (doc 17 §3.3): the primary first, then the backup ID
+            // servers. The service registers with every one of them; a
+            // connection tries them in this order.
+            return qrd_rendezvous_list(&s, &Self::get_option(QRD_ID_SERVERS));
         }
         let s = PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
         if !s.is_empty() {
@@ -2343,6 +2410,16 @@ pub struct DiscoveryPeer {
     pub online: bool,
     #[serde(default, deserialize_with = "deserialize_hashmap_string_string")]
     pub ip_mac: HashMap<String, String>,
+    /// QRDesk doc 30 (b50): the encrypted-LAN capability from the answer's
+    /// `misc` (`{"qrd_lan":1,"port":N,"fp":"..."}`, checked and re-encoded
+    /// by the client), empty when the device did not announce one. Unsigned
+    /// UDP: shown and used to pick the port, never trusted.
+    #[serde(default, deserialize_with = "deserialize_string")]
+    pub qrd_lan: String,
+    /// QRDesk doc 30 (b50): added by hand ("Add LAN device"); `id` is then
+    /// the address typed.
+    #[serde(default, deserialize_with = "deserialize_bool")]
+    pub qrd_manual: bool,
 }
 
 impl DiscoveryPeer {
@@ -3351,6 +3428,27 @@ mod path_tests {
                 "/Users/someone/Library/Preferences/com.quickremotedesk.QRDesk"
             ),
         );
+    }
+}
+
+#[cfg(test)]
+mod qrd_id_server_tests {
+    use super::*;
+
+    #[test]
+    fn primary_first_then_distinct_backups() {
+        let j = r#"[{"addr":"rd2.example.com:41116","src":"s"},{"addr":"RD.example.com:41116"},
+                   {"addr":"[2409::1]:41116","api":"https://[2409::1]:41120","src":"m"},{"addr":""}]"#;
+        assert_eq!(
+            qrd_rendezvous_list("rd.example.com:41116", j),
+            vec!["rd.example.com:41116", "rd2.example.com:41116", "[2409::1]:41116"]
+        );
+        // Single-server configurations are unchanged.
+        assert_eq!(qrd_rendezvous_list("rd.example.com", ""), vec!["rd.example.com"]);
+        assert_eq!(qrd_rendezvous_list("rd.example.com", "not json"), vec!["rd.example.com"]);
+        assert_eq!(qrd_addr_key("h"), format!("h:{RENDEZVOUS_PORT}"));
+        assert_eq!(qrd_addr_key("[::1]"), format!("[::1]:{RENDEZVOUS_PORT}"));
+        assert_eq!(qrd_addr_key("[::1]:5"), "[::1]:5");
     }
 }
 

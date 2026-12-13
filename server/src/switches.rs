@@ -130,6 +130,15 @@ pub fn signalling_kinds() -> &'static [TokenKind] {
     }
 }
 
+/// `QRD_RELAY_REQUIRE_KEY=Y|N` (default N for now; doc 29c §5 decision 10):
+/// `Y` refuses a RequestRelay to the ID server that carries no licence key,
+/// as PunchHoleRequest already is. Clients send the key in this message
+/// from b48; b47 and older send it only to the relay itself, so `Y` cuts
+/// their relayed sessions. Has no effect when the server runs without a key.
+pub fn relay_require_key() -> bool {
+    yn("QRD_RELAY_REQUIRE_KEY", false)
+}
+
 /// `QRD_SIG_NONCE=Y|N` (default Y): `Y` refuses device-signed requests in the
 /// old QRD1Q format (b17–b34 clients), whose signature covers no nonce and so
 /// can be replayed within the timestamp window. Set `N` only while such

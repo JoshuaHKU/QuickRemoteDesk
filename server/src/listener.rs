@@ -54,6 +54,17 @@ pub const DEFAULT_TLS_CERT: &str = "/home/QRDServer/tls/fullchain.pem";
 /// Default TLS private key path.
 pub const DEFAULT_TLS_KEY: &str = "/home/QRDServer/tls/key.pem";
 
+/// The certificate chain the HTTPS API serves: `QRD_TLS_CERT`, else
+/// [`DEFAULT_TLS_CERT`]. One place for the server and `doctor`.
+pub fn tls_cert_path() -> String {
+    crate::common::get_arg_or("QRD_TLS_CERT", DEFAULT_TLS_CERT.to_owned())
+}
+
+/// Its private key: `QRD_TLS_KEY`, else [`DEFAULT_TLS_KEY`].
+pub fn tls_key_path() -> String {
+    crate::common::get_arg_or("QRD_TLS_KEY", DEFAULT_TLS_KEY.to_owned())
+}
+
 /// The configured TLS port, for caps (diagnostic only). 0 = disabled.
 pub static TLS_PORT: AtomicU16 = AtomicU16::new(0);
 
@@ -384,6 +395,7 @@ pub fn load_key(path: &Path) -> Result<Vec<u8>, String> {
 pub fn server_config(cert: &Path, key: &Path) -> Result<rustls::ServerConfig, String> {
     let certs = load_certs(cert)?;
     let key = load_key(key)?;
+    key_matches(certs.first().ok_or("no certificate")?, &key)?;
     let mut cfg = rustls::ServerConfig::builder()
         .with_safe_defaults()
         .with_no_client_auth()
@@ -396,8 +408,44 @@ pub fn server_config(cert: &Path, key: &Path) -> Result<rustls::ServerConfig, St
     Ok(cfg)
 }
 
-/// A certificate chain and key as rustls serves them.
+/// Whether `key` (PKCS#8 / SEC1 / PKCS#1 DER) is the private key of the
+/// certificate `cert_der` (doc 29 P0-3): signs a fixed text with the key and
+/// checks the signature with the certificate's public key. rustls 0.20 does
+/// not check this itself, so a mismatched pair would load and then fail every
+/// handshake.
+pub fn key_matches(cert_der: &[u8], key: &[u8]) -> Result<(), String> {
+    use rustls::SignatureScheme as S;
+    let signer = rustls::sign::any_supported_type(&rustls::PrivateKey(key.to_vec()))
+        .map_err(|e| format!("private key rejected: {e}"))?;
+    let schemes = [
+        S::ECDSA_NISTP256_SHA256,
+        S::ECDSA_NISTP384_SHA384,
+        S::ED25519,
+        S::RSA_PSS_SHA256,
+        S::RSA_PKCS1_SHA256,
+    ];
+    let s = signer
+        .choose_scheme(&schemes)
+        .ok_or("private key of an unsupported type")?;
+    let alg: &webpki::SignatureAlgorithm = match s.scheme() {
+        S::ECDSA_NISTP256_SHA256 => &webpki::ECDSA_P256_SHA256,
+        S::ECDSA_NISTP384_SHA384 => &webpki::ECDSA_P384_SHA384,
+        S::ED25519 => &webpki::ED25519,
+        S::RSA_PSS_SHA256 => &webpki::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+        _ => &webpki::RSA_PKCS1_2048_8192_SHA256,
+    };
+    const MSG: &[u8] = b"QRDeskServer certificate/key pairing check";
+    let sig = s.sign(MSG).map_err(|e| format!("private key cannot sign: {e}"))?;
+    let ee = webpki::EndEntityCert::try_from(cert_der)
+        .map_err(|e| format!("certificate unreadable: {e:?}"))?;
+    ee.verify_signature(alg, MSG, &sig)
+        .map_err(|_| "certificate/key mismatch: the key is not the certificate's".to_owned())
+}
+
+/// A certificate chain and key as rustls serves them; errs when the key is not
+/// the first certificate's.
 pub fn certified_key(certs: Vec<Vec<u8>>, key: Vec<u8>) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+    key_matches(certs.first().ok_or("no certificate")?, &key)?;
     let signer = rustls::sign::any_supported_type(&rustls::PrivateKey(key))
         .map_err(|e| format!("private key rejected: {e}"))?;
     Ok(Arc::new(rustls::sign::CertifiedKey::new(

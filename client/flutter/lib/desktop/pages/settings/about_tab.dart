@@ -105,6 +105,17 @@ class _AboutState extends State<_About> {
                               license,
                               style: const TextStyle(color: Colors.white),
                             ),
+                          // 29 号文档 P1-2：无担保声明与许可 / 源码入口（AGPL）。
+                          InkWell(
+                            onTap: () => launchUrlString(kQrdHomepage),
+                            child: Text(
+                              translate('qrd_about_warranty'),
+                              style: const TextStyle(
+                                  color: Colors.white,
+                                  decoration: TextDecoration.underline,
+                                  decorationColor: Colors.white),
+                            ).marginOnly(top: 6),
+                          ),
                         ],
                       ),
                     ),

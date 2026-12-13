@@ -316,6 +316,15 @@ class ServerPeersModel with ChangeNotifier {
     });
   }
 
+  /// Stop the periodic refresh (29d [19]). The app-wide instance lives for
+  /// the whole process; this is for instances made elsewhere, e.g. in tests.
+  @override
+  void dispose() {
+    _autoTimer?.cancel();
+    _autoTimer = null;
+    super.dispose();
+  }
+
   /// Address book (current) and roster, without spinners or error toasts.
   Future<void> refreshQuietly() async {
     final ffi = parent.target;

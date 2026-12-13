@@ -187,6 +187,21 @@ pub fn unhook() -> ResultType<()> {
     Ok(())
 }
 
+/// b50: `unhook` only posts the exit; a new `hook` right after it (switching
+/// modes in one session) would find the old thread still registered.
+pub fn wait_unhooked(millis: u64) -> bool {
+    let begin = std::time::Instant::now();
+    loop {
+        if *CUR_HOOK_THREAD_ID.lock().unwrap() == 0 {
+            return true;
+        }
+        if begin.elapsed().as_millis() as u64 >= millis {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn privacy_mode_hook_keyboard(
     code: c_int,

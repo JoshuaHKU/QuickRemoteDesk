@@ -138,6 +138,8 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
     final divider = const Divider(height: 1, indent: 16, endIndent: 16);
     final pathPrefer = bind.mainGetOptionSync(key: kOptionQrdPathPrefer);
     return Column(children: [
+      // Doc 30 (b50): LAN mode switch.
+      if (!isWeb && !hideServer) _QrdLanModeCard(onChanged: () => setState(() {})),
       _Card(
         title: 'Network',
         children: [
@@ -168,7 +170,8 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
           ),
         ],
       ),
-      if (!isWeb)
+      // Paths, hole punching and IPv6 P2P need the server.
+      if (!isWeb && qrdShowServerUi(lanMode: qrdLanMode.value))
         _Card(
           title: 'qrd_settings_network_advanced',
           children: [
