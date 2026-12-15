@@ -3183,6 +3183,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "ring 0.17.14",
  "rpassword",
  "rust-ini",
  "rustls 0.20.4",
@@ -3207,7 +3208,9 @@ dependencies = [
  "url",
  "uuid",
  "webpki",
+ "webpki-roots 0.25.4",
  "whoami",
+ "x509-parser",
 ]
 
 [[package]]

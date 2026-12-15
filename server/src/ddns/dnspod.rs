@@ -15,6 +15,7 @@ const CONTENT_TYPE: &str = "application/json; charset=utf-8";
 /// The default line ("默认") for new records.
 const DEFAULT_LINE: &str = "默认";
 
+/// DNSPod through the Tencent Cloud API with a SecretId / SecretKey.
 pub struct Dnspod {
     id: String,
     secret: String,
@@ -52,6 +53,7 @@ pub fn signature(secret: &str, timestamp: i64, service: &str, to_sign: &str) -> 
 }
 
 impl Dnspod {
+    /// A client for this SecretId / SecretKey pair (nothing is sent yet).
     pub fn new(id: &str, secret: &str) -> ResultType<Self> {
         Ok(Self {
             id: id.to_owned(),
@@ -141,7 +143,10 @@ impl Provider for Dnspod {
             .iter()
             .filter(|r| r["Type"].as_str() == Some(rtype) && r["Name"].as_str() == Some(rr))
             .map(|r| Record {
-                id: r["RecordId"].as_u64().map(|x| x.to_string()).unwrap_or_default(),
+                id: r["RecordId"]
+                    .as_u64()
+                    .map(|x| x.to_string())
+                    .unwrap_or_default(),
                 value: r["Value"].as_str().unwrap_or("").to_owned(),
                 ttl: r["TTL"].as_i64().unwrap_or(0),
                 extra: r["Line"].as_str().unwrap_or(DEFAULT_LINE).to_owned(),
@@ -149,7 +154,14 @@ impl Provider for Dnspod {
             .collect())
     }
 
-    async fn create(&self, zone: &str, rr: &str, rtype: &str, value: &str, ttl: i64) -> ResultType<()> {
+    async fn create(
+        &self,
+        zone: &str,
+        rr: &str,
+        rtype: &str,
+        value: &str,
+        ttl: i64,
+    ) -> ResultType<()> {
         let mut b = json!({"Domain": zone, "SubDomain": rr, "RecordType": rtype,
                            "RecordLine": DEFAULT_LINE, "Value": value});
         if ttl > 0 {
@@ -168,13 +180,24 @@ impl Provider for Dnspod {
         ttl: i64,
     ) -> ResultType<()> {
         let id: u64 = rec.id.parse().unwrap_or(0);
-        let line = if rec.extra.is_empty() { DEFAULT_LINE } else { &rec.extra };
+        let line = if rec.extra.is_empty() {
+            DEFAULT_LINE
+        } else {
+            &rec.extra
+        };
         let mut b = json!({"Domain": zone, "SubDomain": rr, "RecordType": rtype,
                            "RecordLine": line, "Value": value, "RecordId": id});
         if ttl > 0 {
             b["TTL"] = json!(ttl);
         }
         self.call("ModifyRecord", b).await.map(|_| ())
+    }
+
+    async fn delete(&self, zone: &str, rec: &Record) -> ResultType<()> {
+        let id: u64 = rec.id.parse().unwrap_or(0);
+        self.call("DeleteRecord", json!({"Domain": zone, "RecordId": id}))
+            .await
+            .map(|_| ())
     }
 }
 
@@ -187,7 +210,8 @@ mod tests {
     /// against it, and the key chain against a fixed vector of our own.
     #[test]
     fn official_example_up_to_string_to_sign() {
-        let payload = r#"{"Limit": 1, "Filters": [{"Values": ["unnamed"], "Name": "instance-name"}]}"#;
+        let payload =
+            r#"{"Limit": 1, "Filters": [{"Values": ["unnamed"], "Name": "instance-name"}]}"#;
         let canon = canonical_request("cvm.tencentcloudapi.com", payload);
         assert!(canon.ends_with("99d58dfbc6745f6747f36bfca17dee5e6881dc0428a0a36f96199342bc5b4907"));
         assert_eq!(

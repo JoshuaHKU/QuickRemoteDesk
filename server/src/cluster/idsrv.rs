@@ -38,6 +38,8 @@ impl IdServer {
         derive_api(&self.addr).unwrap_or_default()
     }
 
+    /// The console / `QRDesk-utils idsrv` view of the row: `api` is the effective
+    /// base, `api_set` what the admin typed (empty when derived).
     pub fn to_json(&self) -> Value {
         json!({"id": self.id, "name": self.name, "addr": self.addr,
                "api": self.api_base(), "api_set": self.api, "enabled": self.enabled})
@@ -79,9 +81,11 @@ pub fn normalize_addr(addr: &str) -> Option<String> {
     let hn = h.trim_matches(['[', ']']);
     let host_ok = hn.parse::<std::net::IpAddr>().is_ok()
         || (hn.len() <= 253
-            && hn
-                .split('.')
-                .all(|l| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')));
+            && hn.split('.').all(|l| {
+                !l.is_empty()
+                    && l.len() <= 63
+                    && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            }));
     if !host_ok {
         return None;
     }
@@ -108,6 +112,7 @@ pub fn normalize_api(api: &str) -> Option<String> {
     Some(a.to_owned())
 }
 
+/// Maps a `qrd_idsrv` row; missing or odd columns fall back to defaults.
 fn row(r: &sqlx::sqlite::SqliteRow) -> IdServer {
     IdServer {
         id: r.try_get("id").unwrap_or(0),
@@ -121,12 +126,14 @@ fn row(r: &sqlx::sqlite::SqliteRow) -> IdServer {
 /// Every row, by id.
 pub async fn list(db: &Database) -> ResultType<Vec<IdServer>> {
     db.with_conn(|mut c| async move {
-        Ok(sqlx::query("select id, name, addr, api, enabled from qrd_idsrv order by id")
-            .fetch_all(c.deref_mut())
-            .await?
-            .iter()
-            .map(row)
-            .collect())
+        Ok(
+            sqlx::query("select id, name, addr, api, enabled from qrd_idsrv order by id")
+                .fetch_all(c.deref_mut())
+                .await?
+                .iter()
+                .map(row)
+                .collect(),
+        )
     })
     .await
 }
@@ -142,10 +149,12 @@ pub async fn caps(db: &Database) -> Vec<Value> {
         .collect()
 }
 
+/// The row named `name`, if any (names are what the CLI takes).
 pub async fn by_name(db: &Database, name: &str) -> ResultType<Option<IdServer>> {
     Ok(list(db).await?.into_iter().find(|s| s.name == name))
 }
 
+/// The row with this `id`, if any.
 pub async fn by_id(db: &Database, id: i64) -> ResultType<Option<IdServer>> {
     Ok(list(db).await?.into_iter().find(|s| s.id == id))
 }
@@ -199,35 +208,42 @@ pub async fn update(db: &Database, id: i64, name: &str, addr: &str, api: &str) -
     };
     let now = crate::qrd::now_ms();
     db.with_conn(|mut c| async move {
-        Ok(sqlx::query("update qrd_idsrv set name=?, addr=?, api=?, updated_at=? where id=?")
-            .bind(&name)
-            .bind(&addr)
-            .bind(&api)
-            .bind(now)
-            .bind(id)
-            .execute(c.deref_mut())
-            .await?
-            .rows_affected()
-            > 0)
+        Ok(
+            sqlx::query("update qrd_idsrv set name=?, addr=?, api=?, updated_at=? where id=?")
+                .bind(&name)
+                .bind(&addr)
+                .bind(&api)
+                .bind(now)
+                .bind(id)
+                .execute(c.deref_mut())
+                .await?
+                .rows_affected()
+                > 0,
+        )
     })
     .await
 }
 
+/// Turns a row on or off; `false` when no such row. Disabled rows stay
+/// listed in the console but are left out of the caps.
 pub async fn set_enabled(db: &Database, id: i64, on: bool) -> ResultType<bool> {
     let now = crate::qrd::now_ms();
     db.with_conn(|mut c| async move {
-        Ok(sqlx::query("update qrd_idsrv set enabled=?, updated_at=? where id=?")
-            .bind(on as i64)
-            .bind(now)
-            .bind(id)
-            .execute(c.deref_mut())
-            .await?
-            .rows_affected()
-            > 0)
+        Ok(
+            sqlx::query("update qrd_idsrv set enabled=?, updated_at=? where id=?")
+                .bind(on as i64)
+                .bind(now)
+                .bind(id)
+                .execute(c.deref_mut())
+                .await?
+                .rows_affected()
+                > 0,
+        )
     })
     .await
 }
 
+/// Deletes a row; `false` when no such row.
 pub async fn remove(db: &Database, id: i64) -> ResultType<bool> {
     db.with_conn(|mut c| async move {
         Ok(sqlx::query("delete from qrd_idsrv where id=?")
@@ -246,25 +262,65 @@ mod tests {
 
     #[test]
     fn addresses_normalise() {
-        assert_eq!(normalize_addr("Rd2.Example.com:41116").as_deref(), Some("rd2.example.com:41116"));
-        assert_eq!(normalize_addr("rd2.example.com").as_deref(), Some("rd2.example.com:41116"));
-        assert_eq!(normalize_addr("[2409:8a00::1]:41116").as_deref(), Some("[2409:8a00::1]:41116"));
-        assert_eq!(normalize_addr("[2409:8a00::1]").as_deref(), Some("[2409:8a00::1]:41116"));
-        assert_eq!(normalize_addr("203.0.113.5:5000").as_deref(), Some("203.0.113.5:5000"));
-        for bad in ["", "2409:8a00::1", "a b:1", "host:0", "host:x", "[nothex]:1", "http://x", ":41116", "a..b"] {
+        assert_eq!(
+            normalize_addr("Rd2.Example.com:41116").as_deref(),
+            Some("rd2.example.com:41116")
+        );
+        assert_eq!(
+            normalize_addr("rd2.example.com").as_deref(),
+            Some("rd2.example.com:41116")
+        );
+        assert_eq!(
+            normalize_addr("[2409:8a00::1]:41116").as_deref(),
+            Some("[2409:8a00::1]:41116")
+        );
+        assert_eq!(
+            normalize_addr("[2409:8a00::1]").as_deref(),
+            Some("[2409:8a00::1]:41116")
+        );
+        assert_eq!(
+            normalize_addr("203.0.113.5:5000").as_deref(),
+            Some("203.0.113.5:5000")
+        );
+        for bad in [
+            "",
+            "2409:8a00::1",
+            "a b:1",
+            "host:0",
+            "host:x",
+            "[nothex]:1",
+            "http://x",
+            ":41116",
+            "a..b",
+        ] {
             assert_eq!(normalize_addr(bad), None, "{bad}");
         }
     }
 
     #[test]
     fn api_is_derived_or_checked() {
-        assert_eq!(derive_api("rd2.example.com:41116").as_deref(), Some("https://rd2.example.com:41120"));
-        assert_eq!(derive_api("[2409::1]:41116").as_deref(), Some("https://[2409::1]:41120"));
+        assert_eq!(
+            derive_api("rd2.example.com:41116").as_deref(),
+            Some("https://rd2.example.com:41120")
+        );
+        assert_eq!(
+            derive_api("[2409::1]:41116").as_deref(),
+            Some("https://[2409::1]:41120")
+        );
         assert_eq!(normalize_api("").as_deref(), Some(""));
-        assert_eq!(normalize_api("https://x.example:41120/").as_deref(), Some("https://x.example:41120"));
+        assert_eq!(
+            normalize_api("https://x.example:41120/").as_deref(),
+            Some("https://x.example:41120")
+        );
         assert_eq!(normalize_api("http://x.example:41114"), None);
         assert_eq!(normalize_api("https://x.example/api"), None);
-        let s = IdServer { id: 1, name: "b".into(), addr: "rd2.example.com:41116".into(), api: "".into(), enabled: true };
+        let s = IdServer {
+            id: 1,
+            name: "b".into(),
+            addr: "rd2.example.com:41116".into(),
+            api: "".into(),
+            enabled: true,
+        };
         assert_eq!(s.api_base(), "https://rd2.example.com:41120");
     }
 

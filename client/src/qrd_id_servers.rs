@@ -26,6 +26,7 @@ use std::{
 const RETRY_PRIMARY: Duration = Duration::from_secs(60);
 /// At most one check this often, however many requests fail.
 const MIN_CHECK_GAP: Duration = Duration::from_secs(10);
+/// How long one `/api/health` check may take.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(4);
 
 lazy_static::lazy_static! {
@@ -95,7 +96,10 @@ pub fn active_api(primary: String) -> String {
 
 /// Whether a backup is in use; its API base.
 pub fn using_backup() -> Option<String> {
-    ACTIVE.read().ok().and_then(|g| g.as_ref().map(|x| x.1.clone()))
+    ACTIVE
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|x| x.1.clone()))
 }
 
 /// An account API request to `url` failed to connect or got a 5xx: check
@@ -113,13 +117,12 @@ pub fn note_api_failure(url: &str) {
     }
 }
 
+/// The configured (primary) account API base.
 fn primary_api() -> String {
-    crate::common::get_api_server(
-        option("api-server"),
-        option("custom-rendezvous-server"),
-    )
+    crate::common::get_api_server(option("api-server"), option("custom-rendezvous-server"))
 }
 
+/// Starts the monitor thread once per process.
 fn ensure_monitor() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -132,6 +135,8 @@ fn ensure_monitor() {
     });
 }
 
+/// Monitor thread: waits for a reported failure (or, while on a backup, for
+/// the next primary retry) and runs `check`, at most once per `MIN_CHECK_GAP`.
 fn monitor() {
     let rt = match hbb_common::tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -201,6 +206,8 @@ async fn check() {
     set_active(None);
 }
 
+/// Switches the active API (`None` = primary; else `(primary, backup)`),
+/// logging only real changes.
 fn set_active(v: Option<(String, String)>) {
     if let Ok(mut g) = ACTIVE.write() {
         if *g != v {
@@ -213,6 +220,7 @@ fn set_active(v: Option<(String, String)>) {
     }
 }
 
+/// Whether `base` answers `GET /api/health` with a 2xx in time.
 async fn healthy(base: &str) -> bool {
     let url = format!("{base}/api/health");
     let Ok(c) = crate::hbbs_http::create_api_client_async(&url) else {
@@ -349,11 +357,22 @@ mod tests {
 
     #[test]
     fn caps_merge_keeps_manual_entries() {
-        let stored = serde_json::to_string(&vec![s("m.example:41116", "m"), s("old.example:41116", "s")]).unwrap();
-        let caps = vec![s("rd2.example:41116", "s"), s("rd.example:41116", "s"), s("m.example:41116", "s")];
+        let stored = serde_json::to_string(&vec![
+            s("m.example:41116", "m"),
+            s("old.example:41116", "s"),
+        ])
+        .unwrap();
+        let caps = vec![
+            s("rd2.example:41116", "s"),
+            s("rd.example:41116", "s"),
+            s("m.example:41116", "s"),
+        ];
         let v = merge_caps(&stored, &caps, "rd.example:41116").unwrap();
         let got = qrd_parse_id_servers(&v);
-        assert_eq!(got, vec![s("m.example:41116", "m"), s("rd2.example:41116", "s")]);
+        assert_eq!(
+            got,
+            vec![s("m.example:41116", "m"), s("rd2.example:41116", "s")]
+        );
         assert_eq!(merge_caps(&v, &caps, "rd.example:41116"), None);
         // The server dropped its list: only the manual entry stays.
         let v2 = merge_caps(&v, &[], "rd.example:41116").unwrap();
@@ -369,7 +388,14 @@ mod tests {
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].src, "s");
         assert_eq!(api_of(&l[0]), "https://[2409::1]:41120");
-        assert_eq!(api_of(&s("rd2.example.com:41116", "m")), "https://rd2.example.com:41120");
-        assert!(is_server_failure(None) && is_server_failure(Some(502)) && !is_server_failure(Some(401)));
+        assert_eq!(
+            api_of(&s("rd2.example.com:41116", "m")),
+            "https://rd2.example.com:41120"
+        );
+        assert!(
+            is_server_failure(None)
+                && is_server_failure(Some(502))
+                && !is_server_failure(Some(401))
+        );
     }
 }

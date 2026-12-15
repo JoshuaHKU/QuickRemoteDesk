@@ -312,11 +312,23 @@ pub fn log_refused(kind: &str, r: &Refused) {
 mod tests {
     #[test]
     fn host_of_forms() {
-        assert_eq!(host_of("Relay.Example.COM.:41117").as_deref(), Some("relay.example.com"));
-        assert_eq!(host_of("[2001:db8::1]:41117").as_deref(), Some("2001:db8::1"));
+        assert_eq!(
+            host_of("Relay.Example.COM.:41117").as_deref(),
+            Some("relay.example.com")
+        );
+        assert_eq!(
+            host_of("[2001:db8::1]:41117").as_deref(),
+            Some("2001:db8::1")
+        );
         assert_eq!(host_of("2001:db8::1").as_deref(), Some("2001:db8::1"));
-        assert_eq!(host_of("https://peer.example.net:41120").as_deref(), Some("peer.example.net"));
-        assert_eq!(host_of("relay.example.org").as_deref(), Some("relay.example.org"));
+        assert_eq!(
+            host_of("https://peer.example.net:41120").as_deref(),
+            Some("peer.example.net")
+        );
+        assert_eq!(
+            host_of("relay.example.org").as_deref(),
+            Some("relay.example.org")
+        );
         assert_eq!(host_of("auto"), None);
         assert_eq!(host_of(" "), None);
     }
@@ -333,7 +345,7 @@ mod tests {
             "127.0.0.1",
             "10.1.2.3",
             "172.16.0.1",
-            "192.168.50.252",
+            "192.168.50.20",
             "169.254.169.254",
             "100.64.0.1",
             "100.127.255.255",

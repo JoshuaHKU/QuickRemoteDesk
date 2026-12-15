@@ -53,6 +53,8 @@ struct Lockout {
 }
 
 impl Lockout {
+    /// Whether a lockout is running at `now`; an expired one is cleared along
+    /// with the failures that led to it.
     fn locked(&mut self, now: Instant) -> bool {
         match self.until {
             Some(u) if now < u => true,
@@ -348,6 +350,7 @@ pub async fn request(username: String, password: String) -> ResultType<Result<()
     }
 }
 
+/// Runs `f` on the blocking pool; a panic or cancellation becomes an error.
 async fn tokio_blocking<F: FnOnce() -> Result<(), String> + Send + 'static>(
     f: F,
 ) -> Result<(), String> {

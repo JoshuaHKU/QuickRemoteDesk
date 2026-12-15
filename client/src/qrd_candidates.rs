@@ -75,38 +75,52 @@ pub fn candidate_mss() -> Option<u32> {
     }
 }
 
+/// When it takes effect depends on the system: see `clamp_mss` and `clamp_mss_early`.
+#[cfg(unix)]
+pub fn set_mss(socket: &impl std::os::unix::io::AsRawFd, mss: u32) -> std::io::Result<()> {
+    let v: hbb_common::libc::c_int = mss as _;
+    let rc = unsafe {
+        hbb_common::libc::setsockopt(
+            socket.as_raw_fd(),
+            hbb_common::libc::IPPROTO_TCP,
+            hbb_common::libc::TCP_MAXSEG,
+            &v as *const _ as *const hbb_common::libc::c_void,
+            std::mem::size_of::<hbb_common::libc::c_int>() as _,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn clamp(socket: &impl std::os::unix::io::AsRawFd) {
+    if let Some(mss) = candidate_mss() {
+        if let Err(e) = set_mss(socket, mss) {
+            log::warn!("candidates: TCP_MAXSEG {mss} refused: {e}");
+        }
+    }
+}
+
 /// Caps the segments *we send* on a connected socket. macOS only accepts a
 /// useful TCP_MAXSEG after the connection is up (XNU bounds it by the current
 /// segment size), so it is set right after connect / accept. The controlled
 /// side sends the video, so its setting covers the heavy direction even when
 /// the controller cannot clamp (Windows has no settable TCP_MAXSEG).
+/// Linux: too late here, see `clamp_mss_early`.
 pub fn clamp_mss(stream: &hbb_common::tokio::net::TcpStream) {
-    let Some(mss) = candidate_mss() else {
-        return;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let v: hbb_common::libc::c_int = mss as _;
-        let rc = unsafe {
-            hbb_common::libc::setsockopt(
-                stream.as_raw_fd(),
-                hbb_common::libc::IPPROTO_TCP,
-                hbb_common::libc::TCP_MAXSEG,
-                &v as *const _ as *const hbb_common::libc::c_void,
-                std::mem::size_of::<hbb_common::libc::c_int>() as _,
-            )
-        };
-        if rc != 0 {
-            log::warn!(
-                "candidates: TCP_MAXSEG {} refused: {}",
-                mss,
-                std::io::Error::last_os_error()
-            );
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (stream, mss);
+    #[cfg(all(unix, not(target_os = "linux")))]
+    clamp(stream);
+    #[cfg(not(all(unix, not(target_os = "linux"))))]
+    let _ = stream;
+}
+
+/// Linux takes TCP_MAXSEG at the handshake only: on the socket before it connects, or on the
+/// listener, for the connections it accepts. It then caps both directions.
+#[cfg(target_os = "linux")]
+fn clamp_mss_early(socket: &impl std::os::unix::io::AsRawFd) {
+    clamp(socket);
 }
 
 /// RFC 1918 and CGNAT (100.64/10: Tailscale and similar overlays). Same table
@@ -429,6 +443,8 @@ where
             return None;
         }
     };
+    #[cfg(target_os = "linux")]
+    clamp_mss_early(&listener);
     let port = match listener.local_addr() {
         Ok(a) => a.port(),
         Err(_) => return None,
@@ -847,6 +863,8 @@ pub async fn choose_path<'a, T: PathLabel + Send + 'a>(
 /// Controller side: TCP to one candidate, without the preamble yet.
 async fn dial(addr: SocketAddr) -> hbb_common::ResultType<hbb_common::Stream> {
     let socket = hbb_common::tokio::net::TcpSocket::new_v4()?;
+    #[cfg(target_os = "linux")]
+    clamp_mss_early(&socket);
     let stream = hbb_common::tokio::time::timeout(
         std::time::Duration::from_millis(CONNECT_TIMEOUT_MS),
         socket.connect(addr),
@@ -940,8 +958,7 @@ pub async fn connect_best(
     let (mut s, kcp, typ) = if !kcp_enabled() {
         tcp.await?
     } else {
-        let kcp =
-            async move { dial_kcp(addr).await.map(|(s, k)| (s, Some(k), "LAN-UDP")) }.boxed();
+        let kcp = async move { dial_kcp(addr).await.map(|(s, k)| (s, Some(k), "LAN-UDP")) }.boxed();
         prefer_candidates(
             vec![kcp],
             vec![tcp],
@@ -1575,12 +1592,29 @@ mod tests {
 
     #[cfg(unix)]
     #[hbb_common::tokio::test]
-    async fn mss_is_clamped_after_connect() {
-        use std::os::unix::io::AsRawFd;
+    async fn mss_is_clamped() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let a = l.local_addr().unwrap();
-        let c = tokio::net::TcpStream::connect(a).await.unwrap();
+        // Our side dials.
+        let c = tokio::net::TcpSocket::new_v4().unwrap();
+        #[cfg(target_os = "linux")]
+        clamp_mss_early(&c);
+        let c = c.connect(a).await.unwrap();
         clamp_mss(&c);
+        assert_clamped(&c);
+        // Our side accepts.
+        #[cfg(target_os = "linux")]
+        clamp_mss_early(&l);
+        let _c = tokio::net::TcpStream::connect(a).await.unwrap();
+        let _ = l.accept().await.unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        clamp_mss(&s);
+        assert_clamped(&s);
+    }
+
+    #[cfg(unix)]
+    fn assert_clamped(c: &hbb_common::tokio::net::TcpStream) {
+        use std::os::unix::io::AsRawFd;
         let mut v: hbb_common::libc::c_int = 0;
         let mut len = std::mem::size_of::<hbb_common::libc::c_int>() as hbb_common::libc::socklen_t;
         let r = unsafe {

@@ -65,6 +65,7 @@ use std::{
     time::Duration,
 };
 
+
 /// The session cookie.
 pub const COOKIE: &str = "qrd_admin";
 /// The header carrying the CSRF token on writes.
@@ -115,8 +116,9 @@ const APP_JS: &str = include_str!("admin_web/app.js");
 const I18N: &str = include_str!("admin_web/i18n.json");
 
 /// The pages the shell serves; the name selects the script's view.
-pub const PAGES: [&str; 9] = [
-    "overview", "devices", "audit", "users", "releases", "relays", "ddns", "settings", "health",
+pub const PAGES: [&str; 19] = [
+    "overview", "devices", "device", "audit", "alarms", "users", "user", "sessions", "releases",
+    "updates", "relays", "idsrv", "ddns", "health", "certs", "backup", "config", "access", "oplog",
 ];
 /// Whitelist entries at most.
 pub const ALLOW_MAX: usize = 64;
@@ -160,13 +162,25 @@ pub fn router(st: AdminState) -> Router {
         .route("/admin", get(|| async { Redirect::to("/admin/") }))
         .route("/admin/", get(|| async { page("overview") }))
         .route("/admin/devices", get(|| async { page("devices") }))
+        .route("/admin/devices/:id", get(|| async { page("device") }))
         .route("/admin/audit", get(|| async { page("audit") }))
+        .route("/admin/alarms", get(|| async { page("alarms") }))
         .route("/admin/users", get(|| async { page("users") }))
+        .route("/admin/users/:name", get(|| async { page("user") }))
+        .route("/admin/sessions", get(|| async { page("sessions") }))
         .route("/admin/releases", get(|| async { page("releases") }))
+        .route("/admin/updates", get(|| async { page("updates") }))
         .route("/admin/relays", get(|| async { page("relays") }))
+        .route("/admin/idsrv", get(|| async { page("idsrv") }))
         .route("/admin/ddns", get(|| async { page("ddns") }))
-        .route("/admin/settings", get(|| async { page("settings") }))
         .route("/admin/health", get(|| async { page("health") }))
+        .route("/admin/certs", get(|| async { page("certs") }))
+        .route("/admin/backup", get(|| async { page("backup") }))
+        .route("/admin/config", get(|| async { page("config") }))
+        .route("/admin/access", get(|| async { page("access") }))
+        .route("/admin/oplog", get(|| async { page("oplog") }))
+        // b51 (doc 34 §3.1): the whitelist moved to "console access".
+        .route("/admin/settings", get(|| async { Redirect::to("/admin/access") }))
         .route(
             "/admin/login",
             get(|| async { asset("text/html; charset=utf-8", LOGIN_HTML) }),
@@ -187,7 +201,23 @@ pub fn router(st: AdminState) -> Router {
         .route("/admin/api/logout", post(logout))
         .route("/admin/api/me", get(me))
         .route("/admin/api/overview", get(overview))
-        .route("/admin/api/devices", get(devices))
+        .route("/admin/api/devices", get(views::devices))
+        .route("/admin/api/device/:id", get(views::device_detail))
+        .route("/admin/api/alarms", get(views::alarms))
+        .route("/admin/api/user/:name", get(views::user_detail))
+        .route("/admin/api/sessions", get(views::sessions))
+        .route("/admin/api/updates", get(views::updates))
+        .route("/admin/api/badges", get(views::badges))
+        .route("/admin/api/certs", get(certs_view))
+        .route("/admin/api/oplog", get(ops::oplog_view))
+        .route("/admin/api/backups", get(ops::backups_view))
+        .route("/admin/api/elevate", post(elevate::elevate))
+        .route("/admin/api/release/reissue", post(ops::release_reissue))
+        .route("/admin/api/cert/csr", get(ops::cert_csr))
+        .route("/admin/api/config", get(ops::config_view))
+        .route("/admin/api/update-source", get(ops::update_source_view))
+        .route("/admin/api/acme", get(ops::acme_view))
+        .route("/admin/api/cert/upload", post(ops::cert_upload))
         .route("/admin/api/audit", get(audit))
         .route("/admin/api/users", get(users))
         .route("/admin/api/releases", get(releases))
@@ -214,7 +244,13 @@ pub fn source_allowed(ip: IpAddr, nets: &[ipnetwork::IpNetwork]) -> bool {
 }
 
 /// LAN ranges the console's whitelist may hold (doc 17 §5.3).
-const LAN_RANGES: [&str; 5] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10"];
+const LAN_RANGES: [&str; 5] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+];
 
 /// A whitelist entry from the console: an address or range inside one of the
 /// LAN ranges, normalised (`192.168.1.7/24` -> `192.168.1.0/24`). Public
@@ -235,10 +271,7 @@ pub fn lan_entry(s: &str) -> Option<ipnetwork::IpNetwork> {
 pub async fn reload_allow(db: &database::Database) {
     match allow_list(db).await {
         Ok(v) => {
-            let nets = v
-                .iter()
-                .filter_map(|(c, _, _)| lan_entry(c))
-                .collect();
+            let nets = v.iter().filter_map(|(c, _, _)| lan_entry(c)).collect();
             *DB_ALLOW.write().unwrap() = nets;
         }
         Err(e) => log::error!("admin console: cannot load the whitelist: {e}"),
@@ -246,35 +279,48 @@ pub async fn reload_allow(db: &database::Database) {
 }
 
 /// The database whitelist: (cidr, note, created_at ms).
-pub async fn allow_list(db: &database::Database) -> hbb_common::ResultType<Vec<(String, String, i64)>> {
+pub async fn allow_list(
+    db: &database::Database,
+) -> hbb_common::ResultType<Vec<(String, String, i64)>> {
     db.with_conn(|mut c| async move {
-        Ok(sqlx::query("select cidr, note, created_at from qrd_admin_allow order by cidr")
-            .fetch_all(c.deref_mut())
-            .await?
-            .iter()
-            .map(|r| {
-                (
-                    r.try_get::<String, _>(0).unwrap_or_default(),
-                    r.try_get::<Option<String>, _>(1).ok().flatten().unwrap_or_default(),
-                    r.try_get::<i64, _>(2).unwrap_or(0),
-                )
-            })
-            .collect())
+        Ok(
+            sqlx::query("select cidr, note, created_at from qrd_admin_allow order by cidr")
+                .fetch_all(c.deref_mut())
+                .await?
+                .iter()
+                .map(|r| {
+                    (
+                        r.try_get::<String, _>(0).unwrap_or_default(),
+                        r.try_get::<Option<String>, _>(1)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                        r.try_get::<i64, _>(2).unwrap_or(0),
+                    )
+                })
+                .collect(),
+        )
     })
     .await
 }
 
 /// Adds a LAN entry; `Ok(false)` if it is already there.
-pub async fn allow_add(db: &database::Database, cidr: &str, note: &str) -> hbb_common::ResultType<bool> {
+pub async fn allow_add(
+    db: &database::Database,
+    cidr: &str,
+    note: &str,
+) -> hbb_common::ResultType<bool> {
     let (cidr, note) = (cidr.to_owned(), note.to_owned());
     db.with_conn(|mut c| async move {
-        Ok(sqlx::query("insert or ignore into qrd_admin_allow(cidr, note, created_at) values(?,?,?)")
-            .bind(&cidr)
-            .bind(&note)
-            .bind(qrd::now_ms())
-            .execute(c.deref_mut())
-            .await?
-            .rows_affected()
+        Ok(sqlx::query(
+            "insert or ignore into qrd_admin_allow(cidr, note, created_at) values(?,?,?)",
+        )
+        .bind(&cidr)
+        .bind(&note)
+        .bind(qrd::now_ms())
+        .execute(c.deref_mut())
+        .await?
+        .rows_affected()
             == 1)
     })
     .await
@@ -310,7 +356,11 @@ async fn gate<B>(req: Request<B>, next: Next<B>) -> Response {
             .map(|c| c.0 .0.ip())
             .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let ip = listener::real_ip(peer, req.headers(), &switches::trusted_proxies());
-        if switches::is_loopback(ip)
+        if req.method() == axum::http::Method::POST && !elevate::origin_ok(req.headers()) {
+            // b51 (doc 34 §7.3): no cross-site POST, sign-in included.
+            log::warn!("admin console: cross-site POST from {ip} refused");
+            json_err(StatusCode::FORBIDDEN, "origin")
+        } else if switches::is_loopback(ip)
             || source_allowed(ip, &switches::admin_web_allow())
             || source_allowed(ip, &DB_ALLOW.read().unwrap())
         {
@@ -454,6 +504,13 @@ macro_rules! signed_in {
     };
 }
 
+mod elevate;
+pub use elevate::{confirm_expected, level as action_level};
+#[cfg(test)]
+pub use elevate::clear_all as clear_windows;
+mod ops;
+mod views;
+
 /// Records a server alarm in the background, so the answer does not wait on
 /// the database or on notification channels.
 fn alarm_later(st: &AdminState, typ: i64, info: Value, text: String, ip: IpAddr) {
@@ -556,6 +613,7 @@ async fn logout(Extension(st): Extension<AdminState>, headers: HeaderMap) -> Res
         if !csrf_ok(&headers) {
             return json_err(StatusCode::FORBIDDEN, "csrf");
         }
+        elevate::close(&headers);
         let _ = st.qrd.db.delete_web_session(&t).await;
     }
     let mut r = Json(json!({"ok": true})).into_response();
@@ -574,8 +632,14 @@ async fn me(
     let u = signed_in!(st, headers, ip);
     let csrf = cookie_token(&headers).map(|t| csrf_for(&t));
     // S6b: the console marks a backup server and hides primary-only writes.
-    let role = if crate::cluster::is_backup() { "backup" } else { "primary" };
-    Json(json!({"name": u.name, "csrf": csrf, "role": role})).into_response()
+    let role = if crate::cluster::is_backup() {
+        "backup"
+    } else {
+        "primary"
+    };
+    let (l1, l2) = elevate::remaining(&headers);
+    Json(json!({"name": u.name, "csrf": csrf, "role": role, "windows": {"l1": l1, "l2": l2}}))
+        .into_response()
 }
 
 // ------------------------------------------------------------------ helpers
@@ -730,7 +794,7 @@ async fn overview(
     }
     let checks = run_checks(&st, false).await;
     let warn: Vec<&Value> = checks.iter().filter(|c| c["ok"] == false).collect();
-    Json(json!({
+    let mut out = json!({
         "devices_online": online,
         "devices_total": peers.len(),
         "connections_today": today,
@@ -744,131 +808,16 @@ async fn overview(
         "recent_connections": recent,
         "uptime_secs": STARTED.0.elapsed().as_secs(),
         "started_at": STARTED.1.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-    }))
-    .into_response()
+        "role": if crate::cluster::is_backup() { "backup" } else { "primary" },
+    });
+    let extra = views::overview_extra(&st).await;
+    if let (Some(a), Some(b)) = (out.as_object_mut(), extra.as_object()) {
+        a.extend(b.clone());
+    }
+    Json(out).into_response()
 }
 
 // ------------------------------------------------------------------ devices
-
-/// `GET /admin/api/devices`: the device list with owner and online state.
-async fn devices(
-    Extension(st): Extension<AdminState>,
-    ClientIp(ip): ClientIp,
-    headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    let _u = signed_in!(st, headers, ip);
-    let peers = match st.qrd.db.list_peers(DEVICE_CAP).await {
-        Ok(p) => p,
-        Err(e) => return db_error(&e),
-    };
-    let names = user_names(&st).await;
-    let status = st
-        .qrd
-        .db
-        .with_conn(|mut c| async move {
-            let rows = sqlx::query(
-                "select device_id, platform, build, version, seen_at, state, from_build, to_build,
-                        error, state_at, scheme, api_at
-                 from qrd_update_status",
-            )
-            .fetch_all(c.deref_mut())
-            .await?;
-            let mut m: HashMap<String, Value> = HashMap::new();
-            for r in &rows {
-                let id: String = r.try_get("device_id").unwrap_or_default();
-                m.insert(
-                    id,
-                    json!({
-                        "platform": opt_str(r, "platform"),
-                        "build": opt_i64(r, "build"),
-                        "version": opt_str(r, "version"),
-                        "seen_at": opt_iso(r, "seen_at"),
-                        "update": opt_str(r, "state").map(|s| json!({
-                            "state": s,
-                            "from": opt_i64(r, "from_build"),
-                            "to": opt_i64(r, "to_build"),
-                            "error": opt_str(r, "error"),
-                            "at": opt_iso(r, "state_at"),
-                        })),
-                        "api_scheme": opt_str(r, "scheme"),
-                        "api_at": opt_iso(r, "api_at"),
-                    }),
-                );
-            }
-            let targets: HashMap<String, String> =
-                sqlx::query("select device_id, channel from qrd_release_target")
-                    .fetch_all(c.deref_mut())
-                    .await?
-                    .iter()
-                    .filter_map(|r| Some((r.try_get::<String, _>(0).ok()?, r.try_get::<String, _>(1).ok()?)))
-                    .collect();
-            Ok((m, targets))
-        })
-        .await;
-    let (status, targets) = match status {
-        Ok(x) => x,
-        Err(e) => return db_error(&e),
-    };
-    let needle = q
-        .get("q")
-        .map(|s| s.trim().to_lowercase())
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    for p in peers {
-        let info: Value = serde_json::from_str(&p.info).unwrap_or(json!({}));
-        let account = p.user.as_ref().and_then(|g| names.get(g)).cloned();
-        let name = qrd::display_name(&info);
-        let hostname = info["hostname"].as_str().unwrap_or("").to_owned();
-        if !needle.is_empty() {
-            let hay = [
-                p.id.as_str(),
-                name.as_str(),
-                hostname.as_str(),
-                account.as_deref().unwrap_or(""),
-            ];
-            if !hay.iter().any(|h| h.to_lowercase().contains(&needle)) {
-                continue;
-            }
-        }
-        let s = status.get(&p.id).cloned().unwrap_or(json!({}));
-        let (is_online, seen) = st.qrd.last_reg(&p.id).await;
-        // Last sighting: a registration since start-up, else the latest API
-        // request or update check on record.
-        let last_seen = match seen {
-            Some(d) => Some(ago_iso(d)),
-            None => [s["seen_at"].as_str(), s["api_at"].as_str()]
-                .into_iter()
-                .flatten()
-                .max()
-                .map(|x| x.to_owned()),
-        };
-        let platform = match info["platform"].as_str() {
-            Some(x) if !x.is_empty() => x.to_owned(),
-            _ => s["platform"].as_str().unwrap_or("").to_owned(),
-        };
-        out.push(json!({
-            "id": p.id,
-            "name": name,
-            "hostname": hostname,
-            "account": account,
-            "platform": platform,
-            "version": s["version"],
-            "build": s["build"],
-            "channel": targets.get(&p.id).map(|c| c.as_str()).unwrap_or("stable"),
-            "update": s["update"],
-            "nics": info["nics"].as_array().map(|a| a.len()).unwrap_or(0),
-            "macs": info["nics"].as_array().map(|a| crate::peer::brief_macs(a)).unwrap_or_default(),
-            "online": is_online,
-            "last_seen": last_seen,
-            "last_ip": info["ip"].as_str().unwrap_or(""),
-            "api_scheme": s["api_scheme"],
-        }));
-    }
-    Json(json!({"items": out})).into_response()
-}
-
-// ------------------------------------------------------------------ audit
 
 /// `since`: `YYYY-MM-DD`, `YYYY-MM-DD HH:MM` or `YYYY-MM-DD HH:MM:SS` (also
 /// with `T`), server local time. Returned in SQLite's form.
@@ -1107,7 +1056,12 @@ async fn users(
                     .fetch_all(c.deref_mut())
                     .await?
                     .iter()
-                    .filter_map(|r| Some((r.try_get::<Vec<u8>, _>(0).ok()?, r.try_get::<i64, _>(1).ok()?)))
+                    .filter_map(|r| {
+                        Some((
+                            r.try_get::<Vec<u8>, _>(0).ok()?,
+                            r.try_get::<i64, _>(1).ok()?,
+                        ))
+                    })
                     .collect::<HashMap<Vec<u8>, i64>>(),
             )
         })
@@ -1287,54 +1241,6 @@ pub fn valid_user_name(n: &str) -> bool {
     (1..=64).contains(&len) && !n.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// The checks in front of every write: a live admin session, the session's
-/// CSRF token, and the admin's password again (login limits and lockout).
-async fn write_guard(
-    st: &AdminState,
-    headers: &HeaderMap,
-    ip: IpAddr,
-    password: &str,
-) -> Result<User, Response> {
-    let u = admin(st, headers, ip).await?;
-    if !csrf_ok(headers) {
-        log::warn!("admin console: write from {ip} without a valid CSRF token");
-        return Err(json_err(StatusCode::FORBIDDEN, "csrf"));
-    }
-    let limits = &st.qrd.limits;
-    if !limits.login.ip_allowed(ip) {
-        return Err(rate_limited());
-    }
-    if limits.login.locked(&u.name, ip) {
-        return Err(json_err(StatusCode::TOO_MANY_REQUESTS, "locked"));
-    }
-    if password.is_empty() {
-        return Err(json_err(StatusCode::FORBIDDEN, "password_required"));
-    }
-    match account::authenticate(&st.qrd.db, &limits.hash, &u.name, password).await {
-        Ok(Some(_)) if account::default_password_refused(password, ip) => {
-            log::error!(
-                "admin console: write by {} from {ip} refused: default password",
-                u.name
-            );
-            Err(json_err(StatusCode::FORBIDDEN, "default_password"))
-        }
-        Ok(Some(_)) => {
-            limits.login.clear(&u.name, ip);
-            Ok(u)
-        }
-        Ok(None) => {
-            limits.login.note_failure(&u.name, ip);
-            log::warn!(
-                "admin console: wrong password on a write by {} from {ip}",
-                u.name
-            );
-            Err(json_err(StatusCode::FORBIDDEN, "wrong_password"))
-        }
-        Err(account::AuthError::Busy) => Err(rate_limited()),
-        Err(account::AuthError::Db(e)) => Err(db_error(&e)),
-    }
-}
-
 /// Hash a new password on the hash workers (Argon2 is slow by design).
 async fn hash_new(st: &AdminState, pw: &str) -> Result<String, Response> {
     if let Err(e) = account::check_new_password(pw) {
@@ -1380,18 +1286,36 @@ async fn target_device(st: &AdminState, id: &str) -> Result<(), Response> {
 pub(crate) fn primary_only_action(act: &str) -> bool {
     matches!(
         act,
-        "user_create" | "user_passwd" | "user_enable" | "user_disable" | "device_channel" | "device_update_push"
+        "user_create"
+            | "user_passwd"
+            | "user_enable"
+            | "user_disable"
+            | "device_channel"
+            | "device_update_push"
+            | "device_note"
+            | "device_delete"
+            | "user_delete"
+            | "user_admin"
+            | "token_revoke"
     ) || act.starts_with("release_")
         || (act.starts_with("relay_") && act != "relay_test")
         || act.starts_with("idsrv_")
 }
 
 /// One change, already authorised. Returns the target for the record.
-async fn apply_action(st: &AdminState, act: &str, b: &Value) -> Result<String, Response> {
+async fn apply_action(
+    st: &AdminState,
+    act: &str,
+    b: &Value,
+    by: &str,
+) -> Result<String, Response> {
     let s = |k: &str| b[k].as_str().unwrap_or("").trim().to_owned();
     let db = &st.qrd.db;
     if crate::cluster::is_backup() && primary_only_action(act) {
         return Err(json_err(StatusCode::CONFLICT, "backup_readonly"));
+    }
+    if let Some(r) = ops::apply(st, act, b, by).await {
+        return r;
     }
     match act {
         "user_create" => {
@@ -1501,6 +1425,11 @@ async fn apply_action(st: &AdminState, act: &str, b: &Value) -> Result<String, R
                 Err(crate::qrd_update::PushError::Db(e)) => Err(db_error(&e)),
             }
         }
+        "device_pin" | "device_unpin" | "device_note" | "device_group" => {
+            let id = s("id");
+            target_device(st, &id).await?;
+            views::device_mark(db, act, &id, b, by).await
+        }
         "alarm_handle" => {
             let ids: Vec<i64> = b["ids"]
                 .as_array()
@@ -1577,14 +1506,20 @@ async fn apply_action(st: &AdminState, act: &str, b: &Value) -> Result<String, R
         "ddns_test" | "ddns_update_now" | "ddns_enable" | "ddns_disable" => {
             let c = target_ddns(st, b).await?;
             match act {
-                "ddns_update_now" => ddns::request_update(db, c.id).await.map_err(|e| db_error(&e))?,
-                "ddns_disable" => ddns::set_enabled(db, c.id, false).await.map_err(|e| db_error(&e))?,
+                "ddns_update_now" => ddns::request_update(db, c.id)
+                    .await
+                    .map_err(|e| db_error(&e))?,
+                "ddns_disable" => ddns::set_enabled(db, c.id, false)
+                    .await
+                    .map_err(|e| db_error(&e))?,
                 "ddns_enable" => {
                     let exp = ddns::provider::kind(&c.provider).map_or(true, |k| k.experimental);
                     if exp && !ddns::tested::recent(c.id, &c.provider, &c.access_id) {
                         return Err(json_err(StatusCode::BAD_REQUEST, "test_first"));
                     }
-                    ddns::set_enabled(db, c.id, true).await.map_err(|e| db_error(&e))?
+                    ddns::set_enabled(db, c.id, true)
+                        .await
+                        .map_err(|e| db_error(&e))?
                 }
                 _ => {}
             }
@@ -1592,7 +1527,8 @@ async fn apply_action(st: &AdminState, act: &str, b: &Value) -> Result<String, R
         }
         "relay_add" | "relay_edit" => {
             let name = s("name").trim().to_owned();
-            let addr = relays::check(&name, &s("addr")).map_err(|e| json_err(StatusCode::BAD_REQUEST, e))?;
+            let addr = relays::check(&name, &s("addr"))
+                .map_err(|e| json_err(StatusCode::BAD_REQUEST, e))?;
             let all = relays::load(db).await.map_err(|e| db_error(&e))?;
             let id = b["id"].as_i64().unwrap_or(0);
             if act == "relay_edit" && !all.iter().any(|r| r.id == id) {
@@ -1605,9 +1541,13 @@ async fn apply_action(st: &AdminState, act: &str, b: &Value) -> Result<String, R
                 if all.len() >= relays::MAX_RELAYS {
                     return Err(json_err(StatusCode::BAD_REQUEST, "too_many"));
                 }
-                relays::add(db, &name, &addr).await.map_err(|e| db_error(&e))?;
+                relays::add(db, &name, &addr)
+                    .await
+                    .map_err(|e| db_error(&e))?;
             } else {
-                relays::update(db, id, &name, &addr).await.map_err(|e| db_error(&e))?;
+                relays::update(db, id, &name, &addr)
+                    .await
+                    .map_err(|e| db_error(&e))?;
             }
             Ok(format!("{name} {addr}"))
         }
@@ -1635,8 +1575,8 @@ async fn apply_action(st: &AdminState, act: &str, b: &Value) -> Result<String, R
         // S6b (doc 17 §3.3): backup ID servers handed to clients in caps.
         "idsrv_add" | "idsrv_edit" => {
             use crate::cluster::idsrv;
-            let (name, addr, api) =
-                idsrv::check(&s("name"), &s("addr"), &s("api")).map_err(|e| json_err(StatusCode::BAD_REQUEST, e))?;
+            let (name, addr, api) = idsrv::check(&s("name"), &s("addr"), &s("api"))
+                .map_err(|e| json_err(StatusCode::BAD_REQUEST, e))?;
             let all = idsrv::list(db).await.map_err(|e| db_error(&e))?;
             let id = b["id"].as_i64().unwrap_or(0);
             if act == "idsrv_edit" && !all.iter().any(|r| r.id == id) {
@@ -1649,9 +1589,13 @@ async fn apply_action(st: &AdminState, act: &str, b: &Value) -> Result<String, R
                 if all.len() >= idsrv::MAX_IDSRV {
                     return Err(json_err(StatusCode::BAD_REQUEST, "too_many"));
                 }
-                idsrv::add(db, &name, &addr, &api).await.map_err(|e| db_error(&e))?;
+                idsrv::add(db, &name, &addr, &api)
+                    .await
+                    .map_err(|e| db_error(&e))?;
             } else {
-                idsrv::update(db, id, &name, &addr, &api).await.map_err(|e| db_error(&e))?;
+                idsrv::update(db, id, &name, &addr, &api)
+                    .await
+                    .map_err(|e| db_error(&e))?;
             }
             Ok(format!("{name} {addr}"))
         }
@@ -1674,11 +1618,18 @@ async fn apply_action(st: &AdminState, act: &str, b: &Value) -> Result<String, R
             let Some(n) = lan_entry(&s("cidr")) else {
                 return Err(json_err(StatusCode::BAD_REQUEST, "not_lan"));
             };
-            let note: String = s("note").chars().filter(|c| !c.is_control()).take(100).collect();
+            let note: String = s("note")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(100)
+                .collect();
             if allow_list(db).await.map_err(|e| db_error(&e))?.len() >= ALLOW_MAX {
                 return Err(json_err(StatusCode::BAD_REQUEST, "too_many"));
             }
-            if !allow_add(db, &n.to_string(), &note).await.map_err(|e| db_error(&e))? {
+            if !allow_add(db, &n.to_string(), &note)
+                .await
+                .map_err(|e| db_error(&e))?
+            {
                 return Err(json_err(StatusCode::CONFLICT, "allow_exists"));
             }
             Ok(n.to_string())
@@ -1799,15 +1750,31 @@ async fn action(
     ContentLengthLimit(Json(body)): ContentLengthLimit<Json<Value>, JSON_LIMIT>,
 ) -> Response {
     let pw = body["password"].as_str().unwrap_or("").to_owned();
-    let u = match write_guard(&st, &headers, ip, &pw).await {
+    let act = body["action"].as_str().unwrap_or("").to_owned();
+    let level = elevate::level(&act);
+    let u = match elevate::guard(&st, &headers, ip, &pw, level).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    let act = body["action"].as_str().unwrap_or("").to_owned();
-    let target = match apply_action(&st, &act, &body).await {
+    if level >= 3 {
+        // L3: the target typed again (doc 34 §7.2).
+        let want = elevate::confirm_expected(&act, &body);
+        if body["confirm"].as_str().map(str::trim) != Some(want.as_str()) {
+            return json_err(StatusCode::BAD_REQUEST, "confirm_mismatch");
+        }
+    }
+    let target = match apply_action(&st, &act, &body, &u.name).await {
         Ok(t) => t,
-        Err(r) => return r,
+        Err(r) => {
+            let code = r.status().as_u16().to_string();
+            // The target is not known when the write failed: what L3 named, else nothing.
+            let tgt = elevate::confirm_expected(&act, &body);
+            let tgt = if tgt == act { String::new() } else { tgt };
+            ops::oplog(&st, &u.name, ip, &headers, &act, level, &tgt, &format!("failed {code}")).await;
+            return r;
+        }
     };
+    ops::oplog(&st, &u.name, ip, &headers, &act, level, &target, "ok").await;
     let mut extra = json!({});
     if act == "ddns_test" {
         if let Ok(Some(c)) = ddns::by_name(&st.qrd.db, &target).await {
@@ -1826,7 +1793,11 @@ async fn action(
         qrd::refresh_now(&st.qrd).await;
     } else if act == "relay_test" {
         let ms = relays::probe_tcp(&target).await;
-        let udp = if ms.is_some() { relays::probe_kcp(&target).await } else { false };
+        let udp = if ms.is_some() {
+            relays::probe_kcp(&target).await
+        } else {
+            false
+        };
         extra = json!({"tcp_ms": ms, "udp_ok": udp});
     } else if act == "alarm_handle" {
         let ids: Vec<i64> = body["ids"]
@@ -1843,8 +1814,8 @@ async fn action(
     }
     log::info!("admin console: {} {act} {target} from {ip}", u.name);
     let info = json!({"user": u.name, "action": act, "target": target, "ip": ip.to_string()});
-    if act == "alarm_handle" || act == "ddns_test" || act == "relay_test" {
-        // Read-only (test) or bookkeeping: recorded, not pushed.
+    if level <= 1 {
+        // Everyday (L1), tests and bookkeeping: recorded, not pushed.
         qrd::insert_server_alarm(&st.qrd, qrd::ALARM_ADMIN_ACTION, &info).await;
     } else {
         alarm_later(
@@ -1858,7 +1829,8 @@ async fn action(
             ip,
         );
     }
-    let mut r = json!({"ok": true, "action": act, "target": target});
+    let (l1, l2) = elevate::remaining(&headers);
+    let mut r = json!({"ok": true, "action": act, "target": target, "windows": {"l1": l1, "l2": l2}});
     if let (Some(a), Some(b)) = (r.as_object_mut(), extra.as_object()) {
         a.extend(b.clone());
     }
@@ -1868,7 +1840,11 @@ async fn action(
 // ------------------------------------------------------------------ DDNS, whitelist
 
 /// `GET /admin/api/ddns`: configurations, their state and the provider list.
-async fn ddns_view(Extension(st): Extension<AdminState>, ClientIp(ip): ClientIp, headers: HeaderMap) -> Response {
+async fn ddns_view(
+    Extension(st): Extension<AdminState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Response {
     let _u = signed_in!(st, headers, ip);
     match ddns::overview(&st.qrd.db).await {
         Ok(v) => Json(v).into_response(),
@@ -1877,7 +1853,11 @@ async fn ddns_view(Extension(st): Extension<AdminState>, ClientIp(ip): ClientIp,
 }
 
 /// `GET /admin/api/idsrv`: the backup ID servers handed to clients (S6b).
-async fn idsrv_view(Extension(st): Extension<AdminState>, ClientIp(ip): ClientIp, headers: HeaderMap) -> Response {
+async fn idsrv_view(
+    Extension(st): Extension<AdminState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Response {
     let _u = signed_in!(st, headers, ip);
     match crate::cluster::idsrv::list(&st.qrd.db).await {
         Ok(v) => Json(json!({
@@ -1891,19 +1871,56 @@ async fn idsrv_view(Extension(st): Extension<AdminState>, ClientIp(ip): ClientIp
 }
 
 /// `GET /admin/api/relays`: the relay list with health.
-async fn relays_view(Extension(st): Extension<AdminState>, ClientIp(ip): ClientIp, headers: HeaderMap) -> Response {
+/// `GET /admin/api/certs`: the certificates with their state (doc 34 §5.2).
+async fn certs_view(
+    Extension(st): Extension<AdminState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Response {
+    let _u = signed_in!(st, headers, ip);
+    let (cert, key) = listener::tls_paths();
+    let cert = if cert.exists() { cert } else { st.cert.clone() };
+    let items = crate::certmgr::inventory(&cert, &key);
+    let prev = crate::certrenew::has_prev().map(|c| {
+        json!({"fp": c.fp, "names": c.names, "not_after": c.not_after, "issuer": c.issuer})
+    });
+    let events = crate::certrenew::events(&st.qrd.db, 20).await;
+    Json(json!({
+        "items": items,
+        "source": crate::certmgr::api_source(&cert),
+        "pending": crate::certrenew::pending_view(),
+        "prev": prev,
+        "events": events,
+        "managed_dir": crate::certmgr::managed_dir().display().to_string(),
+    }))
+    .into_response()
+}
+
+async fn relays_view(
+    Extension(st): Extension<AdminState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Response {
     let _u = signed_in!(st, headers, ip);
     Json(json!({"items": relays::list_json(), "max": relays::MAX_RELAYS})).into_response()
 }
 
 /// `GET /admin/api/ddns/logs`: the last 50 DDNS log lines.
-async fn ddns_logs(Extension(st): Extension<AdminState>, ClientIp(ip): ClientIp, headers: HeaderMap) -> Response {
+async fn ddns_logs(
+    Extension(st): Extension<AdminState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Response {
     let _u = signed_in!(st, headers, ip);
     Json(json!({"items": ddns::logs()})).into_response()
 }
 
 /// `GET /admin/api/ifaces`: interfaces, addresses with labels, the auto pick.
-async fn ifaces(Extension(st): Extension<AdminState>, ClientIp(ip): ClientIp, headers: HeaderMap) -> Response {
+async fn ifaces(
+    Extension(st): Extension<AdminState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Response {
     let _u = signed_in!(st, headers, ip);
     match tokio::task::spawn_blocking(ddns::ifaces_report).await {
         Ok(v) => Json(v).into_response(),
@@ -1912,13 +1929,20 @@ async fn ifaces(Extension(st): Extension<AdminState>, ClientIp(ip): ClientIp, he
 }
 
 /// `GET /admin/api/allow`: the whitelist (database and service file).
-async fn allow_view(Extension(st): Extension<AdminState>, ClientIp(ip): ClientIp, headers: HeaderMap) -> Response {
+async fn allow_view(
+    Extension(st): Extension<AdminState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Response {
     let _u = signed_in!(st, headers, ip);
     let db = match allow_list(&st.qrd.db).await {
         Ok(v) => v,
         Err(e) => return db_error(&e),
     };
-    let env: Vec<String> = switches::admin_web_allow().iter().map(|n| n.to_string()).collect();
+    let env: Vec<String> = switches::admin_web_allow()
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
     Json(json!({
         "items": db.iter().map(|(c, n, t)| json!({"cidr": c, "note": n,
             "created": chrono::DateTime::<chrono::Utc>::from_timestamp_millis(*t).map(|d| d.to_rfc3339())})).collect::<Vec<_>>(),
@@ -2018,7 +2042,7 @@ async fn release_upload(
         .ok()
         .and_then(|b| String::from_utf8(b).ok())
         .unwrap_or_default();
-    let u = match write_guard(&st, &headers, ip, &pw).await {
+    let u = match elevate::guard(&st, &headers, ip, &pw, elevate::level("release_upload")).await {
         Ok(u) => u,
         Err(r) => return r,
     };
@@ -2094,6 +2118,7 @@ async fn release_upload(
         m.platform, m.version, m.build, m.channel
     );
     log::info!("admin console: {} {act} {target} from {ip}: {msg}", u.name);
+    ops::oplog(&st, &u.name, ip, &headers, act, 2, &target, "ok").await;
     alarm_later(
         &st,
         qrd::ALARM_ADMIN_ACTION,
@@ -2178,6 +2203,9 @@ impl FileChecks {
         }
     }
 
+    /// Reads the certificate expiry, the newest backup and whether the initial
+    /// admin password file is still there; `deep` also runs the certificate and
+    /// key checks (slower, so only for the full self-check).
     fn read(cert: &Path, key: &Path, deep: bool) -> Self {
         let cert_lines = if deep {
             let key = std::fs::File::open(key).is_ok().then_some(key);

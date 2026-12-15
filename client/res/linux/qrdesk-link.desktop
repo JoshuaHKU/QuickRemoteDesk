@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=QRDesk
+NoDisplay=true
+MimeType=x-scheme-handler/qrdesk;
+TryExec=qrdesk
+Exec=qrdesk %u
+Icon=qrdesk
+Terminal=false
+Type=Application
+StartupNotify=false
+StartupWMClass=qrdesk

@@ -236,7 +236,10 @@ mod tests {
     #[test]
     fn oid_encoding() {
         // 1.2.840.113549 -> 2a 86 48 86 f7 0d (well-known RSA arc).
-        assert_eq!(oid_der(&[1, 2, 840, 113549]), vec![0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d]);
+        assert_eq!(
+            oid_der(&[1, 2, 840, 113549]),
+            vec![0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d]
+        );
         let d = oid_der(&OID_ARCS);
         assert_eq!(d[0], 2 * 40 + 25);
         assert!(d.len() > 2);
@@ -249,14 +252,31 @@ mod tests {
         let ext = extension(spki, 1_900_000_000, &sk);
         assert_eq!(ext.len(), EXT_LEN);
         let sig = sign::Signature::from_bytes(&ext[12..]).unwrap();
-        assert!(sign::verify_detached(&sig, &message(spki, 1_900_000_000), &pk));
-        assert!(!sign::verify_detached(&sig, &message(spki, 1_900_000_001), &pk));
-        assert!(!sign::verify_detached(&sig, &message(b"other", 1_900_000_000), &pk));
+        assert!(sign::verify_detached(
+            &sig,
+            &message(spki, 1_900_000_000),
+            &pk
+        ));
+        assert!(!sign::verify_detached(
+            &sig,
+            &message(spki, 1_900_000_001),
+            &pk
+        ));
+        assert!(!sign::verify_detached(
+            &sig,
+            &message(b"other", 1_900_000_000),
+            &pk
+        ));
     }
 
     #[test]
     fn malformed_input_is_rejected_not_panicking() {
-        for b in [&b""[..], &[0x30], &[0x30, 0x84, 0xff, 0xff, 0xff, 0xff], &[0x30, 0x03, 0x30, 0x01]] {
+        for b in [
+            &b""[..],
+            &[0x30],
+            &[0x30, 0x84, 0xff, 0xff, 0xff, 0xff],
+            &[0x30, 0x03, 0x30, 0x01],
+        ] {
             assert!(parse(b).is_none());
             assert_eq!(verify(b, &[0u8; 32], 0), Err(PinError::Malformed));
         }

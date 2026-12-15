@@ -12,6 +12,7 @@ import 'package:flutter_hbb/models/platform_model.dart';
 /// prompt the user.
 class QrdMacPermission {
   final String key; // qrd_perm_<key>, qrd_perm_<key>_desc
+  /// Whether it is granted; with `prompt: true` macOS may also ask the user.
   final bool Function({required bool prompt}) check;
   const QrdMacPermission(this.key, this.check);
 }

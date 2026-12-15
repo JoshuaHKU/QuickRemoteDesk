@@ -102,6 +102,8 @@ String _localTime(dynamic s) {
   return '${two(l.month)}-${two(l.day)} ${two(l.hour)}:${two(l.minute)}:${two(l.second)}';
 }
 
+/// Human-readable length of a session from two ISO times (`end` null: still
+/// running); empty when a time does not parse.
 String _duration(dynamic start, dynamic end) {
   final a = DateTime.tryParse(start ?? '');
   final b = end == null ? DateTime.now() : DateTime.tryParse(end);
@@ -274,6 +276,8 @@ void qrdSecondScreenEnd(FFI ffi) {
 
 // ---------------------------------------------------------------- remote wake
 
+/// The `mainGetCommon` key for a local wake of [id], carrying its MACs and
+/// subnets from the server roster; [dry] only counts the routes.
 String _wakeReq(String id, bool dry) {
   ServerPeer? p;
   for (final x in gFFI.serverPeersModel.peers) {
@@ -287,6 +291,7 @@ String _wakeReq(String id, bool dry) {
       })}';
 }
 
+/// Per device: (local wake routes, when counted), see [qrdLocalWakeRoutes].
 final Map<String, (int, DateTime)> _localWakeCache = {};
 
 /// Unified wake: how many local routes reach [id] -- its subnet
@@ -804,6 +809,8 @@ const kQrdUpdateResumeSecs = 600;
 /// Windows with the service stopped: the update cannot run (src/qrd_update.rs).
 bool _noService(Map s) => s['service'] == false && s['installed'] != false;
 
+/// Records the build to resume ([kOptQrdUpdateResume]) and starts the
+/// service; this window then restarts and the next one installs.
 Future<void> _startServiceAndUpdate(Map a) async {
   final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
   await bind.mainSetLocalOption(
@@ -822,6 +829,8 @@ Future<Map<String, dynamic>> qrdUpdateCommand(String cmd) async {
   return {};
 }
 
+/// The release notes of offer [a] in the UI language (Chinese or English),
+/// falling back to the other one when that is empty.
 String _notes(Map a) {
   final zh = (a['notes_zh'] ?? '').toString();
   final en = (a['notes_en'] ?? '').toString();
@@ -1007,6 +1016,8 @@ class _QrdUpdatePillState extends State<QrdUpdatePill> {
   }
 }
 
+/// Status line for the update state [s] (downloading with percentage,
+/// waiting, installing, ...).
 String _phaseText(Map s) {
   final phase = (s['phase'] ?? '').toString();
   switch (phase) {

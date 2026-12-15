@@ -613,13 +613,23 @@ async fn caps_list_relays() {
     let _r = crate::relays::test_guard().await;
     let t = setup().await;
     crate::relays::set_cli(vec!["rd.example.com:41117".into()]);
-    let id = crate::relays::add(&t.db, "st", "[2409::1]:41117").await.unwrap();
+    let id = crate::relays::add(&t.db, "st", "[2409::1]:41117")
+        .await
+        .unwrap();
     crate::relays::reload(&t.db).await;
     crate::relays::set_health_for_test(
         "[2409::1]:41117",
-        crate::relays::Health { tcp_ok: Some(true), udp_ok: Some(true), ..Default::default() },
+        crate::relays::Health {
+            tcp_ok: Some(true),
+            udp_ok: Some(true),
+            ..Default::default()
+        },
     );
-    let (s, _h, b) = send(&t.app, request("GET", "/api/qrd/caps", None, "192.0.2.51", &[])).await;
+    let (s, _h, b) = send(
+        &t.app,
+        request("GET", "/api/qrd/caps", None, "192.0.2.51", &[]),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     let v: Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(
@@ -640,31 +650,42 @@ async fn relay_heartbeat() {
     let t = setup().await;
     let id = crate::relays::add(&t.db, "st", "auto").await.unwrap();
     let tok = crate::relays::new_token(&t.db, id).await.unwrap();
-    let body = json!({"port": 41117, "udp": true, "version": "1.0.0", "v6": ["2409:8a55::9"]}).to_string();
+    let body =
+        json!({"port": 41117, "udp": true, "version": "1.0.0", "v6": ["2409:8a55::9"]}).to_string();
     let hb = |auth: String| {
         request(
             "POST",
             "/api/qrd/relay/hb",
             Some(body.as_bytes()),
             "192.0.2.60",
-            &[("authorization", auth.as_str()), ("content-type", "application/json")],
+            &[
+                ("authorization", auth.as_str()),
+                ("content-type", "application/json"),
+            ],
         )
     };
     let (s, _h, b) = send(&t.app, hb(format!("Bearer {tok}"))).await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     let v: Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!((v["addr"].as_str(), v["interval"].as_u64()), (Some("[2409:8a55::9]:41117"), Some(30)));
-    assert_eq!(crate::relays::snapshot().effective, vec!["[2409:8a55::9]:41117"]);
+    assert_eq!(
+        (v["addr"].as_str(), v["interval"].as_u64()),
+        (Some("[2409:8a55::9]:41117"), Some(30))
+    );
+    assert_eq!(
+        crate::relays::snapshot().effective,
+        vec!["[2409:8a55::9]:41117"]
+    );
     // A wrong token: 401, and an alarm on record.
     let (s, _h, _b) = send(&t.app, hb("Bearer wrong".into())).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let n: i64 = t
-        .db
-        .with_conn(|mut c| async move {
+    let n: i64 =
+        t.db.with_conn(|mut c| async move {
             use std::ops::DerefMut;
-            Ok(sqlx::query_scalar::<_, i64>("select count(*) from audit_alarm where typ = 2013")
-                .fetch_one(c.deref_mut())
-                .await?)
+            Ok(
+                sqlx::query_scalar::<_, i64>("select count(*) from audit_alarm where typ = 2013")
+                    .fetch_one(c.deref_mut())
+                    .await?,
+            )
         })
         .await
         .unwrap();
@@ -1724,14 +1745,15 @@ async fn audit_needs_a_bound_device_and_a_plain_nonce() {
         1
     );
 
-    // The TLS expiry alarm still lands (once a day).
-    qrd::record_tls_expiring(&t.qrd, 5).await;
-    qrd::record_tls_expiring(&t.qrd, 5).await;
+    // The certificate expiry alarm still lands (once per certificate and
+    // threshold, b51).
+    qrd::record_cert_expiring(&t.qrd, "api", 5, 7, "AA:BB", "2027-01-01T00:00:00Z").await;
+    qrd::record_cert_expiring(&t.qrd, "api", 4, 7, "AA:BB", "2027-01-01T00:00:00Z").await;
     assert_eq!(
         count(
             &t.db,
             "select count(*) from audit_alarm where device_id='' and nonce=?",
-            &format!("tls_expiring:{today}")
+            "cert_expiring:api:AABB:7"
         )
         .await,
         1
@@ -2588,15 +2610,25 @@ async fn audit_list_admin_sees_all_and_errors_are_errors() {
 async fn backup_role_api() {
     let _e = Env::lock();
     let t = setup().await;
-    crate::cluster::idsrv::add(&t.db, "st-server", "rd2.example.com:41116", "").await.unwrap();
-    let (_s, _h, b) = send(&t.app, request("GET", "/api/qrd/caps", None, "192.0.2.61", &[])).await;
+    crate::cluster::idsrv::add(&t.db, "st-server", "rd2.example.com:41116", "")
+        .await
+        .unwrap();
+    let (_s, _h, b) = send(
+        &t.app,
+        request("GET", "/api/qrd/caps", None, "192.0.2.61", &[]),
+    )
+    .await;
     let v: Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(
         v["id_servers"],
         json!([{"id": 1, "name": "st-server", "addr": "rd2.example.com:41116", "api": "https://rd2.example.com:41120"}])
     );
     assert!(v.get("role").is_none());
-    assert!(v["features"].as_array().unwrap().iter().any(|f| f == "update"));
+    assert!(v["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "update"));
 
     crate::cluster::set_test_role(Some(crate::cluster::Role::Backup));
     add_user(&t.db, "dora", PW, false).await;
@@ -2613,14 +2645,35 @@ async fn backup_role_api() {
         &[("authorization", &auth)],
     )
     .await;
-    assert!(r["error"].as_str().unwrap().contains("primary server"), "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("primary server"),
+        "{r}"
+    );
     // The token still works: nothing changed.
-    let (s, _) = post_json(&t.app, "/api/currentUser", &json!({}), "192.0.2.62", &[("authorization", &auth)]).await;
+    let (s, _) = post_json(
+        &t.app,
+        "/api/currentUser",
+        &json!({}),
+        "192.0.2.62",
+        &[("authorization", &auth)],
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let (_s, _h, b) = send(&t.app, request("GET", "/api/qrd/caps", None, "192.0.2.61", &[])).await;
+    let (_s, _h, b) = send(
+        &t.app,
+        request("GET", "/api/qrd/caps", None, "192.0.2.61", &[]),
+    )
+    .await;
     let v: Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(v["role"], "backup");
-    assert!(!v["features"].as_array().unwrap().iter().any(|f| f == "update"), "{v}");
+    assert!(
+        !v["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "update"),
+        "{v}"
+    );
     assert_eq!(v["id_servers"][0]["name"], "st-server");
     crate::cluster::set_test_role(None);
 }

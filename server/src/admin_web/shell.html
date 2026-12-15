@@ -8,30 +8,60 @@
 <link rel="stylesheet" href="/admin/static/app.css">
 <script src="/admin/static/app.js" defer></script>
 </head>
-<body data-page="{{page}}">
-<header class="top">
-  <span class="brand">QRDesk <span class="brand-sub" data-i18n="console">管理台</span></span>
-  <nav>
-    <a href="/admin/" data-nav="overview" data-i18n="nav_overview">概览</a>
-    <a href="/admin/devices" data-nav="devices" data-i18n="nav_devices">设备</a>
-    <a href="/admin/audit" data-nav="audit" data-i18n="nav_audit">访问记录</a>
-    <a href="/admin/users" data-nav="users" data-i18n="nav_users">账号</a>
-    <a href="/admin/releases" data-nav="releases" data-i18n="nav_releases">版本</a>
-    <a href="/admin/relays" data-nav="relays" data-i18n="nav_relays">中继</a>
-    <a href="/admin/ddns" data-nav="ddns" data-i18n="nav_ddns">DDNS</a>
-    <a href="/admin/settings" data-nav="settings" data-i18n="nav_settings">设置</a>
-    <a href="/admin/health" data-nav="health" data-i18n="nav_health">自检</a>
+<body data-page="{{page}}" class="shell">
+<aside class="side">
+  <div class="brand">QRDesk <span class="brand-sub" data-i18n="console">管理台</span></div>
+  <nav class="side-nav">
+    <a href="/admin/" data-nav="overview" data-i18n="nav_overview">首页</a>
+    <a href="/admin/devices" data-nav="devices device"><span data-i18n="nav_devices">设备</span><span class="badge" data-badge="devices"></span></a>
+    <details class="grp" data-grp="activity" open>
+      <summary><span data-i18n="grp_activity">活动</span><span class="dot" data-dot="activity"></span></summary>
+      <a href="/admin/audit" data-nav="audit" data-i18n="nav_audit">访问记录</a>
+      <a href="/admin/alarms" data-nav="alarms"><span data-i18n="nav_alarms">告警</span><span class="badge badge-red" data-badge="alarms"></span></a>
+    </details>
+    <details class="grp" data-grp="accounts" open>
+      <summary><span data-i18n="grp_accounts">账号</span></summary>
+      <a href="/admin/users" data-nav="users user" data-i18n="nav_users">账号</a>
+      <a href="/admin/sessions" data-nav="sessions" data-i18n="nav_sessions">登录会话</a>
+    </details>
+    <details class="grp" data-grp="releases" open>
+      <summary><span data-i18n="grp_releases">版本发布</span><span class="dot" data-dot="releases"></span></summary>
+      <a href="/admin/releases" data-nav="releases"><span data-i18n="nav_releases">版本</span><span class="dot dot-blue" data-dot="offers"></span></a>
+      <a href="/admin/updates" data-nav="updates" data-i18n="nav_updates">更新状态</a>
+    </details>
+    <details class="grp" data-grp="network">
+      <summary><span data-i18n="grp_network">网络</span><span class="dot" data-dot="network"></span></summary>
+      <a href="/admin/relays" data-nav="relays"><span data-i18n="nav_relays">中继</span><span class="dot" data-dot="relays"></span></a>
+      <a href="/admin/idsrv" data-nav="idsrv" data-i18n="nav_idsrv">ID 服务器</a>
+      <a href="/admin/ddns" data-nav="ddns" data-i18n="nav_ddns">DDNS</a>
+    </details>
+    <details class="grp" data-grp="system">
+      <summary><span data-i18n="grp_system">系统</span><span class="dot" data-dot="system"></span></summary>
+      <a href="/admin/health" data-nav="health" data-i18n="nav_health">健康检查</a>
+      <a href="/admin/certs" data-nav="certs"><span data-i18n="nav_certs">证书</span><span class="dot" data-dot="certs"></span></a>
+      <a href="/admin/backup" data-nav="backup" data-i18n="nav_backup">备份</a>
+      <a href="/admin/config" data-nav="config" data-i18n="nav_config">服务配置</a>
+      <a href="/admin/access" data-nav="access" data-i18n="nav_access">管理台访问</a>
+      <a href="/admin/oplog" data-nav="oplog" data-i18n="nav_oplog">操作日志</a>
+    </details>
   </nav>
+  <div class="side-foot">QuickRemoteDesk · <a href="https://github.com/JoshuaHKU/QuickRemoteDesk" target="_blank" rel="noopener noreferrer" data-i18n="source_code">源码</a> · <a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noopener noreferrer">AGPL-3.0</a></div>
+</aside>
+<div class="main-col">
+<header class="top">
+  <h1 id="title"></h1>
+  <span class="role-tag" id="role" hidden></span>
+  <span class="spacer"></span>
+  <span class="window-tag" id="window" hidden></span>
   <span class="who" id="who"></span>
+  <button type="button" class="btn-plain btn-small" id="own-passwd" data-i18n="act_own_passwd">修改我的密码</button>
   <button type="button" class="btn-plain" id="logout" data-i18n="logout">退出</button>
 </header>
 <main>
-  <h1 id="title"></h1>
-  <p class="readonly" data-i18n="readonly_note">修改账号、设备、版本时要再次输入你的密码。</p>
   <div id="toolbar" class="toolbar"></div>
   <div id="content"></div>
   <p id="error" class="error" hidden></p>
 </main>
-<footer class="foot">QuickRemoteDesk · <a href="https://github.com/JoshuaHKU/QuickRemoteDesk" target="_blank" rel="noopener noreferrer" data-i18n="source_code">源码</a> · <a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noopener noreferrer">AGPL-3.0</a></footer>
+</div>
 </body>
 </html>

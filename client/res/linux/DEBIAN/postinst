@@ -1,0 +1,44 @@
+#!/bin/sh
+# QRDesk (doc 36 §3.4). Shared by the qrdesk and qrdesk-drm packages.
+set -e
+
+if [ "$1" = configure ]; then
+	ln -sf /usr/share/qrdesk/qrdesk /usr/bin/qrdesk
+	# "Stop service" in the app is remembered, and the service then turns itself off again as
+	# soon as it starts. Installing asks for a working device, so forget it (as on Windows).
+	# The user's --server takes its settings from here when it starts.
+	conf=/root/.config/qrdesk/QRDesk2.toml
+	if [ -f "$conf" ]; then
+		sed -i "/^stop-service *=/d" "$conf"
+	fi
+	if [ -d /run/systemd/system ]; then
+		mkdir -p /usr/lib/systemd/system
+		cp /usr/share/qrdesk/files/systemd/qrdesk.service /usr/lib/systemd/system/qrdesk.service
+		systemctl daemon-reload
+		systemctl enable qrdesk.service
+		systemctl restart qrdesk.service
+	fi
+	if [ -e /usr/lib/qrdesk/libdrmtap.so.0 ]; then
+		cat <<'NOTE'
+
+  qrdesk-drm: this package captures the screen through DRM/KMS as root.
+  The login screen and every user session on this machine can be viewed and
+  controlled remotely, without the desktop's screen-sharing prompt.
+  Install the plain "qrdesk" package instead if that is not intended.
+
+NOTE
+	fi
+fi
+
+# The new package could not be unpacked or the removal was aborted: prerm has stopped the
+# service already, so bring it back, or the device stays offline until a reboot.
+case "$1" in
+	abort-upgrade|abort-remove|abort-deconfigure)
+		if [ -d /run/systemd/system ]; then
+			systemctl enable qrdesk.service || true
+			systemctl start qrdesk.service || true
+		fi
+		;;
+esac
+
+exit 0

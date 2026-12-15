@@ -875,6 +875,13 @@ pub fn server_release_pubkey() -> Result<sign::PublicKey, &'static str> {
     } else {
         v
     };
+    // Public builds (client/release/public/build-server.sh) compile in the
+    // public release key, so a fresh public install can publish GitHub
+    // releases (doc 34 §6) with nothing configured. Internal builds have none.
+    let v = match (v.trim().is_empty(), option_env!("QRD_PUBLIC_RELEASE_PUBKEY")) {
+        (true, Some(k)) if !cfg!(test) => k.to_owned(),
+        _ => v,
+    };
     if v.trim().is_empty() {
         return Err("no_pubkey");
     }
@@ -1113,7 +1120,7 @@ pub fn manifest_issued_at(raw: &str) -> Option<i64> {
 
 /// Whether a manifest issued at `issued_at` is due for renewal at `now`.
 pub fn renewal_is_due(issued_at: Option<i64>, now: i64) -> bool {
-    issued_at.map_or(false, |t| now - t > RENEW_AFTER_SECS)
+    issued_at.is_some_and(|t| now - t > RENEW_AFTER_SECS)
 }
 
 /// The newest active release of each platform and channel (the one devices

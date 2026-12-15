@@ -57,6 +57,7 @@ String _lockedText(int secs) =>
 String _wrongText(int left) =>
     translate('qrd_app_lock_wrong').replaceAll('{n}', '$left');
 
+/// The JSON object the Rust side answered; empty when it does not parse.
 Map<String, dynamic> _decode(String s) {
   try {
     return Map<String, dynamic>.from(jsonDecode(s) as Map);
@@ -318,6 +319,8 @@ class _QrdAppLockPageState extends State<_QrdAppLockPage> {
   }
 }
 
+/// Error text for a failed set / change / unlock answer [r] (wrong password
+/// with attempts left, locked with time left, too short, other).
 String _resultText(Map<String, dynamic> r) {
   switch (r['error']) {
     case 'wrong':

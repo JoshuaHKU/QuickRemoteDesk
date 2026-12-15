@@ -408,6 +408,17 @@ pub enum Data {
         ok: bool,
         error: String,
     },
+    /// Restart (Linux, doc 36 §5.2): user `--server` -> root service, `systemctl reboot`
+    /// (qrd_reboot_linux::linux_reboot_as_root). Only accepted on `_service`.
+    QrdReboot,
+    /// Linux (doc 36 A.14): user `--server` -> root service, hold a logind sleep block
+    /// while this connection stays open (qrd_reboot_linux::SleepBlock). Answered with
+    /// QrdRebootResult. Only accepted on `_service`.
+    QrdSleepBlock,
+    QrdRebootResult {
+        ok: bool,
+        error: String,
+    },
     /// legacy 1.7.0: main window -> `--server`: "state" | "check" |
     /// "install" | "skip" (qrd_update::ipc_command). Answered with QrdUpdateState.
     QrdUpdate(String),
@@ -690,11 +701,16 @@ pub async fn start(postfix: &str) -> ResultType<()> {
                                     if postfix == crate::POSTFIX_SERVICE {
                                         if matches!(&data, Data::SyncConfig(_)) {
                                             handle(data, &mut stream).await;
-                                        } else if cfg!(target_os = "macos")
-                                            && matches!(&data, Data::QrdUpdateInstall { .. })
-                                        {
-                                            // legacy 1.7.0, same peer checks as below.
-                                            #[cfg(target_os = "macos")]
+                                        } else if cfg!(any(
+                                            target_os = "macos",
+                                            target_os = "linux"
+                                        )) && matches!(
+                                            &data,
+                                            Data::QrdUpdateInstall { .. }
+                                        ) {
+                                            // legacy 1.7.0, same peer checks as below;
+                                            // Linux since doc 36 §10.2.
+                                            #[cfg(any(target_os = "macos", target_os = "linux"))]
                                             if let Data::QrdUpdateInstall {
                                                 manifest,
                                                 sig,
@@ -777,6 +793,55 @@ pub async fn start(postfix: &str) -> ResultType<()> {
                                                         })
                                                         .await
                                                 );
+                                            }
+                                        } else if cfg!(target_os = "linux")
+                                            && matches!(&data, Data::QrdReboot)
+                                        {
+                                            // Restart: same peer checks as QrdAuthRestart above.
+                                            #[cfg(target_os = "linux")]
+                                            {
+                                                let r =
+                                                    crate::qrd_reboot_linux::linux_reboot_as_root();
+                                                allow_err!(
+                                                    stream
+                                                        .send(&Data::QrdRebootResult {
+                                                            ok: r.is_ok(),
+                                                            error: r.err().unwrap_or_default(),
+                                                        })
+                                                        .await
+                                                );
+                                            }
+                                        } else if cfg!(target_os = "linux")
+                                            && matches!(&data, Data::QrdSleepBlock)
+                                        {
+                                            // Sleep block: same peer checks as above. Held until
+                                            // the peer closes the connection.
+                                            #[cfg(target_os = "linux")]
+                                            {
+                                                let r =
+                                                    crate::qrd_reboot_linux::sleep_block_as_root();
+                                                match &r {
+                                                    Ok(_) => log::info!(
+                                                        "sleep block: taken for a remote session"
+                                                    ),
+                                                    Err(e) => log::error!("sleep block: {e}"),
+                                                }
+                                                allow_err!(
+                                                    stream
+                                                        .send(&Data::QrdRebootResult {
+                                                            ok: r.is_ok(),
+                                                            error: r
+                                                                .as_ref()
+                                                                .err()
+                                                                .cloned()
+                                                                .unwrap_or_default(),
+                                                        })
+                                                        .await
+                                                );
+                                                let _held = r.ok();
+                                                while let Ok(Some(_)) = stream.next().await {}
+                                                log::info!("sleep block: released");
+                                                break;
                                             }
                                         } else if cfg!(target_os = "macos")
                                             && matches!(&data, Data::QrdLogout)
@@ -1070,6 +1135,10 @@ async fn handle(data: Data, stream: &mut Connection) {
                 }
                 #[cfg(not(target_os = "android"))]
                 crate::server::input_service::fix_key_down_timeout_at_exit();
+                #[cfg(target_os = "linux")]
+                if is_server() {
+                    crate::platform::linux::end_remote_sessions_before_exit();
+                }
                 if is_server() {
                     let _ = privacy_mode::turn_off_privacy(0, Some(PrivacyModeState::OffByPeer));
                 }
@@ -1097,7 +1166,11 @@ async fn handle(data: Data, stream: &mut Connection) {
                     }
                     // leave above open a little time
                     hbb_common::sleep(0.3).await;
+                    // QRDesk (doc 36 A.23): Flutter may still be drawing the window.
+                    #[cfg(all(target_os = "linux", feature = "flutter"))]
+                    crate::platform::exit_gui(0);
                     // in case below exit failed
+                    #[cfg(not(all(target_os = "linux", feature = "flutter")))]
                     crate::platform::quit_gui();
                 }
                 std::process::exit(-1); // to make sure --server luauchagent process can restart because SuccessfulExit used
@@ -1699,6 +1772,32 @@ pub async fn connect_for_uid(
         bail!("Rejected user IPC peer for uid {}", uid);
     }
     Ok(conn)
+}
+
+/// QRDesk (doc 36 A.17): asks every running `--server` of this executable to close, the way
+/// the Windows service does before it restarts one: each tells its connections the host is
+/// restarting (`QRD_CLOSE_HOST_RESTARTING`), so the controller reconnects at once instead of
+/// waiting out a dead path, then exits. Returns how many were asked.
+#[cfg(target_os = "linux")]
+#[tokio::main(flavor = "current_thread")]
+pub async fn qrd_close_servers_for_restart() -> usize {
+    let Ok(uids) = running_server_uids_for_current_exe() else {
+        return 0;
+    };
+    let mut n = 0;
+    for uid in uids {
+        if let Ok(mut c) = connect_for_uid(500, uid, "").await {
+            if c.send(&Data::Close).await.is_ok() {
+                n += 1;
+            }
+        }
+    }
+    if n > 0 {
+        // The server waits 0.3 s after telling its connections, puts the screen lock and
+        // the monitor modes back, then exits; it is killed after this wait.
+        hbb_common::sleep(1.5).await;
+    }
+    n
 }
 
 #[cfg(target_os = "linux")]

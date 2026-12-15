@@ -104,6 +104,7 @@ impl LegRtt {
         }
     }
 
+    /// The paired leg's round-trip time in ms, or `RTT_UNKNOWN` before pairing.
     fn peer_ms(&self) -> u32 {
         self.peer
             .lock()
@@ -146,6 +147,8 @@ impl LegTimer {
         }
     }
 
+    /// Builds the next leg ping (32 bytes after the KCP conv header) and
+    /// schedules the one after: a quick burst first, then every `LEG_GAP`.
     fn ping(&mut self, hdr: &[u8; 12]) -> Vec<u8> {
         let mut p = Vec::with_capacity(32);
         p.extend_from_slice(hdr);
@@ -294,36 +297,57 @@ pub(crate) struct RelaySocket {
 }
 
 impl RelaySocket {
+    /// Wraps the socket and turns on `IPV6_RECVPKTINFO` for an IPv6 socket
+    /// (logged when the platform cannot).
     pub(crate) fn new(udp: Arc<UdpSocket>) -> Self {
-        let pktinfo = udp.local_addr().map(|a| a.is_ipv6()).unwrap_or(false) && pktinfo::enable(&udp);
+        let pktinfo =
+            udp.local_addr().map(|a| a.is_ipv6()).unwrap_or(false) && pktinfo::enable(&udp);
         if !pktinfo && udp.local_addr().map(|a| a.is_ipv6()).unwrap_or(false) {
-            log::warn!("relay udp: IPV6_RECVPKTINFO unavailable, replies use the kernel's source address");
+            log::warn!(
+                "relay udp: IPV6_RECVPKTINFO unavailable, replies use the kernel's source address"
+            );
         }
         Self { udp, pktinfo }
     }
 
-    pub(crate) async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr, Option<Local6>)> {
+    /// One datagram, its source and (with pktinfo) the local IPv6 address it
+    /// was sent to.
+    pub(crate) async fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> std::io::Result<(usize, SocketAddr, Option<Local6>)> {
         if !self.pktinfo {
             let (n, a) = self.udp.recv_from(buf).await?;
             return Ok((n, a, None));
         }
         loop {
             self.udp.readable().await?;
-            match self.udp.try_io(tokio::io::Interest::READABLE, || pktinfo::recv(&self.udp, buf)) {
+            match self.udp.try_io(tokio::io::Interest::READABLE, || {
+                pktinfo::recv(&self.udp, buf)
+            }) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 r => return r,
             }
         }
     }
 
-    pub(crate) async fn send_to(&self, buf: &[u8], to: SocketAddr, from: Option<Local6>) -> std::io::Result<usize> {
+    /// Sends to `to`, from the local address `from` when pktinfo is on and the
+    /// destination is IPv6; otherwise the kernel picks the source.
+    pub(crate) async fn send_to(
+        &self,
+        buf: &[u8],
+        to: SocketAddr,
+        from: Option<Local6>,
+    ) -> std::io::Result<usize> {
         let from = from.filter(|_| self.pktinfo && to.is_ipv6());
         let Some(from) = from else {
             return self.udp.send_to(buf, to).await;
         };
         loop {
             self.udp.writable().await?;
-            match self.udp.try_io(tokio::io::Interest::WRITABLE, || pktinfo::send(&self.udp, buf, to, from)) {
+            match self.udp.try_io(tokio::io::Interest::WRITABLE, || {
+                pktinfo::send(&self.udp, buf, to, from)
+            }) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 r => return r,
             }
@@ -339,6 +363,8 @@ fn pin(addr: std::net::Ipv6Addr, ifindex: u32) -> Option<Local6> {
     Some(Local6 { addr, ifindex })
 }
 
+/// `IPV6_PKTINFO` via raw `recvmsg` / `sendmsg`: learn the local address a
+/// datagram arrived at and send the reply from that same address.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod pktinfo {
     use super::{pin, Local6};
@@ -350,6 +376,7 @@ mod pktinfo {
         os::fd::AsRawFd,
     };
 
+    /// Turns on `IPV6_RECVPKTINFO`; `false` if the kernel refused.
     pub(super) fn enable(udp: &UdpSocket) -> bool {
         let on: libc::c_int = 1;
         unsafe {
@@ -363,10 +390,18 @@ mod pktinfo {
         }
     }
 
-    pub(super) fn recv(udp: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, Option<Local6>)> {
+    /// Non-blocking `recvmsg`: length, source, and the destination address
+    /// from the `IPV6_PKTINFO` control message (if any).
+    pub(super) fn recv(
+        udp: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<Local6>)> {
         unsafe {
             let mut name: libc::sockaddr_storage = zeroed();
-            let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut libc::c_void, iov_len: buf.len() };
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+                iov_len: buf.len(),
+            };
             let mut cbuf = [0u64; 16];
             let mut msg: libc::msghdr = zeroed();
             msg.msg_name = &mut name as *mut _ as *mut libc::c_void;
@@ -379,12 +414,14 @@ mod pktinfo {
             if n < 0 {
                 return Err(io::Error::last_os_error());
             }
-            let from = to_socket_addr(&name).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "address family"))?;
+            let from = to_socket_addr(&name)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "address family"))?;
             let mut local = None;
             let mut c = libc::CMSG_FIRSTHDR(&msg);
             while !c.is_null() {
                 if (*c).cmsg_level == libc::IPPROTO_IPV6 && (*c).cmsg_type == libc::IPV6_PKTINFO {
-                    let pi = std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const libc::in6_pktinfo);
+                    let pi =
+                        std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const libc::in6_pktinfo);
                     local = pin(Ipv6Addr::from(pi.ipi6_addr.s6_addr), pi.ipi6_ifindex as u32);
                 }
                 c = libc::CMSG_NXTHDR(&msg, c);
@@ -393,7 +430,14 @@ mod pktinfo {
         }
     }
 
-    pub(super) fn send(udp: &UdpSocket, buf: &[u8], to: SocketAddr, from: Local6) -> io::Result<usize> {
+    /// `sendmsg` to an IPv6 `to` with the source address set to `from`
+    /// (the interface index only for a link-local source).
+    pub(super) fn send(
+        udp: &UdpSocket,
+        buf: &[u8],
+        to: SocketAddr,
+        from: Local6,
+    ) -> io::Result<usize> {
         let SocketAddr::V6(to6) = to else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not IPv6"));
         };
@@ -408,7 +452,10 @@ mod pktinfo {
             {
                 name.sin6_len = size_of::<libc::sockaddr_in6>() as u8;
             }
-            let mut iov = libc::iovec { iov_base: buf.as_ptr() as *mut libc::c_void, iov_len: buf.len() };
+            let mut iov = libc::iovec {
+                iov_base: buf.as_ptr() as *mut libc::c_void,
+                iov_len: buf.len(),
+            };
             let mut cbuf = [0u64; 8];
             let space = libc::CMSG_SPACE(size_of::<libc::in6_pktinfo>() as u32) as usize;
             let mut msg: libc::msghdr = zeroed();
@@ -437,6 +484,8 @@ mod pktinfo {
         }
     }
 
+    /// A `sockaddr_storage` filled by the kernel as a `SocketAddr` (IPv4/IPv6
+    /// only). Safety: `s` must hold a valid address of the family it names.
     unsafe fn to_socket_addr(s: &libc::sockaddr_storage) -> Option<SocketAddr> {
         match s.ss_family as libc::c_int {
             libc::AF_INET6 => {
@@ -460,6 +509,8 @@ mod pktinfo {
     }
 }
 
+/// Platforms without `IPV6_PKTINFO` support here: never enabled, so the
+/// kernel picks the reply's source address.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod pktinfo {
     use super::Local6;
@@ -468,7 +519,10 @@ mod pktinfo {
     pub(super) fn enable(_: &UdpSocket) -> bool {
         false
     }
-    pub(super) fn recv(_: &UdpSocket, _: &mut [u8]) -> io::Result<(usize, SocketAddr, Option<Local6>)> {
+    pub(super) fn recv(
+        _: &UdpSocket,
+        _: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<Local6>)> {
         Err(io::ErrorKind::Unsupported.into())
     }
     pub(super) fn send(_: &UdpSocket, _: &[u8], _: SocketAddr, _: Local6) -> io::Result<usize> {
@@ -549,7 +603,10 @@ pub async fn serve(
         tokio::spawn(session(
             udp.clone(),
             addr,
-            Reply { to: wire, from: local },
+            Reply {
+                to: wire,
+                from: local,
+            },
             fec_k,
             pkt.to_vec(),
             rx,
@@ -570,6 +627,9 @@ pub(crate) fn kcp_factory() -> kcp_sys::endpoint::KcpConfigFactory {
     })
 }
 
+/// One KCP leg over UDP: feeds the (FEC-decoded) datagrams into a KCP
+/// endpoint, pumps its output back to `peer`, and hands the resulting
+/// stream to the relay's pairing via `out`.
 async fn session(
     udp: Arc<RelaySocket>,
     peer: SocketAddr,
@@ -812,6 +872,8 @@ impl FecEncoder {
     }
 }
 
+/// XORs a 2-byte big-endian length plus `data` into the parity accumulator,
+/// growing it as needed (so payloads of different lengths can be recovered).
 fn xor_into(acc: &mut Vec<u8>, data: &[u8]) {
     let need = 2 + data.len();
     if acc.len() < need {
@@ -847,6 +909,8 @@ impl FecDecoder {
         }
     }
 
+    /// The FEC group `id`, created if new; only the newest `FEC_KEEP_GROUPS` are
+    /// kept.
     fn group(&mut self, id: u16) -> &mut FecGroup {
         if let Some(i) = self.groups.iter().position(|g| g.0 == id) {
             return &mut self.groups[i].1;
@@ -917,32 +981,45 @@ mod tests {
     /// learnt, and a reply sent from it reaches a connected client.
     #[tokio::test]
     async fn replies_from_the_address_the_client_used() {
-        let Ok(srv) = UdpSocket::bind("[::]:0").await else { return };
+        let Ok(srv) = UdpSocket::bind("[::]:0").await else {
+            return;
+        };
         let port = srv.local_addr().unwrap().port();
         let srv = RelaySocket::new(Arc::new(srv));
-        let Ok(cli) = UdpSocket::bind("[::1]:0").await else { return };
+        let Ok(cli) = UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
         cli.connect(("::1", port)).await.unwrap();
         cli.send(b"ping").await.unwrap();
         let mut buf = [0u8; 16];
-        let (n, from, local) = tokio::time::timeout(Duration::from_secs(2), srv.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        let (n, from, local) =
+            tokio::time::timeout(Duration::from_secs(2), srv.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(&buf[..n], b"ping");
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert_eq!(local.map(|l| l.addr), Some(std::net::Ipv6Addr::LOCALHOST));
         }
         srv.send_to(b"pong", from, local).await.unwrap();
-        let n = tokio::time::timeout(Duration::from_secs(2), cli.recv(&mut buf)).await.unwrap().unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), cli.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&buf[..n], b"pong");
         // IPv4 through the same dual-stack socket: no pinning, plain send.
-        let Ok(c4) = UdpSocket::bind("127.0.0.1:0").await else { return };
+        let Ok(c4) = UdpSocket::bind("127.0.0.1:0").await else {
+            return;
+        };
         c4.connect(("127.0.0.1", port)).await.unwrap();
         c4.send(b"v4").await.unwrap();
         let (_, from, local) = srv.recv_from(&mut buf).await.unwrap();
         assert!(local.is_none());
         srv.send_to(b"ok", from, local).await.unwrap();
-        let n = tokio::time::timeout(Duration::from_secs(2), c4.recv(&mut buf)).await.unwrap().unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), c4.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&buf[..n], b"ok");
     }
 
@@ -955,9 +1032,15 @@ mod tests {
             .chain([(ip("2001:db8:5:7::1"), now), (ip("198.51.100.4"), now)])
             .collect();
         // A ninth address of the same /64 counts the eight before it.
-        assert_eq!(recent_from(live.iter().copied(), ip("2001:db8:5:6::ffff")), PER_IP_NEW);
+        assert_eq!(
+            recent_from(live.iter().copied(), ip("2001:db8:5:6::ffff")),
+            PER_IP_NEW
+        );
         assert_eq!(recent_from(live.iter().copied(), ip("2001:db8:5:7::2")), 1);
-        assert_eq!(recent_from(live.iter().copied(), ip("::ffff:198.51.100.4")), 1);
+        assert_eq!(
+            recent_from(live.iter().copied(), ip("::ffff:198.51.100.4")),
+            1
+        );
         assert_eq!(recent_from(live.iter().copied(), ip("198.51.100.5")), 0);
     }
 

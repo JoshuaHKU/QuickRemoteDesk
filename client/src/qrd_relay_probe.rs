@@ -23,10 +23,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// First measurement this long after start-up (the connection is settled by then).
 const FIRST_AFTER: Duration = Duration::from_secs(30);
+/// Measured again this often...
 const EVERY: Duration = Duration::from_secs(600);
+/// ...or when the network changed (checked this often).
 const NET_CHECK: Duration = Duration::from_secs(60);
+/// Timeout of one TCP connect.
 const TCP_TIMEOUT: Duration = Duration::from_secs(3);
+/// TCP connects per relay; their median is the result.
 const TCP_TRIES: usize = 3;
 /// Results older than this are not reported.
 const FRESH: Duration = Duration::from_secs(30 * 60);
@@ -71,7 +76,10 @@ pub fn parse_relays(v: &Value) -> Vec<RelayInfo> {
                     Some(RelayInfo {
                         id: r["id"].as_i64()?,
                         name: r["name"].as_str().unwrap_or("").chars().take(64).collect(),
-                        addr: r["addr"].as_str().filter(|s| !s.is_empty() && s.len() < 256)?.to_owned(),
+                        addr: r["addr"]
+                            .as_str()
+                            .filter(|s| !s.is_empty() && s.len() < 256)?
+                            .to_owned(),
                         udp: r["udp"].as_bool().unwrap_or(false),
                     })
                 })
@@ -101,6 +109,8 @@ pub fn start() {
     });
 }
 
+/// Background loop: measure after `FIRST_AFTER`, then every `EVERY` and again
+/// whenever the network fingerprint changes.
 async fn run() {
     tokio::time::sleep(FIRST_AFTER).await;
     let mut last_net = net_fingerprint().await;
@@ -143,7 +153,12 @@ pub async fn measure_now() -> Vec<Measured> {
     let summary: Vec<String> = all
         .iter()
         .map(|m| match m.ms {
-            Some(ms) => format!("{}={}ms{}", m.relay.id, ms, if m.udp_ok { "+udp" } else { "" }),
+            Some(ms) => format!(
+                "{}={}ms{}",
+                m.relay.id,
+                ms,
+                if m.udp_ok { "+udp" } else { "" }
+            ),
             None => format!("{}={}", m.relay.id, m.note),
         })
         .collect();
@@ -158,6 +173,9 @@ pub async fn measure_list(relays: Vec<RelayInfo>) -> Vec<Measured> {
     hbb_common::futures::future::join_all(relays.into_iter().map(|r| measure(r, v6))).await
 }
 
+/// Measures one relay: median TCP connect time to its IPv4 address (IPv6 only
+/// when this host has a global IPv6 address) and, when KCP is on, whether it
+/// answers a KCP handshake. `note` says why there is no time.
 async fn measure(relay: RelayInfo, have_v6: bool) -> Measured {
     let mut m = Measured {
         relay,
@@ -199,11 +217,14 @@ async fn measure(relay: RelayInfo, have_v6: bool) -> Measured {
     m
 }
 
+/// Median of `TCP_TRIES` connect times in ms (at least 1); `None` if none connected.
 async fn tcp_median(addr: SocketAddr) -> Option<u32> {
     let mut ms = Vec::new();
     for _ in 0..TCP_TRIES {
         let t = Instant::now();
-        if let Ok(Ok(s)) = tokio::time::timeout(TCP_TIMEOUT, tokio::net::TcpStream::connect(addr)).await {
+        if let Ok(Ok(s)) =
+            tokio::time::timeout(TCP_TIMEOUT, tokio::net::TcpStream::connect(addr)).await
+        {
             ms.push(t.elapsed().as_millis().max(1) as u32);
             drop(s);
         }
@@ -211,6 +232,7 @@ async fn tcp_median(addr: SocketAddr) -> Option<u32> {
     median(ms)
 }
 
+/// Upper median; `None` for an empty list.
 fn median(mut v: Vec<u32>) -> Option<u32> {
     if v.is_empty() {
         return None;
@@ -219,6 +241,7 @@ fn median(mut v: Vec<u32>) -> Option<u32> {
     Some(v[v.len() / 2])
 }
 
+/// An IPv4-mapped IPv6 address as plain IPv4.
 fn canonical(a: SocketAddr) -> SocketAddr {
     match a {
         SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
@@ -231,7 +254,11 @@ fn canonical(a: SocketAddr) -> SocketAddr {
 
 /// The source address this host would use towards `probe` (no packet is sent).
 async fn route_src(probe: &str) -> Option<IpAddr> {
-    let bind = if probe.starts_with('[') { "[::]:0" } else { "0.0.0.0:0" };
+    let bind = if probe.starts_with('[') {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
     let s = tokio::net::UdpSocket::bind(bind).await.ok()?;
     s.connect(probe).await.ok()?;
     s.local_addr().ok().map(|a| a.ip())
@@ -249,7 +276,10 @@ pub async fn has_global_v6() -> bool {
 }
 
 async fn net_fingerprint() -> (Option<IpAddr>, Option<IpAddr>) {
-    (route_src("1.1.1.1:53").await, route_src("[2400:3200::1]:53").await)
+    (
+        route_src("1.1.1.1:53").await,
+        route_src("[2400:3200::1]:53").await,
+    )
 }
 
 /// The fresh measurements worth sending, fastest first.
@@ -272,7 +302,10 @@ pub fn heartbeat_field() -> Option<Value> {
     if v.is_empty() {
         None
     } else {
-        Some(json!(v.iter().map(|(i, m)| json!([i, m])).collect::<Vec<_>>()))
+        Some(json!(v
+            .iter()
+            .map(|(i, m)| json!([i, m]))
+            .collect::<Vec<_>>()))
     }
 }
 
@@ -291,7 +324,11 @@ pub fn punch_field() -> Vec<hbb_common::rendezvous_proto::QrdRelayRtt> {
 /// The list for the settings page: name, address, ms or why not, UDP,
 /// fastest marked.
 pub fn list_json(all: &[Measured]) -> Value {
-    let best = all.iter().filter_map(|m| m.ms.map(|ms| (ms, m.relay.id))).min().map(|x| x.1);
+    let best = all
+        .iter()
+        .filter_map(|m| m.ms.map(|ms| (ms, m.relay.id)))
+        .min()
+        .map(|x| x.1);
     json!(all
         .iter()
         .map(|m| json!({
@@ -306,11 +343,6 @@ pub fn list_json(all: &[Measured]) -> Value {
         .collect::<Vec<_>>())
 }
 
-/// The last results (settings page; measured by this process).
-pub fn current_json() -> Value {
-    list_json(&RESULTS.lock().unwrap())
-}
-
 /// The read-only list under the relay field in Settings › Network (doc 17
 /// §2.7, b50): every relay the server lists (`relays`, from caps), with
 /// this process's last measurement where there is one, else note
@@ -323,7 +355,11 @@ pub fn settings_list_json(relays: &[RelayInfo], measured: &[Measured]) -> Value 
     let mut v = list_json(
         &relays
             .iter()
-            .filter_map(|r| measured.iter().find(|m| m.relay.id == r.id && m.relay.addr == r.addr))
+            .filter_map(|r| {
+                measured
+                    .iter()
+                    .find(|m| m.relay.id == r.id && m.relay.addr == r.addr)
+            })
             .cloned()
             .collect::<Vec<_>>(),
     );
@@ -355,11 +391,6 @@ pub fn settings_json() -> Value {
     start();
     let relays = crate::hbbs_http::qrd_api::cached_relays();
     settings_list_json(&relays, &RESULTS.lock().unwrap())
-}
-
-/// Measures now (settings › network › test) and returns the list.
-pub async fn test_json() -> Value {
-    list_json(&measure_now().await)
 }
 
 /// Remembers the fallback relays the server sent with a punch answer.
@@ -398,25 +429,48 @@ mod tests {
         assert_eq!(median(vec![30, 10, 20]), Some(20));
         assert_eq!(median(vec![]), None);
         let mk = |id, ms: Option<u32>| Measured {
-            relay: RelayInfo { id, name: String::new(), addr: String::new(), udp: false },
+            relay: RelayInfo {
+                id,
+                name: String::new(),
+                addr: String::new(),
+                udp: false,
+            },
             ms,
             udp_ok: false,
             note: if ms.is_some() { "" } else { "no_ipv6" },
             at: Instant::now(),
         };
         let l = list_json(&[mk(1, Some(40)), mk(2, Some(15)), mk(3, None)]);
-        assert_eq!((l[1]["best"].clone(), l[0]["best"].clone()), (json!(true), json!(false)));
+        assert_eq!(
+            (l[1]["best"].clone(), l[0]["best"].clone()),
+            (json!(true), json!(false))
+        );
         assert_eq!(l[2]["note"], "no_ipv6");
         // Settings list (doc 17 §2.7): server order, measured or pending.
-        let info = |id, addr: &str| RelayInfo { id, name: format!("r{id}"), addr: addr.into(), udp: true };
+        let info = |id, addr: &str| RelayInfo {
+            id,
+            name: format!("r{id}"),
+            addr: addr.into(),
+            udp: true,
+        };
         let mut m1 = mk(1, Some(40));
         m1.relay = info(1, "a:1");
         let mut m9 = mk(9, Some(5));
         m9.relay = info(9, "z:1");
         let l = settings_list_json(&[info(2, "b:1"), info(1, "a:1")], &[m1.clone(), m9.clone()]);
-        assert_eq!(l.as_array().map(|a| a.len()), Some(2), "unlisted relay 9 left out");
-        assert_eq!((l[0]["id"].clone(), l[0]["note"].clone()), (json!(2), json!("pending")));
-        assert_eq!((l[1]["ms"].clone(), l[1]["best"].clone()), (json!(40), json!(true)));
+        assert_eq!(
+            l.as_array().map(|a| a.len()),
+            Some(2),
+            "unlisted relay 9 left out"
+        );
+        assert_eq!(
+            (l[0]["id"].clone(), l[0]["note"].clone()),
+            (json!(2), json!("pending"))
+        );
+        assert_eq!(
+            (l[1]["ms"].clone(), l[1]["best"].clone()),
+            (json!(40), json!(true))
+        );
         // Same id, new address: not the old measurement.
         let l = settings_list_json(&[info(1, "a:2")], &[m1]);
         assert_eq!(l[0]["note"], "pending");

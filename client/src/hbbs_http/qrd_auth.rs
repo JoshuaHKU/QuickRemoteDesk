@@ -57,6 +57,13 @@ pub fn rdv_credential(target: &str) -> String {
     pick_rdv_credential(rdv, LocalConfig::get_option(OPT_ACCESS_TOKEN))
 }
 
+/// Whether this controller is signed in, so a target in the same account may let it in
+/// without a password (doc 36 A.17: the password box then waits for the login's outcome).
+pub fn signed_in() -> bool {
+    !LocalConfig::get_option(OPT_RDV_TOKEN).is_empty()
+        || !LocalConfig::get_option(OPT_ACCESS_TOKEN).is_empty()
+}
+
 /// Whether this controller's proofs name it (p2), so a target may require
 /// `same_login_sig` before it skips the password.
 pub fn proofs_name_this_device() -> bool {
@@ -262,7 +269,7 @@ fn is_plain_error(v: &Value) -> bool {
     let Some(obj) = v.as_object() else {
         return false;
     };
-    obj.get("error").map_or(false, |e| e.is_string())
+    obj.get("error").is_some_and(|e| e.is_string())
         && !SUCCESS_FIELDS.iter().any(|k| obj.contains_key(*k))
 }
 
@@ -499,13 +506,25 @@ mod tests {
     fn proof_format_follows_the_server_not_the_login_answer() {
         use super::{proof_caps_value, proof_mode_for};
         // Signed in again: the login answer stored "p1", the server takes p2.
-        assert_eq!(proof_mode_for(proof_caps_value(true, true), "p1", true), "p2");
+        assert_eq!(
+            proof_mode_for(proof_caps_value(true, true), "p1", true),
+            "p2"
+        );
         assert_eq!(proof_mode_for(proof_caps_value(true, true), "", true), "p2");
-        assert_eq!(proof_mode_for(proof_caps_value(true, false), "", true), "p1");
+        assert_eq!(
+            proof_mode_for(proof_caps_value(true, false), "", true),
+            "p1"
+        );
         // Server without proofs: the raw token.
-        assert_eq!(proof_mode_for(proof_caps_value(false, false), "p1", true), "");
+        assert_eq!(
+            proof_mode_for(proof_caps_value(false, false), "p1", true),
+            ""
+        );
         // Not signed in: nothing to prove.
-        assert_eq!(proof_mode_for(proof_caps_value(true, true), "p2", false), "");
+        assert_eq!(
+            proof_mode_for(proof_caps_value(true, true), "p2", false),
+            ""
+        );
         // Caps not seen yet (first start after upgrade): the stored value.
         assert_eq!(proof_mode_for("", "p2", true), "p2");
         assert_eq!(proof_mode_for("", "p1", true), "p1");

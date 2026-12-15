@@ -55,7 +55,13 @@ pub fn configs_from(
     for one in all.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let one = one.to_owned();
         let c = config_from(
-            |k| if k == "QRD_RELAY_REGISTER" { one.clone() } else { get(k) },
+            |k| {
+                if k == "QRD_RELAY_REGISTER" {
+                    one.clone()
+                } else {
+                    get(k)
+                }
+            },
             port,
             udp,
             version,
@@ -77,7 +83,10 @@ pub fn config_from(
     udp: bool,
     version: &str,
 ) -> Result<Option<Config>, String> {
-    let server = get("QRD_RELAY_REGISTER").trim().trim_end_matches('/').to_owned();
+    let server = get("QRD_RELAY_REGISTER")
+        .trim()
+        .trim_end_matches('/')
+        .to_owned();
     if server.is_empty() {
         return Ok(None);
     }
@@ -145,7 +154,7 @@ pub fn pem_certs(pem: &[u8]) -> Vec<Vec<u8>> {
     let mut rest = text.as_ref();
     while let Some(i) = rest.find(BEGIN) {
         let Some(j) = rest[i..].find(END) else { break };
-        out.push(rest[i..i + j + END.len()].as_bytes().to_vec());
+        out.push(rest.as_bytes()[i..i + j + END.len()].to_vec());
         rest = &rest[i + j + END.len()..];
     }
     out
@@ -164,6 +173,9 @@ pub fn body(cfg: &Config, sessions: u32, mbps: f64, v6: &[IpAddr], v4: &[IpAddr]
     })
 }
 
+/// HTTPS client for heartbeats to the main server: pinned to the server key
+/// when `QRD_RELAY_SERVER_KEY` is set, else trusting `QRD_RELAY_CA` (if
+/// given) on top of the system roots.
 fn client(cfg: &Config) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -178,7 +190,8 @@ fn client(cfg: &Config) -> Result<reqwest::Client, String> {
             return Err("QRD_RELAY_CA: no certificate in the file".to_owned());
         }
         for one in certs {
-            let c = reqwest::Certificate::from_pem(&one).map_err(|e| format!("QRD_RELAY_CA: {e}"))?;
+            let c =
+                reqwest::Certificate::from_pem(&one).map_err(|e| format!("QRD_RELAY_CA: {e}"))?;
             b = b.add_root_certificate(c);
         }
     }
@@ -210,10 +223,14 @@ pub(crate) mod pinned {
             ocsp: &[u8],
             now: std::time::SystemTime,
         ) -> Result<rustls::client::ServerCertVerified, rustls::Error> {
-            match self
-                .webpki
-                .verify_server_cert(end_entity, intermediates, server_name, scts, ocsp, now)
-            {
+            match self.webpki.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                scts,
+                ocsp,
+                now,
+            ) {
                 Ok(v) => Ok(v),
                 Err(e) => {
                     let secs = now
@@ -269,8 +286,11 @@ pub(crate) mod pinned {
     }
 }
 
+/// Stub for development builds on macOS / Windows: the key-pinned client is
+/// Linux-only (see the Linux module above).
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) mod pinned {
+    /// Always fails: key pinning is not available on this platform.
     pub fn client(
         _b: reqwest::ClientBuilder,
         _ca_pem: Option<&[u8]>,
@@ -324,7 +344,9 @@ pub fn spawn(cfg: Config, stats: StatsFn) {
         // Logged on change only, so a server outage is one line, not one a minute.
         let mut last: Option<Result<Option<String>, String>> = None;
         loop {
-            let (v6, v4) = tokio::task::spawn_blocking(own_addrs).await.unwrap_or_default();
+            let (v6, v4) = tokio::task::spawn_blocking(own_addrs)
+                .await
+                .unwrap_or_default();
             let (sessions, mbps) = stats();
             let b = body(&cfg, sessions, mbps, &v6, &v4);
             let now = match send_once(&http, &cfg, &b).await {
@@ -368,19 +390,35 @@ mod tests {
         };
         assert!(config_from(env(&[]), 41117, true, "1").unwrap().is_none());
         assert!(config_from(env(&[("QRD_RELAY_REGISTER", "http://a:1")]), 1, true, "1").is_err());
-        assert!(config_from(env(&[("QRD_RELAY_REGISTER", "https://a:1/x")]), 1, true, "1").is_err());
+        assert!(config_from(
+            env(&[("QRD_RELAY_REGISTER", "https://a:1/x")]),
+            1,
+            true,
+            "1"
+        )
+        .is_err());
         assert!(config_from(env(&[("QRD_RELAY_REGISTER", "https://a:1")]), 1, true, "1").is_err());
         let c = config_from(
-            env(&[("QRD_RELAY_REGISTER", "https://rd.example.com:41120/"), ("QRD_RELAY_TOKEN", " t ")]),
+            env(&[
+                ("QRD_RELAY_REGISTER", "https://rd.example.com:41120/"),
+                ("QRD_RELAY_TOKEN", " t "),
+            ]),
             41117,
             true,
             "1.0.0",
         )
         .unwrap()
         .unwrap();
-        assert_eq!((c.server.as_str(), c.token.as_str(), c.port), ("https://rd.example.com:41120", "t", 41117));
+        assert_eq!(
+            (c.server.as_str(), c.token.as_str(), c.port),
+            ("https://rd.example.com:41120", "t", 41117)
+        );
         assert!(config_from(
-            env(&[("QRD_RELAY_REGISTER", "https://a:1"), ("QRD_RELAY_TOKEN", "t"), ("QRD_RELAY_CA", "/nonexistent")]),
+            env(&[
+                ("QRD_RELAY_REGISTER", "https://a:1"),
+                ("QRD_RELAY_TOKEN", "t"),
+                ("QRD_RELAY_CA", "/nonexistent")
+            ]),
             1,
             true,
             "1"
@@ -389,7 +427,10 @@ mod tests {
         // b50: several servers, comma-separated; duplicates dropped.
         let cs = configs_from(
             env(&[
-                ("QRD_RELAY_REGISTER", "https://a:41120, https://b:41120/,https://a:41120"),
+                (
+                    "QRD_RELAY_REGISTER",
+                    "https://a:41120, https://b:41120/,https://a:41120",
+                ),
                 ("QRD_RELAY_TOKEN", "t"),
             ]),
             41117,
@@ -403,7 +444,10 @@ mod tests {
         );
         assert!(configs_from(env(&[]), 1, true, "1").unwrap().is_empty());
         assert!(configs_from(
-            env(&[("QRD_RELAY_REGISTER", "https://a:1,http://b:1"), ("QRD_RELAY_TOKEN", "t")]),
+            env(&[
+                ("QRD_RELAY_REGISTER", "https://a:1,http://b:1"),
+                ("QRD_RELAY_TOKEN", "t")
+            ]),
             1,
             true,
             "1"

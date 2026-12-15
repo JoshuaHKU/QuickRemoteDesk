@@ -785,6 +785,11 @@ Future<void> windowOnTop(int? id) async {
       await windowManager.restore();
     }
     await windowManager.show();
+    // QRDesk (doc 36 A.24): the connection window is hidden while nobody is connected, and
+    // X11 window managers forget "always on top" when a window is hidden.
+    if (isLinux && desktopType == DesktopType.cm) {
+      await windowManager.setAlwaysOnTop(true);
+    }
     await windowManager.focus();
     await rustDeskWinManager.registerActiveWindow(kWindowMainId);
   } else {

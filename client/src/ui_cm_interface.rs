@@ -1717,8 +1717,11 @@ pub fn quit_cm() {
     // NOTE: a client merely disconnecting does not come here, the Flutter side
     // closes the window then, so this is a fallback rather than an explanation
     // for the stale processes of #15698.
+    //
+    // QRDesk (doc 36 A.18): this runs on an ipc thread while the main thread may be closing
+    // the window and Flutter drawing it.
     #[cfg(all(target_os = "linux", feature = "flutter"))]
-    std::process::exit(0);
+    crate::platform::exit_gui(0);
     #[cfg(not(all(target_os = "linux", feature = "flutter")))]
     crate::platform::quit_gui();
 }

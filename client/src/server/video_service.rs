@@ -848,6 +848,11 @@ fn run(vs: VideoService) -> ResultType<()> {
     // to-do: wayland ensure_inited should pass current display index.
     // But for now, we do not support multi-screen capture on wayland.
     #[cfg(target_os = "linux")]
+    super::wayland::wait_restart();
+    // QRDesk (doc 36 A.21): a resize asked for from here on restarts this capture.
+    #[cfg(target_os = "linux")]
+    let mutter_restarts = scrap::wayland::mutter::restarts();
+    #[cfg(target_os = "linux")]
     super::wayland::ensure_inited()?;
     #[cfg(target_os = "linux")]
     let _wayland_call_on_ret = {
@@ -949,6 +954,25 @@ fn run(vs: VideoService) -> ResultType<()> {
             bail!(e);
         }
     }
+    // QRDesk (doc 36 A.12 item 3): capture is back after a resize of our Mutter virtual monitor;
+    // the new size is in the sync list (wayland::check_init), so tell the clients, as the display
+    // change check does on X11 (it does nothing on Wayland). Snapshot too: a client that
+    // subscribes before the first frame still gets it.
+    #[cfg(target_os = "linux")]
+    if !is_x11()
+        && vs.source.is_monitor()
+        && scrap::wayland::mutter::take_resize_announce(display_idx)
+    {
+        if let Some(msg_out) = make_display_changed_msg(display_idx, None, VideoSource::Monitor) {
+            log::info!("mutter: announcing the resized display {}", display_idx);
+            let msg_out = Arc::new(msg_out);
+            sp.send_shared(msg_out.clone());
+            sp.snapshot(move |sps| {
+                sps.send_shared(msg_out.clone());
+                Ok(())
+            })?;
+        }
+    }
     VIDEO_QOS.lock().unwrap().store_bitrate(encoder.bitrate());
     VIDEO_QOS
         .lock()
@@ -973,6 +997,8 @@ fn run(vs: VideoService) -> ResultType<()> {
 
     #[cfg(target_os = "linux")]
     let mut would_block_count = 0u32;
+    #[cfg(target_os = "linux")]
+    let mut mutter_checked = Instant::now();
     let mut yuv = Vec::new();
     let mut mid_data = Vec::new();
     let mut repeat_encode_counter = 0;
@@ -1010,6 +1036,22 @@ fn run(vs: VideoService) -> ResultType<()> {
             let mut msg = Message::new();
             msg.set_misc(misc);
             sp.send(msg);
+        }
+        // QRDesk (doc 36 A.12 item 3, A.21): a resize of our Mutter virtual monitor or another
+        // mode for a real one. One display's service ends the session and sets the mode; all of
+        // them restart, build a new session at the new size and tell the clients.
+        #[cfg(target_os = "linux")]
+        if !is_x11()
+            && vs.source.is_monitor()
+            && scrap::wayland::mutter::restart_requested(display_idx, mutter_restarts)
+        {
+            if scrap::wayland::mutter::take_resize_request() {
+                log::info!("switch to resize the monitor");
+                super::wayland::begin_restart();
+                scrap::wayland::pipewire::close_session();
+                scrap::wayland::mutter::apply_pending_mode();
+            }
+            bail!("SWITCH");
         }
         if sp.is_option_true(OPTION_REFRESH) {
             if vs.source.is_monitor() {
@@ -1201,6 +1243,20 @@ fn run(vs: VideoService) -> ResultType<()> {
                 #[cfg(target_os = "linux")]
                 {
                     would_block_count += 1;
+                    // Mutter ends the session when the screen is locked or a recorded monitor
+                    // goes away, and no error comes from the stream. Mutter refuses a new
+                    // session while locked: wait until somebody unlocks (a login does).
+                    if !is_x11()
+                        && vs.source.is_monitor()
+                        && mutter_checked.elapsed() > Duration::from_secs(2)
+                    {
+                        mutter_checked = Instant::now();
+                        if scrap::wayland::pipewire::mutter_session_ended()
+                            && scrap::wayland::mutter::can_create_session()
+                        {
+                            scrap::wayland::mutter::restart_ended_session();
+                        }
+                    }
                     if !is_x11() {
                         if would_block_count >= 100 {
                             // to-do: Unknown reason for WouldBlock 100 times (seconds = 100 * 1 / fps)
@@ -1793,7 +1849,14 @@ pub fn make_display_changed_msg(
         resolutions: Some(SupportedResolutions {
             resolutions: match source {
                 VideoSource::Monitor => {
-                    if display.name.is_empty() {
+                    // QRDesk (doc 36 A.12 item 3): a Wayland display has no name, but our Mutter
+                    // virtual monitor has its menu sizes; without them a SwitchDisplay (a resize)
+                    // would empty the controller's resolution menu.
+                    #[cfg(target_os = "linux")]
+                    let unnamed_ok = !is_x11() && scrap::wayland::mutter::is_virtual_active();
+                    #[cfg(not(target_os = "linux"))]
+                    let unnamed_ok = false;
+                    if display.name.is_empty() && !unnamed_ok {
                         vec![]
                     } else {
                         crate::platform::resolutions(&display.name)

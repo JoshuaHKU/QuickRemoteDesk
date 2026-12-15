@@ -135,9 +135,31 @@ pub fn set_arg(name: &str, value: &str) {
     std::env::set_var(arg_name(name), value);
 }
 
+/// Hooks around option loading, installed by QRDeskServer's `main` (the
+/// relay compiles this file on its own and has none): see `svcconfig`.
+#[allow(dead_code)]
+pub struct ArgHooks {
+    /// Before anything is loaded: the environment as the service file left it.
+    pub before: fn(),
+    /// A name from `.env`: whether to set it.
+    pub env_file: fn(&str) -> bool,
+    /// A name from `--config` or the command line.
+    pub service: fn(&str),
+    /// After everything else.
+    pub after: fn(),
+}
+
+#[allow(dead_code)]
+pub static ARG_HOOKS: std::sync::OnceLock<ArgHooks> = std::sync::OnceLock::new();
+
 /// Parses the command line (`args` in clap usage syntax) and loads options
 /// into the environment: `.env` in the working directory first, then the file
 /// given by `--config`, then the command-line values, each overriding the last.
+///
+/// b51 (doc 33 §9.4): `.env` no longer overrides what the service file put
+/// in the environment (it used to: `.env` sets the dashed name, which
+/// `get_arg_opt` finds first). The console's settings (`svcconfig`) are
+/// applied last, for names the service file and command line leave unset.
 #[allow(dead_code)]
 pub fn init_args(args: &str, name: &str, about: &str) {
     // LOCAL FORK (legacy 1.6.0): our version tracks QRDesk; say which upstream
@@ -156,22 +178,41 @@ pub fn init_args(args: &str, name: &str, about: &str) {
         .about(about)
         .args_from_usage(args)
         .get_matches();
+    let hooks = ARG_HOOKS.get();
+    if let Some(h) = hooks {
+        (h.before)();
+    }
     if let Ok(v) = Ini::load_from_file(".env") {
         if let Some(section) = v.section(None::<String>) {
-            section.iter().for_each(|(k, v)| set_arg(k, v));
+            section.iter().for_each(|(k, v)| {
+                if hooks.map_or(true, |h| (h.env_file)(k)) {
+                    set_arg(k, v)
+                }
+            });
         }
     }
     if let Some(config) = matches.value_of("config") {
         if let Ok(v) = Ini::load_from_file(config) {
             if let Some(section) = v.section(None::<String>) {
-                section.iter().for_each(|(k, v)| set_arg(k, v));
+                section.iter().for_each(|(k, v)| {
+                    if let Some(h) = hooks {
+                        (h.service)(k);
+                    }
+                    set_arg(k, v)
+                });
             }
         }
     }
     for (k, v) in matches.args {
         if let Some(v) = v.vals.first() {
+            if let Some(h) = hooks {
+                (h.service)(k);
+            }
             set_arg(k, &v.to_string_lossy());
         }
+    }
+    if let Some(h) = hooks {
+        (h.after)();
     }
 }
 
@@ -363,7 +404,6 @@ pub fn ws_client_ip(
         })
         .unwrap_or(peer)
 }
-
 
 /// Doc 29 (29b C1): whether loopback connections to the signalling (41115)
 /// and relay (41117) ports are taken as runtime console commands

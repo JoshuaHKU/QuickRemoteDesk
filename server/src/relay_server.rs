@@ -350,7 +350,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 .iter()
                 .map(|x| (x.0.clone(), *x.1))
                 .collect();
-            tmp.sort_by(|a, b| (b.1).1.cmp(&(a.1).1));
+            tmp.sort_by_key(|x| std::cmp::Reverse((x.1).1));
             for (ip, (elapsed, total, highest, speed)) in tmp {
                 if elapsed == 0 {
                     continue;
@@ -377,11 +377,17 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
 fn relay_stats() -> (u32, f64) {
     match USAGE.try_read() {
         // `speed` is bits per millisecond, i.e. kbit/s.
-        Ok(u) => (u.len() as u32, u.values().map(|x| x.3 as f64).sum::<f64>() / 1000.0),
+        Ok(u) => (
+            u.len() as u32,
+            u.values().map(|x| x.3 as f64).sum::<f64>() / 1000.0,
+        ),
         Err(_) => (0, 0.0),
     }
 }
 
+/// The relay's accept loop: TCP legs on `listener`, WebSocket legs on
+/// `listener2`, the loopback console, and KCP legs from the UDP socket (when
+/// enabled). Returns when a listener fails for good; the caller rebinds.
 async fn io_loop(
     listener: TcpListener,
     listener2: TcpListener,
@@ -548,7 +554,7 @@ async fn handle_connection(
             if let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await {
                 if let Ok(data) = std::str::from_utf8(&buffer[..n]) {
                     let res = check_cmd(data, limiter).await;
-                    stream.write(res.as_bytes()).await.ok();
+                    stream.write_all(res.as_bytes()).await.ok();
                 }
             }
         });
@@ -590,7 +596,12 @@ async fn make_pair(
         let callback = |req: &Request, response: Response| {
             let headers = req.headers();
             let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
-            let ip = crate::common::ws_client_ip(addr.ip(), h("X-Real-IP"), h("X-Forwarded-For"), &trusted);
+            let ip = crate::common::ws_client_ip(
+                addr.ip(),
+                h("X-Real-IP"),
+                h("X-Forwarded-For"),
+                &trusted,
+            );
             if ip != addr.ip() {
                 addr = SocketAddr::new(ip, 0);
             }
@@ -935,7 +946,7 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
                         _ => Some(Ok(BytesMut::new())),
                     }
                 }
-                Err(err) => Some(Err(Error::new(std::io::ErrorKind::Other, err.to_string()))),
+                Err(err) => Some(Err(Error::other(err.to_string()))),
             }
         } else {
             None
@@ -990,14 +1001,18 @@ mod pair_tests {
     }
 
     /// A leg that opens with RequestRelay for `uuid`; the sender feeds it.
-    fn leg(uuid: &str, stall_send: bool) -> (Fake, mpsc::UnboundedSender<BytesMut>, Arc<AtomicUsize>) {
+    fn leg(
+        uuid: &str,
+        stall_send: bool,
+    ) -> (Fake, mpsc::UnboundedSender<BytesMut>, Arc<AtomicUsize>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut m = RendezvousMessage::new();
         m.set_request_relay(RequestRelay {
             uuid: uuid.to_owned(),
             ..Default::default()
         });
-        tx.send(BytesMut::from(&m.write_to_bytes().unwrap()[..])).unwrap();
+        tx.send(BytesMut::from(&m.write_to_bytes().unwrap()[..]))
+            .unwrap();
         let max = Arc::new(AtomicUsize::new(usize::MAX));
         (
             Fake {
@@ -1032,7 +1047,10 @@ mod pair_tests {
         tokio::spawn(make_pair_(a, addr(), "", limiter.clone()));
         settle().await;
         assert!(waiting(u).await.is_some(), "the first leg waits");
-        assert_eq!(amax.load(Ordering::SeqCst), crate::conngate::RELAY_PREPAIR_MAX_FRAME);
+        assert_eq!(
+            amax.load(Ordering::SeqCst),
+            crate::conngate::RELAY_PREPAIR_MAX_FRAME
+        );
         tokio::time::advance(Duration::from_secs(10)).await;
         // B takes A; C then waits under the same uuid.
         let (b, _tb, _) = leg(u, false);
@@ -1270,20 +1288,34 @@ mod udp_tests {
     /// finish the KCP handshake, and the leg reports the plain IPv4 address.
     #[tokio::test]
     async fn kcp_on_dual_stack_socket() {
-        let Ok(udp) = bind_udp(udp_bind_addr(None, 0).unwrap()).await else { return };
+        let Ok(udp) = bind_udp(udp_bind_addr(None, 0).unwrap()).await else {
+            return;
+        };
         let port = udp.local_addr().unwrap().port();
         if !udp.local_addr().unwrap().is_ipv6() {
             return; // no IPv6 on this host
         }
         let (tx, mut rx) = tokio::sync::mpsc::channel::<relay_udp::Accepted>(4);
         tokio::spawn(relay_udp::serve(Arc::new(udp), |_| false, tx));
-        let c4 = kcp_client(SocketAddr::from(([127, 0, 0, 1], port)), 0).await.unwrap();
-        let a = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        let c4 = kcp_client(SocketAddr::from(([127, 0, 0, 1], port)), 0)
+            .await
+            .unwrap();
+        let a = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(a.addr.ip(), IpAddr::from([127, 0, 0, 1]));
         drop(c4);
-        let c6 = kcp_client6(SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port)).await;
+        let c6 = kcp_client6(SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            port,
+        ))
+        .await;
         if let Some(_c6) = c6 {
-            let a = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+            let a = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
             assert!(a.addr.is_ipv6());
         }
     }

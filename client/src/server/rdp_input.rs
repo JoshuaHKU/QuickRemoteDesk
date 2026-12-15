@@ -4,7 +4,8 @@ use dbus::{blocking::SyncConnection, Path};
 use enigo::{Key, KeyboardControllable, MouseButton, MouseControllable};
 use hbb_common::{log, ResultType};
 use scrap::wayland::pipewire::{get_portal, PwStreamInfo};
-use scrap::wayland::remote_desktop_portal::OrgFreedesktopPortalRemoteDesktop as remote_desktop_portal;
+// QRDesk (doc 36 A.12): portal or Mutter session, chosen per call by the session path.
+use scrap::wayland::remote_desktop as remote_desktop_portal;
 use std::collections::HashMap;
 use std::sync::Arc;
 

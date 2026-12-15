@@ -4,33 +4,71 @@ use async_trait::async_trait;
 
 #[test]
 fn domain_lines() {
-    assert_eq!(parse_domain("RD.Example.com.").unwrap(), Domain::Auto("rd.example.com".into()));
+    assert_eq!(
+        parse_domain("RD.Example.com.").unwrap(),
+        Domain::Auto("rd.example.com".into())
+    );
     assert_eq!(
         parse_domain("rd:example.com").unwrap(),
-        Domain::Split { rr: "rd".into(), zone: "example.com".into() }
+        Domain::Split {
+            rr: "rd".into(),
+            zone: "example.com".into()
+        }
     );
     assert_eq!(
         parse_domain("a.b:example.com.cn").unwrap(),
-        Domain::Split { rr: "a.b".into(), zone: "example.com.cn".into() }
+        Domain::Split {
+            rr: "a.b".into(),
+            zone: "example.com.cn".into()
+        }
     );
     assert_eq!(
         parse_domain(":example.com").unwrap(),
-        Domain::Split { rr: "@".into(), zone: "example.com".into() }
+        Domain::Split {
+            rr: "@".into(),
+            zone: "example.com".into()
+        }
     );
-    assert_eq!(parse_domain("*.example.com").unwrap(), Domain::Auto("*.example.com".into()));
-    for bad in ["example", "rd:example", "a:b:c.com", "rd.example.com?TTL=60", "-a.example.com",
-                "a b.example.com", "rd:*.example.com", "a.*.example.com", "", "http://x.com"] {
+    assert_eq!(
+        parse_domain("*.example.com").unwrap(),
+        Domain::Auto("*.example.com".into())
+    );
+    for bad in [
+        "example",
+        "rd:example",
+        "a:b:c.com",
+        "rd.example.com?TTL=60",
+        "-a.example.com",
+        "a b.example.com",
+        "rd:*.example.com",
+        "a.*.example.com",
+        "",
+        "http://x.com",
+    ] {
         assert!(parse_domain(bad).is_err(), "{bad}");
     }
 }
 
 #[test]
 fn zones_longest_match() {
-    let zones = vec!["example.com".to_owned(), "cn.example.com".to_owned(), "other.net".to_owned()];
+    let zones = vec![
+        "example.com".to_owned(),
+        "cn.example.com".to_owned(),
+        "other.net".to_owned(),
+    ];
     let r = |l: &str| resolve_domain(&parse_domain(l).unwrap(), &zones);
-    assert_eq!(r("rd.example.com").unwrap(), ("rd".into(), "example.com".into()));
-    assert_eq!(r("a.b.cn.example.com").unwrap(), ("a.b".into(), "cn.example.com".into()));
-    assert_eq!(r("example.com").unwrap(), ("@".into(), "example.com".into()));
+    assert_eq!(
+        r("rd.example.com").unwrap(),
+        ("rd".into(), "example.com".into())
+    );
+    assert_eq!(
+        r("a.b.cn.example.com").unwrap(),
+        ("a.b".into(), "cn.example.com".into())
+    );
+    assert_eq!(
+        r("example.com").unwrap(),
+        ("@".into(), "example.com".into())
+    );
     assert!(r("rd.notmine.org").is_err());
     // "xexample.com" must not match "example.com".
     assert!(r("xexample.com").is_err());
@@ -63,7 +101,10 @@ fn defaults_and_validation() {
 
     let code = |c: &Config, o: &[Config]| validate(c, o).err().map(|e| e.0);
     assert_eq!(code(&c, &[cfg("252", &[])]), Some("name_exists"));
-    assert_eq!(code(&c, &[cfg("other", &["rd:example.com"])]), Some("duplicate_domain"));
+    assert_eq!(
+        code(&c, &[cfg("other", &["rd:example.com"])]),
+        Some("duplicate_domain")
+    );
     // The same name in the other family is fine.
     let mut v4 = cfg("other", &[]);
     v4.v4.domains = vec!["rd.example.com".into()];
@@ -99,7 +140,10 @@ fn defaults_and_validation() {
 
 #[test]
 fn schedule_rules() {
-    assert_eq!([1, 2, 3, 4, 5, 6, 20].map(backoff_s), [60, 120, 240, 480, 960, 1800, 1800]);
+    assert_eq!(
+        [1, 2, 3, 4, 5, 6, 20].map(backoff_s),
+        [60, 120, 240, 480, 960, 1800, 1800]
+    );
     let mut s = State::default();
     assert_eq!(due_at(&s, 60), 60_000);
     s.last_check = Some(1_000_000);
@@ -107,11 +151,18 @@ fn schedule_rules() {
     s.next_try = Some(0);
     assert_eq!(due_at(&s, 60), 0);
     s.next_try = Some(2_000_000);
-    assert_eq!(due_at(&s, 60), 1_060_000, "next_try only counts in back-off");
+    assert_eq!(
+        due_at(&s, 60),
+        1_060_000,
+        "next_try only counts in back-off"
+    );
     s.fail_count = 2;
     assert_eq!(due_at(&s, 60), 2_000_000);
 
-    let mut s = State { last_ip: Some("2408::1".into()), ..Default::default() };
+    let mut s = State {
+        last_ip: Some("2408::1".into()),
+        ..Default::default()
+    };
     assert!(!needs_sync(&s, "2408::1", 30));
     assert!(needs_sync(&s, "2408::2", 30));
     s.since_compare = 29;
@@ -142,50 +193,103 @@ impl Provider for Fake {
         if self.fail {
             bail!("InvalidAccessKeyId.NotFound LTAIabc");
         }
-        Ok(self.recs.lock().unwrap().get(&(zone.into(), rr.into(), t.into())).cloned().unwrap_or_default())
+        Ok(self
+            .recs
+            .lock()
+            .unwrap()
+            .get(&(zone.into(), rr.into(), t.into()))
+            .cloned()
+            .unwrap_or_default())
     }
     async fn create(&self, zone: &str, rr: &str, t: &str, v: &str, ttl: i64) -> ResultType<()> {
-        self.writes.lock().unwrap().push(format!("create {rr}.{zone} {t} {v} {ttl}"));
-        self.recs.lock().unwrap().entry((zone.into(), rr.into(), t.into())).or_default().push(Record {
-            id: "1".into(),
-            value: v.into(),
-            ttl,
-            extra: String::new(),
-        });
+        self.writes
+            .lock()
+            .unwrap()
+            .push(format!("create {rr}.{zone} {t} {v} {ttl}"));
+        self.recs
+            .lock()
+            .unwrap()
+            .entry((zone.into(), rr.into(), t.into()))
+            .or_default()
+            .push(Record {
+                id: "1".into(),
+                value: v.into(),
+                ttl,
+                extra: String::new(),
+            });
         Ok(())
     }
-    async fn update(&self, zone: &str, rr: &str, t: &str, r: &Record, v: &str, ttl: i64) -> ResultType<()> {
-        self.writes.lock().unwrap().push(format!("update {} {rr}.{zone} {t} {v} {ttl}", r.id));
-        if let Some(l) = self.recs.lock().unwrap().get_mut(&(zone.into(), rr.into(), t.into())) {
+    async fn update(
+        &self,
+        zone: &str,
+        rr: &str,
+        t: &str,
+        r: &Record,
+        v: &str,
+        ttl: i64,
+    ) -> ResultType<()> {
+        self.writes
+            .lock()
+            .unwrap()
+            .push(format!("update {} {rr}.{zone} {t} {v} {ttl}", r.id));
+        if let Some(l) = self
+            .recs
+            .lock()
+            .unwrap()
+            .get_mut(&(zone.into(), rr.into(), t.into()))
+        {
             if let Some(x) = l.iter_mut().find(|x| x.id == r.id) {
                 x.value = v.into();
             }
         }
         Ok(())
     }
+    async fn delete(&self, zone: &str, r: &Record) -> ResultType<()> {
+        self.writes.lock().unwrap().push(format!("delete {} {zone}", r.id));
+        Ok(())
+    }
 }
 
 #[hbb_common::tokio::test]
 async fn sync_creates_updates_and_leaves_alone() {
-    let f = Fake { zones: vec!["example.com".into()], ..Default::default() };
-    let (o, _, _) = sync_domain(&f, "rd", "example.com", "AAAA", "2408::1", 600).await.unwrap();
+    let f = Fake {
+        zones: vec!["example.com".into()],
+        ..Default::default()
+    };
+    let (o, _, _) = sync_domain(&f, "rd", "example.com", "AAAA", "2408::1", 600)
+        .await
+        .unwrap();
     assert_eq!(o, Outcome::Created);
-    let (o, old, _) = sync_domain(&f, "rd", "example.com", "AAAA", "2408::1", 600).await.unwrap();
+    let (o, old, _) = sync_domain(&f, "rd", "example.com", "AAAA", "2408::1", 600)
+        .await
+        .unwrap();
     assert_eq!((o, old.as_deref()), (Outcome::Unchanged, Some("2408::1")));
-    let (o, old, _) = sync_domain(&f, "rd", "example.com", "AAAA", "2408::2", 0).await.unwrap();
+    let (o, old, _) = sync_domain(&f, "rd", "example.com", "AAAA", "2408::2", 0)
+        .await
+        .unwrap();
     assert_eq!((o, old.as_deref()), (Outcome::Updated, Some("2408::1")));
     assert_eq!(
         *f.writes.lock().unwrap(),
-        ["create rd.example.com AAAA 2408::1 600", "update 1 rd.example.com AAAA 2408::2 0"]
+        [
+            "create rd.example.com AAAA 2408::1 600",
+            "update 1 rd.example.com AAAA 2408::2 0"
+        ]
     );
     // Two records of the same name: the first changes, with a warning.
-    f.recs.lock().unwrap().get_mut(&("example.com".into(), "rd".into(), "AAAA".into())).unwrap().push(Record {
-        id: "2".into(),
-        value: "2408::9".into(),
-        ttl: 600,
-        extra: String::new(),
-    });
-    let (o, _, w) = sync_domain(&f, "rd", "example.com", "AAAA", "2408::3", 0).await.unwrap();
+    f.recs
+        .lock()
+        .unwrap()
+        .get_mut(&("example.com".into(), "rd".into(), "AAAA".into()))
+        .unwrap()
+        .push(Record {
+            id: "2".into(),
+            value: "2408::9".into(),
+            ttl: 600,
+            extra: String::new(),
+        });
+    let (o, _, w) = sync_domain(&f, "rd", "example.com", "AAAA", "2408::3", 0)
+        .await
+        .unwrap();
     assert_eq!(o, Outcome::Updated);
     assert!(w.unwrap().contains("only the first"));
 }
@@ -193,18 +297,27 @@ async fn sync_creates_updates_and_leaves_alone() {
 #[hbb_common::tokio::test]
 async fn sync_all_resolves_zones_and_scrubs_errors() {
     let c = cfg("t1", &["rd.example.com", "x:other.net", "rd.unknown.org"]);
-    let f = Fake { zones: vec!["example.com".into()], ..Default::default() };
+    let f = Fake {
+        zones: vec!["example.com".into()],
+        ..Default::default()
+    };
     let (doms, ok, wrote) = sync_all(&f, &c, &c.v6, "2408::1", "AAAA", 6).await;
     assert!(!ok && wrote);
     let st: Vec<&str> = doms.iter().map(|d| d["status"].as_str().unwrap()).collect();
     assert_eq!(st, ["created", "created", "error"]);
-    let bad = Fake { fail: true, zones: vec!["example.com".into()], ..Default::default() };
+    let bad = Fake {
+        fail: true,
+        zones: vec!["example.com".into()],
+        ..Default::default()
+    };
     let c = cfg("t2", &["rd.example.com"]);
     let (doms, ok, _) = sync_all(&bad, &c, &c.v6, "2408::1", "AAAA", 6).await;
     assert!(!ok);
     let msg = doms[0]["msg"].as_str().unwrap();
     assert!(!msg.contains("LTAIabc") && msg.contains("***"), "{msg}");
-    assert!(logs().iter().any(|l| l["name"] == "t2" && l["level"] == "error"));
+    assert!(logs()
+        .iter()
+        .any(|l| l["name"] == "t2" && l["level"] == "error"));
 }
 
 #[hbb_common::tokio::test]

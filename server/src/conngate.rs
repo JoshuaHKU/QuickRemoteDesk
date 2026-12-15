@@ -17,6 +17,10 @@
 //! Self-contained: QRDeskRelay compiles this file into its own binary, which
 //! has no database and so cannot use `ratelimit`.
 
+use hbb_common::{
+    log,
+    tokio::sync::{OwnedSemaphorePermit, Semaphore},
+};
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -25,10 +29,6 @@ use std::{
         Arc, Mutex,
     },
     time::{Duration, Instant},
-};
-use hbb_common::{
-    log,
-    tokio::sync::{OwnedSemaphorePermit, Semaphore},
 };
 
 /// Largest signalling frame (RegisterPk, PunchHoleRequest, ListPeersRequest
@@ -51,6 +51,7 @@ pub fn ws_config_relay() -> tungstenite::protocol::WebSocketConfig {
     ws_config(RELAY_PAIRED_MAX_FRAME)
 }
 
+/// WebSocket limits with both message and frame size capped at `max`.
 fn ws_config(max: usize) -> tungstenite::protocol::WebSocketConfig {
     tungstenite::protocol::WebSocketConfig {
         max_message_size: Some(max),
@@ -73,6 +74,8 @@ pub fn source_key(ip: IpAddr) -> String {
     }
 }
 
+/// An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) as plain IPv4, so both
+/// spellings count against the same key.
 fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -97,6 +100,8 @@ impl PerMinute {
         }
     }
 
+    /// Takes one token from `key`'s bucket (refilled at `cap` per minute, up to
+    /// `cap`); `false` when the bucket is empty.
     fn allow(&self, key: &str) -> bool {
         let now = Instant::now();
         let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
@@ -327,9 +332,13 @@ mod tests {
     #[test]
     fn transient_accept_errors() {
         use std::io::{Error, ErrorKind};
-        assert!(accept_error_is_transient(&Error::from(ErrorKind::ConnectionAborted)));
+        assert!(accept_error_is_transient(&Error::from(
+            ErrorKind::ConnectionAborted
+        )));
         assert!(accept_error_is_transient(&Error::from_raw_os_error(24)));
-        assert!(!accept_error_is_transient(&Error::from(ErrorKind::InvalidInput)));
+        assert!(!accept_error_is_transient(&Error::from(
+            ErrorKind::InvalidInput
+        )));
     }
 
     #[test]

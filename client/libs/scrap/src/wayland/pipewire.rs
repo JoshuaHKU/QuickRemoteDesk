@@ -69,7 +69,9 @@ impl PipewireDisplayOffsetCache {
 
 #[inline]
 pub fn close_session() {
-    let _ = RDP_SESSION_INFO.lock().unwrap().take();
+    if let Some(info) = RDP_SESSION_INFO.lock().unwrap().take() {
+        super::mutter::stop_session(&info.conn, &info.session);
+    }
     clear_wayland_displays_cache();
     HAS_POSITION_ATTR.store(false, Ordering::SeqCst);
 }
@@ -77,6 +79,18 @@ pub fn close_session() {
 #[inline]
 pub fn is_rdp_session_hold() -> bool {
     RDP_SESSION_INFO.lock().unwrap().is_some()
+}
+
+/// QRDesk: the current session is one of Mutter's and Mutter has ended it.
+pub fn mutter_session_ended() -> bool {
+    let (conn, nodes) = match &*RDP_SESSION_INFO.lock().unwrap() {
+        Some(i) if super::mutter::is_mutter_session(&i.session) => (
+            i.conn.clone(),
+            i.streams.iter().map(|s| s.path as u32).collect::<Vec<_>>(),
+        ),
+        _ => return false,
+    };
+    super::mutter::streams_gone(&conn, &nodes)
 }
 
 pub fn try_close_session() {
@@ -89,7 +103,9 @@ pub fn try_close_session() {
         }
     }
     if close {
-        *rdp_info = None;
+        if let Some(info) = rdp_info.take() {
+            super::mutter::stop_session(&info.conn, &info.session);
+        }
         clear_wayland_displays_cache();
         HAS_POSITION_ATTR.store(false, Ordering::SeqCst);
     }
@@ -109,9 +125,35 @@ pub struct PwStreamInfo {
     source_type: u64,
     position: (i32, i32),
     size: (usize, usize),
+    /// QRDesk: set for a stream of a Mutter session (`super::mutter`), None for the portal.
+    pub mutter: Option<MutterTarget>,
+}
+
+/// QRDesk (doc 36 A.11): how a recorder reaches a Mutter stream: through the session's
+/// default PipeWire remote, by node serial, and for a virtual monitor with the size to
+/// negotiate (Mutter sizes the monitor after its consumer).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MutterTarget {
+    pub serial: u64,
+    pub virtual_size: Option<(usize, usize)>,
 }
 
 impl PwStreamInfo {
+    pub(super) fn mutter(
+        node: u64,
+        position: (i32, i32),
+        size: (usize, usize),
+        target: MutterTarget,
+    ) -> Self {
+        Self {
+            path: node,
+            source_type: 1, // monitor
+            position,
+            size,
+            mutter: Some(target),
+        }
+    }
+
     pub fn get_size(&self) -> (usize, usize) {
         self.size
     }
@@ -156,6 +198,7 @@ pub struct PipeWireCapturable {
     pub position: (i32, i32),
     pub logical_size: (usize, usize),
     pub physical_size: (usize, usize),
+    mutter: Option<MutterTarget>,
 }
 
 impl PipeWireCapturable {
@@ -176,6 +219,7 @@ impl PipeWireCapturable {
             position: stream.position,
             logical_size: stream.size,
             physical_size: (0, 0),
+            mutter: stream.mutter,
         })
         .unwrap_or(stream.size);
         *resolution.lock().unwrap() = Some(physical_size);
@@ -188,7 +232,14 @@ impl PipeWireCapturable {
             position: stream.position,
             logical_size: stream.size,
             physical_size,
+            mutter: stream.mutter,
         }
+    }
+
+    /// Connector of the monitor, when Mutter records it.
+    pub fn connector(&self) -> Option<String> {
+        self.mutter?;
+        super::mutter::stream_connector(self.path as u32)
     }
 }
 
@@ -268,8 +319,30 @@ impl PipeWireRecorder {
         let pipeline = gst::Pipeline::new(None);
 
         let src = gst::ElementFactory::make("pipewiresrc", None)?;
-        src.set_property("fd", &capturable.fd.as_raw_fd())?;
-        src.set_property("path", &format!("{}", capturable.path))?;
+        if let Some(m) = capturable.mutter {
+            // QRDesk (doc 36 A.11): a Mutter stream lives on the session's own PipeWire, so no
+            // fd (the default remote). It is found by serial, and the stream must say it is a
+            // screen capture or the session manager does not link it to Mutter's node.
+            let linked = m.serial != 0
+                && src
+                    .set_property("target-object", &m.serial.to_string())
+                    .is_ok();
+            if !linked {
+                src.set_property("path", &format!("{}", capturable.path))?;
+            }
+            let props = gst::Structure::new(
+                "props",
+                &[
+                    ("media.type", &"Video"),
+                    ("media.category", &"Capture"),
+                    ("media.role", &"Screen"),
+                ],
+            );
+            src.set_property("stream-properties", &props)?;
+        } else {
+            src.set_property("fd", &capturable.fd.as_raw_fd())?;
+            src.set_property("path", &format!("{}", capturable.path))?;
+        }
         src.set_property("keepalive_time", &1_000.as_raw_fd())?;
 
         // For some reason pipewire blocks on destruction of AppSink if this is not set to true,
@@ -296,14 +369,28 @@ impl PipeWireRecorder {
             .dynamic_cast::<AppSink>()
             .map_err(|_| GStreamerError("Sink element is expected to be an appsink!".into()))?;
         let mut caps = gst::Caps::new_empty();
-        caps.merge_structure(gst::structure::Structure::new(
-            "video/x-raw",
-            &[("format", &"BGRx")],
-        ));
-        caps.merge_structure(gst::structure::Structure::new(
-            "video/x-raw",
-            &[("format", &"RGBx")],
-        ));
+        // QRDesk: a Mutter virtual monitor takes the size its consumer asks for.
+        if let Some((w, h)) = capturable.mutter.and_then(|m| m.virtual_size) {
+            for format in ["BGRx", "RGBx"] {
+                caps.merge_structure(gst::structure::Structure::new(
+                    "video/x-raw",
+                    &[
+                        ("format", &format),
+                        ("width", &(w as i32)),
+                        ("height", &(h as i32)),
+                    ],
+                ));
+            }
+        } else {
+            caps.merge_structure(gst::structure::Structure::new(
+                "video/x-raw",
+                &[("format", &"BGRx")],
+            ));
+            caps.merge_structure(gst::structure::Structure::new(
+                "video/x-raw",
+                &[("format", &"RGBx")],
+            ));
+        }
         appsink.set_caps(Some(&caps));
 
         // [Workaround]
@@ -565,6 +652,7 @@ fn streams_from_response(response: OrgFreedesktopPortalRequestResponse) -> Vec<P
                             .map_or(Some(0), |v| v.as_u64())?,
                         position: (0, 0),
                         size: (0, 0),
+                        mutter: None,
                     };
                     let v = attributes
                         .get("size")?
@@ -611,6 +699,35 @@ fn streams_from_response(response: OrgFreedesktopPortalRequestResponse) -> Vec<P
 }
 
 static mut INIT: bool = false;
+
+fn gst_init() -> ResultType<()> {
+    unsafe {
+        if !INIT {
+            gstreamer::init()?;
+            INIT = true;
+        }
+    }
+    Ok(())
+}
+
+/// QRDesk (doc 36 A.12): a Mutter session in the shape of a portal one. The fd is a
+/// placeholder (/dev/null): the recorder does not use it for Mutter streams.
+fn request_mutter_session() -> ResultType<RdpSessionInfo> {
+    gst_init()?;
+    let (conn, streams, session) = super::mutter::request_session()?;
+    let null = std::fs::File::open("/dev/null")?;
+    let fd = unsafe { OwnedFd::new(std::os::unix::io::IntoRawFd::into_raw_fd(null)) };
+    Ok(RdpSessionInfo {
+        conn: Arc::new(conn),
+        streams,
+        fd,
+        session,
+        // Closed when the last connection goes (try_close_session), so the virtual monitor
+        // goes with it; a new one is created for the next connection without any dialog.
+        is_support_restore_token: true,
+        resolution: Arc::new(Mutex::new(None)),
+    })
+}
 const RESTORE_TOKEN: &str = "restore_token";
 const RESTORE_TOKEN_CONF_KEY: &str = "wayland-restore-token";
 const PIPEWIRE_DISPLAY_OFFSET_CONF_KEY: &str = "wayland-pipewire-display-offset";
@@ -631,12 +748,7 @@ pub fn request_remote_desktop(
     dbus::Path<'static>,
     bool,
 )> {
-    unsafe {
-        if !INIT {
-            gstreamer::init()?;
-            INIT = true;
-        }
-    }
+    gst_init()?;
     let conn = SyncConnection::new_session()?;
     let portal = get_portal(&conn);
     let mut args: PropMap = HashMap::new();
@@ -959,6 +1071,12 @@ pub fn get_capturables() -> Result<Vec<PipeWireCapturable>, Box<dyn Error>> {
         Err(err) => return Err(Box::new(err)),
     };
 
+    if rdp_connection.is_none() && is_server_running() && super::mutter::is_available() {
+        match request_mutter_session() {
+            Ok(info) => *rdp_connection = Some(info),
+            Err(e) => warn!("mutter: session failed, falling back to the portal: {}", e),
+        }
+    }
     if rdp_connection.is_none() {
         let (conn, fd, streams, session, is_support_restore_token) = request_remote_desktop(false)?;
         let conn = Arc::new(conn);
@@ -1100,6 +1218,19 @@ pub fn fill_displays(
             bail!("RDP session info is None when filling display positions.");
         }
     };
+
+    // QRDesk: Mutter gives every stream its position; there is nothing to match up.
+    if rdp_info
+        .streams
+        .first()
+        .map_or(false, |s| s.mutter.is_some())
+    {
+        HAS_POSITION_ATTR.store(true, Ordering::SeqCst);
+        if let Some(crate::Display::WAYLAND(d)) = shared_displays.iter_mut().next() {
+            d.0.primary = true;
+        }
+        return Ok(());
+    }
 
     let all_displays = get_displays();
     if !HAS_POSITION_ATTR.load(Ordering::SeqCst) {
@@ -1431,6 +1562,7 @@ fn fill_multi_matched_positions_cursor(
                     position: pw_stream_with_cursor.position,
                     logical_size: pw_stream_with_cursor.size,
                     physical_size: (0, 0),
+                    mutter: pw_stream_with_cursor.mutter,
                 })?;
                 // Take first frame and copy owned buffer to avoid borrow across second capture
                 let (is_bgr, w, first_buf): (bool, usize, Vec<u8>) =

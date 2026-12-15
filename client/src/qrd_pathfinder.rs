@@ -110,6 +110,7 @@ impl Class {
         }
     }
 
+    /// The class as written in the log.
     fn name(&self) -> &'static str {
         match self {
             Class::SameSubnet => "same-subnet",
@@ -201,6 +202,8 @@ impl Rtt {
         }
     }
 
+    /// Summary of `sent` pings and the round trips (ms) of those answered:
+    /// min / median / 90th percentile by nearest rank.
     fn from_samples(sent: u32, mut v: Vec<f32>) -> Self {
         v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let pick = |q: f32| -> f32 {
@@ -219,6 +222,7 @@ impl Rtt {
         }
     }
 
+    /// One log line: loss and round-trip percentiles.
     fn show(&self) -> String {
         format!(
             "loss {:.1}% ({}/{}), rtt min {:.0} / p50 {:.0} / p90 {:.0} ms",
@@ -452,6 +456,7 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Where the path memory lives (a per-process temp file under test).
 fn mem_path() -> std::path::PathBuf {
     // Tests never touch the installed app's file.
     if cfg!(test) {
@@ -507,6 +512,7 @@ impl MemFile {
         ))
     }
 
+    /// Remembers the winning path for `peer` (dropping expired entries first).
     fn record(&mut self, peer: &str, label: &str, kind: &str, fp: String, now: u64) {
         self.peers
             .retain(|_, e| now.saturating_sub(e.at) <= MEM_TTL_SECS);
@@ -524,7 +530,7 @@ impl MemFile {
     fn is_avoided(&self, key: &str, now: u64) -> bool {
         self.avoid
             .get(key)
-            .map_or(false, |t| now.saturating_sub(*t) < AVOID_FOR.as_secs())
+            .is_some_and(|t| now.saturating_sub(*t) < AVOID_FOR.as_secs())
     }
 
     fn add_avoid(&mut self, key: &str, now: u64) {
@@ -887,6 +893,9 @@ impl Finder {
             && (self.cur_class() == Class::Relay || why == WHY_NET_CHANGED)
     }
 
+    /// Asks the peer for its candidates (and, when re-punching is wanted, its punch
+    /// endpoints), connects to the first that answers — private ones before punched
+    /// ones — and adds it as a spare path. Returns the spare's probe id.
     async fn new_spare(&mut self, why: &str) -> Option<u32> {
         self.offers.clear();
         let local = if self.want_punch(why) {
@@ -915,9 +924,7 @@ impl Finder {
             .map(|v| {
                 v.iter()
                     .filter_map(|a| a.as_str()?.parse().ok())
-                    .filter(|a: &SocketAddr| {
-                        crate::qrd_candidates::is_private_candidate(a.ip())
-                    })
+                    .filter(|a: &SocketAddr| crate::qrd_candidates::is_private_candidate(a.ip()))
                     .filter(|a| !avoided(&avoid_key(&self.peer, a)))
                     .take(crate::qrd_candidates::MAX_CANDIDATES)
                     .collect()
@@ -945,7 +952,7 @@ impl Finder {
         // Private candidates first: a private path beats a punched one, and
         // the peer keeps punching meanwhile (`qrd_repunch::ACCEPT_WAIT`).
         if !addrs.is_empty() {
-            addrs.sort_by_key(|a| class_of_addr(a));
+            addrs.sort_by_key(class_of_addr);
             let futs: Vec<_> = addrs
                 .iter()
                 .map(|a| {
@@ -1262,7 +1269,7 @@ impl Finder {
             .load(std::sync::atomic::Ordering::SeqCst);
         let recently = self
             .last_resume
-            .map_or(false, |t| t.elapsed() < Duration::from_secs(10));
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
         if !suspended && !recently {
             if let Some(gap) = self.ctl.stats.since_last_rx() {
                 // An idle session (a file transfer between files, a still
@@ -1318,6 +1325,10 @@ pub fn spawn_controller(
 }
 
 impl Finder {
+    /// The controller's loop for the life of the session: a first round after
+    /// the first frame, then a round on a network change, periodically (unless
+    /// already on the same subnet) or when the session round trip doubles.
+    /// At the end the winning path is remembered (not for relay-pinned sessions).
     async fn run(mut self, first_label: String) {
         let f = &mut self;
         if f.pin_relay {
@@ -1348,7 +1359,7 @@ impl Finder {
                 net_changed = Some(Instant::now());
             }
             let since_round = f.last_round.map(|t| t.elapsed()).unwrap_or(ROUND_EVERY);
-            if net_changed.map_or(false, |t| t.elapsed() >= Duration::from_secs(2))
+            if net_changed.is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
                 && since_round >= Duration::from_secs(5)
             {
                 net_changed = None;

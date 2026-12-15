@@ -524,8 +524,14 @@ pub fn router(state: ApiState, qrd: crate::qrd::QrdState) -> Router {
         // LOCAL FORK (legacy 1.6.0): device API, see qrd.rs.
         .route("/api/qrd/caps", get(qrd::caps))
         .route("/api/qrd/relay/hb", post(qrd::relay_hb))
-        .route("/api/qrd/cluster/changes", get(crate::cluster::net::changes))
-        .route("/api/qrd/cluster/snapshot", get(crate::cluster::net::snapshot))
+        .route(
+            "/api/qrd/cluster/changes",
+            get(crate::cluster::net::changes),
+        )
+        .route(
+            "/api/qrd/cluster/snapshot",
+            get(crate::cluster::net::snapshot),
+        )
         .route("/api/qrd/cluster/probe", post(crate::cluster::net::probe))
         .route("/api/heartbeat", post(qrd::heartbeat))
         .route("/api/sysinfo", post(qrd::sysinfo))
@@ -637,6 +643,9 @@ pub fn install_signal_handlers() {
 #[cfg(not(unix))]
 pub fn install_signal_handlers() {}
 
+/// Background task: on every `REFRESH` notification (SIGUSR1 from
+/// `QRDesk-utils`) runs `qrd::refresh_now`, so account, binding or release
+/// changes made from the CLI take effect at once.
 fn spawn_refresher(qrd: crate::qrd::QrdState) {
     tokio::spawn(async move {
         loop {
@@ -671,18 +680,29 @@ pub(crate) async fn serve(
     spawn_refresher(qrd.clone());
     write_pidfile();
     crate::qrd::spawn_maintenance(qrd.clone());
+    crate::svcconfig::spawn_good_start();
+    let reverted = crate::svcconfig::reverted();
+    if !reverted.is_empty() {
+        let names: Vec<&str> = reverted.iter().map(|(k, _)| k.as_str()).collect();
+        crate::qrd::record_server_alarm(
+            &qrd,
+            crate::svcconfig::ALARM_REVERTED,
+            serde_json::json!({"keys": names}),
+            format!("【QRDesk】服务连续启动失败，已撤销网页管理台上次重启前修改的设置：{}", names.join("、")),
+            String::new(),
+        )
+        .await;
+    }
     crate::admin::reload_allow(&db).await;
     crate::relays::reload(&db).await;
     crate::relays::spawn(db.clone());
     crate::ddns::spawn(qrd.clone());
-    crate::cluster::spawn(
-        qrd.clone(),
-        rendezvous_port,
-        &listener::tls_cert_path(),
-    );
+    crate::cluster::spawn(qrd.clone(), rendezvous_port, &listener::tls_cert_path());
     if crate::qrd_update::enabled() {
         crate::qrd_update::spawn_renewal_check(db.clone());
     }
+    crate::update_source::spawn(qrd.clone());
+    crate::acme::spawn(qrd.clone());
     match account::default_password_admins(&db).await {
         Ok(names) if !names.is_empty() => log::error!(
             "admin account(s) {:?} still use the default password; it is accepted from \
@@ -694,6 +714,9 @@ pub(crate) async fn serve(
     }
     let state = ApiState::new(db, sk.clone(), limits);
     let ip = api_bind_ip();
+    if let Ok(mut g) = listener::API_BIND_IP.write() {
+        *g = Some(ip);
+    }
     let mut tasks = Vec::new();
 
     let plain_port = (rendezvous_port - 2) as u16;
@@ -717,8 +740,8 @@ pub(crate) async fn serve(
         log::info!("HTTPS API disabled (QRD_TLS_PORT=0)");
     } else {
         listener::TLS_PORT.store(tport, std::sync::atomic::Ordering::Relaxed);
-        let cert = std::path::PathBuf::from(listener::tls_cert_path());
-        let key = std::path::PathBuf::from(listener::tls_key_path());
+        // b51: the console-managed pair under <data>/tls/live when there is one.
+        let (cert, key) = listener::tls_paths();
         crate::qrd::spawn_cert_check(qrd.clone(), cert.clone());
         // The web console exists on the HTTPS listener only (it answers
         // 404 there too unless QRD_ADMIN_WEB=Y).
@@ -730,7 +753,13 @@ pub(crate) async fn serve(
         );
         let app = router(state, qrd.with_scheme("https")).merge(crate::admin::router(admin));
         let addr = SocketAddr::new(ip, tport);
-        tasks.push(tokio::spawn(listener::run_tls(addr, app, cert, key, sk.clone())));
+        tasks.push(tokio::spawn(listener::run_tls(
+            addr,
+            app,
+            cert,
+            key,
+            sk.clone(),
+        )));
     }
     for t in tasks {
         let _ = t.await;

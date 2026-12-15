@@ -159,9 +159,12 @@ const CTL_TRAILER: usize = CTL_NONCE + 8 + CTL_MAC;
 /// Session-mode frames longer than this are not checked for a control frame
 /// (the largest is a train frame of [`TRAIN_MAX_SIZE`]).
 const CTL_CHECK_MAX: usize = 4096;
+/// Direction byte in the control-frame MAC (controller -> controlled)...
 const DIR_CONTROLLER: u8 = b'C';
+/// ...and back, so a frame cannot be reflected to its sender.
 const DIR_CONTROLLED: u8 = b'H';
 
+/// BLAKE2b (`generichash`) of `parts` under `key`, `out_len` bytes long.
 fn keyed_hash(out_len: usize, key: &[u8], parts: &[&[u8]]) -> Option<Vec<u8>> {
     use sodiumoxide::crypto::generichash::State;
     let mut st = State::new(Some(out_len), Some(key)).ok()?;
@@ -183,6 +186,8 @@ struct AuthState {
 }
 
 impl AuthState {
+    /// Derives the control-frame key from the session key; off until version 2
+    /// is negotiated.
     fn new(session_key: &[u8], controller: bool) -> Self {
         Self {
             key: keyed_hash(32, session_key, &[b"qrd-mig-ctl v2"]),
@@ -192,10 +197,12 @@ impl AuthState {
         }
     }
 
+    /// Whether control frames are sealed (version 2 negotiated).
     fn on(&self) -> bool {
         self.on.load(Ordering::SeqCst)
     }
 
+    /// Direction byte of the frames this side sends.
     fn tx_dir(&self) -> u8 {
         if self.controller {
             DIR_CONTROLLER
@@ -204,6 +211,7 @@ impl AuthState {
         }
     }
 
+    /// Direction byte of the frames this side receives.
     fn rx_dir(&self) -> u8 {
         if self.controller {
             DIR_CONTROLLED
@@ -212,10 +220,13 @@ impl AuthState {
         }
     }
 
+    /// MAC over direction, body, path nonce and counter (`None` without a key).
     fn mac(&self, dir: u8, body: &[u8], nonce: &[u8], seq: &[u8]) -> Option<Vec<u8>> {
         keyed_hash(CTL_MAC, self.key.as_ref()?, &[&[dir], body, nonce, seq])
     }
 
+    /// `body | nonce | seq | mac`: a control frame authenticated for this
+    /// side's direction (a zero MAC if there is no key, which never verifies).
     fn seal(&self, body: &[u8], nonce: &[u8; CTL_NONCE], seq: u64) -> Bytes {
         let seq = seq.to_be_bytes();
         let mut b = BytesMut::with_capacity(body.len() + CTL_TRAILER);
@@ -247,14 +258,14 @@ impl AuthState {
         let mut n = [0u8; CTL_NONCE];
         n.copy_from_slice(nonce);
         let seq = be_u64(seq);
-        if rx.last_seq.map_or(false, |l| seq <= l) {
+        if rx.last_seq.is_some_and(|l| seq <= l) {
             return Verified::Stale;
         }
         match rx.pin {
             Some(p) if p != n => return Verified::Stale,
             Some(_) => {}
             None => {
-                let fresh = self.pinned.lock().map_or(false, |mut s| s.insert(n));
+                let fresh = self.pinned.lock().is_ok_and(|mut s| s.insert(n));
                 if !fresh {
                     return Verified::Stale;
                 }
@@ -310,7 +321,7 @@ impl CtlAuth {
 
     /// Whether control frames are authenticated (version 2 negotiated).
     pub fn active(&self) -> bool {
-        self.0.as_ref().map_or(false, |a| a.on())
+        self.0.as_ref().is_some_and(|a| a.on())
     }
 }
 
@@ -384,12 +395,13 @@ impl PathShared {
         self.auth.as_deref().filter(|a| a.on())
     }
 
+    /// Open and heard from within [`ALIVE_WITHIN`].
     fn alive(&self) -> bool {
         !self.closed.load(Ordering::SeqCst)
             && self
                 .last_rx
                 .lock()
-                .map_or(false, |t| t.elapsed() < ALIVE_WITHIN)
+                .is_ok_and(|t| t.elapsed() < ALIVE_WITHIN)
     }
 }
 
@@ -546,6 +558,7 @@ fn marker(tag: &[u8; 4], epoch: u32) -> Bytes {
     b.freeze()
 }
 
+/// The epoch of a `tag` marker frame (`QSST` / `QSWO`), if `b` is one.
 fn parse_marker(b: &[u8], tag: &[u8; 4]) -> Option<u32> {
     if b.len() == MARKER_LEN && &b[..4] == tag {
         Some(u32::from_be_bytes([b[4], b[5], b[6], b[7]]))
@@ -554,16 +567,20 @@ fn parse_marker(b: &[u8], tag: &[u8; 4]) -> Option<u32> {
     }
 }
 
+/// Big-endian u32 from the first 4 bytes (caller checks the length).
 fn be_u32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
+/// Big-endian u64 from the first 8 bytes (caller checks the length).
 fn be_u64(b: &[u8]) -> u64 {
     let mut a = [0u8; 8];
     a.copy_from_slice(&b[..8]);
     u64::from_be_bytes(a)
 }
 
+/// A RESUME / RESUME-ACK frame: kind, epoch and the last session frame
+/// counter received.
 fn resume_frame(kind: u8, epoch: u32, last: u64) -> Bytes {
     let mut b = BytesMut::with_capacity(13);
     b.put_u8(kind);
@@ -592,6 +609,8 @@ pub fn spawn_path(
     Ok(spawn_framed(fs, label, session, None))
 }
 
+/// [`spawn_path`] on the framed stream, with control-frame authentication
+/// when `auth` is given: creates the path state and starts its reader and writer.
 fn spawn_framed(
     fs: FramedStream,
     label: &str,
@@ -665,6 +684,9 @@ type Src = futures::stream::SplitStream<
     tokio_util::codec::Framed<crate::tcp::DynTcpStream, crate::bytes_codec::BytesCodec>,
 >;
 
+/// Path writer: sends priority (control) frames first, then queued session
+/// frames and switch markers; seals control frames once authentication is on.
+/// Ends on stop or a write error.
 async fn writer(
     mut sink: Sink,
     mut q: mpsc::UnboundedReceiver<QItem>,
@@ -746,6 +768,9 @@ fn note_drop(shared: &PathShared, n: &mut u64, what: &str) {
     }
 }
 
+/// Path reader: sorts what arrives into session frames, switch markers,
+/// control frames (verified once authentication is on) and probe answers;
+/// drops what does not belong to the path's mode. Ends on stop, EOF or error.
 async fn reader(
     mut src: Src,
     in_tx: mpsc::Sender<PathIn>,
@@ -1057,6 +1082,8 @@ impl Ring {
         }
     }
 
+    /// Keeps a sent frame for replay. Unless `suspended`, old frames are dropped
+    /// beyond `RING_BYTES` / `RING_AGE` (the newest is always kept).
     fn push(&mut self, seq: u64, b: Bytes, suspended: bool) {
         self.bytes += b.len();
         self.v.push_back((seq, Instant::now(), b));
@@ -1274,6 +1301,8 @@ impl MigStream {
         bail!("raw sends are not supported on a migrating stream")
     }
 
+    /// Back-pressure: waits until the send path's queue is under `QUEUE_LIMIT`
+    /// (or the path is gone), bounded by the send timeout when one is set.
     async fn wait_capacity(&mut self) -> ResultType<()> {
         let started = Instant::now();
         loop {
@@ -1302,6 +1331,8 @@ impl MigStream {
         }
     }
 
+    /// Encrypts one session frame, keeps it for replay and queues it on the send
+    /// path; while suspended it is only kept (up to `RING_BYTES_SUSPENDED`).
     fn seal_and_queue(&mut self, data: &[u8]) -> ResultType<()> {
         let suspended = self.suspend.is_some();
         let ct = Bytes::from(self.enc.enc(data));
@@ -1326,6 +1357,8 @@ impl MigStream {
         }
     }
 
+    /// Sends an in-session control message (`0, kind, payload`) as an
+    /// encrypted session frame.
     fn send_session_ctl(&mut self, kind: u8, payload: &[u8]) {
         let mut v = Vec::with_capacity(payload.len() + 2);
         v.push(0);
@@ -1356,6 +1389,8 @@ impl MigStream {
         }
     }
 
+    /// The next event: a command, a frame from one of the paths (a held path is
+    /// not read), or a timer.
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Ev> {
         if let Poll::Ready(Some(c)) = self.cmd.poll_recv(cx) {
             return Poll::Ready(Ev::Cmd(c));
@@ -1396,10 +1431,7 @@ impl MigStream {
     }
 
     fn io_err(s: &str) -> Option<Option<Result<BytesMut, std::io::Error>>> {
-        Some(Some(Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            s.to_owned(),
-        ))))
+        Some(Some(Err(std::io::Error::other(s.to_owned()))))
     }
 
     fn emit(&self, e: MigEvent) {
@@ -1546,6 +1578,8 @@ impl MigStream {
         self.stats.session_path.store(path as u64, Ordering::SeqCst);
     }
 
+    /// Moves our session frames to path `to`: `QSWO` ends them on the old path,
+    /// `QSST` starts them on the new one, under the new `epoch`.
     fn switch_sends(&mut self, to: u32, epoch: u32) {
         let from = self.send_id;
         if let Some(p) = self.path(from) {
@@ -1566,6 +1600,8 @@ impl MigStream {
         self.emit(MigEvent::Switched { epoch, path: to });
     }
 
+    /// Acts on a command from the path finder (add / drop a path, switch, ping, ...).
+    /// Paths in use are never dropped.
     fn command(&mut self, c: MigCmd) {
         match c {
             MigCmd::AddPath(h) => {
@@ -1596,7 +1632,7 @@ impl MigStream {
                 self.switch_sends(id, epoch);
             }
             MigCmd::Resume(via) => {
-                if !self.controller || self.suspend.as_ref().map_or(false, |s| s.via.is_some()) {
+                if !self.controller || self.suspend.as_ref().is_some_and(|s| s.via.is_some()) {
                     return;
                 }
                 if via == self.send_id {
@@ -1612,6 +1648,8 @@ impl MigStream {
         }
     }
 
+    /// Handles an in-session control message: path-finder data, ping (answered
+    /// with a pong) or pong.
     fn session_ctl(&mut self, b: &[u8]) {
         match b[0] {
             S_CTL => self.emit(MigEvent::Ctl(b[1..].to_vec())),
@@ -1636,6 +1674,8 @@ impl MigStream {
             .map(|p| p.id())
     }
 
+    /// A path ended. A spare is just dropped; for the session path a resume is
+    /// started over another live path, else the session ends (an `io_err`).
     fn path_gone(&mut self, id: u32) -> Option<Option<Result<BytesMut, std::io::Error>>> {
         let label = self.label_of(id);
         self.emit(MigEvent::PathClosed(id));
@@ -1684,6 +1724,8 @@ impl MigStream {
         None
     }
 
+    /// Controller: suspends the session and asks the peer to resume over `via`
+    /// under a new epoch, stating how many session frames were received.
     fn start_resume(&mut self, via: u32) {
         if self.path(via).is_none() {
             return;
@@ -1741,7 +1783,7 @@ impl MigStream {
         let recv_open = self
             .recv_id
             .and_then(|id| self.path(id))
-            .map_or(false, |p| !p.eof && !p.shared.closed.load(Ordering::SeqCst));
+            .is_some_and(|p| !p.eof && !p.shared.closed.load(Ordering::SeqCst));
         !recv_open
             || self
                 .stats
@@ -1749,7 +1791,7 @@ impl MigStream {
                 .map_or(true, |d| d >= RESUME_QUIET)
             || self
                 .quiet_ping_at
-                .map_or(false, |t| t.elapsed() < QUIET_PING_WITHIN)
+                .is_some_and(|t| t.elapsed() < QUIET_PING_WITHIN)
     }
 
     /// Controlled side: acts on a held RESUME once the session path no
@@ -1817,6 +1859,8 @@ impl MigStream {
         self.replay(via, epoch, last)
     }
 
+    /// Resends over `via` the session frames after `last` (the peer's count) and
+    /// makes `via` the send path; the session ends if some were already dropped.
     fn replay(
         &mut self,
         via: u32,

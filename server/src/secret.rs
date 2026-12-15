@@ -40,6 +40,8 @@ pub fn hint(secret: &str) -> String {
     c[c.len() - 4..].iter().collect()
 }
 
+/// The 32-byte secret-box key from `key_path()`; with `create`, a missing
+/// file is created with a fresh random key.
 fn load_key(create: bool) -> ResultType<aead::Key> {
     let p = key_path();
     match std::fs::read(&p) {
@@ -55,6 +57,8 @@ fn load_key(create: bool) -> ResultType<aead::Key> {
     }
 }
 
+/// Writes a new key file; fails if one already exists (`create_new`), and on
+/// Unix it is created 0600 so only the service account can read it.
 #[cfg(unix)]
 fn write_new_key(p: &std::path::Path, k: &[u8]) -> ResultType<()> {
     use std::io::Write;
@@ -69,6 +73,7 @@ fn write_new_key(p: &std::path::Path, k: &[u8]) -> ResultType<()> {
     Ok(())
 }
 
+/// Writes a new key file (no permission handling off Unix).
 #[cfg(not(unix))]
 fn write_new_key(p: &std::path::Path, k: &[u8]) -> ResultType<()> {
     std::fs::write(p, k)?;
@@ -133,7 +138,12 @@ pub async fn hint_of(db: &Database, kind: &str) -> ResultType<Option<String>> {
             .bind(&kind)
             .fetch_optional(c.deref_mut())
             .await?
-            .map(|r| r.try_get::<Option<String>, _>(0).ok().flatten().unwrap_or_default()))
+            .map(|r| {
+                r.try_get::<Option<String>, _>(0)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            }))
     })
     .await
 }
@@ -144,11 +154,13 @@ pub async fn get(db: &Database, kind: &str) -> ResultType<Option<String>> {
     let k = kind.to_owned();
     let row: Option<Vec<u8>> = db
         .with_conn(|mut c| async move {
-            Ok(sqlx::query("select ciphertext from qrd_secret where kind=?")
-                .bind(&k)
-                .fetch_optional(c.deref_mut())
-                .await?
-                .and_then(|r| r.try_get::<Vec<u8>, _>(0).ok()))
+            Ok(
+                sqlx::query("select ciphertext from qrd_secret where kind=?")
+                    .bind(&k)
+                    .fetch_optional(c.deref_mut())
+                    .await?
+                    .and_then(|r| r.try_get::<Vec<u8>, _>(0).ok()),
+            )
         })
         .await?;
     match row {

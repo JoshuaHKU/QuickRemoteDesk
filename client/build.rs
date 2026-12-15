@@ -21,7 +21,7 @@ fn build_mac() {
     b.flag("-std=c++17").file(file).compile("macos");
     println!("cargo:rerun-if-changed={}", file);
 
-    // QRDesk: virtual displays (src/vdisplay.rs). Plain Objective-C with ARC,
+    // QRDesk: virtual displays (src/vdisplay/macos.rs). Plain Objective-C with ARC,
     // kept apart from macos.mm, which is Objective-C++ without ARC.
     let vd = "src/platform/macos_vdisplay.m";
     // legacy 1.6.0: privacy-screen helpers (notice window, lock), same flags.

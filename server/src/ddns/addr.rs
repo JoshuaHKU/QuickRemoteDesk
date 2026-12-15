@@ -31,7 +31,8 @@ pub const DEFAULT_V6_URLS: [&str; 4] = [
 const ECHO_MAX: usize = 64 * 1024;
 const ECHO_TIMEOUT: Duration = Duration::from_secs(10);
 
-// Kernel address flags (linux/if_addr.h).
+// Kernel address flags (linux/if_addr.h), as `V6Addr::flags` carries them;
+// `V6Addr::kind` reads them.
 pub const IFA_F_TEMPORARY: u32 = 0x01;
 pub const IFA_F_DADFAILED: u32 = 0x08;
 pub const IFA_F_DEPRECATED: u32 = 0x20;
@@ -99,6 +100,9 @@ pub fn v4_public(ip: Ipv4Addr) -> bool {
 }
 
 impl V6Addr {
+    /// How usable the address is for DDNS: not global, still in duplicate
+    /// address detection, temporary (privacy), deprecated, a DHCPv6 /128, or
+    /// stable.
     pub fn kind(&self) -> Kind {
         if !v6_global(self.ip) {
             Kind::Local
@@ -305,6 +309,8 @@ pub fn parse_addr_dump(
 mod netlink {
     use super::*;
 
+    /// The interface name for a kernel index (`if_indextoname`); the number
+    /// itself when the interface is gone.
     fn if_name(index: u32) -> String {
         let mut b = [0 as libc::c_char; libc::IF_NAMESIZE];
         // SAFETY: the buffer is IF_NAMESIZE long, as if_indextoname requires.
@@ -326,6 +332,8 @@ mod netlink {
         }
     }
 
+    /// Every IPv6 address of every interface, with flags and lifetimes, from
+    /// an `RTM_GETADDR` netlink dump (2 s receive timeout).
     pub fn dump_v6() -> Result<Vec<V6Addr>, String> {
         // SAFETY: plain socket(2).
         let fd = unsafe {
@@ -418,7 +426,12 @@ pub fn valid_urls(urls: &[String]) -> Result<(), String> {
 /// Asks one echo service which address it sees, optionally from `bind`.
 async fn echo_one(url: &str, v6: bool, bind: Option<IpAddr>) -> Result<IpAddr, String> {
     let c = crate::netguard::check(url).await.map_err(|r| r.reason())?;
-    let addrs: Vec<_> = c.addrs.iter().filter(|a| a.is_ipv6() == v6).cloned().collect();
+    let addrs: Vec<_> = c
+        .addrs
+        .iter()
+        .filter(|a| a.is_ipv6() == v6)
+        .cloned()
+        .collect();
     if addrs.is_empty() {
         return Err(format!(
             "{} has no IPv{} address",
@@ -528,15 +541,35 @@ mod tests {
     fn host_252() -> Vec<V6Addr> {
         vec![
             // temporary (privacy) address, newest first as the kernel lists them
-            a("240e:3b0:1:2:aaaa:bbbb:cccc:dddd", 64, IFA_F_TEMPORARY, 3000),
+            a(
+                "240e:3b0:1:2:aaaa:bbbb:cccc:dddd",
+                64,
+                IFA_F_TEMPORARY,
+                3000,
+            ),
             // an old temporary one, deprecated
-            a("240e:3b0:1:2:1111:2222:3333:4444", 64, IFA_F_TEMPORARY | IFA_F_DEPRECATED, 0),
+            a(
+                "240e:3b0:1:2:1111:2222:3333:4444",
+                64,
+                IFA_F_TEMPORARY | IFA_F_DEPRECATED,
+                0,
+            ),
             // the stable SLAAC address (mngtmpaddr noprefixroute)
-            a("240e:3b0:1:2:20c:29ff:fe12:3456", 64, IFA_F_MANAGETEMPADDR | 0x200, 3500),
+            a(
+                "240e:3b0:1:2:20c:29ff:fe12:3456",
+                64,
+                IFA_F_MANAGETEMPADDR | 0x200,
+                3500,
+            ),
             // a DHCPv6 /128
             a("240e:3b0:1:2::1234", 128, 0, 3600),
             // the previous prefix, deprecated after a renumbering
-            a("240e:3b0:9:9:20c:29ff:fe12:3456", 64, IFA_F_MANAGETEMPADDR, 0),
+            a(
+                "240e:3b0:9:9:20c:29ff:fe12:3456",
+                64,
+                IFA_F_MANAGETEMPADDR,
+                0,
+            ),
             // still in DAD
             a("240e:3b0:1:2::99", 128, IFA_F_TENTATIVE, 3600),
             a("fe80::20c:29ff:fe12:3456", 64, IFA_F_PERMANENT, FOREVER),
@@ -551,8 +584,15 @@ mod tests {
         assert_eq!(
             k,
             [
-                "temporary", "temporary", "stable", "dhcpv6", "deprecated", "tentative", "local",
-                "local", "local"
+                "temporary",
+                "temporary",
+                "stable",
+                "dhcpv6",
+                "deprecated",
+                "tentative",
+                "local",
+                "local",
+                "local"
             ]
         );
     }
@@ -561,17 +601,26 @@ mod tests {
     fn auto_picks_stable_slaac_then_dhcpv6() {
         let c = candidates(&host_252(), "eth0");
         let ips: Vec<String> = c.iter().map(|x| x.ip.to_string()).collect();
-        assert_eq!(ips, ["240e:3b0:1:2:20c:29ff:fe12:3456", "240e:3b0:1:2::1234"]);
+        assert_eq!(
+            ips,
+            ["240e:3b0:1:2:20c:29ff:fe12:3456", "240e:3b0:1:2::1234"]
+        );
         assert_eq!(
             select(&c, "").unwrap().unwrap().to_string(),
             "240e:3b0:1:2:20c:29ff:fe12:3456"
         );
         // ddns-go would publish the first global address: the temporary one.
-        assert_eq!(select(&c, "@2").unwrap().unwrap().to_string(), "240e:3b0:1:2::1234");
+        assert_eq!(
+            select(&c, "@2").unwrap().unwrap().to_string(),
+            "240e:3b0:1:2::1234"
+        );
         assert_eq!(select(&c, "@3").unwrap(), None);
         assert!(select(&c, "@0").is_err());
         assert!(select(&c, "@x").is_err());
-        assert_eq!(select(&c, "::1234$").unwrap().unwrap().to_string(), "240e:3b0:1:2::1234");
+        assert_eq!(
+            select(&c, "::1234$").unwrap().unwrap().to_string(),
+            "240e:3b0:1:2::1234"
+        );
         assert!(select(&c, "(").is_err());
         assert!(valid_rule(&"a".repeat(201)).is_err());
         // Another interface: nothing.
@@ -579,7 +628,10 @@ mod tests {
         // Static beats SLAAC with a finite lifetime.
         let mut v = host_252();
         v.push(a("2408:8000::10", 64, IFA_F_PERMANENT, FOREVER));
-        assert_eq!(candidates(&v, "").first().unwrap().ip.to_string(), "2408:8000::10");
+        assert_eq!(
+            candidates(&v, "").first().unwrap().ip.to_string(),
+            "2408:8000::10"
+        );
     }
 
     #[test]
@@ -587,17 +639,30 @@ mod tests {
         let c: Ipv6Addr = "240e:3b0:1:2::1234".parse().unwrap();
         assert_eq!(judge_outbound(c, Ok(IpAddr::V6(c))), Outbound::Same);
         let t: Ipv6Addr = "2408:1::1234".parse().unwrap();
-        assert_eq!(judge_outbound(c, Ok(IpAddr::V6(t))), Outbound::Translated(t));
+        assert_eq!(
+            judge_outbound(c, Ok(IpAddr::V6(t))),
+            Outbound::Translated(t)
+        );
         assert!(matches!(
             judge_outbound(c, Ok("fd00::1".parse().unwrap())),
             Outbound::Unreachable(_)
         ));
-        assert!(matches!(judge_outbound(c, Err("x".into())), Outbound::Unreachable(_)));
+        assert!(matches!(
+            judge_outbound(c, Err("x".into())),
+            Outbound::Unreachable(_)
+        ));
     }
 
     #[test]
     fn public_v4_only() {
-        for bad in ["10.1.2.3", "172.20.0.1", "192.168.1.1", "100.64.0.1", "127.0.0.1", "169.254.1.1"] {
+        for bad in [
+            "10.1.2.3",
+            "172.20.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+        ] {
             assert!(!v4_public(bad.parse().unwrap()), "{bad}");
         }
         assert!(v4_public("8.8.8.8".parse().unwrap()));

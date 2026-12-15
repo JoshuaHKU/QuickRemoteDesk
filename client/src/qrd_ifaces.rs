@@ -33,6 +33,7 @@ const SLOW: Duration = Duration::from_millis(500);
 /// How long a first caller waits for a listing already running.
 const FIRST_WAIT: Duration = Duration::from_secs(5);
 
+/// The slow-listing note is logged only once per process.
 static SLOW_LOGGED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
@@ -55,6 +56,7 @@ lazy_static::lazy_static! {
 }
 
 impl Cache {
+    /// A cache with no snapshot yet.
     fn new(lister: fn() -> Vec<Interface>, first_wait: Duration) -> Self {
         Self {
             state: Mutex::new(State::default()),
@@ -97,6 +99,8 @@ impl Cache {
         });
     }
 
+    /// The snapshot (refreshed in the background when stale); before the first
+    /// listing, waits up to `first_wait` for one already running, else lists itself.
     fn get(&'static self) -> Arc<Vec<Interface>> {
         let mut st = self.state.lock().unwrap();
         if let Some((v, at)) = st.snap.clone() {
@@ -123,6 +127,7 @@ impl Cache {
         self.list(false)
     }
 
+    /// Starts the first listing in the background (see [`prime`]).
     fn prime(&'static self) {
         let mut st = self.state.lock().unwrap();
         if st.snap.is_none() {
@@ -155,8 +160,7 @@ mod tests {
         // `a` stale on a slow Windows host, where one listing takes seconds).
         let wait_refresh = || {
             let t = Instant::now();
-            while CACHE.state.lock().unwrap().refreshing && t.elapsed() < Duration::from_secs(20)
-            {
+            while CACHE.state.lock().unwrap().refreshing && t.elapsed() < Duration::from_secs(20) {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -219,8 +223,10 @@ mod tests {
     /// itself rather than waiting on.
     #[test]
     fn qrd_ifaces_stuck_first_listing_is_not_waited_out() {
-        let cache: &'static Cache =
-            Box::leak(Box::new(Cache::new(stuck_lister, Duration::from_millis(50))));
+        let cache: &'static Cache = Box::leak(Box::new(Cache::new(
+            stuck_lister,
+            Duration::from_millis(50),
+        )));
         cache.prime();
         let t = Instant::now();
         cache.get();

@@ -58,6 +58,7 @@ pub fn enabled() -> bool {
     Config::get_option("qrd-relay-kcp") != "N"
 }
 
+/// FEC group size for the KCP leg from `qrd-relay-kcp-fec` (0 = off, at most 16).
 fn fec_k() -> u8 {
     Config::get_option("qrd-relay-kcp-fec")
         .trim()
@@ -66,12 +67,14 @@ fn fec_k() -> u8 {
         .unwrap_or(0)
 }
 
+/// Whether `target` failed over UDP within `FORGET_AFTER` (expired entries dropped).
 fn remembered_failure(target: &str) -> bool {
     let mut m = NO_UDP.lock().unwrap();
     m.retain(|_, t| t.elapsed() < FORGET_AFTER);
     m.contains_key(target)
 }
 
+/// Marks `target` as not answering over UDP, so the next relay skips KCP.
 fn remember_failure(target: &str) {
     NO_UDP
         .lock()
@@ -117,6 +120,7 @@ async fn kcp_addr(target: &str) -> ResultType<SocketAddr> {
         .ok_or_else(|| hbb_common::anyhow::anyhow!("no address for {}", target))
 }
 
+/// [`kcp_leg`] with a plain error (tests).
 #[cfg(test)]
 async fn connect_kcp_with(target: &str, k: u8) -> ResultType<(Stream, KcpStream, u8)> {
     kcp_leg(target, k).await.map_err(KcpFail::into_inner)
@@ -124,7 +128,10 @@ async fn connect_kcp_with(target: &str, k: u8) -> ResultType<(Stream, KcpStream,
 
 /// Why a KCP leg was not made (doc 29c C-10 / F-06). Only `NoAnswer` says
 /// anything about the relay; the others are this machine's problem.
+/// The inner errors are read through `Debug` in the log lines (which the
+/// dead-code lint does not count) and by the tests.
 #[derive(Debug)]
+#[allow(dead_code)]
 enum KcpFail {
     /// Name lookup, socket bind or connect failed here.
     Local(hbb_common::anyhow::Error),
@@ -133,6 +140,8 @@ enum KcpFail {
 }
 
 impl KcpFail {
+    /// The underlying error, whichever side failed (tests only).
+    #[cfg(test)]
     fn into_inner(self) -> hbb_common::anyhow::Error {
         match self {
             Self::Local(e) | Self::NoAnswer(e) => e,
@@ -154,6 +163,7 @@ async fn kcp_leg(target: &str, k: u8) -> Result<(Stream, KcpStream, u8), KcpFail
     kcp_handshake(udp, k).await.map_err(KcpFail::NoAnswer)
 }
 
+/// KCP leg to a known address (no lookup).
 async fn connect_kcp_addr(addr: SocketAddr, k: u8) -> ResultType<(Stream, KcpStream, u8)> {
     let udp = kcp_socket(addr).await?;
     kcp_handshake(udp, k).await
@@ -171,6 +181,8 @@ async fn kcp_socket(addr: SocketAddr) -> ResultType<UdpSocket> {
     Ok(udp)
 }
 
+/// KCP handshake over the connected socket; the hello carries the FEC group
+/// size `k`, which is returned with the stream.
 async fn kcp_handshake(udp: UdpSocket, k: u8) -> ResultType<(Stream, KcpStream, u8)> {
     let opts = QrdKcpOpts {
         fec_k: k,

@@ -30,10 +30,12 @@ use hbb_common::{
 };
 use std::path::PathBuf;
 
+/// A required environment variable (panics when unset).
 fn env(k: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| panic!("{k} not set"))
 }
 
+/// Collects `CHECK` results; the test fails at the end if any failed.
 struct Checks {
     failed: Vec<String>,
 }
@@ -47,6 +49,7 @@ impl Checks {
     }
 }
 
+/// A hand-over file in `INTEROP_OUT`.
 fn out_file(name: &str) -> PathBuf {
     PathBuf::from(env("INTEROP_OUT")).join(name)
 }
@@ -69,6 +72,7 @@ fn isolate() {
     hbb_common::sodiumoxide::init().ok();
 }
 
+/// Points the (isolated) config at the test server with `key` and drops cached caps.
 fn set_server(key: &str) {
     Config::set_option(
         "custom-rendezvous-server".to_owned(),
@@ -80,6 +84,7 @@ fn set_server(key: &str) {
     forget_caps();
 }
 
+/// The account login body for `INTEROP_USER` on this device.
 fn login_req() -> String {
     json!({
         "username": env("INTEROP_USER"),
@@ -185,6 +190,7 @@ async fn bind_now(action: &str) -> (PendingBind, Value) {
     (p, serde_json::from_str(&r).unwrap_or(json!({})))
 }
 
+/// The pending bind intent stored in the local config, if any.
 fn pending() -> Option<PendingBind> {
     PendingBind::parse(&LocalConfig::get_option(OPT_BIND_PENDING))
 }
@@ -243,6 +249,8 @@ async fn raw_signed(
     (st, h, r.text().await.unwrap_or_default())
 }
 
+/// A request to the API with `token` as bearer: `(status, body)`, status 0
+/// when it failed to connect.
 async fn bearer(method: &str, path: &str, token: &str) -> (u16, String) {
     let url = format!("{}{path}", base_url());
     let c = crate::hbbs_http::create_api_client_async(&url).unwrap();
@@ -263,6 +271,7 @@ async fn bearer(method: &str, path: &str, token: &str) -> (u16, String) {
     }
 }
 
+/// Phase `reg`: registers the device key and writes `device.json`.
 async fn phase_reg(c: &mut Checks) {
     set_server(&env("INTEROP_SERVER_KEY"));
     let r = register_pk("").await;
@@ -282,13 +291,15 @@ async fn phase_reg(c: &mut Checks) {
     .unwrap();
 }
 
+/// Phase `main`: API address derivation, caps (right and wrong Key), then
+/// bind / unbind sequencing over the bind call and the heartbeat.
 async fn phase_main(c: &mut Checks) {
     let key = env("INTEROP_SERVER_KEY");
     set_server(&key);
     let base = base_url();
     let want = format!(
         "https://{}",
-        crate::increase_port(&env("INTEROP_RENDEZVOUS"), 4)
+        crate::increase_port(env("INTEROP_RENDEZVOUS"), 4)
     );
     c.check("a.base_url", base == want, format!("base_url()={base}"));
     c.check(
@@ -299,7 +310,7 @@ async fn phase_main(c: &mut Checks) {
     // Legacy explicit api-server (1.7's derived plain URL) is treated as unset.
     let legacy = format!(
         "http://{}",
-        crate::increase_port(&env("INTEROP_RENDEZVOUS"), -2)
+        crate::increase_port(env("INTEROP_RENDEZVOUS"), -2)
     );
     Config::set_option("api-server".to_owned(), legacy.clone());
     c.check(
@@ -558,6 +569,8 @@ async fn phase_main(c: &mut Checks) {
     .unwrap();
 }
 
+/// Phase `bearer`: the API token works as bearer, the rendezvous token does
+/// not, and logging out with the latter changes nothing.
 async fn phase_bearer(c: &mut Checks) {
     set_server(&env("INTEROP_SERVER_KEY"));
     let t: Value =
@@ -600,6 +613,7 @@ async fn phase_bearer(c: &mut Checks) {
     std::fs::write(out_file("bearer_before_logout.marker"), "1").unwrap();
 }
 
+/// Phase `bearer2`: logging out with the API token revokes it.
 async fn phase_bearer2(c: &mut Checks) {
     set_server(&env("INTEROP_SERVER_KEY"));
     let t: Value =
@@ -718,7 +732,7 @@ async fn phase_strict(c: &mut Checks) {
     // A plain URL never gets a client that would talk to the https base.
     let plain = format!(
         "http://{}/api/heartbeat",
-        crate::increase_port(&env("INTEROP_RENDEZVOUS"), -2)
+        crate::increase_port(env("INTEROP_RENDEZVOUS"), -2)
     );
     c.check(
         "e.derived_never_plain",

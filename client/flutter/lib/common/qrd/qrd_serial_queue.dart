@@ -14,6 +14,7 @@ class QrdSerialQueue {
   /// Keys waiting or running.
   int get length => _pending.length;
 
+  /// Whether a job under [key] is waiting or running.
   bool contains(String key) => _pending.contains(key);
 
   /// Queues [job] under [key]; false when [key] is already queued. [done],

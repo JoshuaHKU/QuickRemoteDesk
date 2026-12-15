@@ -74,6 +74,8 @@ void qrdApplyMultiDisplayMode(FFI ffi, String mode) {
   }
 }
 
+/// Asks how to show the peer's several displays (primary only, combined,
+/// one window each); null when the dialog is cancelled.
 Future<String?> _ask(FFI ffi) async {
   final n = ffi.ffiModel.pi.displays.length;
   var mode = 'primary';

@@ -226,6 +226,29 @@ fn ffmpeg() {
 }
 */
 
+/// QRDesk (doc 36 A.19): the pointer shape reader, the only native PipeWire client here.
+fn build_qrd_cursor() {
+    println!("cargo:rerun-if-changed=src/wayland/qrd_cursor.c");
+    let out = std::process::Command::new("pkg-config")
+        .args(["--cflags-only-I", "libpipewire-0.3"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .expect("libpipewire-0.3 development headers not found (libpipewire-0.3-dev)");
+    let mut build = cc::Build::new();
+    build
+        .file("src/wayland/qrd_cursor.c")
+        .flag_if_supported("-Wno-missing-field-initializers")
+        .define("_REENTRANT", None);
+    for dir in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+        if let Some(dir) = dir.strip_prefix("-I") {
+            build.include(dir);
+        }
+    }
+    build.compile("qrd_cursor");
+    println!("cargo:rustc-link-lib=pipewire-0.3");
+}
+
 fn main() {
     // in this crate, these are also valid configurations
     println!("cargo:rustc-check-cfg=cfg(dxgi,quartz,x11)");
@@ -249,6 +272,10 @@ fn main() {
     gen_vcpkg_package("aom", "aom_ffi.h", "aom_ffi.rs", "^(aom|AOM|OBU|AV1).*");
     gen_vcpkg_package("libyuv", "yuv_ffi.h", "yuv_ffi.rs", ".*");
     // ffmpeg();
+
+    if target_os == "linux" && env::var_os("CARGO_FEATURE_WAYLAND").is_some() {
+        build_qrd_cursor();
+    }
 
     if target_os == "ios" {
         // nothing

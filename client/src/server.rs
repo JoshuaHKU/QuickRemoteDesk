@@ -149,9 +149,19 @@ pub fn qrd_register_host_server(server: &ServerPtr) {
     }
 }
 
+/// Set once this host process has told its connections it is restarting: from then on it
+/// takes no new connection (doc 36 A.17).
+static QRD_RESTARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this host process is on its way out to be restarted.
+pub fn qrd_is_restarting() -> bool {
+    QRD_RESTARTING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Tell every connection that this host process is going away to be restarted.
 /// Returns how many were told.
 pub fn qrd_notify_restarting() -> usize {
+    QRD_RESTARTING.store(true, std::sync::atomic::Ordering::Relaxed);
     let Some(server) = QRD_HOST_SERVER
         .lock()
         .ok()
@@ -467,7 +477,6 @@ fn relay_mss() -> Option<u32> {
 /// refuses the option only costs a warning; the connection is kept.
 #[cfg(unix)]
 async fn connect_relay_with_mss(target: &str, mss: u32) -> ResultType<Stream> {
-    use std::os::unix::io::AsRawFd;
     let mut last_err = None;
     for addr in tokio::net::lookup_host(target).await? {
         let socket = if addr.is_ipv4() {
@@ -475,6 +484,9 @@ async fn connect_relay_with_mss(target: &str, mss: u32) -> ResultType<Stream> {
         } else {
             tokio::net::TcpSocket::new_v6()?
         };
+        // Linux: before connect, it takes the value at the handshake only.
+        #[cfg(target_os = "linux")]
+        let set = crate::qrd_candidates::set_mss(&socket, mss);
         match timeout(CONNECT_TIMEOUT, socket.connect(addr)).await {
             Ok(Ok(stream)) => {
                 stream.set_nodelay(true).ok();
@@ -483,25 +495,16 @@ async fn connect_relay_with_mss(target: &str, mss: u32) -> ResultType<Stream> {
                 // 512-byte default, so any useful value fails with EINVAL.
                 // Once connected it is the negotiated MSS (~1448) and a
                 // smaller value is accepted for what we send from here on.
-                let v: hbb_common::libc::c_int = mss as _;
-                let rc = unsafe {
-                    hbb_common::libc::setsockopt(
-                        stream.as_raw_fd(),
-                        hbb_common::libc::IPPROTO_TCP,
-                        hbb_common::libc::TCP_MAXSEG,
-                        &v as *const _ as *const hbb_common::libc::c_void,
-                        std::mem::size_of::<hbb_common::libc::c_int>() as _,
-                    )
-                };
-                if rc != 0 {
-                    log::warn!(
+                #[cfg(not(target_os = "linux"))]
+                let set = crate::qrd_candidates::set_mss(&stream, mss);
+                match set {
+                    Err(e) => log::warn!(
                         "relay connection to {}: TCP_MAXSEG {} refused ({}), using default",
                         addr,
                         mss,
-                        std::io::Error::last_os_error()
-                    );
-                } else {
-                    log::debug!("relay connection to {} with mss {}", addr, mss);
+                        e
+                    ),
+                    Ok(()) => log::debug!("relay connection to {} with mss {}", addr, mss),
                 }
                 let local = stream.local_addr()?;
                 return Ok(Stream::Tcp(tcp::FramedStream::from(stream, local)));
@@ -808,6 +811,11 @@ pub async fn start_server(is_server: bool, no_server: bool) {
             log::warn!("drm: could not spawn the availability warm ({err}); skipping it");
         }
         input_service::fix_key_down_timeout_loop();
+        #[cfg(target_os = "linux")]
+        {
+            crate::platform::linux::exit_cleanly_on_sigterm();
+            std::thread::spawn(crate::platform::linux::adopt_relock_session);
+        }
         #[cfg(target_os = "linux")]
         if input_service::wayland_use_uinput() {
             allow_err!(input_service::setup_uinput(0, 1920, 0, 1080).await);

@@ -56,6 +56,8 @@ pub fn wake() {
     WAKE.notify_one();
 }
 
+/// Logs a DDNS event to the server log and to the in-memory ring the console
+/// shows (`logs`), dropping the oldest past `LOG_MAX`.
 fn log_line(name: &str, family: u8, level: &str, msg: &str) {
     match level {
         "error" => log::warn!("ddns {name} v{family}: {msg}"),
@@ -93,6 +95,9 @@ pub struct Family {
 }
 
 impl Family {
+    /// One family from the console's JSON, with defaults: IPv6 on and read from
+    /// the interfaces, IPv4 off and read from echo URLs; lists may be arrays or
+    /// comma / newline separated text.
     fn from_json(v: &Value, v6: bool) -> Self {
         let strs = |k: &str| -> Vec<String> {
             match &v[k] {
@@ -103,7 +108,7 @@ impl Family {
                     .filter(|s| !s.is_empty())
                     .collect(),
                 Value::String(s) => s
-                    .split(|c: char| c == ',' || c == '\n' || c == '\r')
+                    .split([',', '\n', '\r'])
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
                     .collect(),
@@ -114,9 +119,15 @@ impl Family {
         let mut urls = strs("urls");
         if urls.is_empty() {
             urls = if v6 {
-                addr::DEFAULT_V6_URLS.iter().map(|s| s.to_string()).collect()
+                addr::DEFAULT_V6_URLS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
             } else {
-                addr::DEFAULT_V4_URLS.iter().map(|s| s.to_string()).collect()
+                addr::DEFAULT_V4_URLS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
             };
         }
         Family {
@@ -133,10 +144,14 @@ impl Family {
             } else {
                 String::new()
             },
-            domains: strs("domains").into_iter().map(|d| d.to_ascii_lowercase()).collect(),
+            domains: strs("domains")
+                .into_iter()
+                .map(|d| d.to_ascii_lowercase())
+                .collect(),
         }
     }
 
+    /// Stored / console form (the inverse of `from_json`).
     fn to_json(&self) -> Value {
         json!({"enable": self.enable, "get": self.get, "iface": self.iface,
                "urls": self.urls, "select": self.select, "domains": self.domains})
@@ -186,6 +201,7 @@ impl Config {
         }
     }
 
+    /// Console form of the configuration; the secret is never part of it.
     pub fn to_json(&self) -> Value {
         json!({"id": self.id, "name": self.name, "enabled": self.enabled,
                "provider": self.provider, "access_id": self.access_id, "ttl": self.ttl,
@@ -193,6 +209,7 @@ impl Config {
                "interval_s": self.interval_s, "compare_every": self.compare_every})
     }
 
+    /// The part for address family `f` (6, else 4).
     fn family(&self, f: u8) -> &Family {
         if f == 6 {
             &self.v6
@@ -226,16 +243,21 @@ pub enum Domain {
     Split { rr: String, zone: String },
 }
 
+/// One DNS label: 1-63 letters, digits, `-` or `_`, not starting or ending
+/// with `-`; `*` too where a wildcard is allowed.
 fn valid_label(l: &str, wildcard_ok: bool) -> bool {
     if wildcard_ok && l == "*" {
         return true;
     }
     (1..=63).contains(&l.len())
-        && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && l.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         && !l.starts_with('-')
         && !l.ends_with('-')
 }
 
+/// A host name of at least `min_labels` valid labels, 253 bytes at most; only
+/// the first label may be the wildcard `*`.
 fn valid_host(h: &str, min_labels: usize) -> bool {
     let labels: Vec<&str> = h.split('.').collect();
     h.len() <= 253
@@ -286,7 +308,9 @@ pub fn resolve_domain(d: &Domain, zones: &[String]) -> Result<(String, String), 
                 .iter()
                 .filter(|z| f == *z || f.ends_with(&format!(".{z}")))
                 .max_by_key(|z| z.len())
-                .ok_or_else(|| format!("{f}: no zone of this account matches; write it as host:zone"))?;
+                .ok_or_else(|| {
+                    format!("{f}: no zone of this account matches; write it as host:zone")
+                })?;
             let rr = if f == z {
                 "@".to_owned()
             } else {
@@ -354,7 +378,12 @@ pub fn validate(c: &Config, others: &[Config]) -> Result<(), (&'static str, Stri
             }
             for o in others {
                 let of = o.family(f);
-                if of.domains.iter().filter_map(|x| parse_domain(x).ok()).any(|od| domain_key(&od) == k) {
+                if of
+                    .domains
+                    .iter()
+                    .filter_map(|x| parse_domain(x).ok())
+                    .any(|od| domain_key(&od) == k)
+                {
                     return Err(("duplicate_domain", format!("{k} ({})", o.name)));
                 }
             }
@@ -363,6 +392,7 @@ pub fn validate(c: &Config, others: &[Config]) -> Result<(), (&'static str, Stri
     Ok(())
 }
 
+/// Maps a `qrd_ddns` row; the v4 / v6 columns hold `Family` JSON.
 fn row_to_config(r: &sqlx::sqlite::SqliteRow) -> Config {
     let j = |k: &str| -> Value {
         r.try_get::<String, _>(k)
@@ -553,6 +583,8 @@ pub fn needs_sync(s: &State, ip: &str, compare_every: i64) -> bool {
         || s.since_compare + 1 >= compare_every
 }
 
+/// The saved check state of configuration `id`, family `family`; the
+/// default (never checked) when there is no row yet.
 pub async fn load_state(db: &Database, id: i64, family: u8) -> ResultType<State> {
     db.with_conn(|mut c| async move {
         let r = sqlx::query("select * from qrd_ddns_state where ddns_id=? and family=?")
@@ -570,14 +602,24 @@ pub async fn load_state(db: &Database, id: i64, family: u8) -> ResultType<State>
                 fail_count: r.try_get("fail_count").unwrap_or(0),
                 since_compare: r.try_get("since_compare").unwrap_or(0),
                 next_try: r.try_get("next_try").ok().flatten(),
-                out_ok: r.try_get::<Option<i64>, _>("out_ok").ok().flatten().map(|x| x != 0),
-                in_ok: r.try_get::<Option<i64>, _>("in_ok").ok().flatten().map(|x| x != 0),
+                out_ok: r
+                    .try_get::<Option<i64>, _>("out_ok")
+                    .ok()
+                    .flatten()
+                    .map(|x| x != 0),
+                in_ok: r
+                    .try_get::<Option<i64>, _>("in_ok")
+                    .ok()
+                    .flatten()
+                    .map(|x| x != 0),
             },
         })
     })
     .await
 }
 
+/// Saves the check state (upsert by configuration and family), so the next
+/// round and the console see it after a restart.
 async fn store_state(db: &Database, id: i64, family: u8, s: &State) -> ResultType<()> {
     let s = s.clone();
     db.with_conn(|mut c| async move {
@@ -643,8 +685,16 @@ pub async fn pick_address(f: &Family, family: u8) -> Result<Pick, String> {
                         .collect();
                     return Err(format!(
                         "no public IPv4 address on {} (found: {})",
-                        if f.iface.is_empty() { "any interface" } else { &f.iface },
-                        if any.is_empty() { "none".to_owned() } else { any.join(", ") }
+                        if f.iface.is_empty() {
+                            "any interface"
+                        } else {
+                            &f.iface
+                        },
+                        if any.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            any.join(", ")
+                        }
                     ));
                 }
             }
@@ -655,7 +705,9 @@ pub async fn pick_address(f: &Family, family: u8) -> Result<Pick, String> {
                 out_ok: None,
                 note: None,
             }),
-            other => Err(format!("{other} is not a public IPv4 address; not published")),
+            other => Err(format!(
+                "{other} is not a public IPv4 address; not published"
+            )),
         };
     }
     if f.get == "url" {
@@ -673,7 +725,11 @@ pub async fn pick_address(f: &Family, family: u8) -> Result<Pick, String> {
     if cands.is_empty() {
         return Err(format!(
             "no usable IPv6 address on {} (temporary and deprecated ones are skipped)",
-            if f.iface.is_empty() { "any interface" } else { &f.iface }
+            if f.iface.is_empty() {
+                "any interface"
+            } else {
+                &f.iface
+            }
         ));
     }
     let first = addr::select(&cands, &f.select)?
@@ -707,7 +763,10 @@ pub async fn pick_address(f: &Family, family: u8) -> Result<Pick, String> {
             addr::Outbound::Unreachable(e) => errs.push(format!("{ip}: {e}")),
         }
     }
-    Err(format!("no candidate reaches the internet: {}", errs.join("; ")))
+    Err(format!(
+        "no candidate reaches the internet: {}",
+        errs.join("; ")
+    ))
 }
 
 /// What happened to one domain.
@@ -719,6 +778,7 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// The word used in the log and the console result.
     fn name(&self) -> &'static str {
         match self {
             Outcome::Unchanged => "unchanged",
@@ -739,8 +799,12 @@ pub async fn sync_domain(
     ttl: i64,
 ) -> ResultType<(Outcome, Option<String>, Option<String>)> {
     let recs = p.get(zone, rr, rtype).await?;
-    let warn = (recs.len() > 1)
-        .then(|| format!("{} {rtype} records named {rr}.{zone}; only the first is changed", recs.len()));
+    let warn = (recs.len() > 1).then(|| {
+        format!(
+            "{} {rtype} records named {rr}.{zone}; only the first is changed",
+            recs.len()
+        )
+    });
     match recs.first() {
         None => {
             p.create(zone, rr, rtype, value, ttl).await?;
@@ -813,7 +877,11 @@ async fn sync_all(
                         &c.name,
                         family,
                         "info",
-                        &format!("{line}: {} {} -> {ip}", o.name(), old.as_deref().unwrap_or("(none)")),
+                        &format!(
+                            "{line}: {} {} -> {ip}",
+                            o.name(),
+                            old.as_deref().unwrap_or("(none)")
+                        ),
                     );
                 }
                 out.push(json!({"domain": line, "status": o.name(), "dns": ip}));
@@ -829,7 +897,9 @@ async fn sync_all(
     (out, ok, wrote)
 }
 
-async fn provider_for(db: &Database, c: &Config) -> Result<Box<dyn provider::Provider>, String> {
+/// The provider client for `c`, with its secret read from `qrd_secret`;
+/// an error when no secret was saved.
+pub async fn provider_for(db: &Database, c: &Config) -> Result<Box<dyn provider::Provider>, String> {
     let secret = crate::secret::get(db, &c.secret_kind())
         .await
         .map_err(|e| e.to_string())?
@@ -838,7 +908,12 @@ async fn provider_for(db: &Database, c: &Config) -> Result<Box<dyn provider::Pro
 }
 
 /// One check of one family. Updates `s`; returns an alarm to raise, if any.
-async fn check_family(db: &Database, c: &Config, family: u8, s: &mut State) -> Option<(i64, Value, String)> {
+async fn check_family(
+    db: &Database,
+    c: &Config,
+    family: u8,
+    s: &mut State,
+) -> Option<(i64, Value, String)> {
     let fam = c.family(family);
     let now = qrd::now_ms();
     s.last_check = Some(now);
@@ -857,7 +932,9 @@ async fn check_family(db: &Database, c: &Config, family: u8, s: &mut State) -> O
             // it was never checked, and every 10th check after a failure.
             let port = crate::cluster::net::probe_port();
             let changed = s.last_ip.as_deref() != Some(ip.as_str());
-            let due = changed || s.in_ok.is_none() || (s.in_ok == Some(false) && s.since_compare % 10 == 0);
+            let due = changed
+                || s.in_ok.is_none()
+                || (s.in_ok == Some(false) && s.since_compare % 10 == 0);
             if crate::cluster::enabled() && port > 0 && due {
                 let before = s.in_ok;
                 if changed {
@@ -891,9 +968,16 @@ async fn check_family(db: &Database, c: &Config, family: u8, s: &mut State) -> O
                         let bad: Vec<String> = doms
                             .iter()
                             .filter(|d| d["status"] == "error")
-                            .map(|d| format!("{}: {}", d["domain"].as_str().unwrap_or(""), d["msg"].as_str().unwrap_or("")))
+                            .map(|d| {
+                                format!(
+                                    "{}: {}",
+                                    d["domain"].as_str().unwrap_or(""),
+                                    d["msg"].as_str().unwrap_or("")
+                                )
+                            })
                             .collect();
-                        s.last_result = Some(json!({"ok": false, "msg": "", "domains": doms}).to_string());
+                        s.last_result =
+                            Some(json!({"ok": false, "msg": "", "domains": doms}).to_string());
                         domains_failed = true;
                         Err(bad.join("; "))
                     }
@@ -914,14 +998,27 @@ async fn check_family(db: &Database, c: &Config, family: u8, s: &mut State) -> O
             }
             s.last_result = Some(json!({"ok": true, "msg": "", "domains": doms}).to_string());
             if changed_ip && !wrote {
-                log_line(&c.name, family, "info", &format!("address {ip}; DNS already up to date"));
+                log_line(
+                    &c.name,
+                    family,
+                    "info",
+                    &format!("address {ip}; DNS already up to date"),
+                );
             }
             if wrote || recovered {
                 let names: Vec<String> = c.family(family).domains.clone();
                 let text = if wrote {
-                    format!("【QRDesk】DDNS 已更新：{} → {ip}（配置 {}）", names.join("、"), c.name)
+                    format!(
+                        "【QRDesk】DDNS 已更新：{} → {ip}（配置 {}）",
+                        names.join("、"),
+                        c.name
+                    )
                 } else {
-                    format!("【QRDesk】DDNS 已恢复：{}（配置 {}）", names.join("、"), c.name)
+                    format!(
+                        "【QRDesk】DDNS 已恢复：{}（配置 {}）",
+                        names.join("、"),
+                        c.name
+                    )
                 };
                 return Some((
                     ALARM_DDNS_UPDATED,
@@ -938,7 +1035,12 @@ async fn check_family(db: &Database, c: &Config, family: u8, s: &mut State) -> O
             if !domains_failed {
                 s.last_result = Some(json!({"ok": false, "msg": msg, "domains": []}).to_string());
             }
-            log_line(&c.name, family, "error", &format!("failed ({}): {msg}", s.fail_count));
+            log_line(
+                &c.name,
+                family,
+                "error",
+                &format!("failed ({}): {msg}", s.fail_count),
+            );
             if s.fail_count == FAIL_ALARM_AT {
                 return Some((
                     ALARM_DDNS_FAILED,
@@ -967,7 +1069,14 @@ async fn run_due(st: &QrdState) -> ResultType<Duration> {
                 let alarm = check_family(&st.db, c, family, &mut s).await;
                 store_state(&st.db, c.id, family, &s).await?;
                 if let Some((typ, info, text)) = alarm {
-                    qrd::record_server_alarm(st, typ, info, text, format!("ddns|{}|{family}", c.name)).await;
+                    qrd::record_server_alarm(
+                        st,
+                        typ,
+                        info,
+                        text,
+                        format!("ddns|{}|{family}", c.name),
+                    )
+                    .await;
                 }
                 due = due_at(&s, c.interval_s);
             }
@@ -1010,11 +1119,24 @@ pub async fn test(db: &Database, c: &Config) -> (bool, Vec<String>) {
     };
     let zones = match p.zones().await {
         Ok(z) => {
-            lines.push(format!("✓ signed in; zones: {}", if z.is_empty() { "(none)".to_owned() } else { z.join(", ") }));
+            lines.push(format!(
+                "✓ signed in; zones: {}",
+                if z.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    z.join(", ")
+                }
+            ));
             z
         }
         Err(e) => {
-            return (false, vec![format!("✗ {}", provider::scrub(&e.to_string(), &c.access_id))]);
+            return (
+                false,
+                vec![format!(
+                    "✗ {}",
+                    provider::scrub(&e.to_string(), &c.access_id)
+                )],
+            );
         }
     };
     let mut ok = true;
@@ -1026,14 +1148,22 @@ pub async fn test(db: &Database, c: &Config) -> (bool, Vec<String>) {
         for line in &fam.domains {
             let r = match parse_domain(line).and_then(|d| resolve_domain(&d, &zones)) {
                 Ok((rr, zone)) => match p.get(&zone, &rr, rtype).await {
-                    Ok(v) if v.is_empty() => format!("✓ {line} {rtype}: no record yet (will be created)"),
+                    Ok(v) if v.is_empty() => {
+                        format!("✓ {line} {rtype}: no record yet (will be created)")
+                    }
                     Ok(v) => format!(
                         "✓ {line} {rtype}: {}",
-                        v.iter().map(|r| r.value.clone()).collect::<Vec<_>>().join(", ")
+                        v.iter()
+                            .map(|r| r.value.clone())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ),
                     Err(e) => {
                         ok = false;
-                        format!("✗ {line}: {}", provider::scrub(&e.to_string(), &c.access_id))
+                        format!(
+                            "✗ {line}: {}",
+                            provider::scrub(&e.to_string(), &c.access_id)
+                        )
                     }
                 },
                 Err(e) => {
@@ -1060,17 +1190,21 @@ pub mod tested {
         static ref OK: Mutex<HashMap<(i64, String, String), Instant>> = Default::default();
     }
 
+    /// Notes that configuration `id` passed a test with this provider and key.
     pub fn mark(id: i64, provider: &str, access_id: &str) {
-        OK.lock()
-            .unwrap()
-            .insert((id, provider.to_owned(), access_id.to_owned()), Instant::now());
+        OK.lock().unwrap().insert(
+            (id, provider.to_owned(), access_id.to_owned()),
+            Instant::now(),
+        );
     }
 
+    /// Whether that test passed within the last 30 minutes (a changed provider
+    /// or key id needs a new one).
     pub fn recent(id: i64, provider: &str, access_id: &str) -> bool {
         OK.lock()
             .unwrap()
             .get(&(id, provider.to_owned(), access_id.to_owned()))
-            .map_or(false, |t| t.elapsed() < VALID)
+            .is_some_and(|t| t.elapsed() < VALID)
     }
 }
 
@@ -1094,7 +1228,10 @@ pub fn ifaces_report() -> Value {
         if let Some(first) = c.first() {
             auto.insert(name.clone(), json!(first.ip.to_string()));
         }
-        ranked.insert(name.clone(), json!(c.iter().map(|a| a.ip.to_string()).collect::<Vec<_>>()));
+        ranked.insert(
+            name.clone(),
+            json!(c.iter().map(|a| a.ip.to_string()).collect::<Vec<_>>()),
+        );
     }
     let v4: Vec<Value> = addr::list_v4()
         .into_iter()

@@ -11,6 +11,7 @@ use std::sync::Mutex;
 
 const API: &str = "https://api.cloudflare.com/client/v4";
 
+/// Cloudflare with an API token; zone ids are cached by `zones`.
 pub struct Cloudflare {
     token: String,
     http: reqwest::Client,
@@ -27,6 +28,7 @@ pub fn error_text(v: &Value) -> String {
 }
 
 impl Cloudflare {
+    /// A client for this API token (nothing is sent yet).
     pub fn new(token: &str) -> ResultType<Self> {
         Ok(Self {
             token: token.to_owned(),
@@ -35,7 +37,14 @@ impl Cloudflare {
         })
     }
 
-    async fn call(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> ResultType<Value> {
+    /// One API call with the bearer token; the JSON answer, or an error with
+    /// Cloudflare's first error message when `success` is not true.
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> ResultType<Value> {
         let mut req = self
             .http
             .request(method.clone(), format!("{API}{path}"))
@@ -50,11 +59,16 @@ impl Cloudflare {
         let status = r.status();
         let v: Value = r.json().await.unwrap_or(Value::Null);
         if !status.is_success() || v["success"].as_bool() != Some(true) {
-            bail!("cloudflare {method}: HTTP {} {}", status.as_u16(), error_text(&v));
+            bail!(
+                "cloudflare {method}: HTTP {} {}",
+                status.as_u16(),
+                error_text(&v)
+            );
         }
         Ok(v)
     }
 
+    /// Cloudflare's id of `zone`, listing the zones once when it is not cached.
     async fn zone_id(&self, zone: &str) -> ResultType<String> {
         if let Some((_, id)) = self.ids.lock().unwrap().iter().find(|(n, _)| n == zone) {
             return Ok(id.clone());
@@ -73,11 +87,18 @@ impl Provider for Cloudflare {
         let mut list = vec![];
         for page in 1..=10 {
             let v = self
-                .call(reqwest::Method::GET, &format!("/zones?per_page=50&page={page}"), None)
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/zones?per_page=50&page={page}"),
+                    None,
+                )
                 .await?;
             let items = v["result"].as_array().cloned().unwrap_or_default();
             list.extend(items.iter().filter_map(|z| {
-                Some((z["name"].as_str()?.to_ascii_lowercase(), z["id"].as_str()?.to_owned()))
+                Some((
+                    z["name"].as_str()?.to_ascii_lowercase(),
+                    z["id"].as_str()?.to_owned(),
+                ))
             }));
             let pages = v["result_info"]["total_pages"].as_i64().unwrap_or(1);
             if items.is_empty() || page >= pages {
@@ -95,7 +116,10 @@ impl Provider for Cloudflare {
         let v = self
             .call(
                 reqwest::Method::GET,
-                &format!("/zones/{id}/dns_records?type={rtype}&name={}", super::provider::pct(&name)),
+                &format!(
+                    "/zones/{id}/dns_records?type={rtype}&name={}",
+                    super::provider::pct(&name)
+                ),
                 None,
             )
             .await?;
@@ -104,7 +128,9 @@ impl Provider for Cloudflare {
             .cloned()
             .unwrap_or_default()
             .iter()
-            .filter(|r| r["type"].as_str() == Some(rtype) && r["name"].as_str() == Some(name.as_str()))
+            .filter(|r| {
+                r["type"].as_str() == Some(rtype) && r["name"].as_str() == Some(name.as_str())
+            })
             .map(|r| Record {
                 id: r["id"].as_str().unwrap_or("").to_owned(),
                 value: r["content"].as_str().unwrap_or("").to_owned(),
@@ -114,14 +140,25 @@ impl Provider for Cloudflare {
             .collect())
     }
 
-    async fn create(&self, zone: &str, rr: &str, rtype: &str, value: &str, ttl: i64) -> ResultType<()> {
+    async fn create(
+        &self,
+        zone: &str,
+        rr: &str,
+        rtype: &str,
+        value: &str,
+        ttl: i64,
+    ) -> ResultType<()> {
         let id = self.zone_id(zone).await?;
         // ttl 1 = "automatic" at Cloudflare.
         let body = json!({"type": rtype, "name": fqdn(zone, rr), "content": value,
                           "ttl": if ttl > 0 { ttl } else { 1 }, "proxied": false});
-        self.call(reqwest::Method::POST, &format!("/zones/{id}/dns_records"), Some(body))
-            .await
-            .map(|_| ())
+        self.call(
+            reqwest::Method::POST,
+            &format!("/zones/{id}/dns_records"),
+            Some(body),
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn update(
@@ -138,9 +175,24 @@ impl Provider for Cloudflare {
         if ttl > 0 {
             body["ttl"] = json!(ttl);
         }
-        self.call(reqwest::Method::PATCH, &format!("/zones/{id}/dns_records/{}", rec.id), Some(body))
-            .await
-            .map(|_| ())
+        self.call(
+            reqwest::Method::PATCH,
+            &format!("/zones/{id}/dns_records/{}", rec.id),
+            Some(body),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn delete(&self, zone: &str, rec: &Record) -> ResultType<()> {
+        let id = self.zone_id(zone).await?;
+        self.call(
+            reqwest::Method::DELETE,
+            &format!("/zones/{id}/dns_records/{}", rec.id),
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 }
 

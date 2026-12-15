@@ -63,9 +63,9 @@ const OPT_FAILED: &str = "qrd-update-failed";
 /// `build|unix_ts` of the last unattended install put off because the night
 /// window ended first (doc 29c C-7). Not a failure: the next night retries.
 const OPT_DEFERRED: &str = "qrd-update-deferred";
-/// How long the root service may take to answer an install request (macOS).
+/// How long the root service may take to answer an install request (macOS, Linux).
 /// It only copies, hashes, unpacks and checks the signature before answering.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const ROOT_INSTALL_WAIT: Duration = Duration::from_secs(180);
 /// The channel this device accepts, `stable` or `test`. Pinned from
 /// the first verified check answer; afterwards only `--option` changes it, so a
@@ -88,6 +88,16 @@ pub fn platform() -> Option<&'static str> {
         Some("macos-arm64")
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Some("windows-x64")
+    } else if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "drm"
+    )) {
+        // Doc 36 §10.1: the DRM variant is a package of its own and only ever
+        // updates to the DRM variant.
+        Some("linux-x64-drm")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("linux-x64")
     } else {
         None
     }
@@ -674,7 +684,10 @@ fn mark_healthy() -> bool {
             build().to_string().as_bytes(),
         )
     });
-    #[cfg(not(windows))]
+    // Nothing reads the marker there: a package is not rolled back.
+    #[cfg(target_os = "linux")]
+    let written: std::io::Result<()> = Ok(());
+    #[cfg(not(any(windows, target_os = "linux")))]
     let written = std::fs::write(health_marker(), build().to_string());
     if let Err(e) = written {
         log::warn!("qrd_update: cannot write health marker: {e}");
@@ -996,7 +1009,7 @@ fn ps_quote(s: &str) -> String {
 
 /// Could a watchdog of the last install still be running? Its script and the
 /// health marker must stay put until it is done.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 fn watchdog_may_run() -> bool {
     let p = LocalConfig::get_option(OPT_PENDING);
     let ts = p
@@ -1417,6 +1430,9 @@ fn take_manual(t: Trigger, asked: &AtomicBool) -> Trigger {
     }
 }
 
+/// Whether a downloaded update installs now: a manual run always does; an
+/// automatic one only inside its window and when the user is idle; a pushed
+/// one when idle, giving up after a day of waiting.
 fn wait_verdict(t: Trigger, idle: bool, waited: Duration, in_window: bool) -> WaitVerdict {
     match t {
         Trigger::Manual => WaitVerdict::Install,
@@ -1475,7 +1491,9 @@ impl std::fmt::Display for InstallError {
 /// are active.
 async fn install(rel: &Release, file: &Path, interrupt: bool) -> Result<(), InstallError> {
     use InstallError::*;
-    #[cfg(target_os = "macos")]
+    // Linux (doc 36 §10.2) goes the macOS way: the user's `--server` hands the
+    // verified package to the root `--service` over the protected `_service` channel.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let path = file.to_string_lossy().to_string();
         if crate::platform::is_root() {
@@ -1518,7 +1536,7 @@ async fn install(rel: &Release, file: &Path, interrupt: bool) -> Result<(), Inst
             .map_err(|e| Refused(e.to_string()))?
             .map_err(Refused)
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (rel, file, interrupt);
         Err(Refused("unsupported platform".to_owned()))
@@ -1528,7 +1546,7 @@ async fn install(rel: &Release, file: &Path, interrupt: bool) -> Result<(), Inst
 // ------------------------------------------------------------------ macOS, root side
 
 /// Runs `cmd`, returning stdout followed by stderr; the error carries stderr.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_out(cmd: &str, args: &[&str]) -> Result<String, String> {
     let o = std::process::Command::new(cmd)
         .args(args)
@@ -1543,6 +1561,8 @@ fn run_out(cmd: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr))
 }
 
+/// macOS: the code-signing designated requirement of `app` (`codesign -dr -`);
+/// the new bundle's must equal the installed one's.
 #[cfg(target_os = "macos")]
 fn designated_requirement(app: &str) -> Result<String, String> {
     let out = run_out("/usr/bin/codesign", &["-dr", "-", app])?;
@@ -1621,6 +1641,189 @@ pub fn install_as_root(raw: &str, sig: &str, path: &str, interrupt: bool) -> Res
         .map_err(|e| e.to_string())
     })();
     let _ = std::fs::remove_dir_all(&tmp);
+    r
+}
+
+// ------------------------------------------------------------------ Linux, root side
+
+/// Root-only directory the package is copied to before apt-get sees it (doc 36 §10.2).
+#[cfg(target_os = "linux")]
+const LINUX_UPDATE_DIR: &str = "/var/lib/qrdesk/update";
+
+/// The Debian package a build ships in (doc 36 §10.1). An update never moves a
+/// device between the plain package and the DRM variant.
+#[cfg(any(test, target_os = "linux"))]
+fn linux_package(drm: bool) -> &'static str {
+    if drm {
+        "qrdesk-drm"
+    } else {
+        "qrdesk"
+    }
+}
+
+/// Checks `dpkg-deb -f <deb> Package Version Architecture` output (`Key: value`
+/// lines) against the manifest: the package of this variant, `<version>+<build>`, amd64.
+#[cfg(any(test, target_os = "linux"))]
+fn check_deb_fields(out: &str, m: &Manifest, package: &str) -> Result<(), String> {
+    let fields: std::collections::HashMap<&str, &str> = out
+        .lines()
+        .filter(|l| !l.starts_with(' '))
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect();
+    let version = format!("{}+{}", m.version, m.build);
+    for (key, want) in [
+        ("Package", package),
+        ("Version", version.as_str()),
+        ("Architecture", "amd64"),
+    ] {
+        let got = fields.get(key).copied().unwrap_or("");
+        if got != want {
+            return Err(format!("package {key} is {got:?}, expected {want:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// `systemd-run` arguments that install `deb` (an absolute path) in a transient
+/// unit of its own: the package's postinst restarts qrdesk.service, which would
+/// kill an apt-get started as a child of that service mid-install. apt-get rather
+/// than dpkg -i, so that dependencies a new build adds are installed too.
+#[cfg(any(test, target_os = "linux"))]
+fn linux_install_command(deb: &str) -> Vec<String> {
+    [
+        "--unit=qrdesk-update",
+        "--collect",
+        "--quiet",
+        "--setenv=DEBIAN_FRONTEND=noninteractive",
+        "/usr/bin/apt-get",
+        // Wait for unattended-upgrades instead of failing at once.
+        "-o",
+        "DPkg::Lock::Timeout=600",
+        "install",
+        "-y",
+        "--no-install-recommends",
+        deb,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Makes `dir` a real directory owned by root with mode 0700; anything else at
+/// that path (a symlink, a file, a directory others can write) is removed first.
+#[cfg(target_os = "linux")]
+fn linux_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let trusted =
+        |md: &std::fs::Metadata| md.file_type().is_dir() && md.uid() == 0 && md.mode() & 0o077 == 0;
+    match std::fs::symlink_metadata(dir) {
+        Ok(md) if trusted(&md) => return Ok(()),
+        Ok(md) => {
+            log::warn!("qrd_update: replacing untrusted {}", dir.display());
+            if md.file_type().is_dir() {
+                std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+            } else {
+                std::fs::remove_file(dir).map_err(|e| e.to_string())?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::create_dir(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())?;
+    let md = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if !trusted(&md) {
+        return Err(format!("{} is not a private directory", dir.display()));
+    }
+    Ok(())
+}
+
+/// Root side on Linux (doc 36 §10.2). Trusts nothing it was handed: re-verifies the
+/// manifest, copies the package into a root-only directory, re-hashes the copy,
+/// checks its control fields, then starts apt-get in a unit of its own and returns.
+/// The install itself (and the service restart its postinst does) happens after the
+/// answer; the new build reports `ok` from its first healthy heartbeat, and the old
+/// one, still running after the health window, reports `rolled_back`.
+///
+/// `interrupt` is not used: the `--server` side waited for idle sessions unless the
+/// user chose "update now", and there is no backup to restore on Linux.
+///
+/// One request at a time, none while apt-get runs, and each in a fresh directory with an
+/// unguessable name: a second request must never write to the path the first one verified.
+#[cfg(target_os = "linux")]
+pub fn install_as_root(raw: &str, sig: &str, path: &str, interrupt: bool) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE
+        .try_lock()
+        .map_err(|_| "an update is already being installed".to_owned())?;
+    let _ = interrupt;
+    if !crate::platform::is_root() {
+        return Err("the update is installed by the root service".into());
+    }
+    let m = verify_release(raw.as_bytes(), sig, build()).map_err(|e| e.to_string())?;
+    let unit_active = std::process::Command::new("/usr/bin/systemctl")
+        .args(["is-active", "--quiet", "qrdesk-update.service"])
+        .status()
+        .map_err(|e| format!("systemctl: {e}"))?
+        .success();
+    if unit_active {
+        return Err("an update is already being installed".into());
+    }
+    // O_NONBLOCK: opening a FIFO must not hang the service.
+    let src = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(hbb_common::libc::O_NOFOLLOW | hbb_common::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("open: {e}"))?;
+    if !src.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("not a regular file".into());
+    }
+    let base = Path::new(LINUX_UPDATE_DIR);
+    linux_private_dir(base)?;
+    // Only this package in there: earlier ones were installed or refused.
+    if let Ok(rd) = std::fs::read_dir(base) {
+        for e in rd.flatten() {
+            let _ = if e.file_type().map_or(false, |t| t.is_dir()) {
+                std::fs::remove_dir_all(e.path())
+            } else {
+                std::fs::remove_file(e.path())
+            };
+        }
+    }
+    let dir = base.join(hbb_common::uuid::Uuid::new_v4().to_string());
+    linux_private_dir(&dir)?;
+    let deb = dir.join(&m.file);
+    let r = (|| -> Result<(), String> {
+        let mut out = std::fs::File::create(&deb).map_err(|e| format!("create: {e}"))?;
+        std::io::copy(&mut src.take(m.size as u64 + 1), &mut out)
+            .map_err(|e| format!("copy: {e}"))?;
+        drop(out);
+        check_file(&m, &deb).map_err(|e| e.to_string())?;
+        let deb_s = deb.to_string_lossy().to_string();
+        let fields = run_out(
+            "/usr/bin/dpkg-deb",
+            &["-f", &deb_s, "Package", "Version", "Architecture"],
+        )?;
+        check_deb_fields(&fields, &m, linux_package(cfg!(feature = "drm")))?;
+        log::info!(
+            "qrd_update: verified {} build {}, installing with apt-get",
+            m.version,
+            m.build
+        );
+        let args = linux_install_command(&deb_s);
+        let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        run_out("/usr/bin/systemd-run", &args).map(|_| ())
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     r
 }
 
@@ -1921,6 +2124,42 @@ mod tests {
             r"C:\Program Files\QRDesk"
         );
         assert_eq!(ps_quote(r"D:\Joe's Apps\QRDesk"), r"D:\Joe''s Apps\QRDesk");
+    }
+
+    // Doc 36 §10.2: what the Linux root side checks before handing a package to apt-get.
+    #[test]
+    fn linux_deb_fields_must_match_the_manifest_and_variant() {
+        let m = Manifest {
+            version: "1.0.0".into(),
+            build: 52,
+            ..Default::default()
+        };
+        let ok = "Package: qrdesk\nVersion: 1.0.0+52\nArchitecture: amd64\n";
+        assert_eq!(check_deb_fields(ok, &m, linux_package(false)), Ok(()));
+        let drm = "Package: qrdesk-drm\nVersion: 1.0.0+52\nArchitecture: amd64\n";
+        assert_eq!(check_deb_fields(drm, &m, linux_package(true)), Ok(()));
+        // Never across variants, never another build, never another architecture.
+        assert!(check_deb_fields(drm, &m, linux_package(false)).is_err());
+        assert!(check_deb_fields(ok, &m, linux_package(true)).is_err());
+        let old = "Package: qrdesk\nVersion: 1.0.0+51\nArchitecture: amd64\n";
+        assert!(check_deb_fields(old, &m, "qrdesk").is_err());
+        let arm = "Package: qrdesk\nVersion: 1.0.0+52\nArchitecture: arm64\n";
+        assert!(check_deb_fields(arm, &m, "qrdesk").is_err());
+        assert!(check_deb_fields("Package: qrdesk\n", &m, "qrdesk").is_err());
+    }
+
+    #[test]
+    fn linux_install_runs_apt_get_outside_the_service() {
+        let a = linux_install_command("/var/lib/qrdesk/update/qrdesk_1.0.0+52_amd64.deb");
+        assert_eq!(a[0], "--unit=qrdesk-update");
+        assert!(a.contains(&"--collect".to_string()));
+        let apt = a.iter().position(|x| x == "/usr/bin/apt-get").unwrap();
+        // systemd-run options come before the command, the package path is last.
+        assert!(a[..apt].iter().all(|x| x.starts_with("--")));
+        assert_eq!(
+            a.last().unwrap(),
+            "/var/lib/qrdesk/update/qrdesk_1.0.0+52_amd64.deb"
+        );
     }
 
     fn manifest(build: i64, min_from: i64, platform: &str) -> Vec<u8> {

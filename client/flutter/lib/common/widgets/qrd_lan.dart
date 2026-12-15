@@ -266,13 +266,18 @@ void qrdShowAddLanDeviceDialog() {
 
 /// One pinned device of the settings list.
 class QrdLanPin {
+  /// The pin's key (the device public key in hex); "Forget" sends it back.
   final String fp;
+
+  /// The same key as the user-facing fingerprint.
   final String fingerprint;
   final String id;
   final String name;
   final String addr;
   QrdLanPin(this.fp, this.fingerprint, this.id, this.name, this.addr);
 
+  /// Parses the pin list (`pins_json` on the Rust side, newest first); rows
+  /// without a key are dropped, malformed JSON gives an empty list.
   static List<QrdLanPin> parse(String json) {
     try {
       final v = jsonDecode(json);

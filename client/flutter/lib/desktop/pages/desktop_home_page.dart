@@ -13,6 +13,7 @@ import 'package:flutter_hbb/common/widgets/qrd_features.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/settings/settings_page.dart';
 import 'package:flutter_hbb/common/widgets/qrd_mac_permissions.dart';
+import 'package:flutter_hbb/common/widgets/qrd_linux_setup.dart';
 import 'package:flutter_hbb/common/widgets/qrd_server_setup.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/pages/home/home_view.dart';
@@ -591,13 +592,20 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           ));
         }
       }
-      if (bind.mainCurrentIsWayland()) {
+      // Doc 36 §5.3: one card for whatever needs attention (service, capture,
+      // hardware encoding); the upstream "Wayland is experimental" card is gone,
+      // GNOME Wayland is the supported setup.
+      final lnx = qrdLinuxStatus(onChanged: () {
+        if (mounted) setState(() {});
+      });
+      if (lnx != null && lnx.issues > 0) {
         LinuxCards.add(buildInstallCard(
-            "Warning", "wayland_experiment_tip", "", () async {},
-            marginTop: LinuxCards.isEmpty ? 20.0 : 5.0,
-            help: 'Help',
-            link: kQrdHomepage));
-      } else if (bind.mainIsLoginWayland()) {
+            "qrd_lnx_title", "qrd_lnx_banner", "qrd_lnx_check", () async {
+          showQrdLinuxSetupDialog();
+        }, marginTop: LinuxCards.isEmpty ? 20.0 : 5.0));
+      }
+      // With GNOME the login screen is served too (doc 36 A.15).
+      if (bind.mainIsLoginWayland() && lnx?.capture != 'mutter') {
         LinuxCards.add(buildInstallCard("Warning",
             "Login screen using Wayland is not supported", "", () async {},
             marginTop: LinuxCards.isEmpty ? 20.0 : 5.0,

@@ -4,3 +4,7 @@ pub mod display;
 mod screencast_portal;
 mod request_portal;
 pub mod remote_desktop_portal;
+pub mod mutter;
+pub mod mutter_cursor;
+mod mutter_modes;
+pub mod remote_desktop;

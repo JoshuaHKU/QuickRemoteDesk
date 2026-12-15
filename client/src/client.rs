@@ -122,6 +122,9 @@ pub const LOGIN_MSG_DESKTOP_SESSION_NOT_READY_PASSWORD_EMPTY: &str =
 pub const LOGIN_MSG_DESKTOP_SESSION_NOT_READY_PASSWORD_WRONG: &str =
     "Desktop session not ready, password wrong";
 pub const LOGIN_MSG_PASSWORD_EMPTY: &str = "Empty Password";
+/// Doc 36 A.17: how long a signed-in controller waits for the login's outcome before it
+/// asks for the password (a same-account login answers within about 2 s).
+pub const QRD_PASSWORD_PROMPT_DELAY: Duration = Duration::from_millis(2500);
 pub const LOGIN_MSG_PASSWORD_WRONG: &str = "Wrong Password";
 pub const LOGIN_MSG_2FA_WRONG: &str = "Wrong 2FA Code";
 pub const REQUIRE_2FA: &'static str = "2FA Required";
@@ -2283,6 +2286,9 @@ pub struct LoginConfigHandler {
     pub session_id: u64, // used for local <-> server communication
     pub supported_encoding: SupportedEncoding,
     restarting_remote_device: bool,
+    /// Doc 36 A.17: when to show the password box if the login has not finished by then.
+    /// Signed in, the target may let us in by account; asking at once only flashes a box.
+    pub qrd_password_prompt_at: Option<Instant>,
     // Start time of the restart grace window. On Windows the peer may briefly
     // reconnect before the real reboot disconnect.
     restart_remote_device_at: Option<Instant>,
@@ -4309,7 +4315,19 @@ pub async fn handle_hash(
 
     let password = if password.is_empty() {
         // login without password, the remote side can click accept
-        interface.msgbox("input-password", "Password Required", "", "");
+        let has_io_loop = !matches!(
+            lc.read().unwrap().conn_type,
+            ConnType::PORT_FORWARD | ConnType::RDP
+        );
+        if has_io_loop && crate::hbbs_http::qrd_auth::signed_in() {
+            // Doc 36 A.17: the target may let us in by account; the io loop shows the box
+            // if no answer has come by then. Port forwarding has a loop of its own without
+            // that check, so it asks at once.
+            lc.write().unwrap().qrd_password_prompt_at =
+                Some(Instant::now() + QRD_PASSWORD_PROMPT_DELAY);
+        } else {
+            interface.msgbox("input-password", "Password Required", "", "");
+        }
         Vec::new()
     } else {
         qrd_h2(&lc.read().unwrap(), &password, &hash)

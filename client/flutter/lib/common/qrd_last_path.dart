@@ -73,6 +73,7 @@ void qrdLastPathDelay(String id, String delay) {
   l.delays.add(ms);
 }
 
+/// Median of [v] (the upper one for an even count); 0 when empty.
 int _median(List<int> v) {
   if (v.isEmpty) return 0;
   final s = [...v]..sort();

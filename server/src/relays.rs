@@ -48,6 +48,7 @@ pub const ALARM_RELAY_TOKEN: i64 = 2013;
 pub const ALARM_RELAY_FAILING: i64 = 2016;
 /// Window and count for [`ALARM_RELAY_FAILING`].
 pub const FAIL_WINDOW: Duration = Duration::from_secs(30);
+/// Failed probes within [`FAIL_WINDOW`] that raise the alarm.
 pub const FAIL_COUNT: usize = 2;
 /// At most one [`ALARM_RELAY_FAILING`] per relay this often.
 pub const FAIL_ALARM_EVERY: Duration = Duration::from_secs(600);
@@ -95,6 +96,8 @@ pub struct Hb {
 }
 
 impl Hb {
+    /// Whether this heartbeat is recent enough (under [`HB_STALE_MS`]) for the
+    /// relay to count as registered.
     pub fn fresh(&self, now_ms: i64) -> bool {
         self.at_ms > 0 && now_ms - self.at_ms < HB_STALE_MS
     }
@@ -147,7 +150,10 @@ impl Table {
         if r.addr != "auto" {
             return Some(r.addr.clone());
         }
-        self.hb.get(&r.id).filter(|h| h.fresh(now_ms)).and_then(Hb::addr)
+        self.hb
+            .get(&r.id)
+            .filter(|h| h.fresh(now_ms))
+            .and_then(Hb::addr)
     }
 }
 
@@ -167,6 +173,9 @@ pub fn snapshot() -> Snapshot {
     compute(&TABLE.read().unwrap())
 }
 
+/// The lists from a table: `effective` = every enabled relay with a known
+/// address (deduplicated); `online` = those not failing the TCP probe, or all
+/// of `effective` when every one fails (better to try than to have none).
 fn compute(t: &Table) -> Snapshot {
     let now = crate::qrd::now_ms();
     let mut effective: Vec<String> = Vec::new();
@@ -185,10 +194,15 @@ fn compute(t: &Table) -> Snapshot {
         .filter(|a| t.health.get(*a).and_then(|h| h.tcp_ok) != Some(false))
         .cloned()
         .collect();
-    let online = if online.is_empty() { effective.clone() } else { online };
+    let online = if online.is_empty() {
+        effective.clone()
+    } else {
+        online
+    };
     Snapshot { effective, online }
 }
 
+/// Recomputes the snapshot and notifies watchers only if it changed.
 fn publish() {
     let s = snapshot();
     WATCH.0.send_if_modified(|cur| {
@@ -201,6 +215,8 @@ fn publish() {
     });
 }
 
+/// All relays of the table: the `-r` command-line ones first (negative IDs,
+/// not editable), then the database ones.
 fn entries_of(t: &Table) -> Vec<Relay> {
     let mut v: Vec<Relay> = t
         .cli
@@ -239,9 +255,18 @@ pub fn entries() -> Vec<Entry> {
         .into_iter()
         .map(|r| {
             let addr = t.addr_of(&r, now);
-            let health = addr.as_ref().and_then(|a| t.health.get(a)).cloned().unwrap_or_default();
+            let health = addr
+                .as_ref()
+                .and_then(|a| t.health.get(a))
+                .cloned()
+                .unwrap_or_default();
             let hb = t.hb.get(&r.id).cloned();
-            Entry { relay: r, addr, health, hb }
+            Entry {
+                relay: r,
+                addr,
+                health,
+                hb,
+            }
         })
         .collect()
 }
@@ -298,12 +323,12 @@ pub fn list_json() -> Vec<Value> {
                 "enabled": r.enabled,
                 "source": if r.cli { "cli" } else { "db" },
                 "has_token": r.has_token,
-                "registered": hb.map_or(false, |h| h.fresh(now)),
+                "registered": hb.is_some_and(|h| h.fresh(now)),
                 "hb_at": hb.map(|h| h.at_ms),
                 "version": hb.map(|h| h.version.clone()),
                 "sessions": hb.map(|h| h.sessions),
                 "mbps": hb.map(|h| h.mbps),
-                "in_rotation": r.enabled && e.addr.as_ref().map_or(false, |a| snap.online.contains(a)),
+                "in_rotation": r.enabled && e.addr.as_ref().is_some_and(|a| snap.online.contains(a)),
                 "tcp_ok": h.tcp_ok,
                 "tcp_ms": h.tcp_ms,
                 "udp_ok": h.udp_ok,
@@ -345,10 +370,9 @@ pub fn normalize_addr(a: &str) -> Option<String> {
     if port == 0 {
         return None;
     }
-    if !host
-        .split('.')
-        .all(|l| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-    {
+    if !host.split('.').all(|l| {
+        !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }) {
         return None;
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
@@ -359,6 +383,7 @@ pub fn normalize_addr(a: &str) -> Option<String> {
 
 // ------------------------------------------------------------------ database
 
+/// A `Relay` from a `qrd_relay` row; missing columns fall back to defaults.
 fn row_to_relay(r: &sqlx::sqlite::SqliteRow) -> Relay {
     Relay {
         id: r.try_get("id").unwrap_or(0),
@@ -444,30 +469,35 @@ pub async fn update(db: &Database, id: i64, name: &str, addr: &str) -> ResultTyp
     let (name, addr) = (name.to_owned(), addr.to_owned());
     let now = crate::qrd::now_ms();
     db.with_conn(|mut c| async move {
-        Ok(sqlx::query("update qrd_relay set name=?, addr=?, updated_at=? where id=?")
-            .bind(&name)
-            .bind(&addr)
-            .bind(now)
-            .bind(id)
-            .execute(c.deref_mut())
-            .await?
-            .rows_affected()
-            > 0)
+        Ok(
+            sqlx::query("update qrd_relay set name=?, addr=?, updated_at=? where id=?")
+                .bind(&name)
+                .bind(&addr)
+                .bind(now)
+                .bind(id)
+                .execute(c.deref_mut())
+                .await?
+                .rows_affected()
+                > 0,
+        )
     })
     .await
 }
 
+/// Enables or disables relay `id`; `false` if there is no such relay.
 pub async fn set_enabled(db: &Database, id: i64, on: bool) -> ResultType<bool> {
     let now = crate::qrd::now_ms();
     db.with_conn(|mut c| async move {
-        Ok(sqlx::query("update qrd_relay set enabled=?, updated_at=? where id=?")
-            .bind(on as i64)
-            .bind(now)
-            .bind(id)
-            .execute(c.deref_mut())
-            .await?
-            .rows_affected()
-            > 0)
+        Ok(
+            sqlx::query("update qrd_relay set enabled=?, updated_at=? where id=?")
+                .bind(on as i64)
+                .bind(now)
+                .bind(id)
+                .execute(c.deref_mut())
+                .await?
+                .rows_affected()
+                > 0,
+        )
     })
     .await
 }
@@ -489,6 +519,8 @@ pub async fn remove(db: &Database, id: i64) -> ResultType<bool> {
     .await
 }
 
+/// Saves the latest probe results of the database relays to
+/// `qrd_relay_state`, where `QRDesk-utils` (a separate process) reads them.
 async fn store_health(db: &Database) {
     let rows: Vec<(i64, Health)> = entries()
         .into_iter()
@@ -530,13 +562,15 @@ pub async fn new_token(db: &Database, id: i64) -> ResultType<String> {
     let now = crate::qrd::now_ms();
     let n = db
         .with_conn(|mut c| async move {
-            Ok(sqlx::query("update qrd_relay set token_hash=?, updated_at=? where id=?")
-                .bind(hash)
-                .bind(now)
-                .bind(id)
-                .execute(c.deref_mut())
-                .await?
-                .rows_affected())
+            Ok(
+                sqlx::query("update qrd_relay set token_hash=?, updated_at=? where id=?")
+                    .bind(hash)
+                    .bind(now)
+                    .bind(id)
+                    .execute(c.deref_mut())
+                    .await?
+                    .rows_affected(),
+            )
         })
         .await?;
     if n == 0 {
@@ -549,13 +583,15 @@ pub async fn new_token(db: &Database, id: i64) -> ResultType<String> {
 pub async fn clear_token(db: &Database, id: i64) -> ResultType<bool> {
     let now = crate::qrd::now_ms();
     db.with_conn(|mut c| async move {
-        Ok(sqlx::query("update qrd_relay set token_hash=null, updated_at=? where id=?")
-            .bind(now)
-            .bind(id)
-            .execute(c.deref_mut())
-            .await?
-            .rows_affected()
-            > 0)
+        Ok(
+            sqlx::query("update qrd_relay set token_hash=null, updated_at=? where id=?")
+                .bind(now)
+                .bind(id)
+                .execute(c.deref_mut())
+                .await?
+                .rows_affected()
+                > 0,
+        )
     })
     .await
 }
@@ -627,10 +663,18 @@ pub async fn record_hb(db: &Database, relay: &Relay, hb: Hb) -> Option<String> {
 
 /// Parses a heartbeat body (from `relay_hb.rs`); `seen` is the request's source.
 pub fn parse_hb(v: &Value, seen: IpAddr, now_ms: i64) -> Result<Hb, &'static str> {
-    let port = v["port"].as_u64().filter(|p| (1..=65535).contains(p)).ok_or("bad_port")? as u16;
+    let port = v["port"]
+        .as_u64()
+        .filter(|p| (1..=65535).contains(p))
+        .ok_or("bad_port")? as u16;
     let ips = |k: &str| -> Vec<IpAddr> {
         v[k].as_array()
-            .map(|a| a.iter().take(16).filter_map(|x| x.as_str()?.parse::<IpAddr>().ok()).collect())
+            .map(|a| {
+                a.iter()
+                    .take(16)
+                    .filter_map(|x| x.as_str()?.parse::<IpAddr>().ok())
+                    .collect()
+            })
             .unwrap_or_default()
     };
     let mut addrs: Vec<IpAddr> = ips("v6").into_iter().filter(|i| i.is_ipv6()).collect();
@@ -651,7 +695,11 @@ pub fn parse_hb(v: &Value, seen: IpAddr, now_ms: i64) -> Result<Hb, &'static str
         udp: v["udp"].as_bool().unwrap_or(false),
         version,
         sessions: v["sessions"].as_u64().unwrap_or(0).min(1_000_000) as u32,
-        mbps: v["mbps"].as_f64().filter(|m| m.is_finite() && *m >= 0.0).unwrap_or(0.0).min(1e6),
+        mbps: v["mbps"]
+            .as_f64()
+            .filter(|m| m.is_finite() && *m >= 0.0)
+            .unwrap_or(0.0)
+            .min(1e6),
     })
 }
 
@@ -680,7 +728,12 @@ pub fn parse_rtt(v: &Value) -> Vec<(i64, u32)> {
         .as_array()
         .map(|a| {
             a.iter()
-                .filter_map(|x| Some((x.get(0)?.as_i64()?, x.get(1)?.as_u64().filter(|m| *m < 60_000)? as u32)))
+                .filter_map(|x| {
+                    Some((
+                        x.get(0)?.as_i64()?,
+                        x.get(1)?.as_u64().filter(|m| *m < 60_000)? as u32,
+                    ))
+                })
                 .take(RTT_MAX)
                 .collect()
         })
@@ -713,6 +766,8 @@ pub fn device_rtt(id: &str) -> Vec<(i64, u32)> {
         .unwrap_or_default()
 }
 
+/// Tracks relay `id`'s peak throughput: replaced by a higher value, or by
+/// the current one once the old peak is older than `PEAK_WINDOW_MS`.
 fn note_peak(id: i64, mbps: f64, now_ms: i64) {
     let mut p = PEAK.write().unwrap();
     let e = p.entry(id).or_insert((0.0, now_ms));
@@ -752,7 +807,9 @@ pub fn pick(ctl: &[(i64, u32)], peer: &[(i64, u32)]) -> Option<Pick> {
         if !e.relay.enabled {
             continue;
         }
-        let Some(addr) = e.addr.clone().filter(|a| snap.online.contains(a)) else { continue };
+        let Some(addr) = e.addr.clone().filter(|a| snap.online.contains(a)) else {
+            continue;
+        };
         let id = e.relay.id;
         let (Some(c), Some(p)) = (
             ctl.iter().find(|x| x.0 == id).map(|x| x.1),
@@ -762,7 +819,10 @@ pub fn pick(ctl: &[(i64, u32)], peer: &[(i64, u32)]) -> Option<Pick> {
         };
         let pen = load_penalty(id, e.hb.as_ref().filter(|h| h.fresh(crate::qrd::now_ms())));
         let score = c + p + pen;
-        let detail = format!("{id} score={score} (ctl {c}ms + peer {p}ms{})", if pen > 0 { " + load" } else { "" });
+        let detail = format!(
+            "{id} score={score} (ctl {c}ms + peer {p}ms{})",
+            if pen > 0 { " + load" } else { "" }
+        );
         scored.push((score, addr, detail));
     }
     scored.sort_by_key(|x| x.0);
@@ -985,12 +1045,14 @@ pub fn spawn(db: Database) {
     });
 }
 
+/// Tests: empties the process-wide table and republishes.
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     *TABLE.write().unwrap() = Table::default();
     publish();
 }
 
+/// Tests: sets the probe health of `addr` and republishes.
 #[cfg(test)]
 pub(crate) fn set_health_for_test(addr: &str, h: Health) {
     TABLE.write().unwrap().health.insert(addr.to_owned(), h);
@@ -1000,12 +1062,15 @@ pub(crate) fn set_health_for_test(addr: &str, h: Health) {
 /// Tests that touch the process-wide table take this lock.
 #[cfg(test)]
 pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Tests: lets `reload` run under `cargo test` (it is skipped otherwise).
 #[cfg(test)]
-pub(crate) static TEST_RELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static TEST_RELOAD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Holds TEST_LOCK with reloads on and a clean table; undone on drop.
 #[cfg(test)]
 pub(crate) struct TestGuard(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+/// Takes the guard: waits for `TEST_LOCK`, clears the table, enables reloads.
 #[cfg(test)]
 pub(crate) async fn test_guard() -> TestGuard {
     let g = TEST_LOCK.lock().await;
@@ -1028,12 +1093,27 @@ mod tests {
     #[test]
     fn addresses() {
         let n = |a: &str| normalize_addr(a);
-        assert_eq!(n("RD.Example.com:41117").as_deref(), Some("rd.example.com:41117"));
+        assert_eq!(
+            n("RD.Example.com:41117").as_deref(),
+            Some("rd.example.com:41117")
+        );
         assert_eq!(n(" 1.2.3.4:41117 ").as_deref(), Some("1.2.3.4:41117"));
-        assert_eq!(n("[2409:8a55::0001]:41117").as_deref(), Some("[2409:8a55::1]:41117"));
+        assert_eq!(
+            n("[2409:8a55::0001]:41117").as_deref(),
+            Some("[2409:8a55::1]:41117")
+        );
         for bad in [
-            "", "rd.example.com", "rd.example.com:0", "rd.example.com:70000", "2409::1:41117",
-            "rd example.com:1", "http://rd:1", "0.0.0.0:41117", "[::]:41117", "a..b:1", "-:",
+            "",
+            "rd.example.com",
+            "rd.example.com:0",
+            "rd.example.com:70000",
+            "2409::1:41117",
+            "rd example.com:1",
+            "http://rd:1",
+            "0.0.0.0:41117",
+            "[::]:41117",
+            "a..b:1",
+            "-:",
         ] {
             assert_eq!(n(bad), None, "{bad}");
         }
@@ -1059,17 +1139,33 @@ mod tests {
         assert_eq!(s.online, s.effective);
 
         // Down relays leave the rotation and caps; all down = all kept.
-        set_health_for_test("[2409::2]:41117", Health { tcp_ok: Some(false), ..Default::default() });
+        set_health_for_test(
+            "[2409::2]:41117",
+            Health {
+                tcp_ok: Some(false),
+                ..Default::default()
+            },
+        );
         assert_eq!(snapshot().online, vec!["rd.example.com:41117"]);
         set_health_for_test(
             "rd.example.com:41117",
-            Health { tcp_ok: Some(true), udp_ok: Some(true), ..Default::default() },
+            Health {
+                tcp_ok: Some(true),
+                udp_ok: Some(true),
+                ..Default::default()
+            },
         );
         let c = caps();
         assert_eq!(c.len(), 1);
         assert_eq!(c[0]["id"], -1);
         assert_eq!(c[0]["udp"], true);
-        set_health_for_test("rd.example.com:41117", Health { tcp_ok: Some(false), ..Default::default() });
+        set_health_for_test(
+            "rd.example.com:41117",
+            Health {
+                tcp_ok: Some(false),
+                ..Default::default()
+            },
+        );
         assert_eq!(snapshot().online.len(), 2);
 
         let l = list_json();
@@ -1086,7 +1182,10 @@ mod tests {
         reload(&db).await;
         assert_eq!(snapshot().effective, vec!["rd.example.com:41117"]);
         assert_eq!(find(&db, "spare").await.unwrap().map(|r| r.id), Some(id3));
-        assert_eq!(find(&db, &id3.to_string()).await.unwrap().map(|r| r.id), Some(id3));
+        assert_eq!(
+            find(&db, &id3.to_string()).await.unwrap().map(|r| r.id),
+            Some(id3)
+        );
         reset_for_test();
     }
 
@@ -1111,11 +1210,17 @@ mod tests {
         let hb = parse_hb(&body, "240e::5".parse().unwrap(), now).unwrap();
         assert_eq!(hb.addrs, vec!["2409:8a55::9".parse::<IpAddr>().unwrap()]);
         let r = find(&db, "st").await.unwrap().unwrap();
-        assert_eq!(record_hb(&db, &r, hb.clone()).await.as_deref(), Some("[2409:8a55::9]:41117"));
+        assert_eq!(
+            record_hb(&db, &r, hb.clone()).await.as_deref(),
+            Some("[2409:8a55::9]:41117")
+        );
         assert_eq!(snapshot().effective, vec!["[2409:8a55::9]:41117"]);
         assert_eq!(caps()[0]["addr"], "[2409:8a55::9]:41117");
         let l = list_json();
-        assert_eq!((l[0]["registered"].clone(), l[0]["sessions"].clone()), (json!(true), json!(2)));
+        assert_eq!(
+            (l[0]["registered"].clone(), l[0]["sessions"].clone()),
+            (json!(true), json!(2))
+        );
 
         // Nothing reported: the source address, if routable.
         let mut h2 = hb.clone();
@@ -1153,9 +1258,15 @@ mod tests {
         // Disabled relays are not picked.
         set_enabled(&db, b, false).await.unwrap();
         reload(&db).await;
-        assert_eq!(pick(&[(a, 50), (b, 10)], &[(a, 10), (b, 30)]).unwrap().addr, "10.0.0.1:41117");
+        assert_eq!(
+            pick(&[(a, 50), (b, 10)], &[(a, 10), (b, 30)]).unwrap().addr,
+            "10.0.0.1:41117"
+        );
 
-        assert_eq!(parse_rtt(&json!([[2, 30], [1, 10], [1, 50], ["x", 1], [3, 99999]])), vec![(1, 10), (2, 30)]);
+        assert_eq!(
+            parse_rtt(&json!([[2, 30], [1, 10], [1, 50], ["x", 1], [3, 99999]])),
+            vec![(1, 10), (2, 30)]
+        );
         set_device_rtt("dev1", vec![(1, 10)]);
         assert_eq!(device_rtt("dev1"), vec![(1, 10)]);
         let sa: SocketAddr = "192.0.2.1:5".parse().unwrap();

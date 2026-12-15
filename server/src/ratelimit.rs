@@ -374,6 +374,8 @@ impl LoginGuard {
         self.clear_at(name, ip, Instant::now())
     }
 
+    /// [`Self::clear`] at a given time (tests pass their own clock). Keeps at most
+    /// `TRUSTED_PER_NAME` trusted sources per account, dropping the oldest.
     fn clear_at(&self, name: &str, ip: IpAddr, now: Instant) {
         lock(&self.pairs).remove(&pair_key(name, ip));
         lock(&self.accounts).remove(name);
@@ -702,6 +704,7 @@ lazy_static::lazy_static! {
     /// asked about; over either, the answer says nobody is online.
     pub static ref ONLINE_REQS: RateLimiter =
         RateLimiter::new(ONLINE_REQS_PER_MIN, Duration::from_secs(60));
+    /// Doc 29 (29b B4): IDs asked about in OnlineRequest, per source.
     pub static ref ONLINE_IDS: RateLimiter =
         RateLimiter::new(ONLINE_IDS_PER_MIN, Duration::from_secs(60));
     /// ListPeers with a token that does not resolve, keyed by source IP.
@@ -764,7 +767,12 @@ mod tests {
     /// conngate (compiled into QRDeskRelay too) keeps its own copy.
     #[test]
     fn conngate_source_key_is_ip_key() {
-        for a in ["203.0.113.5", "::ffff:203.0.113.5", "2001:db8:1:2:3:4:5:6", "fe80::1"] {
+        for a in [
+            "203.0.113.5",
+            "::ffff:203.0.113.5",
+            "2001:db8:1:2:3:4:5:6",
+            "fe80::1",
+        ] {
             assert_eq!(crate::conngate::source_key(ip(a)), ip_key(ip(a)), "{a}");
         }
     }

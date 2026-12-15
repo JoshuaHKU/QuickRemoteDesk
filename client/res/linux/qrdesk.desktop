@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=QRDesk
+GenericName=Remote Desktop
+Comment=Remote Desktop
+Exec=qrdesk %u
+Icon=qrdesk
+Terminal=false
+Type=Application
+StartupNotify=true
+Categories=Network;RemoteAccess;GTK;
+Keywords=remote-control;remote-desktop;
+StartupWMClass=qrdesk

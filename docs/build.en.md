@@ -75,7 +75,26 @@ python build.py --portable --flutter --hwcodec --vram
 
 The output is the self-installing program `QRDesk-<version>-install.exe` (works both as installer and portable).
 
-### 2.4 Optional build-time variables
+### 2.4 Linux (Ubuntu 24.04 / 26.04, x86_64)
+
+Build on Ubuntu 24.04: the package then installs on both 24.04 and 26.04. One built on 26.04 needs a newer glibc and does not install on 24.04. If you only have 26.04, use a 24.04 container.
+
+```bash
+sudo apt install build-essential clang cmake ninja-build nasm yasm pkg-config git curl zip unzip \
+  python3 dpkg-dev meson autoconf automake libtool autoconf-archive m4 bison flex gperf \
+  libgtk-3-dev libxcb-randr0-dev libxdo-dev libxfixes-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+  libasound2-dev libpulse-dev libpam0g-dev libssl-dev libgstreamer1.0-dev \
+  libgstreamer-plugins-base1.0-dev libva-dev libdrm-dev libegl-dev libgles2-mesa-dev libgbm-dev \
+  libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libudev-dev libcap-dev libseccomp-dev \
+  libclang-dev llvm-dev libunwind-dev libayatana-appindicator3-dev
+cd client
+python3 build.py --flutter --hwcodec
+# Output: qrdesk_<version>+<build>_amd64.deb
+```
+
+The build script checks which glibc the result needs. `--drm` (reading the screen from the graphics card as root) is an experimental upstream feature that bypasses the desktop's screen-sharing prompt; the public release is built without it.
+
+### 2.5 Optional build-time variables
 
 | Variable | Purpose |
 |---|---|
@@ -84,7 +103,7 @@ The output is the self-installing program `QRDesk-<version>-install.exe` (works 
 
 With neither set, you get a generic client that does not check for updates and trusts only public certificates.
 
-### 2.5 Tests
+### 2.6 Tests
 
 ```bash
 cd client
@@ -95,9 +114,9 @@ cargo test --lib --features flutter -- qrd_ vdisplay video_qos http_client commo
 (cd ../server && cargo test)
 ```
 
-Some of the Rust tests read and write local configuration; when running them on a machine with QRDesk installed, set a temporary `HOME` (macOS) or `APPDATA` (Windows) to avoid changing the real configuration.
+Some of the Rust tests read and write local configuration; when running them on a machine with QRDesk installed, set a temporary `HOME` (macOS, Linux) or `APPDATA` (Windows) to avoid changing the real configuration.
 
-### 2.6 Release checks
+### 2.7 Release checks
 
 - The version number is in `client/flutter/pubspec.yaml` (`1.0.0+<build>`); the build number must strictly increase with every release; the version in `Cargo.toml` must match the main version.
-- Before signing, confirm the artifact is the one you just built: on macOS check `CFBundleVersion` in `Info.plist`, on Windows check the file version of `QRDesk.exe`.
+- Before signing, confirm the artifact is the one you just built: on macOS check `CFBundleVersion` in `Info.plist`, on Windows check the file version of `QRDesk.exe`, on Linux check `dpkg-deb -f <package> Version`.

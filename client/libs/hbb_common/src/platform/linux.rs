@@ -115,8 +115,19 @@ pub fn is_kde_session() -> bool {
 
 #[inline]
 pub fn is_gdm_user(username: &str) -> bool {
-    username == "gdm" || username == "sddm"
+    // QRDesk (doc 36 A.13): GDM 49+ runs its greeter as `gdm-greeter` (and `gdm-greeter-N`
+    // for further seats); Ubuntu 26.04 has it. Without this the greeter counted as a user
+    // session and a `--server` was started for it with a full user environment.
+    username == "gdm" || username == "sddm" || is_gdm_greeter_user(username)
     // || username == "lightgdm"
+}
+
+#[inline]
+fn is_gdm_greeter_user(username: &str) -> bool {
+    username == "gdm-greeter"
+        || username.strip_prefix("gdm-greeter-").map_or(false, |n| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 #[inline]
@@ -239,16 +250,21 @@ fn _get_values_of_seat0(indices: &[usize], ignore_gdm_wayland: bool) -> Vec<Stri
             }
             if let Some(sid) = line.split_whitespace().next() {
                 if is_active(sid) {
-                    let d = get_display_server_of_session(sid);
+                    // QRDesk (doc 36 A.13): the raw Type. `get_display_server_of_session` turns
+                    // "tty" and "unspecified" into "x11" (or $XDG_SESSION_TYPE), so upstream's
+                    // tty/unspecified check below it never fired: with seat0 at the greeter, GDM's
+                    // seatless manager session ("unspecified") or an SSH login ("tty") was taken
+                    // as an X11 desktop, and the server captured an empty Xwayland.
+                    let d = session_type_raw(sid);
+                    if d != DISPLAY_SERVER_WAYLAND && d != DISPLAY_SERVER_X11 {
+                        continue;
+                    }
                     if ignore_gdm_wayland {
                         if is_gdm_user(line.split_whitespace().nth(2).unwrap_or(""))
                             && d == DISPLAY_SERVER_WAYLAND
                         {
                             continue;
                         }
-                    }
-                    if d == "tty" || d == "unspecified" {
-                        continue;
                     }
                     return line_values(indices, line);
                 }
@@ -257,6 +273,74 @@ fn _get_values_of_seat0(indices: &[usize], ignore_gdm_wayland: bool) -> Vec<Stri
     }
 
     line_values(indices, "")
+}
+
+/// `loginctl show-session -p Type` as it is (lowercase), without the x11 fallback of
+/// `get_display_server_of_session`.
+fn session_type_raw(sid: &str) -> String {
+    run_loginctl(Some(vec!["show-session", "-p", "Type", sid]))
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .trim_start_matches("Type=")
+                .to_lowercase()
+        })
+        .unwrap_or_default()
+}
+
+/// QRDesk (doc 36 A.13): the first active graphical session of a logged-in (non-greeter) user
+/// that has no seat, e.g. the headless session GNOME Remote Login (gnome-remote-desktop) gives an
+/// RDP client. Used when seat0 only shows the greeter. Same `indices` as `get_values_of_seat0`.
+pub fn get_values_of_seatless_user_session(indices: &[usize]) -> Vec<String> {
+    if let Ok(output) = run_loginctl(None) {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if ignore_loginctl_line(line) {
+                continue;
+            }
+            let mut it = line.split_whitespace();
+            let (Some(sid), Some(_uid), Some(user)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            if is_gdm_user(user) {
+                continue;
+            }
+            if let Ok(o) = run_loginctl(Some(vec![
+                "show-session",
+                "-p",
+                "Type",
+                "-p",
+                "Class",
+                "-p",
+                "State",
+                "-p",
+                "Seat",
+                sid,
+            ])) {
+                if is_seatless_graphical_user(&String::from_utf8_lossy(&o.stdout)) {
+                    return line_values(indices, line);
+                }
+            }
+        }
+    }
+    line_values(indices, "")
+}
+
+/// `loginctl show-session -p Type -p Class -p State -p Seat` output of an active, seatless,
+/// graphical user session. Reads `Type` itself: `get_display_server_of_session` turns a tty
+/// (an SSH login) into "x11".
+fn is_seatless_graphical_user(props: &str) -> bool {
+    let get = |k: &str| {
+        props
+            .lines()
+            .find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix('=')))
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    };
+    matches!(get("Type").as_str(), "wayland" | "x11")
+        && get("Class") == "user"
+        && get("State") == "active"
+        && get("Seat").is_empty()
 }
 
 pub fn is_active(sid: &str) -> bool {
@@ -568,5 +652,40 @@ mod tests {
         assert_eq!(shell_quote("`id`"), "'`id`'");
         assert_eq!(shell_quote("a && b"), "'a && b'");
         assert_eq!(shell_quote("a | b"), "'a | b'");
+    }
+}
+
+#[cfg(test)]
+mod qrd_session_tests {
+    use super::*;
+
+    #[test]
+    fn gdm_greeter_users_are_greeters() {
+        assert!(is_gdm_user("gdm"));
+        assert!(is_gdm_user("sddm"));
+        assert!(is_gdm_user("gdm-greeter"));
+        assert!(is_gdm_user("gdm-greeter-2"));
+        assert!(!is_gdm_user("gdm-greeter-"));
+        assert!(!is_gdm_user("gdm-greeterx"));
+        assert!(!is_gdm_user("alice"));
+    }
+
+    #[test]
+    fn seatless_graphical_user_session() {
+        // As measured on the 26.04 test host: GNOME Remote Login session, then an SSH login.
+        let rdp = "Seat=\nType=wayland\nClass=user\nState=active\n";
+        assert!(is_seatless_graphical_user(rdp));
+        assert!(!is_seatless_graphical_user(
+            "Seat=\nType=tty\nClass=user\nState=active\n"
+        ));
+        assert!(!is_seatless_graphical_user(
+            "Seat=seat0\nType=wayland\nClass=user\nState=active\n"
+        ));
+        assert!(!is_seatless_graphical_user(
+            "Seat=\nType=wayland\nClass=greeter\nState=active\n"
+        ));
+        assert!(!is_seatless_graphical_user(
+            "Seat=\nType=wayland\nClass=user\nState=online\n"
+        ));
     }
 }

@@ -16,8 +16,7 @@ class _AboutState extends State<_About> {
       final buildDate = await bind.mainGetBuildDate();
       final fingerprint = await bind.mainGetFingerprint();
       final myId = await bind.mainGetMyId();
-      final serverVersion =
-          await bind.mainGetCommon(key: 'qrd-server-version');
+      final serverVersion = await bind.mainGetCommon(key: 'qrd-server-version');
       return {
         'serverVersion': serverVersion,
         'license': license,
@@ -35,8 +34,8 @@ class _AboutState extends State<_About> {
       // 11 #9: the server this client works with, "QRDeskServer 1.0.0 ·
       // host" (the version once the caps answer has been read).
       final serverVersion = data['serverVersion'].toString();
-      final serverHost = _qrdHostOnly(
-          bind.mainGetOptionSync(key: 'custom-rendezvous-server'));
+      final serverHost =
+          _qrdHostOnly(bind.mainGetOptionSync(key: 'custom-rendezvous-server'));
       final serverLine = [
         if (serverVersion.isNotEmpty) 'QRDeskServer $serverVersion',
         if (serverHost.isNotEmpty) serverHost,

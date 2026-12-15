@@ -64,7 +64,7 @@ use std::{
     str::FromStr,
     sync::{atomic::AtomicI64, mpsc as std_mpsc},
 };
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use system_shutdown;
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -77,6 +77,12 @@ const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // How long a rejection counts, so also how long a blocked address stays blocked. Longer
 // throttles enumeration harder; shorter limits collateral on whitelisted neighbours.
 const ID_WHITELIST_FAILURE_DECAY_MINUTES: i32 = 10;
+
+#[cfg(target_os = "linux")]
+lazy_static::lazy_static! {
+    /// Read once per `--server` (lsblk), not on every login.
+    static ref QRD_LINUX_LUKS: bool = crate::qrd_reboot_linux::linux_luks();
+}
 
 lazy_static::lazy_static! {
     // [0] password, [1] 2FA, [2] ID whitelist.
@@ -462,6 +468,32 @@ impl Subscriber for ConnInner {
 const TEST_DELAY_TIMEOUT: Duration = Duration::from_secs(1);
 const SEC30: Duration = Duration::from_secs(30);
 const H1: Duration = Duration::from_secs(3600);
+
+/// QRDesk (doc 36 A.20): whether a Wayland login screen is up that this process cannot serve.
+///
+/// When a desktop session ends, its `--server` (or the first one at the greeter) goes on answering
+/// for some seconds until the service has the greeter's `--server` up. So this waits before it says
+/// so: the service then ends this process, and the controller connects again by itself.
+#[cfg(target_os = "linux")]
+async fn login_screen_unsupported() -> bool {
+    /// Longer than `mutter::is_available` keeps a negative answer.
+    const WAIT: Duration = Duration::from_secs(12);
+    let start = Instant::now();
+    let mut waiting = false;
+    while crate::platform::linux::is_login_screen_wayland()
+        && (crate::platform::is_root() || !scrap::wayland::mutter::is_available())
+    {
+        if start.elapsed() >= WAIT {
+            return true;
+        }
+        if !waiting {
+            waiting = true;
+            log::info!("login screen: not served by this process, waiting for the one that does");
+        }
+        time::sleep(Duration::from_millis(500)).await;
+    }
+    false
+}
 const MILLI1: Duration = Duration::from_millis(1);
 const SEND_TIMEOUT_VIDEO: u64 = 12_000;
 const SEND_TIMEOUT_OTHER: u64 = SEND_TIMEOUT_VIDEO * 10;
@@ -2195,6 +2227,36 @@ impl Connection {
         } else {
             None
         };
+        // QRDesk (doc 36 A.12 item 3): a GNOME session with no monitor gets a temporary
+        // virtual one when capture starts; size it to this controller's main display, in
+        // pixels, with the controller's scale. While somebody else is connected it keeps the
+        // size it has for them.
+        #[cfg(target_os = "linux")]
+        if self.is_remote()
+            && !crate::platform::linux::is_x11()
+            && !other_controller_connected(self.inner.id(), &self.lr.my_id)
+        {
+            if let Some(c) = self.lr.qrd_client_display.as_ref() {
+                if let Some((px, scale)) =
+                    scrap::wayland::mutter::virtual_target_from(c.width, c.height, c.scale)
+                {
+                    scrap::wayland::mutter::set_virtual_target(px, scale);
+                    scrap::wayland::mutter::follow_target();
+                }
+            }
+        }
+        // QRDesk (doc 36 §5.2): log out; a LUKS disk is reported like FileVault without
+        // auth-restart (qrd_fv 1, qrd_authrestart 0): a restart leaves it offline.
+        #[cfg(target_os = "linux")]
+        {
+            if crate::qrd_logout::supported() {
+                platform_additions.insert("qrd_logout".into(), json!(true));
+            }
+            if *QRD_LINUX_LUKS {
+                platform_additions.insert("qrd_fv".into(), json!(1));
+                platform_additions.insert("qrd_authrestart".into(), json!(0));
+            }
+        }
         #[cfg(target_os = "macos")]
         if crate::platform::is_installed() {
             platform_additions.insert("is_installed".into(), json!(true));
@@ -2251,7 +2313,8 @@ impl Connection {
         #[cfg(target_os = "linux")]
         if self.is_remote() {
             let mut msg = "".to_string();
-            if crate::platform::linux::is_login_screen_wayland() {
+            // QRDesk (doc 36 A.15): the greeter `--server` serves the login screen through Mutter.
+            if login_screen_unsupported().await {
                 msg = crate::client::LOGIN_SCREEN_WAYLAND.to_owned()
             } else {
                 let dtype = crate::platform::linux::get_display_server();
@@ -2352,9 +2415,20 @@ impl Connection {
 
             try_activate_screen();
 
+            // QRDesk (doc 36 A.10): a locked GNOME session is unlocked once the peer is
+            // authenticated (we only get here then), before capture starts.
+            #[cfg(target_os = "linux")]
+            if self.is_remote() && !crate::platform::linux::is_x11() {
+                let _ =
+                    tokio::task::spawn_blocking(crate::platform::linux::unlock_for_remote_session)
+                        .await;
+            }
+
             match super::display_service::update_get_sync_displays_on_login().await {
                 Err(err) => {
-                    res.set_error(format!("{}", err));
+                    // QRDesk: the whole chain, so "connection refused" says what refused.
+                    log::error!("displays at login: {:#}", err);
+                    res.set_error(format!("{:#}", err));
                 }
                 Ok((displays, primary_display_idx)) => {
                     // For compatibility with old versions, we need to send the displays to the peer.
@@ -4194,13 +4268,27 @@ impl Connection {
                     Some(misc::Union::RestartRemoteDevice(_)) => {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         if self.restart {
+                            // QRDesk (doc 36 §5.2): Linux through the root service.
+                            #[cfg(target_os = "linux")]
+                            {
+                                let id = self.inner.id;
+                                tokio::spawn(async move {
+                                    match crate::qrd_reboot_linux::linux_reboot().await {
+                                        Ok(Ok(())) => log::info!("#{id} restart by the peer"),
+                                        Ok(Err(e)) => log::error!("#{id} restart failed: {e}"),
+                                        Err(e) => {
+                                            log::error!("#{id} restart: service unreachable: {e}")
+                                        }
+                                    }
+                                });
+                            }
                             // force_reboot, not work on linux vm and macos 14
-                            #[cfg(any(target_os = "linux", target_os = "windows"))]
+                            #[cfg(target_os = "windows")]
                             match system_shutdown::force_reboot() {
                                 Ok(_) => log::info!("Restart by the peer"),
                                 Err(e) => log::error!("Failed to restart: {}", e),
                             }
-                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            #[cfg(target_os = "macos")]
                             match system_shutdown::reboot() {
                                 Ok(_) => log::info!("Restart by the peer"),
                                 Err(e) => log::error!("Failed to restart: {}", e),
@@ -5082,6 +5170,48 @@ impl Connection {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn change_resolution(&mut self, d: Option<usize>, r: &Resolution) {
+        // QRDesk (doc 36 A.12 item 3): our Mutter virtual monitor is resized by recreating it.
+        #[cfg(target_os = "linux")]
+        if self.keyboard
+            && !crate::platform::linux::is_x11()
+            && scrap::wayland::mutter::request_virtual_resize(r.width as _, r.height as _)
+        {
+            log::info!(
+                "mutter: virtual monitor resize to {}x{} requested",
+                r.width,
+                r.height
+            );
+            return;
+        }
+        // QRDesk (doc 36 A.21): a real monitor on GNOME/Wayland is switched through Mutter.
+        #[cfg(target_os = "linux")]
+        if self.keyboard
+            && !crate::platform::linux::is_x11()
+            && scrap::wayland::mutter::is_available()
+        {
+            let Some(display) = display_service::get_display_info(d.unwrap_or(self.display_idx))
+            else {
+                return;
+            };
+            if display.name.is_empty() || r.width <= 0 || r.height <= 0 {
+                log::warn!(
+                    "mutter: resolution change to {}x{} ignored",
+                    r.width,
+                    r.height
+                );
+                return;
+            }
+            if (display.width, display.height) == (r.width, r.height) {
+                return;
+            }
+            display_service::set_last_changed_resolution(
+                &display.name,
+                (display.width, display.height),
+                (r.width, r.height),
+            );
+            scrap::wayland::mutter::request_mode(&display.name, r.width as _, r.height as _);
+            return;
+        }
         if self.keyboard {
             if let Ok(displays) = display_service::try_get_displays() {
                 let display_idx = d.unwrap_or(self.display_idx);
@@ -7165,6 +7295,26 @@ impl LinuxHeadlessHandle {
     }
 }
 
+/// Whether an authorised remote control connection exists.
+#[cfg(target_os = "linux")]
+pub fn has_remote_connection() -> bool {
+    AUTHED_CONNS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.conn_type == AuthConnType::Remote)
+}
+
+/// Whether another device than `peer_id` has an authorised remote control connection.
+#[cfg(target_os = "linux")]
+fn other_controller_connected(conn_id: i32, peer_id: &str) -> bool {
+    AUTHED_CONNS.lock().unwrap().iter().any(|c| {
+        c.conn_id != conn_id
+            && c.conn_type == AuthConnType::Remote
+            && c.session_key.peer_id != peer_id
+    })
+}
+
 extern "C" fn connection_shutdown_hook() {
     // https://stackoverflow.com/questions/35980148/why-does-an-atexit-handler-panic-when-it-accesses-stdout
     // Please make sure there is no print in the call stack
@@ -7469,12 +7619,15 @@ mod raii {
                 {
                     *WALLPAPER_REMOVER.lock().unwrap() = None;
                 }
+                // Before the modes are restored: nothing should record the monitors then.
+                #[cfg(target_os = "linux")]
+                scrap::wayland::pipewire::try_close_session();
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 display_service::restore_resolutions();
                 #[cfg(windows)]
                 let _ = virtual_display_manager::reset_all();
                 #[cfg(target_os = "linux")]
-                scrap::wayland::pipewire::try_close_session();
+                std::thread::spawn(crate::platform::linux::relock_after_remote_sessions);
             }
             Self::check_wake_lock();
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

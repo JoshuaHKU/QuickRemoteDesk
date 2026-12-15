@@ -87,7 +87,7 @@ U release list
   python3 release-tools/qrd-sign.py verify <发布公钥> manifest.json manifest.sig QRDesk-1.0.0-b38-macos.zip
   ```
 
-  `--min-from N` 让低于 build N 的设备不自动升级到这个版本（填一个比本次 build 小的数，例如第一个带 `QRD_RELEASE_PUBKEY` 编译的 build；写成本次的 build 号，现有设备就都收不到）；`--out` 指定输出目录。Windows 包是该 build 的 QRDesk 安装程序（.exe）。私钥文件要离线保存并备份：丢了就只能重新编译、逐台重装客户端。
+  `--min-from N` 让低于 build N 的设备不自动升级到这个版本（填一个比本次 build 小的数，例如第一个带 `QRD_RELEASE_PUBKEY` 编译的 build；写成本次的 build 号，现有设备就都收不到）；`--out` 指定输出目录。Windows 包是该 build 的 QRDesk 安装程序（.exe），Linux 包是该 build 的 `.deb`（`--platform linux-x64`）。私钥文件要离线保存并备份：丢了就只能重新编译、逐台重装客户端。
 
   **签名时刻 `issued_at`**：工具把签名时的 Unix 秒写进清单。build 35 及以后的清单必须带它，否则服务器（`release add` / `reissue`）和客户端都拒收；客户端还拒收超过 180 天、或比本机时间超前一天以上的清单。所以最新版发布满约 5 个月仍没有新版时，要用同一个安装包重新签名，再 `U release reissue` 续期（见 5.2），否则清单满 180 天后所有设备都不再接受它。清单字段和签名算法见 [architecture.md](architecture.md) 6.1 节。
 

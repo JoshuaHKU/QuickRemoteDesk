@@ -66,7 +66,9 @@ flate2 = "1.0"
 # hyper 0.14 / axum 0.5; it uses the rustls 0.20 / tokio-rustls 0.23 already in
 # Cargo.lock via sqlx, so this adds no further copy of rustls.
 axum-server = { version = "=0.4.7", features = ["tls-rustls"] }
-rustls = "0.20"
+# b51: the console's self-check after publishing a certificate (certrenew.rs)
+# looks at what it is served before validating it itself.
+rustls = { version = "0.20", features = ["dangerous_configuration"] }
 rustls-pemfile = "1"
 # doctor: chain and host-name checks of the TLS certificate (already in the lock via rustls 0.20).
 webpki = { version = "0.22", features = ["std"] }
@@ -83,6 +85,11 @@ sha1 = "0.10"
 sha2 = "0.10"
 # b47 (doc 22): the key-bound TLS certificate.
 rcgen = "0.13"
+# b51 (doc 34 §4): reading certificates for the console (already in the lock via rcgen).
+x509-parser = "0.16"
+# ACME (doc 34 §5.7): JWS ES256 signing; public roots for Let's Encrypt chains.
+ring = "0.17"
+webpki-roots = "0.25"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 # https://github.com/rustdesk/rustdesk-server-pro/issues/189, using native-tls for better tls support
@@ -96,6 +103,8 @@ rustls021 = { package = "rustls", version = "0.21", features = ["dangerous_confi
 rustls-native-certs = "0.6"
 
 [dev-dependencies]
+# certificate_renewal_flow signs the console's CSR like qrd-ca.sh would.
+rcgen = { version = "0.13", features = ["x509-parser"] }
 # Tests look at the certificate a server sends (tls_tests: key-bound certificate).
 rustls = { version = "0.20", features = ["dangerous_configuration"] }
 tokio-rustls = "0.23"

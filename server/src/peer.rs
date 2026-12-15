@@ -11,15 +11,12 @@ use serde_derive::{Deserialize, Serialize};
 use std::{collections::HashMap, collections::HashSet, net::SocketAddr, sync::Arc, time::Instant};
 
 type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
-type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
 type IpChangesMap = HashMap<String, (Instant, HashMap<String, i32>)>;
 lazy_static::lazy_static! {
     /// Per source IP: (key registrations in the current `IP_BLOCK_DUR` window,
     /// when the last one came) and (distinct IDs registered within a day, when
     /// last updated). Used by `check_ip_blocker` to throttle RegisterPk floods.
     pub(crate) static ref IP_BLOCKER: Mutex<IpBlockMap> = Default::default();
-    /// Upstream leftover: nothing in this server reads or writes it.
-    pub(crate) static ref USER_STATUS: RwLock<UserStatusMap> = Default::default();
     /// Per device ID: when the current `IP_CHANGE_DUR` window started and how
     /// often each IP registered it in that window (the console's `ip-changes`).
     pub(crate) static ref IP_CHANGES: Mutex<IpChangesMap> = Default::default();
@@ -488,16 +485,19 @@ impl PeerMap {
             let (true, Some(user)) = (*on, r.user.as_deref()) else {
                 continue;
             };
-            cands_of.entry(user).or_default().push(crate::qrd::Candidate {
-                id: r.id.clone(),
-                public_ip: rip.clone(),
-                nics: nics.clone(),
-                can_proxy: st
-                    .caps
-                    .as_array()
-                    .map(|a| a.iter().any(|x| x.as_str() == Some("wake_proxy")))
-                    .unwrap_or(false),
-            });
+            cands_of
+                .entry(user)
+                .or_default()
+                .push(crate::qrd::Candidate {
+                    id: r.id.clone(),
+                    public_ip: rip.clone(),
+                    nics: nics.clone(),
+                    can_proxy: st
+                        .caps
+                        .as_array()
+                        .map(|a| a.iter().any(|x| x.as_str() == Some("wake_proxy")))
+                        .unwrap_or(false),
+                });
         }
         let mut out = Vec::with_capacity(live.len());
         for (row, stored, nics, online, last_reg_ms, ip) in live.iter() {
@@ -534,13 +534,6 @@ impl PeerMap {
             });
         }
         out
-    }
-
-    /// Whether device `id` is in the in-memory map (registered or looked up
-    /// since start-up).
-    #[inline]
-    pub(crate) async fn is_in_memory(&self, id: &str) -> bool {
-        self.map.read().await.contains_key(id)
     }
 }
 
@@ -599,9 +592,8 @@ mod qrd_wakeable_tests {
             .unwrap();
         let ua = db.insert_user("wa", "x", false).await.unwrap();
         let ub = db.insert_user("wb", "x", false).await.unwrap();
-        let nic = |ip: &str| {
-            serde_json::json!({"mac": "aa:bb:cc:dd:ee:01", "ipv4": ip, "prefix": 24})
-        };
+        let nic =
+            |ip: &str| serde_json::json!({"mac": "aa:bb:cc:dd:ee:01", "ipv4": ip, "prefix": 24});
         let info = |ip: &str, proxy: bool| {
             serde_json::to_string(&PeerInfo {
                 ip: "203.0.113.9".into(),

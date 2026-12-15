@@ -46,6 +46,7 @@ Future<void> qrdCollapseCm() async {
   if (gFFI.chatModel.isShowCMSidePage) {
     await gFFI.chatModel.toggleCMSidePage();
   }
+  _barDragged = false;
   qrdCmCollapsed.value = true;
   await qrdSyncMacWindowButtons();
   final pos = await _savedBarPos();
@@ -100,6 +101,15 @@ void qrdMarkCmExpanded() {
 
 Timer? _saveBarTimer;
 
+/// Linux：收起后用户拖动过小条。
+bool _barDragged = false;
+
+/// Linux 的 window_manager 只发 move，不发 moved，而且程序自己摆放窗口时也会发，
+/// 所以只在用户拖动过小条之后才记位置。
+void qrdOnCmWindowMove() {
+  if (isLinux && _barDragged) qrdOnCmWindowMoved();
+}
+
 /// 收起状态下窗口被拖动后记住位置（拖动时 move 事件很密，延后写一次）。
 void qrdOnCmWindowMoved() {
   if (!qrdCmCollapsed.value) return;
@@ -112,6 +122,7 @@ void qrdOnCmWindowMoved() {
   });
 }
 
+/// 收起小条上次保存的位置；没有保存、无法解析或已不在任何屏幕可见区内时为 null。
 Future<Offset?> _savedBarPos() async {
   final v = bind.mainGetLocalOption(key: kOptionQrdCmBarPos).split(',');
   if (v.length != 2) return null;
@@ -147,6 +158,7 @@ Future<void> qrdSyncMacWindowButtons() async {
 
 /// 鼠标 / 键盘 / 剪贴板 / 文件四个“正在使用”小图标，自己每半秒刷新一次以便熄灭。
 class QrdActivityIcons extends StatefulWidget {
+  /// 返回此刻亮着的活动位集（kQrdAct*）。
   final int Function(DateTime now) activeKinds;
   final Color activeColor;
   final Color idleColor;
@@ -239,7 +251,10 @@ class QrdCmCollapsedBar extends StatelessWidget {
       color: Theme.of(context).colorScheme.background,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onPanStart: (_) => windowManager.startDragging(),
+        onPanStart: (_) {
+          _barDragged = true;
+          windowManager.startDragging();
+        },
         onTap: qrdExpandCm,
         child: Container(
           decoration: BoxDecoration(

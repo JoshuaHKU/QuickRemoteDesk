@@ -123,7 +123,9 @@ impl Display {
         self.0.primary
     }
 
+    /// QRDesk (doc 36 A.21): the connector of a monitor recorded through Mutter. Empty for
+    /// portal streams and our virtual monitor.
     pub fn name(&self) -> String {
-        "".to_owned()
+        self.0.connector().unwrap_or_default()
     }
 }

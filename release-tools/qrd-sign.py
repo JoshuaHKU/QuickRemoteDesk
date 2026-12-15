@@ -10,7 +10,7 @@ reinstalling every client by hand.
 
   qrd-sign.py keygen <key-file>          new key (0600 file, refuses to overwrite)
   qrd-sign.py pubkey <key-file>          public key, base64 (for QRD_RELEASE_PUBKEY)
-  qrd-sign.py sign <key-file> <package> --platform macos-arm64|windows-x64
+  qrd-sign.py sign <key-file> <package> --platform macos-arm64|windows-x64|linux-x64
         --version 1.0.0 --build 38 [--channel stable|test] [--min-from 0]
         [--notes-zh ..] [--notes-en ..] [--out DIR] [--no-macos-requirement]
   qrd-sign.py verify <pubkey-b64> <manifest.json> <manifest.sig> [<package>]
@@ -62,7 +62,7 @@ try:
 except ImportError:
     sys.exit("needs the 'cryptography' package: python3 -m pip install cryptography")
 
-PLATFORMS = ("macos-arm64", "windows-x64")
+PLATFORMS = ("macos-arm64", "windows-x64", "linux-x64")
 FILE_RE = re.compile(r"^[A-Za-z0-9._+-]{1,128}$")
 
 
@@ -111,6 +111,19 @@ def cmd_keygen(a):
 
 def cmd_pubkey(a):
     print(pub_b64(load_key(a.key)))
+
+
+def check_deb(pkg, version, build):
+    """The client refuses a .deb whose package name or version differ from the manifest."""
+    if pkg.suffix != ".deb":
+        die("a linux package must be a .deb")
+    if not shutil.which("dpkg-deb"):
+        print("WARNING: no dpkg-deb here, the package name and version were not checked", file=sys.stderr)
+        return
+    for field, want in (("Package", "qrdesk"), ("Version", f"{version}+{build}")):
+        got = subprocess.run(["dpkg-deb", "-f", str(pkg), field], capture_output=True, text=True).stdout.strip()
+        if got != want:
+            die(f"{field} in {pkg.name} is {got!r}, not {want!r}")
 
 
 def macos_requirement(pkg, version, build, allow_missing):
@@ -185,6 +198,8 @@ def cmd_sign(a):
         req = macos_requirement(p, a.version, a.build, a.no_macos_requirement)
         if req:
             m["macos_requirement"] = req
+    if a.platform.startswith("linux"):
+        check_deb(p, a.version, a.build)
     raw = json.dumps(m, ensure_ascii=False, indent=2).encode() + b"\n"
     sig = base64.b64encode(sk.sign(message(raw))).decode()
     out = pathlib.Path(a.out or p.parent / f"release-{a.platform}-{a.build}")

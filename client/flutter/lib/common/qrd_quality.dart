@@ -5,6 +5,7 @@
 
 /// One second of what the viewer knows about the stream.
 class QrdQualitySample {
+  /// Round-trip delay the session reports, in ms; null when unknown.
   final int? delayMs;
 
   /// Lowest frame rate over the displays shown, null when unknown.
@@ -82,7 +83,10 @@ QrdQualityLevel qrdQualityLevel(QrdQualitySample s) {
 /// Turns the stream of samples into hint keys (translation keys), at most one
 /// of each kind a minute.
 class QrdDegradeDetector {
+  /// How long the frame rate must stay low before the hint is given.
   static const lowFpsHold = Duration(seconds: 5);
+
+  /// Each kind of hint at most once per this long.
   static const throttle = Duration(seconds: 60);
 
   DateTime? _lowSince;

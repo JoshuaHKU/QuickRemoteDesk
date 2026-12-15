@@ -22,8 +22,16 @@ pub trait Provider: Send + Sync {
     async fn zones(&self) -> ResultType<Vec<String>>;
     /// The records named `rr` of type `rtype` in `zone`.
     async fn get(&self, zone: &str, rr: &str, rtype: &str) -> ResultType<Vec<Record>>;
-    async fn create(&self, zone: &str, rr: &str, rtype: &str, value: &str, ttl: i64)
-        -> ResultType<()>;
+    /// Adds a record `rr` of type `rtype` in `zone` pointing at `value`.
+    async fn create(
+        &self,
+        zone: &str,
+        rr: &str,
+        rtype: &str,
+        value: &str,
+        ttl: i64,
+    ) -> ResultType<()>;
+    /// Points the existing record `rec` (from `get`) at `value`.
     async fn update(
         &self,
         zone: &str,
@@ -33,6 +41,9 @@ pub trait Provider: Send + Sync {
         value: &str,
         ttl: i64,
     ) -> ResultType<()>;
+    /// Removes the record `rec` (from `get`). ACME DNS-01 uses it to clean
+    /// up its `_acme-challenge` TXT records (doc 34 §5.7).
+    async fn delete(&self, zone: &str, rec: &Record) -> ResultType<()>;
 }
 
 /// A provider we can talk to.

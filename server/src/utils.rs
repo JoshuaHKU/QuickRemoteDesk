@@ -10,6 +10,7 @@ use std::{
     process, str,
 };
 
+/// Prints the command overview (also shown for an unknown command).
 fn print_help() {
     println!(
         "Usage:
@@ -136,6 +137,7 @@ fn error_then_help(msg: &str) {
     print_help();
 }
 
+/// `genkeypair`: prints a new Ed25519 key pair in base64.
 fn gen_keypair() {
     let (pk, sk) = sign::gen_keypair();
     let public_key = base64::encode(pk);
@@ -144,6 +146,8 @@ fn gen_keypair() {
     println!("Secret Key:  {secret_key}");
 }
 
+/// `validatekeypair`: checks that both keys decode and that the secret key
+/// belongs to the public key.
 fn validate_keypair(pk: &str, sk: &str) -> ResultType<()> {
     let sk1 = base64::decode(sk);
     if sk1.is_err() {
@@ -184,6 +188,8 @@ fn validate_keypair(pk: &str, sk: &str) -> ResultType<()> {
     Ok(())
 }
 
+/// Tries a TCP connection to `address:port` and prints OK with the time, or
+/// the failure.
 fn doctor_tcp(address: std::net::IpAddr, port: &str, desc: &str) {
     let start = std::time::Instant::now();
     let conn = format!("{address}:{port}");
@@ -200,6 +206,8 @@ fn doctor_tcp(address: std::net::IpAddr, port: &str, desc: &str) {
     }
 }
 
+/// Remote doctor for one address: reverse DNS (compared with the name given,
+/// if any) and a TCP check of each port of base port `base`.
 fn doctor_ip(server_ip_address: std::net::IpAddr, server_address: Option<&str>, base: u16) {
     println!("\nChecking IP address: {server_ip_address}");
     println!("Is IPV4: {}", server_ip_address.is_ipv4());
@@ -269,6 +277,8 @@ fn doctor_base_port(args: &[String]) -> u16 {
     }
 }
 
+/// `doctor <server-address>`: resolves a name (or takes an IP) and runs
+/// [`doctor_ip`] on every address found.
 fn doctor(server_address_unclean: &str, base: u16) {
     let server_address3 = server_address_unclean.trim();
     let server_address2 = server_address3.to_lowercase();
@@ -305,6 +315,7 @@ fn data_dir() -> String {
     std::env::var("QRD_DATA").unwrap_or_else(|_| DEFAULT_DATA_DIR.to_owned())
 }
 
+/// The login name of `uid` from the password database.
 #[cfg(unix)]
 fn user_name_of(uid: u32) -> Option<String> {
     // SAFETY: getpwuid returns a pointer into static storage or NULL; we copy
@@ -322,6 +333,7 @@ fn user_name_of(uid: u32) -> Option<String> {
     }
 }
 
+/// The uid of login `name`, if such a user exists.
 #[cfg(unix)]
 fn uid_of(name: &str) -> Option<u32> {
     let c = std::ffi::CString::new(name).ok()?;
@@ -440,6 +452,8 @@ fn notify_server() {
     }
 }
 
+/// Whether `pid` is a QRDeskServer process (by `/proc/<pid>/comm`, else
+/// `ps`), so a stale PID file never makes us signal an unrelated process.
 #[cfg(unix)]
 fn is_server_process(pid: i32) -> bool {
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
@@ -506,6 +520,7 @@ impl Done {
         }
     }
 
+    /// One line, and the running server should be told.
     fn notify(line: impl Into<String>) -> Self {
         Done {
             lines: vec![line.into()],
@@ -514,6 +529,7 @@ impl Done {
         }
     }
 
+    /// The given lines, or `empty` as the only line when there are none.
     fn lines(lines: Vec<String>, empty: &str) -> Self {
         if lines.is_empty() {
             Done::say(empty)
@@ -580,6 +596,8 @@ fn db_url() -> String {
 /// `--migrate`: allow this CLI to upgrade the schema (never by default).
 static ALLOW_MIGRATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Opens the server database for a CLI command (migrating only with
+/// `--migrate`); exits with a message when it cannot.
 async fn open_db() -> qrdeskserver::database::Database {
     let url = db_url();
     let allow = ALLOW_MIGRATE.load(std::sync::atomic::Ordering::Relaxed);
@@ -647,6 +665,9 @@ async fn user_command(args: &[String]) {
     finish(user_run(&db, args, &new_password).await);
 }
 
+/// `user ...`: list, add, passwd, enable/disable, delete, admin on/off and
+/// device binding of accounts; the password source is injected so tests
+/// need no prompt.
 async fn user_run(
     db: &qrdeskserver::database::Database,
     args: &[String],
@@ -655,7 +676,10 @@ async fn user_run(
     use qrdeskserver::account;
 
     let sub = args.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
-    if matches!(sub.as_str(), "add" | "passwd" | "disable" | "enable" | "delete" | "admin") {
+    if matches!(
+        sub.as_str(),
+        "add" | "passwd" | "disable" | "enable" | "delete" | "admin"
+    ) {
         primary_only(db).await?;
     }
     match sub.as_str() {
@@ -813,6 +837,7 @@ async fn token_command(args: &[String]) {
     finish(token_run(&db, args).await);
 }
 
+/// `token ...`: lists or revokes login and device tokens.
 async fn token_run(db: &qrdeskserver::database::Database, args: &[String]) -> CliResult {
     use qrdeskserver::database::TokenSelector;
     let sub = args.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
@@ -862,6 +887,9 @@ async fn token_run(db: &qrdeskserver::database::Database, args: &[String]) -> Cl
 
 // ---------------------------------------------------------------- doctor (local)
 
+/// `doctor [local]`: self-checks of this installation for the admin: file
+/// ownership, default admin password, database, TLS certificates, HTTPS API
+/// and outbound connections.
 #[tokio::main(flavor = "current_thread")]
 async fn doctor_local(args: &[String]) {
     let flag = |name: &str| -> Option<String> {
@@ -936,13 +964,20 @@ async fn doctor_local(args: &[String]) {
 
     // HTTPS API.
     // Rollout check: certificate (and CA) in place before any legacy 1.8 client.
-    let cert = flag("--cert").unwrap_or_else(qrdeskserver::listener::tls_cert_path);
-    let key = flag("--key").unwrap_or_else(qrdeskserver::listener::tls_key_path);
+    // b51: the pair the server uses (console-managed data/tls/live first).
+    let (cert_in_use, key_in_use) = qrdeskserver::listener::tls_paths();
+    let cert = flag("--cert").unwrap_or_else(|| cert_in_use.display().to_string());
+    let key = flag("--key").unwrap_or_else(|| key_in_use.display().to_string());
     // b47: --host takes a domain or an IP address (--domain kept as an alias).
     let host = flag("--host").or_else(|| flag("--domain"));
     let host_is_ip = host
         .as_deref()
-        .map(|h| h.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok())
+        .map(|h| {
+            h.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .is_ok()
+        })
         .unwrap_or(false);
     let domain = if host_is_ip { None } else { host.clone() };
     let ca = flag("--ca");
@@ -1006,10 +1041,17 @@ fn doctor_pinned() {
             Err(e) => println!("  WRONG  {e} (restart the server to make a new one)"),
         },
     }
-    println!("  OK     SHA-256 fingerprint {}", qrd_tlspin::fingerprint(&cert));
-    println!("         (compare with the browser's certificate details when opening the console by IP)");
+    println!(
+        "  OK     SHA-256 fingerprint {}",
+        qrd_tlspin::fingerprint(&cert)
+    );
+    println!(
+        "         (compare with the browser's certificate details when opening the console by IP)"
+    );
 }
 
+/// Lists established connections (via `ss`) to the upstream vendor's hosts;
+/// a self-hosted server is expected to have none.
 fn doctor_outbound() {
     let out = match std::process::Command::new("ss").args(["-tnp"]).output() {
         Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -1142,6 +1184,8 @@ fn release_pubkey(flag: Option<String>) -> Result<String, CliError> {
     Ok(pk)
 }
 
+/// `audit`, `peer` and `release` commands (release changes are refused on a
+/// backup server).
 async fn qrd_run(db: &qrdeskserver::database::Database, args: &[String]) -> CliResult {
     use qrdeskserver::{qrd, qrd_update};
 
@@ -1272,6 +1316,8 @@ async fn cluster_command(args: &[String]) {
     finish(cluster_run(&db, args).await);
 }
 
+/// `cluster status|resync`: the primary/backup mirroring state, or clearing
+/// the mirror cursor so the next pull starts over.
 async fn cluster_run(db: &qrdeskserver::database::Database, args: &[String]) -> CliResult {
     use qrdeskserver::cluster::{net::CURSOR_KEY, store};
     let sub = args.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
@@ -1295,8 +1341,15 @@ async fn cluster_run(db: &qrdeskserver::database::Database, args: &[String]) -> 
                         _ => "primary (not started since the upgrade)",
                     }
                 ),
-                format!("peer:         {}", st["peer"].as_str().unwrap_or("(none: single server)")),
-                format!("state:        {}  (as of {})", st["state"].as_str().unwrap_or("-"), ms("since")),
+                format!(
+                    "peer:         {}",
+                    st["peer"].as_str().unwrap_or("(none: single server)")
+                ),
+                format!(
+                    "state:        {}  (as of {})",
+                    st["state"].as_str().unwrap_or("-"),
+                    ms("since")
+                ),
                 format!("last pull ok: {}", ms("last_ok")),
                 format!("last change:  {}", ms("last_change")),
                 format!("applied:      {}", st["applied"].as_u64().unwrap_or(0)),
@@ -1329,6 +1382,8 @@ async fn relay_command(args: &[String]) {
     finish(relay_run(&db, args).await);
 }
 
+/// `relay ...`: lists, adds or re-addresses, enables/disables, removes and
+/// probes (`test`) relays; changes are refused on a backup server.
 async fn relay_run(db: &qrdeskserver::database::Database, args: &[String]) -> CliResult {
     use qrdeskserver::relays;
     let sub = args.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
@@ -1346,7 +1401,10 @@ async fn relay_run(db: &qrdeskserver::database::Database, args: &[String]) -> Cl
         "list" => {
             let all = relays::load(db).await.map_err(fail)?;
             if all.is_empty() {
-                return Ok(Done::lines(vec!["(no relays in the table; -r relays are in the service file)".into()], ""));
+                return Ok(Done::lines(
+                    vec!["(no relays in the table; -r relays are in the service file)".into()],
+                    "",
+                ));
             }
             let state = relay_states(db).await;
             let mut lines = vec![];
@@ -1362,7 +1420,11 @@ async fn relay_run(db: &qrdeskserver::database::Database, args: &[String]) -> Cl
                         (Some(false), _) => "down".into(),
                         _ => "-".into(),
                     },
-                    match st.2 { Some(true) => "yes", Some(false) => "no", None => "-" },
+                    match st.2 {
+                        Some(true) => "yes",
+                        Some(false) => "no",
+                        None => "-",
+                    },
                     ms_time(st.3),
                 ));
             }
@@ -1388,7 +1450,9 @@ async fn relay_run(db: &qrdeskserver::database::Database, args: &[String]) -> Cl
                 Ok(Done::notify(format!("OK: {n} {addr} added")))
             } else {
                 let r = target(&all)?;
-                relays::update(db, r.id, &r.name, &addr).await.map_err(fail)?;
+                relays::update(db, r.id, &r.name, &addr)
+                    .await
+                    .map_err(fail)?;
                 Ok(Done::notify(format!("OK: {n} -> {addr}")))
             }
         }
@@ -1418,7 +1482,10 @@ async fn relay_run(db: &qrdeskserver::database::Database, args: &[String]) -> Cl
             let ms = relays::probe_tcp(&addr).await;
             let udp = ms.is_some() && relays::probe_kcp(&addr).await;
             let line = match ms {
-                Some(ms) => format!("{addr}: TCP {ms} ms, KCP (UDP) {}", if udp { "ok" } else { "no answer" }),
+                Some(ms) => format!(
+                    "{addr}: TCP {ms} ms, KCP (UDP) {}",
+                    if udp { "ok" } else { "no answer" }
+                ),
                 None => format!("{addr}: TCP connect failed"),
             };
             if ms.is_some() {
@@ -1475,7 +1542,9 @@ async fn idsrv_run(db: &qrdeskserver::database::Database, args: &[String]) -> Cl
         }
         "add" | "edit" => {
             let Some(a) = args.get(4) else {
-                return Err(usage("idsrv add|edit needs <name> <host:port> [https://api]"));
+                return Err(usage(
+                    "idsrv add|edit needs <name> <host:port> [https://api]",
+                ));
             };
             let api = args.get(5).cloned().unwrap_or_default();
             let (n, addr, api) = idsrv::check(&name, a, &api).map_err(why)?;
@@ -1490,7 +1559,9 @@ async fn idsrv_run(db: &qrdeskserver::database::Database, args: &[String]) -> Cl
                 let Some(r) = existing else {
                     return Err(fail(format!("no ID server called {n}")));
                 };
-                idsrv::update(db, r.id, &n, &addr, &api).await.map_err(fail)?;
+                idsrv::update(db, r.id, &n, &addr, &api)
+                    .await
+                    .map_err(fail)?;
                 Ok(Done::notify(format!("OK: {n} -> {addr}")))
             }
         }
@@ -1517,13 +1588,19 @@ async fn relay_states(
     use sqlx::Row;
     use std::ops::DerefMut;
     db.with_conn(|mut c| async move {
-        let rows = sqlx::query("select relay_id, probe_ok, probe_ms, udp, probe_at from qrd_relay_state")
-            .fetch_all(c.deref_mut())
-            .await?;
+        let rows =
+            sqlx::query("select relay_id, probe_ok, probe_ms, udp, probe_at from qrd_relay_state")
+                .fetch_all(c.deref_mut())
+                .await?;
         Ok(rows
             .iter()
             .map(|r| {
-                let b = |k: &str| r.try_get::<Option<i64>, _>(k).ok().flatten().map(|v| v != 0);
+                let b = |k: &str| {
+                    r.try_get::<Option<i64>, _>(k)
+                        .ok()
+                        .flatten()
+                        .map(|v| v != 0)
+                };
                 (
                     r.try_get::<i64, _>("relay_id").unwrap_or(0),
                     (
@@ -1540,12 +1617,20 @@ async fn relay_states(
     .unwrap_or_default()
 }
 
+/// Milliseconds since the epoch as local "YYYY-MM-DD HH:MM:SS"; "-" if unset.
 fn ms_time(ms: Option<i64>) -> String {
     ms.and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
-        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
         .unwrap_or_else(|| "-".to_owned())
 }
 
+/// `ddns ...` and `admin-allow ...`: the DDNS configurations and the console's
+/// address allow-list; `secret` supplies a provider secret for `ddns secret`
+/// (prompted in real use, fixed in tests).
 async fn ddns_run(
     db: &qrdeskserver::database::Database,
     args: &[String],
@@ -1583,7 +1668,10 @@ async fn ddns_run(
                     )));
                 };
                 let note = args[4.min(args.len())..].join(" ");
-                if admin::allow_add(db, &n.to_string(), &note).await.map_err(fail)? {
+                if admin::allow_add(db, &n.to_string(), &note)
+                    .await
+                    .map_err(fail)?
+                {
                     Ok(Done::notify(format!("OK: {n} added")))
                 } else {
                     Err(fail(format!("{n} is already listed")))
@@ -1593,7 +1681,9 @@ async fn ddns_run(
                 let Some(raw) = args.get(3) else {
                     return Err(usage("admin-allow rm needs <address|range>"));
                 };
-                let key = admin::lan_entry(raw).map(|n| n.to_string()).unwrap_or_else(|| raw.clone());
+                let key = admin::lan_entry(raw)
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| raw.clone());
                 if admin::allow_remove(db, &key).await.map_err(fail)? {
                     Ok(Done::notify(format!("OK: {key} removed")))
                 } else {
@@ -1629,7 +1719,10 @@ async fn ddns_run(
                 ));
             }
             if !c.v4.active() && !c.v6.active() {
-                lines.push(format!("{:<16} {:<8} (no domains: updates nothing)", c.name, c.provider));
+                lines.push(format!(
+                    "{:<16} {:<8} (no domains: updates nothing)",
+                    c.name, c.provider
+                ));
             }
         }
         return Ok(Done::lines(lines, "(no DDNS configuration)"));
@@ -1646,7 +1739,10 @@ async fn ddns_run(
                     "{name:<10} {ip:<40} /{:<3} {:<10} pref={:<8}{}",
                     a["prefix"],
                     a["kind"].as_str().unwrap_or(""),
-                    a["preferred"].as_i64().map(|x| x.to_string()).unwrap_or_else(|| "forever".into()),
+                    a["preferred"]
+                        .as_i64()
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| "forever".into()),
                     if ip == auto { "  <- auto" } else { "" }
                 ));
             }
@@ -1656,13 +1752,19 @@ async fn ddns_run(
                 "{:<10} {:<40} {}",
                 a["iface"].as_str().unwrap_or(""),
                 a["ip"].as_str().unwrap_or(""),
-                if a["public"].as_bool() == Some(true) { "public" } else { "not public" }
+                if a["public"].as_bool() == Some(true) {
+                    "public"
+                } else {
+                    "not public"
+                }
             ));
         }
         return Ok(Done::lines(lines, "(no addresses)"));
     }
     let Some(name) = args.get(3) else {
-        return Err(usage("ddns <list|ifaces|show|secret|test|update-now|enable|disable|rm> <name>"));
+        return Err(usage(
+            "ddns <list|ifaces|show|secret|test|update-now|enable|disable|rm> <name>",
+        ));
     };
     let Some(c) = ddns::by_name(db, name).await.map_err(fail)? else {
         return Err(fail(format!("no DDNS configuration '{name}'")));
@@ -1696,8 +1798,13 @@ async fn ddns_run(
             if v.is_empty() {
                 return Err(fail("empty secret; nothing changed"));
             }
-            qrdeskserver::secret::put(db, &c.secret_kind(), &v).await.map_err(fail)?;
-            Ok(Done::notify(format!("OK: secret of {name} set (…{})", qrdeskserver::secret::hint(&v))))
+            qrdeskserver::secret::put(db, &c.secret_kind(), &v)
+                .await
+                .map_err(fail)?;
+            Ok(Done::notify(format!(
+                "OK: secret of {name} set (…{})",
+                qrdeskserver::secret::hint(&v)
+            )))
         }
         "test" => {
             let (ok, lines) = ddns::test(db, &c).await;
@@ -1709,14 +1816,19 @@ async fn ddns_run(
         }
         "update-now" => {
             ddns::request_update(db, c.id).await.map_err(fail)?;
-            Ok(Done::notify(format!("OK: {name} compares with DNS now (see ddns show / the server log)")))
+            Ok(Done::notify(format!(
+                "OK: {name} compares with DNS now (see ddns show / the server log)"
+            )))
         }
         "enable" | "disable" => {
             let on = sub == "enable";
             if on && ddns::provider::kind(&c.provider).map_or(true, |k| k.experimental) {
                 let (ok, lines) = ddns::test(db, &c).await;
                 if !ok {
-                    return Err(fail(format!("experimental provider: the test must pass first\n{}", lines.join("\n"))));
+                    return Err(fail(format!(
+                        "experimental provider: the test must pass first\n{}",
+                        lines.join("\n")
+                    )));
                 }
             }
             ddns::set_enabled(db, c.id, on).await.map_err(fail)?;
@@ -1724,7 +1836,9 @@ async fn ddns_run(
         }
         "rm" => {
             ddns::remove(db, c.id).await.map_err(fail)?;
-            Ok(Done::notify(format!("OK: {name} removed (with its secret)")))
+            Ok(Done::notify(format!(
+                "OK: {name} removed (with its secret)"
+            )))
         }
         _ => Err(usage("Unknown command")),
     }
@@ -2085,14 +2199,23 @@ mod tests {
     #[test]
     fn doctor_ports_follow_base_port() {
         let ports = |p| -> Vec<u16> { doctor_ports(p).unwrap().iter().map(|x| x.0).collect() };
-        assert_eq!(ports(21116), vec![21114, 21115, 21116, 21117, 21118, 21119, 21120]);
-        assert_eq!(ports(41116), vec![41114, 41115, 41116, 41117, 41118, 41119, 41120]);
+        assert_eq!(
+            ports(21116),
+            vec![21114, 21115, 21116, 21117, 21118, 21119, 21120]
+        );
+        assert_eq!(
+            ports(41116),
+            vec![41114, 41115, 41116, 41117, 41118, 41119, 41120]
+        );
         assert!(doctor_ports(1025).is_none());
         assert!(doctor_ports(65532).is_none());
         assert_eq!(ports(1026)[0], 1024);
         assert_eq!(ports(65531)[6], 65535);
         assert_eq!(doctor_base_port(&args("doctor rd.example.com")), 21116);
-        assert_eq!(doctor_base_port(&args("doctor rd.example.com --port 41116")), 41116);
+        assert_eq!(
+            doctor_base_port(&args("doctor rd.example.com --port 41116")),
+            41116
+        );
     }
 
     #[tokio::test]
@@ -2101,13 +2224,27 @@ mod tests {
         let db = &db;
         let r = |s: &'static str| async move { cluster_run(db, &args(s)).await };
         let out = r("cluster status").await.unwrap();
-        assert!(out.lines.iter().any(|l| l.contains("single server")), "{:?}", out.lines);
-        qrdeskserver::cluster::store::meta_set(&db, qrdeskserver::cluster::net::CURSOR_KEY, "abc:5")
+        assert!(
+            out.lines.iter().any(|l| l.contains("single server")),
+            "{:?}",
+            out.lines
+        );
+        qrdeskserver::cluster::store::meta_set(db, qrdeskserver::cluster::net::CURSOR_KEY, "abc:5")
             .await
             .unwrap();
-        assert!(r("cluster status").await.unwrap().lines.iter().any(|l| l.contains("abc:5")));
+        assert!(r("cluster status")
+            .await
+            .unwrap()
+            .lines
+            .iter()
+            .any(|l| l.contains("abc:5")));
         r("cluster resync").await.unwrap();
-        assert!(r("cluster status").await.unwrap().lines.iter().any(|l| l.contains("cursor:       (none)")));
+        assert!(r("cluster status")
+            .await
+            .unwrap()
+            .lines
+            .iter()
+            .any(|l| l.contains("cursor:       (none)")));
         assert!(is_usage(&r("cluster nope").await));
     }
 
@@ -2124,7 +2261,11 @@ mod tests {
         assert!(r("relay addr st b.example.com:41117").await.is_ok());
         assert!(r("relay disable st").await.is_ok());
         let l = r("relay list").await.unwrap();
-        assert!(l.lines[0].contains("b.example.com:41117") && l.lines[0].contains("disabled"), "{:?}", l.lines);
+        assert!(
+            l.lines[0].contains("b.example.com:41117") && l.lines[0].contains("disabled"),
+            "{:?}",
+            l.lines
+        );
         assert!(is_fail(&r("relay test 127.0.0.1:9").await));
         assert!(is_fail(&r("relay rm nope").await));
         assert!(r("relay rm st").await.is_ok());
@@ -2134,29 +2275,60 @@ mod tests {
     async fn ddns_and_whitelist_commands() {
         let (_dir, db) = db().await;
         let sec = || String::new();
-        assert!(is_fail(&ddns_run(&db, &args("admin-allow add 8.8.8.8"), &sec).await));
-        assert!(is_usage(&ddns_run(&db, &args("admin-allow add"), &sec).await));
+        assert!(is_fail(
+            &ddns_run(&db, &args("admin-allow add 8.8.8.8"), &sec).await
+        ));
+        assert!(is_usage(
+            &ddns_run(&db, &args("admin-allow add"), &sec).await
+        ));
         let r = ddns_run(&db, &args("admin-allow add 192.168.5.9/24 lab desk"), &sec).await;
         assert!(matches!(&r, Ok(d) if d.notify && d.lines[0].contains("192.168.5.0/24")));
-        assert!(is_fail(&ddns_run(&db, &args("admin-allow add 192.168.5.0/24"), &sec).await));
+        assert!(is_fail(
+            &ddns_run(&db, &args("admin-allow add 192.168.5.0/24"), &sec).await
+        ));
         let l = qrdeskserver::admin::allow_list(&db).await.unwrap();
-        assert_eq!((l[0].0.as_str(), l[0].1.as_str()), ("192.168.5.0/24", "lab desk"));
-        assert!(ddns_run(&db, &args("admin-allow rm 192.168.5.1/24"), &sec).await.is_ok());
-        assert!(is_fail(&ddns_run(&db, &args("admin-allow rm 192.168.5.0/24"), &sec).await));
+        assert_eq!(
+            (l[0].0.as_str(), l[0].1.as_str()),
+            ("192.168.5.0/24", "lab desk")
+        );
+        assert!(ddns_run(&db, &args("admin-allow rm 192.168.5.1/24"), &sec)
+            .await
+            .is_ok());
+        assert!(is_fail(
+            &ddns_run(&db, &args("admin-allow rm 192.168.5.0/24"), &sec).await
+        ));
 
-        assert!(matches!(ddns_run(&db, &args("ddns list"), &sec).await, Ok(d) if d.lines[0].contains("no DDNS")));
+        assert!(
+            matches!(ddns_run(&db, &args("ddns list"), &sec).await, Ok(d) if d.lines[0].contains("no DDNS"))
+        );
         assert!(is_fail(&ddns_run(&db, &args("ddns show nope"), &sec).await));
-        let c = qrdeskserver::ddns::Config::from_json(&serde_json::json!({"name": "252", "provider": "aliyun",
-            "v6": {"domains": ["rd.example.com"]}}));
+        let c = qrdeskserver::ddns::Config::from_json(
+            &serde_json::json!({"name": "252", "provider": "aliyun",
+            "v6": {"domains": ["rd.example.com"]}}),
+        );
         qrdeskserver::ddns::save(&db, &c).await.unwrap();
-        assert!(matches!(ddns_run(&db, &args("ddns list"), &sec).await, Ok(d) if d.lines[0].contains("rd.example.com")));
-        assert!(matches!(ddns_run(&db, &args("ddns show 252"), &sec).await, Ok(d) if d.lines[0].contains("NOT SET")));
+        assert!(
+            matches!(ddns_run(&db, &args("ddns list"), &sec).await, Ok(d) if d.lines[0].contains("rd.example.com"))
+        );
+        assert!(
+            matches!(ddns_run(&db, &args("ddns show 252"), &sec).await, Ok(d) if d.lines[0].contains("NOT SET"))
+        );
         // An empty secret changes nothing; test without a secret fails.
-        assert!(is_fail(&ddns_run(&db, &args("ddns secret 252"), &sec).await));
+        assert!(is_fail(
+            &ddns_run(&db, &args("ddns secret 252"), &sec).await
+        ));
         assert!(is_fail(&ddns_run(&db, &args("ddns test 252"), &sec).await));
         assert!(ddns_run(&db, &args("ddns disable 252"), &sec).await.is_ok());
-        assert!(!qrdeskserver::ddns::by_name(&db, "252").await.unwrap().unwrap().enabled);
-        assert!(ddns_run(&db, &args("ddns update-now 252"), &sec).await.is_ok());
+        assert!(
+            !qrdeskserver::ddns::by_name(&db, "252")
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        assert!(ddns_run(&db, &args("ddns update-now 252"), &sec)
+            .await
+            .is_ok());
         assert!(ddns_run(&db, &args("ddns ifaces"), &sec).await.is_ok());
         assert!(ddns_run(&db, &args("ddns rm 252"), &sec).await.is_ok());
         assert!(is_fail(&ddns_run(&db, &args("ddns rm 252"), &sec).await));

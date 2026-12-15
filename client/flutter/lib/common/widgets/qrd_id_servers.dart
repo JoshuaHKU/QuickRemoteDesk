@@ -13,6 +13,9 @@ import 'package:flutter_hbb/common/widgets/qrd_server_setup.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 
+/// One backup ID server as listed in the editor: its signalling [addr], API
+/// base [api] (empty: derived), [name], whether it came from the server's
+/// caps ([fromServer]) and the last TCP check in [ms].
 class QrdIdServerRow {
   final String addr;
   final String api;
@@ -22,11 +25,13 @@ class QrdIdServerRow {
   QrdIdServerRow(this.addr, this.api, this.name, this.fromServer, this.ms);
 }
 
+/// The backup ID server list under the ID server field: shows each backup
+/// with whether it answers, and adds one only after it passed the connection
+/// test with the dialog's Key.
 class QrdIdServersEditor extends StatefulWidget {
   /// The Key field of the dialog: a new backup is tested against it.
   final TextEditingController keyCtrl;
-  const QrdIdServersEditor({Key? key, required this.keyCtrl})
-      : super(key: key);
+  const QrdIdServersEditor({Key? key, required this.keyCtrl}) : super(key: key);
 
   @override
   State<QrdIdServersEditor> createState() => _QrdIdServersEditorState();
@@ -72,12 +77,12 @@ class _QrdIdServersEditorState extends State<QrdIdServersEditor> {
     if (rows.isEmpty) return;
     // TCP check of each, done by the Rust side (3 s at most).
     try {
-      final st = jsonDecode(
-          await bind.mainGetCommon(key: 'qrd-id-servers-status')) as Map;
+      final st =
+          jsonDecode(await bind.mainGetCommon(key: 'qrd-id-servers-status'))
+              as Map;
       final ms = <String, int>{};
       for (final e in (st['items'] as List? ?? []).whereType<Map>()) {
-        ms[(e['addr'] ?? '').toString()] =
-            e['ms'] is int ? e['ms'] as int : -1;
+        ms[(e['addr'] ?? '').toString()] = e['ms'] is int ? e['ms'] as int : -1;
       }
       if (!mounted) return;
       setState(() {
@@ -125,8 +130,7 @@ class _QrdIdServersEditorState extends State<QrdIdServersEditor> {
             apiServer: apiCtrl.text.trim(),
             key: widget.keyCtrl.text.trim()));
         // The API answer must be signed with the Key: same server key.
-        final apiOk =
-            r.items.any((it) => it.name == 'api' && it.state == 'ok');
+        final apiOk = r.items.any((it) => it.name == 'api' && it.state == 'ok');
         if (!apiOk) {
           setState(() {
             busy = false;
@@ -207,7 +211,8 @@ class _QrdIdServersEditorState extends State<QrdIdServersEditor> {
                     : Colors.grey),
         const SizedBox(width: 6),
         Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(r.name.isEmpty ? r.addr : '${r.name}  ${r.addr}',
                 style: const TextStyle(fontSize: 13)),
             Text(

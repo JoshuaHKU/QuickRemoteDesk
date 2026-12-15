@@ -1,5 +1,7 @@
 use clap::App;
 mod common;
+// Shared with QRDeskServer (lib.rs); the relay uses only part of it.
+#[allow(dead_code)]
 mod conngate;
 mod relay_server;
 mod relay_udp;
@@ -28,7 +30,12 @@ fn main() -> ResultType<()> {
         .get_matches();
     if let Ok(v) = ini::Ini::load_from_file(".env") {
         if let Some(section) = v.section(None::<String>) {
-            section.iter().for_each(|(k, v)| common::set_arg(k, v));
+            // b51: the service file's environment wins over .env.
+            section.iter().for_each(|(k, v)| {
+                if common::get_arg_opt(k).is_none() {
+                    common::set_arg(k, v)
+                }
+            });
         }
     }
     let mut port = RELAY_PORT;

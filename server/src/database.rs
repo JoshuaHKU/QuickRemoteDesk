@@ -14,7 +14,7 @@ type Pool = deadpool::managed::Pool<DbPool>;
 pub type DbConn = deadpool::managed::Object<DbPool>;
 
 /// The newest schema this binary knows. See `Database::migrate`.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// How long any one `get()` may wait for a slot, a new connection or a recycle.
 /// Without a bound, one stuck holder used to freeze every request (the legacy 1.7.0
@@ -33,6 +33,8 @@ impl deadpool::managed::Manager for DbPool {
     async fn create(&self) -> Result<SqliteConnection, SqlxError> {
         SqliteConnection::connect_with(&self.opts).await
     }
+    /// Before a pooled connection is reused: roll back any transaction its last
+    /// holder left open, so the write lock is never passed on.
     async fn recycle(
         &self,
         obj: &mut SqliteConnection,
@@ -769,6 +771,8 @@ impl Database {
         self.set_user_status_tx(name, status, true).await
     }
 
+    /// Shared body of `set_user_status*`: one `begin immediate` transaction;
+    /// with `keep`, refuses to disable the last enabled admin.
     async fn set_user_status_tx(&self, name: &str, status: i64, keep: bool) -> ResultType<bool> {
         let name = name.to_owned();
         self.with_conn_detached(move |mut c| async move {
@@ -834,6 +838,8 @@ impl Database {
         self.set_user_admin_tx(guid, on, true).await
     }
 
+    /// Shared body of `set_user_admin*`: one transaction; with `keep`, refuses
+    /// to demote the last enabled admin.
     async fn set_user_admin_tx(&self, guid: &[u8], on: bool, keep: bool) -> ResultType<()> {
         let guid = guid.to_vec();
         self.with_conn_detached(move |mut c| async move {
@@ -869,6 +875,9 @@ impl Database {
         self.delete_user_tx(guid, true).await
     }
 
+    /// Shared body of `delete_user*`: unbinds the user's devices, drops its
+    /// tokens and the user row in one transaction; with `keep`, refuses to delete
+    /// the last enabled admin.
     async fn delete_user_tx(&self, guid: &[u8], keep: bool) -> ResultType<u64> {
         let guid = guid.to_vec();
         self.with_conn_detached(move |mut c| async move {
@@ -1434,6 +1443,8 @@ pub fn token_hash(token: &str) -> String {
         .collect()
 }
 
+/// A `User` from a `select * from user` row; missing or NULL columns fall
+/// back to defaults instead of failing the whole query.
 fn user_from_row(r: &sqlx::sqlite::SqliteRow) -> User {
     User {
         guid: r.try_get("guid").unwrap_or_default(),
@@ -1613,6 +1624,65 @@ async fn apply_step(c: &mut DbConn, v: i64) -> Result<(), SqlxError> {
             // Cluster mirror (doc 17 §3.2): updated_at / origin on the account
             // tables, the changelog, tombstones and the backup-server list.
             crate::cluster::store::migrate_step(c).await?;
+        }
+        7 => {
+            // Web console redesign (docs 33/34): device stars and duplicate
+            // verdicts, the console's own change log, settings made on the
+            // console, certificate events and the GitHub update source. All
+            // local to this server (none is in the cluster mirror).
+            for sql in [
+                "create table if not exists qrd_device_pin (
+                    device_id varchar(100) primary key not null,
+                    by_user text not null,
+                    at datetime not null default(current_timestamp))",
+                "create table if not exists qrd_device_group (
+                    device_id varchar(100) primary key not null,
+                    group_id text,
+                    verdict varchar(16) not null,
+                    by_user text not null,
+                    at datetime not null default(current_timestamp))",
+                "create table if not exists qrd_admin_oplog (
+                    id integer primary key autoincrement,
+                    at datetime not null default(current_timestamp),
+                    admin text not null, ip text, session8 text,
+                    action varchar(64) not null, level integer not null,
+                    target text, before text, after text, result text not null)",
+                "create index if not exists idx_qrd_admin_oplog_at on qrd_admin_oplog(at)",
+                "create table if not exists qrd_config (
+                    key varchar(64) primary key not null,
+                    value text not null,
+                    prev text,
+                    by_user text not null,
+                    at datetime not null default(current_timestamp))",
+                "create table if not exists qrd_cert_event (
+                    id integer primary key autoincrement,
+                    at datetime not null default(current_timestamp),
+                    kind varchar(32) not null, cert varchar(16) not null,
+                    from_fp text, to_fp text, not_after text,
+                    by_user text, result text not null, detail text)",
+                "create table if not exists qrd_update_source (
+                    id integer primary key autoincrement,
+                    kind varchar(16) not null, repo text not null, mirror text,
+                    include_pre integer not null default 0,
+                    interval_h integer not null default 12,
+                    enabled integer not null default 0,
+                    etag text, checked_at integer, last_error text)",
+                "create table if not exists qrd_update_offer (
+                    id integer primary key autoincrement,
+                    source_id integer not null, tag text not null, published_at text,
+                    platform varchar(32) not null, build integer not null,
+                    version varchar(32), channel varchar(16), file text, size integer,
+                    sha256 varchar(64), manifest_url text, sig_url text, file_url text,
+                    notes text, usable varchar(16) not null, reason text,
+                    state varchar(16) not null default 'new',
+                    task_id text, decided_by text, decided_at datetime,
+                    seen_at datetime not null default(current_timestamp))",
+                "create unique index if not exists idx_qrd_update_offer_key
+                    on qrd_update_offer(source_id, platform, build, channel)",
+                "create index if not exists idx_audit_conn_peer on audit_conn(peer_id, created_at)",
+            ] {
+                sqlx::query(sql).execute(c.deref_mut()).await?;
+            }
         }
         // Doc 29 (29b C4): a version without a step is a programming error;
         // recording it as done would leave the schema behind its number.

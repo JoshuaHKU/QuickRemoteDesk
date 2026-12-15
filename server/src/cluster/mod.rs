@@ -87,10 +87,15 @@ pub fn config_from(get: impl Fn(&str) -> String, tls_cert: &str) -> Result<Confi
         "backup" => Role::Backup,
         other => return Err(format!("QRD_ROLE must be primary or backup, not {other}")),
     };
-    let peer = get("QRD_CLUSTER_PEER").trim().trim_end_matches('/').to_owned();
+    let peer = get("QRD_CLUSTER_PEER")
+        .trim()
+        .trim_end_matches('/')
+        .to_owned();
     let peer = if peer.is_empty() {
         if role == Role::Backup {
-            return Err("QRD_ROLE=backup needs QRD_CLUSTER_PEER (the primary's https://host:port)".into());
+            return Err(
+                "QRD_ROLE=backup needs QRD_CLUSTER_PEER (the primary's https://host:port)".into(),
+            );
         }
         None
     } else {
@@ -101,7 +106,10 @@ pub fn config_from(get: impl Fn(&str) -> String, tls_cert: &str) -> Result<Confi
         Some(peer)
     };
     let mut allow = vec![];
-    for part in get("QRD_CLUSTER_ALLOW").split([',', ' ']).filter(|s| !s.is_empty()) {
+    for part in get("QRD_CLUSTER_ALLOW")
+        .split([',', ' '])
+        .filter(|s| !s.is_empty())
+    {
         allow.push(
             part.parse::<IpNetwork>()
                 .map_err(|e| format!("QRD_CLUSTER_ALLOW {part}: {e}"))?,
@@ -138,6 +146,7 @@ lazy_static::lazy_static! {
     static ref PEER_ADDRS: Mutex<(Option<Instant>, Vec<IpAddr>)> = Mutex::new((None, vec![]));
 }
 
+/// Locks `m`, carrying on with the data if a panicking holder poisoned it.
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -148,20 +157,27 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// certificate only.
 pub fn public_ca_allowed() -> bool {
     matches!(
-        crate::common::get_arg("QRD_CLUSTER_PUBLIC_CA").trim().to_ascii_uppercase().as_str(),
+        crate::common::get_arg("QRD_CLUSTER_PUBLIC_CA")
+            .trim()
+            .to_ascii_uppercase()
+            .as_str(),
         "Y" | "YES" | "1" | "TRUE" | "ON"
     )
 }
 
+/// The cluster configuration in force (set at start-up by `set_config`).
 pub fn config() -> Config {
     CFG.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Installs a new configuration and drops the cached peer addresses, so the
+/// next source check resolves the (possibly new) peer name again.
 pub fn set_config(c: Config) {
     *CFG.write().unwrap_or_else(|e| e.into_inner()) = c;
     *lock(&PEER_ADDRS) = (None, vec![]);
 }
 
+/// This server's role (tests may override it per thread, see `set_test_role`).
 pub fn role() -> Role {
     #[cfg(test)]
     if let Some(r) = TEST_ROLE.with(|c| c.get()) {
@@ -174,7 +190,7 @@ pub fn role() -> Role {
 thread_local! {
     /// Tests: this thread's role (tokio tests run on their own thread), so a
     /// backup-role test does not change the role other tests see.
-    static TEST_ROLE: std::cell::Cell<Option<Role>> = std::cell::Cell::new(None);
+    static TEST_ROLE: std::cell::Cell<Option<Role>> = const { std::cell::Cell::new(None) };
 }
 
 /// Tests: act as `r` on this thread (`None`: the configured role).
@@ -210,7 +226,13 @@ pub fn enabled() -> bool {
 
 /// The bytes a cluster request signature covers. `QRDC2` (doc 29, cluster
 /// audit F7) adds the body's sha256 (of the empty body for a GET).
-pub fn request_message(method: &str, path_query: &str, ts: i64, nonce: &str, body: &[u8]) -> Vec<u8> {
+pub fn request_message(
+    method: &str,
+    path_query: &str,
+    ts: i64,
+    nonce: &str,
+    body: &[u8],
+) -> Vec<u8> {
     format!(
         "QRDC2\n{method}\n{path_query}\n{ts}\n{nonce}\n{}",
         hex(&sha256::hash(body).0)
@@ -223,6 +245,7 @@ pub fn response_message(nonce: &str, body: &[u8]) -> Vec<u8> {
     format!("QRDC1R\n{nonce}\n{}", hex(&sha256::hash(body).0)).into_bytes()
 }
 
+/// Lower-case hex of `b` (digests in the signed messages).
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -251,6 +274,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// The reason as written to the log and the refusal alarm.
     pub fn as_str(self) -> &'static str {
         match self {
             Refusal::Malformed => "malformed",
@@ -284,10 +308,17 @@ pub fn verify_request(
         return Err(Refusal::Stale);
     }
     let sig = base64::decode(sig).map_err(|_| Refusal::Malformed)?;
-    let (Ok(sig), Some(pk)) = (sign::Signature::from_bytes(&sig), sign::PublicKey::from_slice(pk)) else {
+    let (Ok(sig), Some(pk)) = (
+        sign::Signature::from_bytes(&sig),
+        sign::PublicKey::from_slice(pk),
+    ) else {
         return Err(Refusal::Malformed);
     };
-    if !sign::verify_detached(&sig, &request_message(method, path_query, ts, nonce, body), &pk) {
+    if !sign::verify_detached(
+        &sig,
+        &request_message(method, path_query, ts, nonce, body),
+        &pk,
+    ) {
         return Err(Refusal::BadSignature);
     }
     if !first_use(nonce) {
@@ -296,6 +327,7 @@ pub fn verify_request(
     Ok(nonce.to_owned())
 }
 
+/// Records a cluster request nonce; `false` when it was seen before (replay).
 pub(crate) fn first_use(nonce: &str) -> bool {
     SEEN.first_use(nonce)
 }
@@ -305,7 +337,9 @@ pub fn verify_response(pk: &[u8; 32], nonce: &str, body: &[u8], header: &str) ->
     let (Ok(sig), Some(pk)) = (base64::decode(header), sign::PublicKey::from_slice(pk)) else {
         return false;
     };
-    let Ok(sig) = sign::Signature::from_bytes(&sig) else { return false };
+    let Ok(sig) = sign::Signature::from_bytes(&sig) else {
+        return false;
+    };
     sign::verify_detached(&sig, &response_message(nonce, body), &pk)
 }
 
@@ -329,7 +363,9 @@ pub fn source_ok(ip: IpAddr, peer_addrs: &[IpAddr], allow: &[IpNetwork]) -> bool
 /// The peer's addresses, resolved at most every 60 s (again after 5 s when
 /// `refresh`: after a DDNS change the first refused request triggers it).
 pub async fn peer_addrs(refresh: bool) -> Vec<IpAddr> {
-    let Some(peer) = config().peer else { return vec![] };
+    let Some(peer) = config().peer else {
+        return vec![];
+    };
     {
         let g = lock(&PEER_ADDRS);
         if let Some(at) = g.0 {
@@ -339,8 +375,14 @@ pub async fn peer_addrs(refresh: bool) -> Vec<IpAddr> {
             }
         }
     }
-    let Ok(u) = url::Url::parse(&peer) else { return vec![] };
-    let host = u.host_str().unwrap_or("").trim_matches(['[', ']']).to_owned();
+    let Ok(u) = url::Url::parse(&peer) else {
+        return vec![];
+    };
+    let host = u
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .to_owned();
     let port = u.port().unwrap_or(443);
     let found: Vec<IpAddr> = match host.parse::<IpAddr>() {
         Ok(ip) => vec![ip],
@@ -371,6 +413,8 @@ pub enum NonceKind {
 }
 
 impl NonceKind {
+    /// The kind for its wire number (`as u8`); `None` for numbers this build
+    /// does not know, which the receiver then ignores.
     pub fn from_u8(v: u8) -> Option<NonceKind> {
         match v {
             1 => Some(NonceKind::Proof),
@@ -393,13 +437,13 @@ struct Ring {
 /// key that could be replayed to it (doc 29, cluster audit F3). A restart of
 /// this server, or a link down for longer, still loses keys: residual risk,
 /// doc 17 §3.
-const RING_KEEP: Duration = if crate::ratelimit::DEVICE_NONCE_TTL.as_secs()
-    > crate::ratelimit::REPLAY_TTL.as_secs()
-{
-    crate::ratelimit::DEVICE_NONCE_TTL
-} else {
-    crate::ratelimit::REPLAY_TTL
-};
+const RING_KEEP: Duration =
+    if crate::ratelimit::DEVICE_NONCE_TTL.as_secs() > crate::ratelimit::REPLAY_TTL.as_secs() {
+        crate::ratelimit::DEVICE_NONCE_TTL
+    } else {
+        crate::ratelimit::REPLAY_TTL
+    };
+/// Most keys the ring keeps, whatever their age (memory bound).
 pub(crate) const RING_MAX: usize = 100_000;
 
 impl Ring {
@@ -410,6 +454,7 @@ impl Ring {
             items: VecDeque::new(),
         }
     }
+    /// Drops keys older than `RING_KEEP` and, past `RING_MAX`, the oldest ones.
     fn prune(&mut self) {
         while let Some((_, t, _, _)) = self.items.front() {
             if t.elapsed() > RING_KEEP || self.items.len() > RING_MAX {
@@ -429,7 +474,8 @@ pub fn note_nonce(kind: NonceKind, key: &str) {
     let mut r = lock(&RING);
     r.seq += 1;
     let s = r.seq;
-    r.items.push_back((s, Instant::now(), kind as u8, key.to_owned()));
+    r.items
+        .push_back((s, Instant::now(), kind as u8, key.to_owned()));
     r.prune();
 }
 
@@ -447,7 +493,12 @@ pub fn nonces_since(boot: &str, seq: u64) -> (String, u64, Vec<(u8, String)>) {
         .collect::<Vec<_>>();
     let last = if keys.len() == 5000 {
         // Ship the rest next time.
-        r.items.iter().filter(|(s, ..)| *s > from).nth(4999).map(|x| x.0).unwrap_or(r.seq)
+        r.items
+            .iter()
+            .filter(|(s, ..)| *s > from)
+            .nth(4999)
+            .map(|x| x.0)
+            .unwrap_or(r.seq)
     } else {
         r.seq
     };
@@ -493,10 +544,12 @@ pub struct Status {
     pub inbound_ms: Option<i64>,
 }
 
+/// A copy of the current mirror status.
 pub fn status() -> Status {
     lock(&STATUS).clone()
 }
 
+/// Runs `f` on the status under its lock (the pull loop updates it here).
 pub(crate) fn with_status<T>(f: impl FnOnce(&mut Status) -> T) -> T {
     f(&mut lock(&STATUS))
 }

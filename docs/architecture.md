@@ -20,8 +20,8 @@
 | 进程 | 参数 | 作用 |
 |---|---|---|
 | 主窗口 | 无参数 | 界面：导航、设备、设置；会话窗口也由它派生 |
-| 服务 | `--service`（Windows 服务 / macOS root LaunchDaemon） | 守护被控进程，负责安装更新、注销、安全重启等需要高权限的操作 |
-| 被控进程 | `--server` | 在用户会话里采集屏幕、注入输入；Windows 由服务以 SYSTEM 身份拉起，macOS 由 LaunchAgent 拉起，崩溃后自动重启 |
+| 服务 | `--service`（Windows 服务 / macOS root LaunchDaemon / Linux systemd 服务 `qrdesk`） | 守护被控进程，负责安装更新、注销、安全重启等需要高权限的操作 |
+| 被控进程 | `--server` | 在用户会话里采集屏幕、注入输入；Windows 由服务以 SYSTEM 身份拉起，macOS 由 LaunchAgent 拉起，Linux 由服务以当前会话用户的身份拉起（会话切换时跟着换），崩溃后自动重启 |
 | 提示窗 | `--cm` | 被控端的连接管理窗：显示谁在连、权限开关、断开；有连接时不可关闭，可收起或最小化 |
 | 托盘 | `--tray` | 托盘图标与菜单 |
 
@@ -29,7 +29,7 @@
 
 ### 1.2 本地配置
 
-- macOS：`~/Library/Preferences/com.quickremotedesk.QRDesk/`；Windows：`%APPDATA%\QRDesk\config\`。Windows 上服务和被控进程以 SYSTEM 身份运行，它们的配置与日志在 `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\` 下。
+- macOS：`~/Library/Preferences/com.quickremotedesk.QRDesk/`；Windows：`%APPDATA%\QRDesk\config\`。Windows 上服务和被控进程以 SYSTEM 身份运行，它们的配置与日志在 `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\` 下。Linux：`~/.config/qrdesk/`，服务的在 `/root/.config/qrdesk/`。
 - 本项目新增的配置键一律以 `qrd-` 开头，上游的键名不变。
 - 服务器相关的键：`custom-rendezvous-server`（信令地址）、`key`（服务器公钥）、`relay-server`、`api-server`（留空时由信令地址推出）。
 - 与选路、会话相关的选项：`enable-ipv6-punch`（启用 IPv6 P2P 连接）、`enable-udp-punch`（启用 UDP 打洞）、`qrd-path-prefer`（连接方式：空 = 自动、`private`、`relay`）、`qrd-path-migrate`（会话中择优与切换路径，默认开，设 `N` 关闭，第 3.3 节）、`qrd-clipboard-relay`（仅在本账号的远程设备之间共享剪贴板）、`qrd-update-channel`（本机跟随的更新渠道，第一次检查更新时自动记下，第 6 节）。`qrd-server-p2p` 由客户端自动维护，记录服务器 caps 里的 `udp`、`ipv6`，用来决定“启用 IPv6 P2P 连接”未设置时的默认值（第 3.1 节）。
@@ -115,7 +115,7 @@
 | `Misc.qrd_auth_restart = 1001`、`qrd_auth_restart_result = 1002` | 双向 | macOS FileVault 安全重启（`fdesetup authrestart`），凭据只在加密会话里传递，被控端不保存 |
 | `Misc.qrd_quality_event = 1003` | 被控端→控制端 | 被控端改变码流时说明原因：`kind` 为 `bandwidth`（带宽不足，`cap_kbps` 为新码率上限）、`fps`（帧率档位变化）、`scale`（采集分辨率变化），`reason` 为 `down` / `up`。控制端据此显示准确的降级提示，收不到时（旧被控端）按自己看到的情况推测 |
 | `Misc.qrd_encode_ms = 1004` | 被控端→控制端 | 每秒一次的编码耗时（平均 / 最大），显示在数据条 |
-| `Misc.qrd_logout = 1005` | 控制端→被控端 | 远程注销（Windows `WTSLogoffSession`；macOS 由 root 服务 `launchctl bootout` 当前控制台用户） |
+| `Misc.qrd_logout = 1005` | 控制端→被控端 | 远程注销（Windows `WTSLogoffSession`；macOS 由 root 服务 `launchctl bootout` 当前控制台用户；Linux 由 root 服务经 `loginctl` 结束会话） |
 | `PeerBrief.build = 8`、`macs = 9` | 服务器→客户端 | 设备名册里的 build 号和网卡 MAC |
 | `PeerBrief.subnets = 10`、`wakeable = 11` | 服务器→客户端 | 网卡所在的 IPv4 网段（`a.b.c.d/前缀`），以及服务器此刻能否经代理设备唤醒它（第 5.5 节） |
 | `PunchHoleSent` / `PunchHoleResponse` / `RelayResponse` 的 `qrd_candidates = 1001`、`qrd_candidate_secret = 1002` | 被控端→服务器→控制端 | 私网候选地址（最多 4 个）与配对密钥 |
@@ -130,7 +130,7 @@
 
 - **多设备共享剪贴板**：一台控制端同时连着几台被控端时，控制端收到某台被控端发来的剪贴板（文本、图片等普通格式）后，除了写本机剪贴板，还转发给本机的其他会话，跳过来源会话。目标会话各自的“禁用剪贴板”“仅查看”和被控端的剪贴板权限照常生效；不会形成回环。**只在本账号的设备之间转发**：控制端必须已登录，来源和目标都要在服务器按账号筛选的设备名单里（`account_scoped`，名单与当前登录凭据对应）；服务器较旧、不提供这个标记时一律不转发。单项超过 8 MB 不转发。不转发的原因写进控制端日志（每个会话每种原因一次）。只在控制端实现，被控端任何版本都可以。由本地选项 `qrd-clipboard-relay` 控制（设置 › 远程控制 › 会话窗口 ›“仅在本账号的远程设备之间共享剪贴板”），默认开，关掉即只在控制端与各被控端之间同步。文件的复制粘贴不在此列。
 - **提示窗里的“立即开启隐私屏”**：被控端的人可以在提示窗里直接打开隐私屏（对方看不到本机屏幕），与“允许对方开启隐私屏”的权限无关；只在本机支持隐私屏时显示。走提示窗到被控进程的本机 IPC，不需要新的网络消息。
-- **提示窗的窗口行为**：有连接时不能关闭（关闭按钮隐藏，macOS 红灯置灰；关闭事件改为“收起”）。可以收起成贴在屏幕边上的小条（显示连接数和“正在使用”指示，点一下展开，位置记在本机），也可以最小化到 Dock / 任务栏。授权 3 秒后、或点“接受”“提权”之后，提示窗会自动让开：macOS 上最小化到 Dock，Windows 上收成小条。新连接、来电、全部断开时自动还原。
+- **提示窗的窗口行为**：有连接时不能关闭（关闭按钮隐藏，macOS 红灯置灰；关闭事件改为“收起”）。可以收起成贴在屏幕边上的小条（显示连接数和“正在使用”指示，点一下展开，位置记在本机），也可以最小化到 Dock / 任务栏。授权 3 秒后、或点“接受”“提权”之后，提示窗会自动让开：macOS 上最小化到 Dock，Windows 和 Linux 上收成小条（Linux 上提示窗经 Xwayland 显示，原生 Wayland 窗口不能自定位置和置顶）。新连接、来电、全部断开时自动还原。
 - **进入密码**：设置 › 账号与安全 ›“进入密码”。设置后每次启动 QRDesk 都要先输入这个本地密码，才能看到主窗口、打开会话窗口；未解锁时收到的 `qrdesk://` 链接或命令行连接请求会暂存，解锁后自动执行。只保护本机界面：后台服务、别人连本机、被控端提示窗都不受影响。密码以 argon2id 哈希保存在配置目录的 `QRDesk_applock.json`，不发送到服务器；连续输错 5 次锁定 10 分钟（重启应用不清零）；修改或关闭要先输入当前密码。它**不是加密**：其他配置照旧存放，能修改本用户配置目录的人删掉这个文件即可去掉进入密码。忘记密码时退出 QRDesk，删除该文件即可。移动端不提供。
 - **设备卡片的名称**：“最近”“收藏”“局域网”里的设备卡片和连接框候选，没有设置别名时显示本账号设备名单里该设备自报的名字，查不到才显示 ID；搜索也匹配这个名字。
 
@@ -206,7 +206,7 @@
 - **清单时效**：清单带签名时刻 `issued_at`，客户端拒收早于 180 天、或比本机时钟超前 1 天以上的清单（build 35 及以后的清单必须带这一项）。这限制了被扣下的旧清单日后被重放的窗口；代价是最新版发布满约 5 个月仍没有新版时，要用同一安装包重新签名并 `release reissue` 续期。
 - **测试版转正式**：因为渠道在签名里，转正式要用同一安装包、`--channel stable` 重新签名，再执行 `release reissue <manifest.json> <manifest.sig>`。`reissue` 验证签名，并要求新清单描述的是同一个安装包（文件名、大小、sha256、版本都相同），然后替换清单与签名，渠道跟随新清单。对带 `issued_at` 的 test 清单，`release promote` 和管理台的“转正式”会拒绝（管理台返回 `needs_resign`）；不带 `issued_at` 的旧清单仍可 `promote`。
 - **客户端行为**：服务器在设备心跳的回答里提示最新 build，客户端随即取回签名清单核对；发现新版时导航栏显示“新版本 bN”，被控时也画在遮罩上方。更新对话框和设置 › 更新显示本机渠道和版本的发布日期（检查结果里签名清单之外的 `published_at`）。开了“自动更新”的设备在本地时间 2–5 点、且没有会话时自动安装，其他时间由用户点击，或由同账号的控制端在设备卡片 / 会话菜单里推送。
-- **安装与回滚**：服务进程下载、校验 sha256 与签名（macOS 还核对代码签名身份与当前安装一致），安装后新版本必须在 5 分钟内由服务进程确认健康，否则回滚到旧版本，结果上报服务器（`release status` 可查）。
+- **安装与回滚**：服务进程下载、校验 sha256 与签名（macOS 还核对代码签名身份与当前安装一致），安装后新版本必须在 5 分钟内由服务进程确认健康，否则回滚到旧版本，结果上报服务器（`release status` 可查）。Linux 由 root 服务重新校验签名、sha256 和包的名称版本后，用 `apt-get` 安装 `.deb`，不做自动回滚。
 - 没有内置发布公钥的编译（例如公开源码直接编译）不会检查更新，更新页只显示版本信息。
 
 ### 6.1 清单与签名格式
@@ -216,7 +216,7 @@
 | 字段 | 说明 |
 |---|---|
 | `product` | 固定为 `QRDesk` |
-| `platform` | `macos-arm64`、`windows-x64` 等 |
+| `platform` | `macos-arm64`、`windows-x64`、`linux-x64` 等 |
 | `version`、`build` | 版本号与 build 号（build 严格递增） |
 | `channel` | `stable` 或 `test` |
 | `min_from_build` | 低于这个 build 的设备不自动升级到此版本（需要手动重装） |

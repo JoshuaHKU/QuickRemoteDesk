@@ -12,6 +12,12 @@
 //!   once, unsaved work included (the controller confirms first), and the Mac
 //!   shows the login window, where the root service keeps serving.
 //!
+//! - Linux (doc 36 §5.2): `loginctl terminate-session <served session>` from the
+//!   user `--server` itself: logind lets a user end their own sessions without
+//!   polkit (verified on GNOME 50 from outside any session, as `--server` is).
+//!   The session's programs are closed; the machine shows the GDM login screen,
+//!   which qrd_gdm_greeter.rs serves (doc 36 A.15, A.16).
+//!
 //! Same permission as restart. Never logs out root or the login window.
 
 use hbb_common::{log, ResultType};
@@ -21,7 +27,11 @@ pub const ERR_GENERIC: &str = "qrd_logout_failed";
 
 /// Whether this host offers log-out (PeerInfo `platform_additions.qrd_logout`).
 pub fn supported() -> bool {
-    cfg!(any(target_os = "windows", target_os = "macos"))
+    cfg!(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux"
+    ))
 }
 
 /// From the connection.
@@ -46,8 +56,33 @@ pub async fn request() -> ResultType<Result<(), String>> {
             None => Ok(Err("no answer from service".to_owned())),
         };
     }
+    #[cfg(target_os = "linux")]
+    {
+        return Ok(hbb_common::tokio::task::spawn_blocking(linux_terminate)
+            .await
+            .unwrap_or_else(|e| Err(e.to_string())));
+    }
     #[allow(unreachable_code)]
     Ok(Err("not supported on this platform".to_owned()))
+}
+
+/// Linux: end the session this `--server` serves (a user session of its own user).
+#[cfg(target_os = "linux")]
+fn linux_terminate() -> Result<(), String> {
+    let sid = crate::platform::linux::served_session_id()
+        .ok_or_else(|| "no user session of this user to log out".to_owned())?;
+    let out = std::process::Command::new("loginctl")
+        .args(["terminate-session", &sid])
+        .output()
+        .map_err(|e| format!("loginctl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "loginctl terminate-session {sid}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    log::info!("qrd_logout: terminated session {sid}");
+    Ok(())
 }
 
 // winapi 0.3's wtsapi32 module does not declare WTSLogoffSession.
@@ -61,6 +96,8 @@ extern "system" {
     ) -> winapi::shared::minwindef::BOOL;
 }
 
+/// Windows: logs off the session this (service-side) process runs in, without
+/// waiting; refused in session 0, which has no user to log off.
 #[cfg(target_os = "windows")]
 fn windows_logoff() -> Result<(), String> {
     use winapi::um::processthreadsapi::{GetCurrentProcessId, ProcessIdToSessionId};

@@ -314,6 +314,8 @@ fn now_secs() -> i64 {
         .unwrap_or_default()
 }
 
+/// Wall-clock time in milliseconds since the Unix epoch (0 if the clock is
+/// before it).
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -439,9 +441,6 @@ pub(crate) async fn apply_binding(
     Ok(())
 }
 
-/// Daily: alarm `tls_expiring` (typ 2001, device "") when the certificate has
-/// fewer than `CERT_WARN_DAYS` left, pushed to every enabled admin's channels.
-/// Let's Encrypt no longer mails expiry reminders, and nobody runs doctor daily.
 /// Days the TLS certificate has left as of the last daily check, -1 when
 /// unknown. Reported in `/api/qrd/caps` (`cert_days`) for the client's
 /// network page (11 #9).
@@ -455,6 +454,10 @@ fn note_cert_days(r: &Result<i64, String>) {
     );
 }
 
+/// Records the TLS certificate's remaining days now, then checks every
+/// certificate daily (first a minute after start; `certmgr::daily_check`):
+/// alarm `cert_expiring` (typ 2001, device "") pushed to every enabled
+/// admin's channels. Let's Encrypt no longer mails expiry reminders.
 pub(crate) fn spawn_cert_check(state: QrdState, cert: std::path::PathBuf) {
     if cert.exists() {
         note_cert_days(&crate::listener::cert_days_left(&cert));
@@ -463,18 +466,13 @@ pub(crate) fn spawn_cert_check(state: QrdState, cert: std::path::PathBuf) {
         // Give the listener a moment; the first check runs a minute after start.
         tokio::time::sleep(Duration::from_secs(60)).await;
         loop {
-            if cert.exists() {
-                let r = crate::listener::cert_days_left(&cert);
-                note_cert_days(&r);
-                match r {
-                    Ok(days) if days < crate::listener::CERT_WARN_DAYS => {
-                        log::error!("TLS certificate {} expires in {days} days", cert.display());
-                        record_tls_expiring(&state, days).await;
-                    }
-                    Ok(days) => log::info!("TLS certificate valid for {days} more days"),
-                    Err(e) => log::warn!("TLS certificate expiry check: {e}"),
-                }
-            }
+            // b51 (doc 34 §4.2): every certificate the console shows, one
+            // alarm per certificate and threshold. The API pair is resolved
+            // again each day (the console may have published a new one).
+            let (c, k) = crate::listener::tls_paths();
+            let c = if c.exists() { c } else { cert.clone() };
+            crate::certrenew::sweep_pending();
+            crate::certmgr::daily_check(&state, &c, &k).await;
             tokio::time::sleep(Duration::from_secs(86400)).await;
         }
     });
@@ -553,12 +551,20 @@ pub(crate) async fn insert_server_alarm(state: &QrdState, typ: i64, info: &Value
     true
 }
 
-/// Server alarm 2001 (TLS certificate expiring), at most once a day, pushed to admins.
-pub(crate) async fn record_tls_expiring(state: &QrdState, days_left: i64) {
-    let info = json!({ "days_left": days_left }).to_string();
-    // One row per day at most: the nonce is the date.
-    let nonce = format!("tls_expiring:{}", chrono::Utc::now().format("%Y-%m-%d"));
-    let info2 = info.clone();
+/// Server alarm 2001 for one certificate (doc 34 §4.2): once per
+/// certificate, fingerprint and threshold, pushed to admins.
+pub(crate) async fn record_cert_expiring(
+    state: &QrdState,
+    cert: &str,
+    days_left: i64,
+    threshold: i64,
+    fp: &str,
+    not_after: &str,
+) {
+    let info = json!({"days_left": days_left, "cert": cert, "fp": fp, "not_after": not_after, "threshold": threshold});
+    let fp8: String = fp.chars().filter(|c| *c != ':').take(16).collect();
+    let nonce = format!("cert_expiring:{cert}:{fp8}:{threshold}");
+    let info_s = info.to_string();
     let fresh = state
         .db
         .with_conn(|mut c| async move {
@@ -566,7 +572,7 @@ pub(crate) async fn record_tls_expiring(state: &QrdState, days_left: i64) {
                 "insert or ignore into audit_alarm(device_id, conn_id, typ, info, nonce) values('', NULL, ?, ?, ?)",
             )
             .bind(ALARM_TLS_EXPIRING)
-            .bind(&info2)
+            .bind(&info_s)
             .bind(&nonce)
             .execute(c.deref_mut())
             .await?
@@ -578,6 +584,16 @@ pub(crate) async fn record_tls_expiring(state: &QrdState, days_left: i64) {
     if !fresh {
         return;
     }
+    let what = match cert {
+        "pinned" => "Key 绑定证书",
+        "ca" => "私有 CA 根证书",
+        _ => "账号接口（TLS）证书",
+    };
+    let text = if days_left < 0 {
+        format!("【QRDesk】服务器{what}已过期，请尽快续签")
+    } else {
+        format!("【QRDesk】服务器{what}将在 {days_left} 天后到期，请续签")
+    };
     let admins: Vec<User> = state
         .db
         .list_users()
@@ -591,14 +607,13 @@ pub(crate) async fn record_tls_expiring(state: &QrdState, days_left: i64) {
         if !notify_on(&cfg, "on_alarm") {
             continue;
         }
-        let text = format!("【QRDesk】服务器 TLS 证书将在 {days_left} 天后到期，请续签");
         deliver(
             state,
             &a.guid,
-            format!("server|alarm{ALARM_TLS_EXPIRING}|{}", a.name),
+            format!("server|alarm{ALARM_TLS_EXPIRING}|{cert}|{}", a.name),
             "on_alarm",
-            text,
-            json!({"typ": ALARM_TLS_EXPIRING, "info": {"days_left": days_left}}),
+            text.clone(),
+            json!({"typ": ALARM_TLS_EXPIRING, "info": info}),
         )
         .await;
     }
@@ -974,6 +989,7 @@ pub(crate) fn clean_device_name(s: &str) -> String {
         .to_owned()
 }
 
+/// "Name（ID）" for messages, or just the ID when the device has no name.
 fn device_label(id: &str, info: &Value) -> String {
     let n = display_name(info);
     if n.is_empty() {
@@ -1110,6 +1126,8 @@ pub async fn relay_hb(
     .into_response()
 }
 
+/// Throttle for the unknown-relay-token alarm: `true` at most once per source
+/// key per 10 minutes (and never while 10,000 keys are already tracked).
 fn relay_token_alarm_due(ip_key: &str) -> bool {
     lazy_static::lazy_static! {
         static ref LAST: std::sync::Mutex<HashMap<String, Instant>> = Default::default();
@@ -1497,6 +1515,7 @@ pub async fn bind(
     }
 }
 
+/// The string items of a JSON array joined with commas ("" if not an array).
 fn join(v: &Value) -> String {
     v.as_array()
         .map(|a| {
@@ -1510,6 +1529,7 @@ fn join(v: &Value) -> String {
 
 // ------------------------------------------------------------------ audit (device)
 
+/// A JSON string (non-empty) or number as text; `None` for anything else.
 fn s(v: &Value) -> Option<String> {
     match v {
         Value::String(x) if !x.is_empty() => Some(x.clone()),
@@ -1855,6 +1875,8 @@ struct ConnEvent {
     conn_id: Option<i64>,
 }
 
+/// Chinese name of an audit connection type for alarm/notification text
+/// (0 and unknown values are remote desktop).
 fn conn_type_name(t: i64) -> &'static str {
     match t {
         1 => "文件传输",
@@ -1867,7 +1889,7 @@ fn conn_type_name(t: i64) -> &'static str {
 
 /// How a connection was authorised, as the (Chinese) label the audit views
 /// and notifications show.
-fn auth_name(primary: Option<i64>, same_account: bool) -> &'static str {
+pub(crate) fn auth_name(primary: Option<i64>, same_account: bool) -> &'static str {
     if same_account {
         return "同账号免密";
     }
@@ -2117,7 +2139,9 @@ static PUSH_STATE: std::sync::OnceLock<QrdState> = std::sync::OnceLock::new();
 /// Recorded and pushed to admins; `reporter` is the last controller's IP.
 pub(crate) async fn relay_failing_alarm(relay: String, count: usize, reporter: std::net::IpAddr) {
     log::warn!("relay {relay}: {count} failure reports within 30 s");
-    let Some(state) = PUSH_STATE.get() else { return };
+    let Some(state) = PUSH_STATE.get() else {
+        return;
+    };
     let info = json!({"relay": relay, "count": count, "ip": reporter.to_string()});
     let text = format!(
         "【QRDesk】{}：{relay}（30 秒内 {count} 次，最近一次来自 {reporter}）",
@@ -2761,7 +2785,7 @@ pub async fn audit_list(
     let wanted: &[String] = if all { &[] } else { &wanted };
     let mut c = match state.db.conn().await {
         Ok(c) => c,
-        Err(e) => return crate::api::db_error(&e.into()),
+        Err(e) => return crate::api::db_error(&e),
     };
     let mut items: Vec<Value> = Vec::new();
     let mut next: Option<i64> = None;
@@ -2775,7 +2799,12 @@ pub async fn audit_list(
             for w in wanted {
                 qq = qq.bind(w);
             }
-            let rows = match qq.bind(before).bind(limit * 3).fetch_all(c.deref_mut()).await {
+            let rows = match qq
+                .bind(before)
+                .bind(limit * 3)
+                .fetch_all(c.deref_mut())
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => return crate::api::db_error(&e.into()),
             };
@@ -2799,7 +2828,8 @@ pub async fn audit_list(
         }
         "file" | "alarm" => {
             let (cols, table) = record_query(kind);
-            let sql = format!("select {cols} from {table} where {scope}id < ? order by id desc limit ?");
+            let sql =
+                format!("select {cols} from {table} where {scope}id < ? order by id desc limit ?");
             let mut qq = sqlx::query(&sql);
             for w in wanted {
                 qq = qq.bind(w);
@@ -3334,29 +3364,29 @@ mod tests {
 
     #[test]
     fn mac_filter() {
-        assert!(usable_mac("d0:11:e5:bc:f2:13"));
-        assert!(usable_mac("A8-A1-59-C0-A0-08"));
-        assert!(!usable_mac("5a:e7:ef:d3:0a:52")); // locally administered
-        assert!(!usable_mac("16:6d:0e:09:71:6e"));
-        assert!(!usable_mac("ee:72:3c:1b:51:4c"));
+        assert!(usable_mac("d0:00:5e:00:53:01"));
+        assert!(usable_mac("A8-00-5E-00-53-02"));
+        assert!(!usable_mac("5a:00:5e:00:53:03")); // locally administered
+        assert!(!usable_mac("16:00:5e:00:53:04"));
+        assert!(!usable_mac("ee:00:5e:00:53:05"));
         assert!(!usable_mac("00:00:00:00:00:00"));
         assert!(!usable_mac("garbage"));
     }
 
     #[test]
     fn proxy_selection() {
-        let target = vec![nic("aa", "192.168.61.80", 24, true)];
+        let target = vec![nic("aa", "192.168.1.80", 24, true)];
         let cands = vec![
             Candidate {
                 id: "mac-x".into(),
                 public_ip: "1.1.1.1".into(),
-                nics: vec![nic("x", "192.168.61.81", 24, true)],
+                nics: vec![nic("x", "192.168.1.81", 24, true)],
                 can_proxy: true,
             },
             Candidate {
                 id: "far".into(),
                 public_ip: "9.9.9.9".into(),
-                nics: vec![nic("y", "192.168.53.240", 24, true)],
+                nics: vec![nic("y", "192.168.2.240", 24, true)],
                 can_proxy: true,
             },
             Candidate {
@@ -3368,7 +3398,7 @@ mod tests {
             Candidate {
                 id: "off".into(),
                 public_ip: "1.1.1.1".into(),
-                nics: vec![nic("w", "192.168.61.82", 24, true)],
+                nics: vec![nic("w", "192.168.1.82", 24, true)],
                 can_proxy: false,
             },
         ];

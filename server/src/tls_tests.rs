@@ -414,7 +414,8 @@ async fn sni_picks_ca_certificate_else_key_bound() {
 
     let set = Arc::new(listener::CertSet::default());
     // Key-bound only (no CA certificate yet): served to everyone.
-    set.set_pinned(pinned.cert.clone(), pinned.key.clone()).unwrap();
+    set.set_pinned(pinned.cert.clone(), pinned.key.clone())
+        .unwrap();
     assert!(set.pick(Some("localhost")).is_some());
     let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(
         listener::resolver_config(set.clone()),
@@ -464,4 +465,3 @@ async fn sni_picks_ca_certificate_else_key_bound() {
     ));
     handle.shutdown();
 }
-

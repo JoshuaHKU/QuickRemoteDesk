@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 const ENDPOINT: &str = "https://alidns.aliyuncs.com/";
 
+/// Aliyun DNS with an AccessKey ID / Secret (a RAM user with DNS rights).
 pub struct Aliyun {
     id: String,
     secret: String,
@@ -54,6 +55,7 @@ fn hint(code: &str) -> &'static str {
 }
 
 impl Aliyun {
+    /// A client for this AccessKey pair (nothing is sent yet).
     pub fn new(id: &str, secret: &str) -> ResultType<Self> {
         Ok(Self {
             id: id.to_owned(),
@@ -62,6 +64,8 @@ impl Aliyun {
         })
     }
 
+    /// One signed RPC call (`Action` plus `extra` parameters); the JSON answer,
+    /// or an error with the Aliyun code, a hint and the key id scrubbed.
     async fn call(&self, action: &str, extra: &[(&str, &str)]) -> ResultType<Value> {
         let mut p: BTreeMap<String, String> = BTreeMap::new();
         for (k, v) in [
@@ -84,7 +88,10 @@ impl Aliyun {
         }
         let sig = sign(&self.secret, &p);
         p.insert("Signature".into(), sig);
-        let q: Vec<String> = p.iter().map(|(k, v)| format!("{}={}", pct(k), pct(v))).collect();
+        let q: Vec<String> = p
+            .iter()
+            .map(|(k, v)| format!("{}={}", pct(k), pct(v)))
+            .collect();
         let url = format!("{ENDPOINT}?{}", q.join("&"));
         let r = match self.http.get(&url).send().await {
             Ok(r) => r,
@@ -106,7 +113,6 @@ impl Aliyun {
     }
 }
 
-
 #[async_trait]
 impl Provider for Aliyun {
     async fn zones(&self) -> ResultType<Vec<String>> {
@@ -114,9 +120,15 @@ impl Provider for Aliyun {
         for page in 1..=10 {
             let pn = page.to_string();
             let v = self
-                .call("DescribeDomains", &[("PageNumber", &pn), ("PageSize", "100")])
+                .call(
+                    "DescribeDomains",
+                    &[("PageNumber", &pn), ("PageSize", "100")],
+                )
                 .await?;
-            let items = v["Domains"]["Domain"].as_array().cloned().unwrap_or_default();
+            let items = v["Domains"]["Domain"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             out.extend(
                 items
                     .iter()
@@ -135,7 +147,12 @@ impl Provider for Aliyun {
         let v = self
             .call(
                 "DescribeSubDomainRecords",
-                &[("SubDomain", &sub), ("DomainName", zone), ("Type", rtype), ("PageSize", "100")],
+                &[
+                    ("SubDomain", &sub),
+                    ("DomainName", zone),
+                    ("Type", rtype),
+                    ("PageSize", "100"),
+                ],
             )
             .await?;
         Ok(v["DomainRecords"]["Record"]
@@ -153,9 +170,21 @@ impl Provider for Aliyun {
             .collect())
     }
 
-    async fn create(&self, zone: &str, rr: &str, rtype: &str, value: &str, ttl: i64) -> ResultType<()> {
+    async fn create(
+        &self,
+        zone: &str,
+        rr: &str,
+        rtype: &str,
+        value: &str,
+        ttl: i64,
+    ) -> ResultType<()> {
         let t = ttl.to_string();
-        let mut p = vec![("DomainName", zone), ("RR", rr), ("Type", rtype), ("Value", value)];
+        let mut p = vec![
+            ("DomainName", zone),
+            ("RR", rr),
+            ("Type", rtype),
+            ("Value", value),
+        ];
         if ttl > 0 {
             p.push(("TTL", &t));
         }
@@ -172,11 +201,22 @@ impl Provider for Aliyun {
         ttl: i64,
     ) -> ResultType<()> {
         let t = ttl.to_string();
-        let mut p = vec![("RecordId", rec.id.as_str()), ("RR", rr), ("Type", rtype), ("Value", value)];
+        let mut p = vec![
+            ("RecordId", rec.id.as_str()),
+            ("RR", rr),
+            ("Type", rtype),
+            ("Value", value),
+        ];
         if ttl > 0 {
             p.push(("TTL", &t));
         }
         self.call("UpdateDomainRecord", &p).await.map(|_| ())
+    }
+
+    async fn delete(&self, _zone: &str, rec: &Record) -> ResultType<()> {
+        self.call("DeleteDomainRecord", &[("RecordId", rec.id.as_str())])
+            .await
+            .map(|_| ())
     }
 }
 

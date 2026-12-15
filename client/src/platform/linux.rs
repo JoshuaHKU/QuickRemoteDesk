@@ -205,7 +205,11 @@ pub fn is_headless_allowed() -> bool {
 #[inline]
 pub fn is_login_screen_wayland() -> bool {
     let values = get_values_of_seat0_with_gdm_wayland(&[0, 2]);
-    is_gdm_user(&values[1]) && get_display_server_of_session(&values[0]) == DISPLAY_SERVER_WAYLAND
+    is_gdm_user(&values[1])
+        && get_display_server_of_session(&values[0]) == DISPLAY_SERVER_WAYLAND
+        // QRDesk (doc 36 A.13): with seat0 at the greeter, a logged-in user's seatless session
+        // (GNOME Remote Login) is what `Desktop::refresh` serves, so this is not a login screen.
+        && get_values_of_seatless_user_session(&[0])[0].is_empty()
 }
 
 #[inline]
@@ -385,6 +389,13 @@ pub fn get_cursor() -> ResultType<Option<u64>> {
             }
         }
     }
+    // QRDesk (doc 36 A.19): XFixes does not see the shapes native Wayland windows set; Mutter
+    // sends them. Until the first one is there, or if it cannot be read, XFixes' arrow serves.
+    if !is_x11() && scrap::wayland::mutter::is_available() {
+        if let Some(id) = scrap::wayland::mutter_cursor::current_id() {
+            return Ok(Some(id));
+        }
+    }
     let mut res = None;
     DISPLAY.with(|conn| {
         if let Ok(d) = conn.try_borrow_mut() {
@@ -427,6 +438,19 @@ pub fn get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
                 cd.colors = c.colors.into();
                 return Ok(cd);
             }
+        }
+    }
+    if !is_x11() {
+        if let Some(s) = scrap::wayland::mutter_cursor::shape(hcursor) {
+            return Ok(CursorData {
+                id: s.id,
+                width: s.width as _,
+                height: s.height as _,
+                hotx: s.hotx,
+                hoty: s.hoty,
+                colors: s.rgba.clone().into(),
+                ..Default::default()
+            });
         }
     }
     let mut res = None;
@@ -696,6 +720,12 @@ fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
             if !desktop.dbus.is_empty() {
                 envs.push(("DBUS_SESSION_BUS_ADDRESS", desktop.dbus.clone()));
             }
+            // QRDesk (doc 36 A.15): `get_display_server` skips a GDM Wayland greeter on seat0,
+            // finds no session, and falls back to XDG_SESSION_TYPE, then "x11": the greeter
+            // `--server` would capture through X11 ("connection refused").
+            if desktop.is_login_wayland() {
+                envs.push(("XDG_SESSION_TYPE", "wayland".to_owned()));
+            }
             if let Ok(forced_display_server) =
                 std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER")
             {
@@ -738,7 +768,6 @@ fn start_server(desktop: Option<&Desktop>, server: &mut Option<Child>) {
 /// A child that exits is detected as soon as it does; a healthy one costs the full grace, once per
 /// start. A server that dies LATER than this is a different (transient) failure, and the restart
 /// throttle in `should_start_server` already bounds that case.
-#[cfg(feature = "drm")]
 fn server_survived_grace(server: &mut Option<Child>) -> bool {
     const GRACE: Duration = Duration::from_millis(1000);
     const STEP_MS: u64 = 100;
@@ -764,7 +793,20 @@ fn server_survived_grace(server: &mut Option<Child>) -> bool {
     true
 }
 
+/// Doc 36 A.17: lets running `--server`s tell their connections the host is restarting, so
+/// the controller reconnects at once (to the session served next) instead of waiting out a
+/// dead path. Only when one runs; a no-op otherwise.
+fn close_servers_for_restart(server: &Option<Child>) {
+    if server.is_some() {
+        let n = crate::ipc::qrd_close_servers_for_restart();
+        if n > 0 {
+            log::info!("asked {n} --server(s) to tell their connections before stopping");
+        }
+    }
+}
+
 fn stop_server(server: &mut Option<Child>) {
+    close_servers_for_restart(server);
     if let Some(mut ps) = server.take() {
         allow_err!(ps.kill());
         sleep_millis(30);
@@ -855,6 +897,7 @@ fn should_start_server(
     }
 
     if should_kill {
+        close_servers_for_restart(server);
         if let Some(ps) = server.as_mut() {
             allow_err!(ps.kill());
             sleep_millis(30);
@@ -933,7 +976,11 @@ pub fn start_os_service() {
 
     let mut cm0 = false;
     let mut last_restart = Instant::now();
+    // Doc 36 A.16: keeps a single-use headless GDM greeter for remote login; checked before
+    // `refresh`, which serves it through `pick_session`.
+    let mut headless_greeter = crate::qrd_gdm_greeter::Manager::new();
     while running.load(Ordering::SeqCst) {
+        headless_greeter.tick();
         desktop.refresh();
         update_active_user_lookup_cache(&desktop);
 
@@ -964,8 +1011,28 @@ pub fn start_os_service() {
                 // else-branch below already. A genuine root graphical session (username=="root")
                 // has no lower uid to drop to, so it stays root. The whole branch is gated on the drm
                 // feature, so the drm-off build is upstream's single `start_server(None, ..)` line.
+                // QRDesk (doc 36 A.15): a GNOME Wayland greeter is served like a user session,
+                // through Mutter, by a `--server` running as the greeter account with that
+                // session's bus. If it does not stay up, the root `--server` below answers
+                // instead (and reports the login screen as unsupported).
                 #[cfg(not(feature = "drm"))]
-                start_server(None, &mut server);
+                if desktop.username != "root" && !desktop.uid.is_empty() && !desktop.dbus.is_empty()
+                {
+                    log::info!(
+                        "greeter: starting --server as {} (uid {}) for the login screen",
+                        desktop.username,
+                        desktop.uid
+                    );
+                    start_server(Some(&desktop), &mut server);
+                    if !server_survived_grace(&mut server) {
+                        log::warn!(
+                            "greeter --server did not stay up; falling back to a root --server"
+                        );
+                        start_server(None, &mut server);
+                    }
+                } else {
+                    start_server(None, &mut server);
+                }
                 #[cfg(feature = "drm")]
                 if desktop.username != "root" && !desktop.uid.is_empty() {
                     start_server(Some(&desktop), &mut server);
@@ -1035,6 +1102,7 @@ pub fn start_os_service() {
     if let Some(ps) = server.take().as_mut() {
         allow_err!(ps.kill());
     }
+    headless_greeter.shutdown();
     log::info!("Exit");
 }
 
@@ -1357,16 +1425,263 @@ pub fn get_default_pa_source() -> Option<(String, String)> {
     None
 }
 
+/// QRDesk (doc 36 §5.3): what the Linux setup page shows, as JSON:
+/// `service` (qrdesk.service active), `capture` ("mutter" | "portal" | "x11"),
+/// `hwenc` (hardware H.265/H.264 encoder names; `null` until the first probe ran).
+pub fn qrd_status_json() -> String {
+    let service = Command::new("systemctl")
+        .args(["is-active", "--quiet", "qrdesk"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let capture = if is_x11() {
+        "x11"
+    } else if scrap::wayland::mutter::is_available() {
+        "mutter"
+    } else {
+        "portal"
+    };
+    use hbb_common::serde_json;
+    #[cfg(feature = "hwcodec")]
+    let hwenc = {
+        let hw = scrap::hwcodec::HwCodecConfig::get();
+        if hw.ram_encode.is_empty() && hw.ram_decode.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(hw
+                .ram_encode
+                .iter()
+                .map(|c| c.name.clone())
+                .collect::<Vec<_>>())
+        }
+    };
+    #[cfg(not(feature = "hwcodec"))]
+    let hwenc = serde_json::json!([]);
+    serde_json::json!({ "service": service, "capture": capture, "hwenc": hwenc }).to_string()
+}
+
+/// QRDesk (doc 36 A.10): the logind session this process serves: the session `Desktop::refresh`
+/// picks (seat0's, or GNOME Remote Login's seatless one), if it belongs to this process's user.
+/// A `--server` started by the root service is in no session of its own, so a bare
+/// `loginctl lock-session` from it would not lock the screen it shows.
+pub fn served_session_id() -> Option<String> {
+    let uid = unsafe { hbb_common::libc::getuid() }.to_string();
+    let seat0 = get_values_of_seat0_with_gdm_wayland(&[0, 1]);
+    if !seat0[0].is_empty() && seat0[1] == uid {
+        return Some(seat0[0].clone());
+    }
+    let remote = get_values_of_seatless_user_session(&[0, 1]);
+    if !remote[0].is_empty() && remote[1] == uid {
+        return Some(remote[0].clone());
+    }
+    None
+}
+
+lazy_static::lazy_static! {
+    /// Session unlocked for a remote session, to lock again when the last one ends.
+    static ref RELOCK_SESSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    /// Held while unlocking or locking, so that a login and the end of the last session
+    /// do not undo each other.
+    static ref LOCK_CHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+}
+
+/// `RELOCK_SESSION` on disk, in the user's own runtime directory: a `--server` that was
+/// killed leaves it to the next one (`adopt_relock_session`).
+fn relock_marker() -> std::path::PathBuf {
+    let uid = unsafe { hbb_common::libc::getuid() };
+    std::path::PathBuf::from(format!("/run/user/{uid}/qrdesk-relock"))
+}
+
+/// At the start of `--server`: a session the previous one unlocked and could not lock again.
+/// It is locked when the next remote session ends, or soon when nobody reconnects.
+pub fn adopt_relock_session() {
+    let Ok(sid) = std::fs::read_to_string(relock_marker()) else {
+        return;
+    };
+    let sid = sid.trim().to_owned();
+    // A session that is not ours any more (logged out since) needs nothing.
+    if sid.is_empty() || served_session_id().as_deref() != Some(sid.as_str()) {
+        std::fs::remove_file(relock_marker()).ok();
+        return;
+    }
+    log::info!("remote session: session {sid} was left unlocked by the previous process");
+    RELOCK_SESSION.lock().unwrap().get_or_insert(sid);
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        relock_after_remote_sessions();
+    });
+}
+
+/// `--server` is about to exit (restart, upgrade, service stopped): lock again what was
+/// unlocked and put the monitor modes back. The connections come back to a locked session
+/// and unlock it again. Bounded, the caller exits right after.
+pub fn end_remote_sessions_before_exit() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Some(sid) = RELOCK_SESSION.lock().unwrap().take() {
+            lock_session_again(&sid);
+        }
+        if crate::server::has_remote_connection() {
+            scrap::wayland::pipewire::try_close_session();
+            crate::server::display_service::restore_resolutions();
+        }
+        tx.send(()).ok();
+    });
+    rx.recv_timeout(std::time::Duration::from_millis(1000)).ok();
+}
+
+/// systemd ends the whole control group with SIGTERM, `--server` included. Must be called
+/// within a tokio runtime that lives as long as the process.
+pub fn exit_cleanly_on_sigterm() {
+    use hbb_common::tokio::signal::unix::{signal, SignalKind};
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            hbb_common::tokio::spawn(async move {
+                term.recv().await;
+                log::info!("SIGTERM");
+                let _ = hbb_common::tokio::task::spawn_blocking(|| {
+                    end_remote_sessions_before_exit();
+                    crate::server::input_service::fix_key_down_timeout_at_exit();
+                })
+                .await;
+                std::process::exit(0);
+            });
+        }
+        Err(e) => log::error!("cannot handle SIGTERM: {e}"),
+    }
+}
+
+/// QRDesk (doc 36 A.10, user decision 2026-12-14): a remote session that has passed
+/// authentication (password or same-account grant) finds the served session locked: unlock it,
+/// so that capture (Mutter refuses sessions while locked) and input work, and remember to lock
+/// it again when the last remote session ends. The host's prompt window stays as always.
+/// Blocking (up to ~3.5 s); returns whether it unlocked.
+pub fn unlock_for_remote_session() -> bool {
+    let _change = LOCK_CHANGE.lock().unwrap();
+    let Some(sid) = served_session_id() else {
+        log::info!(
+            "remote session: no served session of this user; nothing to unlock; sessions: {}",
+            run_cmds("loginctl list-sessions --no-legend; for s in $(loginctl list-sessions --no-legend | awk '{print $1}'); do echo \"$s: $(loginctl show-session $s -p State -p LockedHint -p Seat -p Type --value | tr '\\n' ' ')\"; done")
+                .unwrap_or_default()
+                .replace('\n', " | ")
+        );
+        return false;
+    };
+    let props = run_cmds(&format!(
+        "loginctl show-session {sid} -p LockedHint -p State -p IdleHint"
+    ))
+    .unwrap_or_default()
+    .replace('\n', " ");
+    if !is_session_locked(&sid) {
+        log::info!(
+            "remote session: session {sid} not locked ({})",
+            props.trim()
+        );
+        return false;
+    }
+    let ok = Command::new("loginctl")
+        .args(["unlock-session", &sid])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        log::warn!("remote session: loginctl unlock-session {sid} failed; screen stays locked");
+        return false;
+    }
+    for _ in 0..30 {
+        if !is_session_locked(&sid) {
+            break;
+        }
+        sleep_millis(100);
+    }
+    // The shield's unlock animation ends before Mutter lifts its inhibition of new sessions.
+    sleep_millis(500);
+    log::info!("remote session: unlocked session {sid}; it is locked again when the last remote session ends");
+    if let Err(e) = std::fs::write(relock_marker(), &sid) {
+        log::warn!("remote session: {}: {e}", relock_marker().display());
+    }
+    *RELOCK_SESSION.lock().unwrap() = Some(sid);
+    true
+}
+
+/// Lock again a session `unlock_for_remote_session` unlocked (the last remote session ended).
+pub fn relock_after_remote_sessions() {
+    let _change = LOCK_CHANGE.lock().unwrap();
+    // Somebody connected meanwhile: the end of that session locks it.
+    if crate::server::has_remote_connection() {
+        return;
+    }
+    let Some(sid) = RELOCK_SESSION.lock().unwrap().take() else {
+        return;
+    };
+    if lock_session_again(&sid) {
+        // LockedHint follows a moment later; a login must not see the old value.
+        for _ in 0..20 {
+            if is_session_locked(&sid) {
+                break;
+            }
+            sleep_millis(100);
+        }
+    }
+}
+
+fn lock_session_again(sid: &str) -> bool {
+    let ok = Command::new("loginctl")
+        .args(["lock-session", sid])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    log::info!(
+        "remote session: locking session {sid} again: {}",
+        if ok { "ok" } else { "failed" }
+    );
+    if ok {
+        std::fs::remove_file(relock_marker()).ok();
+    }
+    ok
+}
+
+/// Lock the current graphical session.
+///
+/// QRDesk (doc 36 §5.2): `loginctl lock-session` asks logind, which works on GNOME
+/// Wayland where `xdg-screensaver` (X11 screensaver protocol) may do nothing.
+/// Falls back to `xdg-screensaver` only when logind refuses or is absent.
 pub fn lock_screen() {
-    Command::new("xdg-screensaver").arg("lock").spawn().ok();
+    let mut cmd = Command::new("loginctl");
+    cmd.arg("lock-session");
+    if let Some(sid) = served_session_id() {
+        cmd.arg(sid);
+    }
+    let locked = cmd.status().map(|s| s.success()).unwrap_or(false);
+    if !locked {
+        log::info!("loginctl lock-session failed; falling back to xdg-screensaver");
+        Command::new("xdg-screensaver").arg("lock").spawn().ok();
+    }
 }
 
 pub fn toggle_blank_screen(_v: bool) {
     // https://unix.stackexchange.com/questions/17170/disable-keyboard-mouse-input-on-unix-under-x
 }
 
-pub fn block_input(_v: bool) -> (bool, String) {
-    (true, "".to_owned())
+/// QRDesk (doc 36 §8.4): local input blocking is not implemented on Linux yet.
+///
+/// Upstream returned `(true, "")` here, i.e. it told the controller the local
+/// keyboard and mouse were blocked while nothing was blocked at all. Report the
+/// truth instead: turning blocking on fails, turning it off (nothing held)
+/// succeeds.
+pub fn block_input(v: bool) -> (bool, String) {
+    block_input_result(v)
+}
+
+fn block_input_result(v: bool) -> (bool, String) {
+    if v {
+        (
+            false,
+            "Blocking local input is not supported on Linux yet".to_owned(),
+        )
+    } else {
+        (true, String::new())
+    }
 }
 
 pub fn is_installed() -> bool {
@@ -1557,6 +1872,16 @@ pub fn quit_gui() {
     unsafe { gtk_main_quit() };
 }
 
+/// Ends a process that has a Flutter window, from any thread.
+///
+/// QRDesk (doc 36 A.18, A.23): `_exit`, not `exit`. `exit` runs the libraries' exit handlers
+/// (EGL driver, Skia's ICU) while Flutter's threads still draw, and the process aborts with
+/// "check(fUnicode)" or "Couldn't find current GLX or EGL context".
+pub fn exit_gui(code: i32) -> ! {
+    log::logger().flush();
+    unsafe { hbb_common::libc::_exit(code) }
+}
+
 /*
 pub fn exec_privileged(args: &[&str]) -> ResultType<Child> {
     Ok(Command::new("pkexec").args(args).spawn()?)
@@ -1665,6 +1990,30 @@ fn get_xrandr_conn_pat(name: &str) -> String {
 }
 
 pub fn resolutions(name: &str) -> Vec<Resolution> {
+    // QRDesk (doc 36 A.12 item 3): our Mutter virtual monitor takes any size; xrandr would
+    // only see Xwayland's current mode, and the menu would shrink to it after a resize.
+    if !is_x11() && scrap::wayland::mutter::is_virtual_active() {
+        return scrap::wayland::mutter::virtual_resolutions()
+            .into_iter()
+            .map(|(w, h)| Resolution {
+                width: w as _,
+                height: h as _,
+                ..Default::default()
+            })
+            .collect();
+    }
+    // QRDesk (doc 36 A.21): xrandr sees Xwayland there, which lists nothing above the current
+    // mode and cannot change the monitor's.
+    if !is_x11() && scrap::wayland::mutter::is_available() {
+        return scrap::wayland::mutter::resolutions(name)
+            .into_iter()
+            .map(|(w, h)| Resolution {
+                width: w as _,
+                height: h as _,
+                ..Default::default()
+            })
+            .collect();
+    }
     let resolutions_pat = r"(?P<resolutions>(\s*\d+x\d+\s+\d+.*\n)+)";
     let connected_pat = get_xrandr_conn_pat(name);
     let mut v = vec![];
@@ -1898,6 +2247,23 @@ mod desktop {
                 .replace("localhost", "");
         }
 
+        /// The greeter session's environment (doc 36 A.15): the bus is systemd's per-user one,
+        /// the Wayland socket is read from its gnome-shell.
+        #[cfg(not(feature = "drm"))]
+        fn get_greeter_env(&mut self) {
+            self.get_home();
+            let bus = format!("/run/user/{}/bus", self.uid);
+            self.dbus = if std::path::Path::new(&bus).exists() {
+                format!("unix:path={bus}")
+            } else {
+                "".to_owned()
+            };
+            self.wl_display = get_env(ENV_KEY_WAYLAND_DISPLAY, &self.uid, "gnome-shell");
+            if self.wl_display.is_empty() && !self.dbus.is_empty() {
+                self.wl_display = "wayland-0".to_owned();
+            }
+        }
+
         fn get_home(&mut self) {
             self.home = "".to_string();
 
@@ -2059,19 +2425,60 @@ mod desktop {
             }
         }
 
+        /// QRDesk (doc 36 A.13): the session to serve. seat0's active session as upstream,
+        /// except that when seat0 only shows a greeter (or nothing) and a logged-in user has a
+        /// seatless graphical session -- GNOME Remote Login's headless session for an RDP
+        /// client -- that session is served instead.
+        fn pick_session() -> Vec<String> {
+            let seat0 = get_values_of_seat0_with_gdm_wayland(&[0, 1, 2]);
+            if seat0[0].is_empty() || is_gdm_user(&seat0[2]) {
+                let remote = get_values_of_seatless_user_session(&[0, 1, 2]);
+                if !remote[0].is_empty() {
+                    return remote;
+                }
+                // Doc 36 A.16: then our headless greeter, as the service last decided.
+                let greeter = crate::qrd_gdm_greeter::greeter_values();
+                if !greeter[0].is_empty() {
+                    return greeter;
+                }
+                // Doc 36 A.17: one is coming up; a `--server` on seat0's greeter would only
+                // offer the peer a screen-share prompt (GNOME refuses capture there).
+                if !seat0[0].is_empty() && crate::qrd_gdm_greeter::waiting() {
+                    return vec![String::new(); 3];
+                }
+            }
+            seat0
+        }
+
+        /// Whether the session already picked is still the one `pick_session` would pick.
+        fn still_current(&self) -> bool {
+            if self.sid.is_empty() {
+                return false;
+            }
+            if is_active_and_seat0(&self.sid) && !is_gdm_user(&self.username) {
+                return true;
+            }
+            Self::pick_session()[0] == self.sid
+        }
+
         pub fn refresh(&mut self) {
-            if !self.sid.is_empty() && is_active_and_seat0(&self.sid) {
+            if self.still_current() {
                 // Xwayland display and xauth may not be available in a short time after login.
                 if is_xwayland_running() && !self.is_login_wayland() {
                     self.get_display_xauth_xwayland();
                     self.is_rustdesk_subprocess = false;
+                } else if self.is_login_wayland() {
+                    // No portal runs in a greeter session: the lookup below would wait 3 s and
+                    // blank the bus the greeter `--server` needs (doc 36 A.15).
+                    #[cfg(not(feature = "drm"))]
+                    self.get_greeter_env();
                 } else if self.is_wayland() {
                     self.get_display_xauth_wayland();
                 }
                 return;
             }
 
-            let seat0_values = get_values_of_seat0_with_gdm_wayland(&[0, 1, 2]);
+            let seat0_values = Self::pick_session();
             if seat0_values[0].is_empty() {
                 *self = Self::default();
                 self.is_rustdesk_subprocess = false;
@@ -2102,6 +2509,10 @@ mod desktop {
                 // does match.
                 #[cfg(feature = "drm")]
                 self.get_home();
+                // QRDesk (doc 36 A.15): the greeter `--server` talks to the greeter's Mutter over
+                // its session bus, so it needs that bus, its Wayland socket and a HOME.
+                #[cfg(not(feature = "drm"))]
+                self.get_greeter_env();
                 return;
             }
 
@@ -2261,7 +2672,11 @@ impl Drop for SessionIdleInhibit {
     }
 }
 
-pub struct WakeLock(Option<keepawake::AwakeHandle>, Option<SessionIdleInhibit>);
+pub struct WakeLock(
+    Option<keepawake::AwakeHandle>,
+    Option<SessionIdleInhibit>,
+    Option<crate::qrd_reboot_linux::SleepBlock>,
+);
 
 impl WakeLock {
     pub fn new(display: bool, idle: bool, sleep: bool) -> Self {
@@ -2271,7 +2686,7 @@ impl WakeLock {
             .sleep(sleep)
             .create()
         {
-            Ok(handle) => WakeLock(Some(handle), None),
+            Ok(handle) => WakeLock(Some(handle), None, root_sleep_block()),
             Err(err) => {
                 // Not `.ok()`: a discarded error is how a login screen ran with no inhibitor at
                 // all and nobody noticed.
@@ -2303,10 +2718,15 @@ impl WakeLock {
                 } else {
                     None
                 };
-                WakeLock(system, session)
+                WakeLock(system, session, root_sleep_block())
             }
         }
     }
+}
+
+/// The sleep block the user `--server` cannot take itself (qrd_reboot_linux::SleepBlock).
+fn root_sleep_block() -> Option<crate::qrd_reboot_linux::SleepBlock> {
+    (!is_root()).then(crate::qrd_reboot_linux::SleepBlock::new)
 }
 
 fn has_cmd(cmd: &str) -> bool {
@@ -2396,7 +2816,7 @@ pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
     if show_new_window {
         run_me_with(2);
     }
-    std::process::exit(0);
+    exit_gui(0);
 }
 
 pub fn install_service() -> bool {
@@ -2648,5 +3068,22 @@ pub fn has_gnome_shortcuts_inhibitor_permission() -> bool {
             log::debug!("Failed to query shortcuts inhibitor permission: {}", e);
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod qrd_block_input_tests {
+    use super::block_input_result;
+
+    #[test]
+    fn blocking_on_is_reported_as_failed_until_implemented() {
+        let (ok, msg) = block_input_result(true);
+        assert!(!ok, "must not claim local input is blocked");
+        assert!(!msg.is_empty());
+    }
+
+    #[test]
+    fn blocking_off_succeeds() {
+        assert_eq!(block_input_result(false), (true, String::new()));
     }
 }

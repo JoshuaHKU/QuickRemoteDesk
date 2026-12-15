@@ -353,22 +353,52 @@ def get_features(args):
     return features
 
 
+# QRDesk (doc 36 §3): every Linux name in one place. The packaging files live in res/linux/.
+LINUX_PKG = 'qrdesk'
+LINUX_SHARE = '/usr/share/qrdesk'
+LINUX_LIBDIR = '/usr/lib/qrdesk'
+LINUX_RES = '../res/linux'
+# The staged executable and core library, relative to the flutter/ directory packaging runs in.
+STAGED_EXE = 'tmpdeb' + LINUX_SHARE + '/qrdesk'
+STAGED_CORE_LIB = 'tmpdeb' + LINUX_SHARE + '/lib/libqrdesk.so'
+
+
+def get_build_number():
+    """The build number N of `version: x.y.z+N` in flutter/pubspec.yaml (doc 36 §11.1)."""
+    path = os.path.join(REPO_ROOT, 'flutter', 'pubspec.yaml')
+    with open(path, encoding='utf-8') as fh:
+        for line in fh:
+            m = re.match(r'^version:\s*\d+\.\d+\.\d+\+(\d+)\s*$', line)
+            if m:
+                return m.group(1)
+    raise Exception(f'no `version: x.y.z+N` line in {path}')
+
+
+def deb_version(version):
+    """Debian version of a QRDesk build: `1.0.0+52`. The same string the app reports, and it orders
+    correctly for upgrades (1.0.0+51 < 1.0.0+52)."""
+    return f'{version}+{get_build_number()}'
+
+
+def deb_file_name(package, version):
+    return f'{package}_{deb_version(version)}_{get_deb_arch()}.deb'
+
+
 def generate_control_file(version):
-    control_file_path = "../res/DEBIAN/control"
+    control_file_path = "../res/linux/DEBIAN/control"
     system2('/bin/rm -rf %s' % control_file_path)
 
-    content = """Package: rustdesk
+    content = """Package: %s
 Section: net
 Priority: optional
 Version: %s
 Architecture: %s
 Maintainer: QuickRemoteDesk Ltd
-Homepage: https://rustdesk.com
-Depends: libgtk-3-0t64 | libgtk-3-0, libxcb-randr0, libxdo3 | libxdo4, libxfixes3, libxcb-shape0, libxcb-xfixes0, libasound2t64 | libasound2, libsystemd0, curl, libva2, libva-drm2, libva-x11-2, libgstreamer-plugins-base1.0-0, libpam0g, gstreamer1.0-pipewire%s
-Recommends: libayatana-appindicator3-1
-Description: A remote control software.
+Depends: libgtk-3-0t64 | libgtk-3-0, libxcb-randr0, libxdo3 | libxdo4, libxfixes3, libxcb-shape0, libxcb-xfixes0, libasound2t64 | libasound2, libsystemd0, libpulse0, curl, libva2, libva-drm2, libva-x11-2, libgstreamer-plugins-base1.0-0, gstreamer1.0-pipewire, libpipewire-0.3-0t64 | libpipewire-0.3-0, xdg-desktop-portal-gnome | xdg-desktop-portal, libpam0g%s
+Recommends: libayatana-appindicator3-1, intel-media-va-driver, mesa-va-drivers
+Description: QRDesk remote desktop.
 
-""" % (version, get_deb_arch(), get_deb_extra_depends())
+""" % (LINUX_PKG, deb_version(version), get_deb_arch(), get_deb_extra_depends())
     file = open(control_file_path, "w")
     file.write(content)
     file.close()
@@ -566,7 +596,7 @@ def _assert_so_has_egl(so_path):
             'libgles2-mesa-dev; Arch: mesa libglvnd).')
 
 
-DRM_PACKAGE_NAME = 'rustdesk-unattended-wayland'
+DRM_PACKAGE_NAME = 'qrdesk-drm'
 
 
 def assert_so_satisfies_the_runtime_abi_gate(so_path):
@@ -620,23 +650,23 @@ def assert_so_satisfies_the_runtime_abi_gate(so_path):
 
 def stage_libdrmtap_into_deb(so_path):
     # Put the built libdrmtap object plus its soname symlink into the staged deb. Only the soname
-    # symlink is needed: libdrmtap is resolved by ABSOLUTE path (/usr/lib/rustdesk/libdrmtap.so.0) at
-    # the in-process dlopen site (drmtap_dl.rs), so the deb does NOT drop /usr/lib/rustdesk into the
+    # symlink is needed: libdrmtap is resolved by ABSOLUTE path (/usr/lib/qrdesk/libdrmtap.so.0) at
+    # the in-process dlopen site (drmtap_dl.rs), so the deb does NOT drop /usr/lib/qrdesk into the
     # system-wide /etc/ld.so.conf.d search path, which would let this private library shadow a system
     # library for every binary on the host (Debian Policy 10.2 forbids that). No ld.so.conf.d drop-in
     # and no ldconfig trigger are shipped, so the stock postinst is used unchanged.
     assert_so_satisfies_the_runtime_abi_gate(so_path)
     so_basename = os.path.basename(so_path)
-    system2('mkdir -p tmpdeb/usr/lib/rustdesk')
+    system2(f'mkdir -p tmpdeb{LINUX_LIBDIR}')
     # Quoted: so_path comes from the repo root or from DRMTAP_PREBUILT_DIR, either of which can
     # contain a space, and an unquoted interpolation would split the argument and fail obscurely.
-    system2(f'cp "{so_path}" tmpdeb/usr/lib/rustdesk/')
-    system2(f'ln -sf "{so_basename}" tmpdeb/usr/lib/rustdesk/libdrmtap.so.0')
+    system2(f'cp "{so_path}" tmpdeb{LINUX_LIBDIR}/')
+    system2(f'ln -sf "{so_basename}" tmpdeb{LINUX_LIBDIR}/libdrmtap.so.0')
 
 
 def _max_glibc_minor(path):
     # Read from .dynstr rather than via objdump so packaging needs no binutils; chunked because
-    # librustdesk.so is ~45 MB.
+    # libqrdesk.so is ~45 MB.
     best = 0
     with open(path, 'rb') as f:
         tail = b''
@@ -652,9 +682,9 @@ def _max_glibc_minor(path):
 def measured_glibc_floor():
     # libdrmtap is built on a newer base than the rest of the deb, so the floor is whichever staged
     # object is higher -- and it moves whenever either base does.
-    paths = [p for p in glob.glob('tmpdeb/usr/lib/rustdesk/libdrmtap.so.0.*')
-             + glob.glob('tmpdeb/usr/share/rustdesk/lib/librustdesk.so')
-             + glob.glob('tmpdeb/usr/share/rustdesk/rustdesk')
+    paths = [p for p in glob.glob(f'tmpdeb{LINUX_LIBDIR}/libdrmtap.so.0.*')
+             + glob.glob(STAGED_CORE_LIB)
+             + glob.glob(STAGED_EXE)
              if os.path.isfile(p) and not os.path.islink(p)]
     minor = max((_max_glibc_minor(p) for p in paths), default=0)
     if not minor:
@@ -671,16 +701,16 @@ def retarget_control_to_drm_variant():
     # this variant lives here. The variant installs the same files as the stock package, so it must
     # conflict with and replace it: you install one or the other, never both. It also needs libdrmtap's
     # own runtime deps, which the stock package has no reason to carry.
-    path = '../res/DEBIAN/control'
+    path = LINUX_RES + '/DEBIAN/control'
     floor = measured_glibc_floor()
     print(f'[drm] {DRM_PACKAGE_NAME} libc6 floor measured at {floor}')
     with open(path) as f:
         lines = f.readlines()
     out = []
     for line in lines:
-        if line.startswith('Package: rustdesk'):
+        if line.startswith(f'Package: {LINUX_PKG}\n'):
             out.append(f'Package: {DRM_PACKAGE_NAME}\n')
-            out.append('Conflicts: rustdesk\nReplaces: rustdesk\nProvides: rustdesk\n')
+            out.append(f'Conflicts: {LINUX_PKG}\nReplaces: {LINUX_PKG}\nProvides: {LINUX_PKG}\n')
         elif line.startswith('Depends:'):
             # 2.4.101 is where drmModeGetFB2 landed; below it libdrmtap loads and can never capture.
             out.append(line.rstrip('\n') + ', libdrm2 (>= 2.4.101), libegl1, libgles2, '
@@ -688,7 +718,7 @@ def retarget_control_to_drm_variant():
         else:
             out.append(line)
     body = ''.join(out)
-    # Fail loudly rather than silently shipping a package that says `rustdesk`: a stock control file
+    # Fail loudly rather than silently shipping a package that says `qrdesk`: a stock control file
     # that stopped matching either anchor would otherwise produce a variant deb wearing the stock name.
     if f'Package: {DRM_PACKAGE_NAME}\n' not in body or 'libegl1' not in body:
         raise Exception(f'could not retarget {path} to the drm variant; upstream control layout changed')
@@ -702,36 +732,7 @@ def build_flutter_deb(version, features):
         ffi_bindgen_function_refactor()
     os.chdir('flutter')
     system2('flutter build linux --release')
-    system2('mkdir -p tmpdeb/usr/bin/')
-    system2('mkdir -p tmpdeb/usr/share/rustdesk')
-    system2('mkdir -p tmpdeb/etc/rustdesk/')
-    system2('mkdir -p tmpdeb/etc/pam.d/')
-    system2('mkdir -p tmpdeb/usr/share/rustdesk/files/systemd/')
-    system2('mkdir -p tmpdeb/usr/share/icons/hicolor/256x256/apps/')
-    system2('mkdir -p tmpdeb/usr/share/icons/hicolor/scalable/apps/')
-    system2('mkdir -p tmpdeb/usr/share/applications/')
-    system2('mkdir -p tmpdeb/usr/share/polkit-1/actions')
-    system2('rm tmpdeb/usr/bin/rustdesk || true')
-    system2(
-        f'cp -r {flutter_build_dir}/* tmpdeb/usr/share/rustdesk/')
-    system2(
-        'cp ../res/rustdesk.service tmpdeb/usr/share/rustdesk/files/systemd/')
-    system2(
-        'cp ../res/128x128@2x.png tmpdeb/usr/share/icons/hicolor/256x256/apps/rustdesk.png')
-    system2(
-        'cp ../res/scalable.svg tmpdeb/usr/share/icons/hicolor/scalable/apps/rustdesk.svg')
-    system2(
-        'cp ../res/rustdesk.desktop tmpdeb/usr/share/applications/rustdesk.desktop')
-    system2(
-        'cp ../res/rustdesk-link.desktop tmpdeb/usr/share/applications/rustdesk-link.desktop')
-    system2(
-        'cp ../res/startwm.sh tmpdeb/etc/rustdesk/')
-    system2(
-        'cp ../res/xorg.conf tmpdeb/etc/rustdesk/')
-    system2(
-        'cp ../res/pam.d/rustdesk.debian tmpdeb/etc/pam.d/rustdesk')
-    system2(
-        "echo \"#!/bin/sh\" >> tmpdeb/usr/share/rustdesk/files/polkit && chmod a+x tmpdeb/usr/share/rustdesk/files/polkit")
+    stage_linux_deb(flutter_build_dir)
     # Bundle libdrmtap.so only when this build actually enabled the `drm` feature, so stock packages
     # stay exactly what they were. The root service dlopens it in-process by absolute path.
     # `features` is the comma-joined string, so split it: a bare substring test would also match any
@@ -744,24 +745,50 @@ def build_flutter_deb(version, features):
         assert_staged_binary_is_drm()
         stage_libdrmtap_into_deb(build_libdrmtap_so())
 
-    system2('mkdir -p tmpdeb/DEBIAN')
     generate_control_file(version)
     if ships_so:
         retarget_control_to_drm_variant()
-    system2('cp -a ../res/DEBIAN/* tmpdeb/DEBIAN/')
-    md5_file_folder("tmpdeb/")
-    system2('dpkg-deb -b tmpdeb rustdesk.deb;')
-
-    system2('/bin/rm -rf tmpdeb/')
-    system2('/bin/rm -rf ../res/DEBIAN/control')
-    os.rename('rustdesk.deb', '../rustdesk-%s.deb' % version)
-    if ships_so:
-        # Named apart from the stock package so installing the consent-free variant is a deliberate act.
-        os.rename('../rustdesk-%s.deb' % version, f'../{DRM_PACKAGE_NAME}-{version}.deb')
+    # Named apart from the stock package so installing the consent-free variant is a deliberate act.
+    finish_linux_deb(version, ships_so)
     os.chdir("..")
 
 
-DRMTAP_DLOPEN_MARKER = b'/usr/lib/rustdesk/libdrmtap.so.0'
+def stage_linux_deb(bundle_dir):
+    """Lay out tmpdeb/ for the qrdesk / qrdesk-drm packages from a flutter bundle directory
+    (doc 36 §3). Runs inside flutter/. /usr/bin/qrdesk is not shipped: postinst links it, so
+    the two packages never fight over it."""
+    system2('/bin/rm -rf tmpdeb/')
+    for d in [LINUX_SHARE, LINUX_SHARE + '/files/systemd', '/etc/pam.d',
+              '/usr/share/icons/hicolor/256x256/apps', '/usr/share/icons/hicolor/scalable/apps',
+              '/usr/share/applications', '/DEBIAN']:
+        system2(f'mkdir -p tmpdeb{d}')
+    system2(f'cp -r {bundle_dir}/* tmpdeb{LINUX_SHARE}/')
+    if not os.path.isfile(STAGED_EXE) or not os.path.isfile(STAGED_CORE_LIB):
+        raise Exception(f'the bundle in {bundle_dir} has no qrdesk executable or lib/libqrdesk.so '
+                        '(flutter/linux/CMakeLists.txt names them)')
+    system2(f'cp {LINUX_RES}/qrdesk.service tmpdeb{LINUX_SHARE}/files/systemd/')
+    system2('cp ../res/128x128@2x.png tmpdeb/usr/share/icons/hicolor/256x256/apps/qrdesk.png')
+    system2('cp ../res/scalable.svg tmpdeb/usr/share/icons/hicolor/scalable/apps/qrdesk.svg')
+    system2(f'cp {LINUX_RES}/qrdesk.desktop {LINUX_RES}/qrdesk-link.desktop tmpdeb/usr/share/applications/')
+    system2(f'cp {LINUX_RES}/pam.d/qrdesk tmpdeb/etc/pam.d/qrdesk')
+    copy_legal_files('..', f'tmpdeb{LINUX_SHARE}')
+
+
+def finish_linux_deb(version, drm):
+    """Control file + maintainer scripts + md5sums, then dpkg-deb. xz, not zstd: gate.py and
+    bytescan.py unpack data.tar.xz with Python's own lzma (doc 36 §3.3). Runs inside flutter/
+    and writes the .deb into client/."""
+    system2(f'cp -a {LINUX_RES}/DEBIAN/* tmpdeb/DEBIAN/')
+    system2('chmod 755 tmpdeb/DEBIAN/postinst tmpdeb/DEBIAN/prerm tmpdeb/DEBIAN/postrm')
+    md5_file_folder("tmpdeb/")
+    name = deb_file_name(DRM_PACKAGE_NAME if drm else LINUX_PKG, version)
+    system2(f'dpkg-deb --root-owner-group -Zxz -b tmpdeb ../{name}')
+    system2('/bin/rm -rf tmpdeb/')
+    system2(f'/bin/rm -rf {LINUX_RES}/DEBIAN/control')
+    print(f'deb: {name}')
+
+
+DRMTAP_DLOPEN_MARKER = b'/usr/lib/qrdesk/libdrmtap.so.0'
 # Present only when `drm-wake` is compiled in: the runtime option constant is itself
 # #[cfg(feature = "drm-wake")] (src/ipc/drm.rs). The dlopen marker above cannot stand in for it -
 # `--features drm` alone produces a binary that carries the dlopen path and NO wake code, and that
@@ -771,7 +798,7 @@ DRMTAP_WAKE_MARKER = b'enable-drm-display-wake'
 
 def _carries_drmtap_marker(path, marker=DRMTAP_DLOPEN_MARKER):
     # Chunked, with an overlap of len(marker)-1 so the marker cannot be missed at a chunk boundary:
-    # librustdesk.so is ~45 MB and there is no reason to hold it all in memory, and the `with`
+    # libqrdesk.so is ~45 MB and there is no reason to hold it all in memory, and the `with`
     # closes deterministically instead of relying on refcounting.
     with open(path, 'rb') as f:
         tail = b''
@@ -794,8 +821,7 @@ def assert_staged_binary_is_drm():
     Called from BOTH packaging paths. It used to guard only one of them, and `--skip-cargo` (which
     is how CI packages) reaches the other, where nothing had rebuilt the binary at all.
     """
-    binaries = [p for p in glob.glob('tmpdeb/usr/share/rustdesk/lib/librustdesk.so')
-                + glob.glob('tmpdeb/usr/share/rustdesk/rustdesk') if os.path.isfile(p)]
+    binaries = [p for p in glob.glob(STAGED_CORE_LIB) + glob.glob(STAGED_EXE) if os.path.isfile(p)]
     if not any(_carries_drmtap_marker(p) for p in binaries):
         raise Exception(
             f'--drm was requested but the staged bundle does not look like a drm build (no '
@@ -818,35 +844,14 @@ def assert_staged_binary_is_drm():
 
 def build_deb_from_folder(version, binary_folder, want_drm=False):
     os.chdir('flutter')
-    system2('mkdir -p tmpdeb/usr/bin/')
-    system2('mkdir -p tmpdeb/usr/share/rustdesk')
-    system2('mkdir -p tmpdeb/usr/share/rustdesk/files/systemd/')
-    system2('mkdir -p tmpdeb/usr/share/icons/hicolor/256x256/apps/')
-    system2('mkdir -p tmpdeb/usr/share/icons/hicolor/scalable/apps/')
-    system2('mkdir -p tmpdeb/usr/share/applications/')
-    system2('mkdir -p tmpdeb/usr/share/polkit-1/actions')
-    system2('rm tmpdeb/usr/bin/rustdesk || true')
-    system2(
-        f'cp -r ../{binary_folder}/* tmpdeb/usr/share/rustdesk/')
-    system2(
-        'cp ../res/rustdesk.service tmpdeb/usr/share/rustdesk/files/systemd/')
-    system2(
-        'cp ../res/128x128@2x.png tmpdeb/usr/share/icons/hicolor/256x256/apps/rustdesk.png')
-    system2(
-        'cp ../res/scalable.svg tmpdeb/usr/share/icons/hicolor/scalable/apps/rustdesk.svg')
-    system2(
-        'cp ../res/rustdesk.desktop tmpdeb/usr/share/applications/rustdesk.desktop')
-    system2(
-        'cp ../res/rustdesk-link.desktop tmpdeb/usr/share/applications/rustdesk-link.desktop')
-    system2(
-        "echo \"#!/bin/sh\" >> tmpdeb/usr/share/rustdesk/files/polkit && chmod a+x tmpdeb/usr/share/rustdesk/files/polkit")
+    stage_linux_deb(f'../{binary_folder}')
     # Where the capture library comes from for a `--package <folder> --drm` build. Two shapes are
     # supported, because two exist in practice: a bundle that already carries libdrmtap.so.0.*
     # (someone staged it, e.g. a CI artifact), and a plain bundle, which is what every build path
     # here actually produces -- the flutter deb builds the library straight into the staged deb, so
     # nothing ever puts it inside the bundle folder. Demanding it in the bundle made this flag
     # combination impossible to satisfy.
-    bundled_glob = glob.glob('tmpdeb/usr/share/rustdesk/libdrmtap.so.0.*')
+    bundled_glob = glob.glob(f'tmpdeb{LINUX_SHARE}/libdrmtap.so.0.*')
     bundle_carries_so = any(os.path.isfile(p) and not os.path.islink(p) for p in bundled_glob)
     # The variant must be decided by the EXPLICIT --drm request, not merely by what happens to be
     # staged: a bundle that carries the .so must NOT be shipped as the consent-bypass variant when
@@ -875,27 +880,18 @@ def build_deb_from_folder(version, binary_folder, want_drm=False):
             _assert_so_has_egl(so)
             stage_libdrmtap_into_deb(so)
             system2(f'rm -f "{so}"')
-            system2('rm -f tmpdeb/usr/share/rustdesk/libdrmtap.so tmpdeb/usr/share/rustdesk/libdrmtap.so.0')
+            system2(f'rm -f tmpdeb{LINUX_SHARE}/libdrmtap.so tmpdeb{LINUX_SHARE}/libdrmtap.so.0')
         else:
             # Build it here, exactly as the flutter deb path does (build_libdrmtap_so asserts the
             # EGL backend itself). The library is independent of the staged binary.
             stage_libdrmtap_into_deb(build_libdrmtap_so())
 
-    system2('mkdir -p tmpdeb/DEBIAN')
     generate_control_file(version)
     # Keyed on the EXPLICIT request, not on what happened to be staged: by here a --drm build has
     # its library in tmpdeb whichever of the two shapes it came from.
     if want_drm:
         retarget_control_to_drm_variant()
-    system2('cp -a ../res/DEBIAN/* tmpdeb/DEBIAN/')
-    md5_file_folder("tmpdeb/")
-    system2('dpkg-deb -b tmpdeb rustdesk.deb;')
-
-    system2('/bin/rm -rf tmpdeb/')
-    system2('/bin/rm -rf ../res/DEBIAN/control')
-    os.rename('rustdesk.deb', '../rustdesk-%s.deb' % version)
-    if want_drm:
-        os.rename('../rustdesk-%s.deb' % version, f'../{DRM_PACKAGE_NAME}-{version}.deb')
+    finish_linux_deb(version, want_drm)
     os.chdir("..")
 
 
@@ -960,17 +956,6 @@ def build_flutter_dmg(version, features):
     os.rename("QRDesk.dmg", f"../QRDesk-{version}.dmg")
     '''
     os.chdir("..")
-
-
-def build_flutter_arch_manjaro(version, features):
-    if not skip_cargo:
-        system2(f'cargo build --locked --features {features} --lib --release')
-    ffi_bindgen_function_refactor()
-    os.chdir('flutter')
-    system2('flutter build linux --release')
-    system2(f'strip {flutter_build_dir}/lib/librustdesk.so')
-    os.chdir('../res')
-    system2('HBB=`pwd`/.. FLUTTER=1 makepkg -f')
 
 
 def build_flutter_windows(version, features, skip_portable_pack):
@@ -1093,40 +1078,11 @@ def main():
         system2(
             f'"{sys.executable}" ./generate.py -f ../../{res_dir} -o . -e ../../{res_dir}/QRDesk-{version}-win7-install.exe')
         system2(f'mv ../../{res_dir}/QRDesk-{version}-win7-install.exe ../..')
-    elif os.path.isfile('/usr/bin/pacman'):
-        # pacman -S -needed base-devel
-        system2("sed -i 's/pkgver=.*/pkgver=%s/g' res/PKGBUILD" % version)
-        if flutter:
-            build_flutter_arch_manjaro(version, features)
-        else:
-            system2('cargo build --locked --release --features ' + features)
-            system2('git checkout src/ui/common.tis')
-            system2('strip target/release/rustdesk')
-            system2('ln -s res/pacman_install && ln -s res/PKGBUILD')
-            system2('HBB=`pwd` makepkg -f')
-        system2('mv rustdesk-%s-0-x86_64.pkg.tar.zst rustdesk-%s-manjaro-arch.pkg.tar.zst' % (
-            version, version))
-        # pacman -U ./rustdesk.pkg.tar.zst
-    elif os.path.isfile('/usr/bin/yum'):
-        system2('cargo build --locked --release --features ' + features)
-        system2('strip target/release/rustdesk')
-        system2(
-            "sed -i 's/Version:    .*/Version:    %s/g' res/rpm.spec" % version)
-        system2('HBB=`pwd` rpmbuild -ba res/rpm.spec')
-        system2(
-            'mv $HOME/rpmbuild/RPMS/x86_64/rustdesk-%s-0.x86_64.rpm ./rustdesk-%s-fedora28-centos8.rpm' % (
-                version, version))
-        # yum localinstall rustdesk.rpm
-    elif os.path.isfile('/usr/bin/zypper'):
-        system2('cargo build --locked --release --features ' + features)
-        system2('strip target/release/rustdesk')
-        system2(
-            "sed -i 's/Version:    .*/Version:    %s/g' res/rpm-suse.spec" % version)
-        system2('HBB=`pwd` rpmbuild -ba res/rpm-suse.spec')
-        system2(
-            'mv $HOME/rpmbuild/RPMS/x86_64/rustdesk-%s-0.x86_64.rpm ./rustdesk-%s-suse.rpm' % (
-                version, version))
-        # yum localinstall rustdesk.rpm
+    elif not osx and linux_packaging_branch() != 'deb':
+        # QRDesk (doc 36 §2.1, §3.2): Linux ships only as the Ubuntu .deb. The upstream
+        # pacman / rpm paths still installed "rustdesk" and were never renamed.
+        raise Exception('QRDesk packages Linux only as a .deb (Ubuntu); this host would use '
+                        f'{linux_packaging_branch()}')
     else:
         if osx:
             build_flutter_dmg(version, features)

@@ -46,8 +46,9 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CERT_POLL: Duration = Duration::from_secs(600);
 /// Retry interval after a failed certificate load.
 pub const CERT_RETRY: Duration = Duration::from_secs(30);
-/// `tls_expiring` alarm threshold.
-pub const CERT_WARN_DAYS: i64 = 20;
+/// Days left under which doctor and the health page flag the API
+/// certificate (b51: the console's yellow band, doc 34 §4.2).
+pub const CERT_WARN_DAYS: i64 = 30;
 
 /// Default certificate chain and key paths (override with the TLS settings).
 pub const DEFAULT_TLS_CERT: &str = "/home/QRDServer/tls/fullchain.pem";
@@ -63,6 +64,30 @@ pub fn tls_cert_path() -> String {
 /// Its private key: `QRD_TLS_KEY`, else [`DEFAULT_TLS_KEY`].
 pub fn tls_key_path() -> String {
     crate::common::get_arg_or("QRD_TLS_KEY", DEFAULT_TLS_KEY.to_owned())
+}
+
+/// The API certificate pair in use (doc 34 §5.3): `QRD_TLS_CERT` /
+/// `QRD_TLS_KEY` when set (the service file locks them), else the pair the
+/// console published under `<data>/tls/live/` when both files are there,
+/// else the install.sh pair under `/home/QRDServer/tls/`.
+pub fn tls_paths() -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::path::PathBuf;
+    let env_cert = crate::common::get_arg_opt("QRD_TLS_CERT");
+    let env_key = crate::common::get_arg_opt("QRD_TLS_KEY");
+    if env_cert.is_some() || env_key.is_some() {
+        return (PathBuf::from(tls_cert_path()), PathBuf::from(tls_key_path()));
+    }
+    let live = crate::certmgr::managed_dir().join("live");
+    let (c, k) = (live.join("fullchain.pem"), live.join("key.pem"));
+    if c.is_file() && k.is_file() {
+        return (c, k);
+    }
+    (PathBuf::from(DEFAULT_TLS_CERT), PathBuf::from(DEFAULT_TLS_KEY))
+}
+
+lazy_static::lazy_static! {
+    /// The API's bind address (`API_BIND`), for the certificate self-check.
+    pub static ref API_BIND_IP: std::sync::RwLock<Option<std::net::IpAddr>> = Default::default();
 }
 
 /// The configured TLS port, for caps (diagnostic only). 0 = disabled.
@@ -435,7 +460,9 @@ pub fn key_matches(cert_der: &[u8], key: &[u8]) -> Result<(), String> {
         _ => &webpki::RSA_PKCS1_2048_8192_SHA256,
     };
     const MSG: &[u8] = b"QRDeskServer certificate/key pairing check";
-    let sig = s.sign(MSG).map_err(|e| format!("private key cannot sign: {e}"))?;
+    let sig = s
+        .sign(MSG)
+        .map_err(|e| format!("private key cannot sign: {e}"))?;
     let ee = webpki::EndEntityCert::try_from(cert_der)
         .map_err(|e| format!("certificate unreadable: {e:?}"))?;
     ee.verify_signature(alg, MSG, &sig)
@@ -444,7 +471,10 @@ pub fn key_matches(cert_der: &[u8], key: &[u8]) -> Result<(), String> {
 
 /// A certificate chain and key as rustls serves them; errs when the key is not
 /// the first certificate's.
-pub fn certified_key(certs: Vec<Vec<u8>>, key: Vec<u8>) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+pub fn certified_key(
+    certs: Vec<Vec<u8>>,
+    key: Vec<u8>,
+) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
     key_matches(certs.first().ok_or("no certificate")?, &key)?;
     let signer = rustls::sign::any_supported_type(&rustls::PrivateKey(key))
         .map_err(|e| format!("private key rejected: {e}"))?;
@@ -469,6 +499,8 @@ pub struct CertSet {
 }
 
 impl CertSet {
+    /// Installs (or replaces) the private-CA chain served to clients that ask by
+    /// name; the leaf is kept for the self-checks.
     pub fn set_ca(&self, certs: Vec<Vec<u8>>, key: Vec<u8>) -> Result<(), String> {
         let leaf = certs.first().cloned().ok_or("no certificate")?;
         let ck = certified_key(certs, key)?;
@@ -478,6 +510,8 @@ impl CertSet {
         Ok(())
     }
 
+    /// Installs (or replaces) the key-bound certificate served to clients that
+    /// connect by IP address.
     pub fn set_pinned(&self, cert: Vec<u8>, key: Vec<u8>) -> Result<(), String> {
         let ck = certified_key(vec![cert], key)?;
         if let Ok(mut g) = self.pinned.write() {
@@ -486,10 +520,12 @@ impl CertSet {
         Ok(())
     }
 
+    /// Whether a private-CA certificate is loaded.
     pub fn has_ca(&self) -> bool {
         self.ca.read().map(|g| g.is_some()).unwrap_or(false)
     }
 
+    /// Whether a key-bound certificate is loaded.
     pub fn has_pinned(&self) -> bool {
         self.pinned.read().map(|g| g.is_some()).unwrap_or(false)
     }
@@ -502,7 +538,7 @@ impl CertSet {
             (Some((ca, _)), None) => Some(ca),
             (None, p) => p,
             (Some((ca, leaf)), Some(p)) => {
-                let covers = sni.map_or(false, |n| {
+                let covers = sni.is_some_and(|n| {
                     match (
                         webpki::DnsNameRef::try_from_ascii_str(n),
                         webpki::EndEntityCert::try_from(leaf.as_slice()),
@@ -579,6 +615,18 @@ impl CertWatcher {
         self.forced = true;
     }
 
+    /// b51 (doc 34 §5.3): follows [`tls_paths`] when the pair in use moves
+    /// (the console published to `<data>/tls/live`, or rolled back to the
+    /// install pair); a move forces a reload.
+    pub fn follow(&mut self, cert: PathBuf, key: PathBuf) {
+        if cert != self.cert || key != self.key {
+            log::info!("TLS certificate now from {}", cert.display());
+            self.cert = cert;
+            self.key = key;
+            self.forced = true;
+        }
+    }
+
     /// `None`: nothing to do. `Some(Ok)`: new config, already recorded as
     /// loaded. `Some(Err)`: try again later; nothing recorded.
     pub fn poll(&mut self) -> Option<Result<rustls::ServerConfig, String>> {
@@ -615,11 +663,49 @@ impl CertWatcher {
             Ok(()) => {
                 self.loaded = now;
                 self.forced = false;
+                let fp = load_certs(&self.cert)
+                    .ok()
+                    .and_then(|c| c.first().map(|d| crate::certmgr::fingerprint(d)));
+                note_ca_load(Ok(fp.unwrap_or_default()));
                 Some(Ok(()))
             }
-            Err(e) => Some(Err(e)),
+            Err(e) => {
+                note_ca_load(Err(e.clone()));
+                Some(Err(e))
+            }
         }
     }
+}
+
+/// Outcome of the latest CA-certificate load: (count, fingerprint of the leaf
+/// in use, error of the latest attempt). The console's publish waits for the
+/// count to move after a `RELOAD` (doc 34 §5.4 step ④).
+#[derive(Clone, Debug, Default)]
+pub struct CaLoad {
+    pub gen: u64,
+    pub fp: Option<String>,
+    pub err: Option<String>,
+}
+
+lazy_static::lazy_static! {
+    static ref CA_LOAD: std::sync::Mutex<CaLoad> = Default::default();
+}
+
+fn note_ca_load(r: Result<String, String>) {
+    let mut g = CA_LOAD.lock().unwrap_or_else(|e| e.into_inner());
+    g.gen += 1;
+    match r {
+        Ok(fp) => {
+            g.fp = Some(fp);
+            g.err = None;
+        }
+        Err(e) => g.err = Some(e),
+    }
+}
+
+/// The latest CA-certificate load (see [`CaLoad`]).
+pub fn ca_load() -> CaLoad {
+    CA_LOAD.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 // ------------------------------------------------------------------ certificate expiry
@@ -761,7 +847,10 @@ pub fn check_cert(
             },
             Err(_) => out.push((false, format!("{d} is not a valid DNS name"))),
         },
-        None => out.push((true, "host name not checked (no --host with a domain name)".to_owned())),
+        None => out.push((
+            true,
+            "host name not checked (no --host with a domain name)".to_owned(),
+        )),
     }
     match ca {
         Some(ca) => {
@@ -1079,6 +1168,10 @@ lazy_static::lazy_static! {
     pub static ref RELOAD: tokio::sync::Notify = tokio::sync::Notify::new();
 }
 
+/// b51 (doc 34 phase 2): the console asked for a new key-bound certificate;
+/// the TLS task makes one at the next `RELOAD`.
+pub static ROTATE_PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Run the TLS listener. Never returns while the process lives (errors are
 /// logged).
 ///
@@ -1151,6 +1244,8 @@ pub async fn run_tls(
             _ = tokio::time::sleep(wait) => {}
             _ = RELOAD.notified() => {}
         }
+        let (c, k) = tls_paths();
+        w.follow(c, k);
     }
     log::info!("HTTPS API listening on {addr}");
     let set2 = set.clone();
@@ -1162,7 +1257,21 @@ pub async fn run_tls(
                 _ = tokio::time::sleep(next) => {}
                 _ = RELOAD.notified() => w.force(),
             }
+            let (c, k) = tls_paths();
+            w.follow(c, k);
             if let Some(sk) = &pinned_sk {
+                if ROTATE_PINNED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    match crate::tls_pinned::rotate(&crate::tls_pinned::dir(), sk) {
+                        Ok(p) => match set2.set_pinned(p.cert.clone(), p.key.clone()) {
+                            Ok(()) => {
+                                crate::tls_pinned::set_fingerprint(p.fingerprint());
+                                log::warn!("key-bound TLS certificate replaced on request, SHA-256 {}", p.fingerprint());
+                            }
+                            Err(e) => log::error!("new key-bound TLS certificate rejected: {e}"),
+                        },
+                        Err(e) => log::error!("key-bound TLS certificate replacement failed: {e}"),
+                    }
+                }
                 if last_pinned_check.elapsed() >= crate::tls_pinned::CHECK_EVERY {
                     last_pinned_check = std::time::Instant::now();
                     renew_pinned(sk, &set2);
@@ -1179,7 +1288,11 @@ pub async fn run_tls(
                         log::error!("TLS certificate reload failed, keeping the old one: {e}");
                     }
                     w.force();
-                    if set2.has_ca() { CERT_RETRY } else { CERT_POLL }
+                    if set2.has_ca() {
+                        CERT_RETRY
+                    } else {
+                        CERT_POLL
+                    }
                 }
             };
         }

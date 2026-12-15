@@ -148,6 +148,8 @@ class FfiModel with ChangeNotifier {
 
   RxBool waitForImageDialogShow = true.obs;
   Timer? waitForImageTimer;
+  // QRDesk (doc 36 A.17): the "waiting for image" box only shows if the first image is late.
+  Timer? waitForImageShowTimer;
   RxBool waitForFirstImage = true.obs;
   bool isRefreshing = false;
 
@@ -275,6 +277,7 @@ class FfiModel with ChangeNotifier {
     resetRestartReconnectState();
     clearPermissions();
     waitForImageTimer?.cancel();
+    waitForImageShowTimer?.cancel();
     timerScreenshot?.cancel();
   }
 
@@ -963,6 +966,7 @@ class FfiModel with ChangeNotifier {
       enterUserLoginAndPasswordDialog(
           sessionId, dialogManager, 'terminal-admin-login-tip', false);
     } else if (type == 'restarting') {
+      waitForImageShowTimer?.cancel();
       // Treat restart messages as reconnect control events. Rust still sends
       // title/text for legacy UI and translation reuse; Flutter keeps the last
       // frame briefly, then shows the Connecting overlay.
@@ -1083,6 +1087,8 @@ class FfiModel with ChangeNotifier {
   showMsgBox(SessionID sessionId, String type, String title, String text,
       String link, bool hasRetry, OverlayDialogManager dialogManager,
       {bool? hasCancel}) async {
+    // The delayed "waiting for image" box must not open on top of this one.
+    waitForImageShowTimer?.cancel();
     msgBox(sessionId, type, title, text, link, dialogManager,
         hasCancel: hasCancel,
         reconnect: hasRetry ? reconnect : null,
@@ -1112,6 +1118,7 @@ class FfiModel with ChangeNotifier {
 
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
       bool forceRelay) {
+    waitForImageShowTimer?.cancel();
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
@@ -1173,16 +1180,22 @@ class FfiModel with ChangeNotifier {
     }
 
     if (waitForFirstImage.isFalse) return;
-    dialogManager.show(
-      (setState, close, context) => CustomAlertDialog(
-          title: null,
-          content: SelectionArea(child: msgboxContent(type, title, text)),
-          actions: [
-            dialogButton("Cancel", onPressed: onClose, isOutline: true)
-          ],
-          onCancel: onClose),
-      tag: '$sessionId-waiting-for-image',
-    );
+    // QRDesk (doc 36 A.17): the first image usually follows within a second or two; a box
+    // that flashes up and away only adds noise. Show it only when the image is late.
+    waitForImageShowTimer?.cancel();
+    waitForImageShowTimer = Timer(Duration(milliseconds: 2000), () {
+      if (waitForFirstImage.isFalse || waitForImageDialogShow.isFalse) return;
+      dialogManager.show(
+        (setState, close, context) => CustomAlertDialog(
+            title: null,
+            content: SelectionArea(child: msgboxContent(type, title, text)),
+            actions: [
+              dialogButton("Cancel", onPressed: onClose, isOutline: true)
+            ],
+            onCancel: onClose),
+        tag: '$sessionId-waiting-for-image',
+      );
+    });
     waitForImageDialogShow.value = true;
     waitForImageTimer = Timer(Duration(milliseconds: 1500), () {
       if (waitForFirstImage.isTrue && !isRefreshing) {
@@ -1239,6 +1252,10 @@ class FfiModel with ChangeNotifier {
   /// Handle the peer info event based on [evt].
   handlePeerInfo(Map<String, dynamic> evt, String peerId, bool isCache) async {
     parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
+    // QRDesk (doc 36 A.17): after a host restart the reconnect has logged in; the
+    // fallback retry would only cover the coming image with "Connecting...". A later
+    // drop sends "restarting" again and arms a new one.
+    if (!isCache) resetRestartReconnectState();
 
     // Map clone is required here, otherwise "evt" may be changed by other threads through the reference.
     // Because this function is asynchronous, there's an "await" in this function.
@@ -3970,6 +3987,8 @@ class FFI {
     ffiModel.waitForImageDialogShow.value = true;
     ffiModel.waitForImageTimer?.cancel();
     ffiModel.waitForImageTimer = null;
+    ffiModel.waitForImageShowTimer?.cancel();
+    ffiModel.waitForImageShowTimer = null;
   }
 
   /// Start with the given [id]. Only transfer file if [isFileTransfer], only view camera if [isViewCamera], only port forward if [isPortForward].
@@ -4192,6 +4211,7 @@ class FFI {
     if (ffiModel.waitForImageDialogShow.isTrue) {
       ffiModel.waitForImageDialogShow.value = false;
       ffiModel.waitForImageTimer?.cancel();
+      ffiModel.waitForImageShowTimer?.cancel();
       clearWaitingForImage(dialogManager, sessionId);
     }
     if (ffiModel.waitForFirstImage.value == true) {

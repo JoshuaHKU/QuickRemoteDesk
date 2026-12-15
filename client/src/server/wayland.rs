@@ -7,6 +7,7 @@ use scrap::{
 };
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{
     client::{
@@ -39,6 +40,27 @@ pub(super) fn decrement_active_display_count() -> usize {
         *count -= 1;
     }
     *count
+}
+
+/// The session was ended for a resize; the capturers of it are still there.
+static RESTARTING: AtomicBool = AtomicBool::new(false);
+
+/// QRDesk (doc 36 A.21): called before the session is ended for a resize.
+pub(super) fn begin_restart() {
+    RESTARTING.store(true, Ordering::SeqCst);
+}
+
+/// With several displays, the first video service to come back must not pick up its capturer of
+/// the ended session: wait until the others stopped too, which clears them (`clear`).
+pub(super) fn wait_restart() {
+    let start = std::time::Instant::now();
+    while RESTARTING.load(Ordering::SeqCst) && *ACTIVE_DISPLAY_COUNT.read().unwrap() > 0 {
+        if start.elapsed() > std::time::Duration::from_secs(3) {
+            log::warn!("wayland: the other displays did not stop in time");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 fn map_err_scrap(err: String) -> io::Error {
@@ -193,6 +215,11 @@ pub(super) fn is_inited() -> Option<Message> {
         if super::drm_capturer::is_available_cached() {
             return None;
         }
+        // QRDesk (doc 36 A.17): Mutter captures without anyone choosing a screen; the box
+        // would only show up and go away.
+        if scrap::wayland::mutter::is_available() {
+            return None;
+        }
         if CAP_DISPLAY_INFO.read().unwrap().is_empty() {
             let mut msg_out = Message::new();
             let res = MessageBox {
@@ -212,6 +239,16 @@ pub(super) fn is_inited() -> Option<Message> {
 
 pub(super) async fn check_init() -> ResultType<()> {
     if !is_x11() {
+        // QRDesk: a login that was given up before its video started leaves capturers of a
+        // session that has been closed since; nobody else would clear them.
+        if *ACTIVE_DISPLAY_COUNT.read().unwrap() == 0
+            && !CAP_DISPLAY_INFO.read().unwrap().is_empty()
+            && scrap::wayland::mutter::is_available()
+            && !scrap::wayland::pipewire::is_rdp_session_hold()
+        {
+            log::info!("mutter: clearing the capturers of a closed session");
+            clear();
+        }
         if CAP_DISPLAY_INFO.read().unwrap().is_empty() {
             if crate::input_service::wayland_use_uinput() {
                 // The cached layout may predate compositor changes made while no session
@@ -312,6 +349,15 @@ pub(super) async fn check_init() -> ResultType<()> {
 
                     lock.insert(idx, cap_display_info as u64);
                 }
+                // QRDesk (doc 36 A.12): a new Mutter session (e.g. after a virtual monitor
+                // resize) has a new RemoteDesktop session path; point input at it. The first
+                // session of a connection is also set up at login, which is harmless twice.
+                if input_service::wayland_use_rdp_input() && scrap::wayland::mutter::is_available()
+                {
+                    if let Err(e) = input_service::setup_rdp_input_now() {
+                        log::warn!("mutter: input not set up for the new session: {}", e);
+                    }
+                }
             }
         }
     }
@@ -377,6 +423,7 @@ pub fn clear() {
         }
     }
     write_lock.clear();
+    RESTARTING.store(false, Ordering::SeqCst);
 
     // Reset PipeWire initialization flag to allow recreation on next init
     *PIPEWIRE_INITIALIZED.write().unwrap() = false;

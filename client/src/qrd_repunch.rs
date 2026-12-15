@@ -60,11 +60,14 @@ pub fn enabled() -> bool {
 /// Our UDP endpoints for one attempt; each socket serves one peer endpoint.
 #[derive(Default)]
 pub struct Local {
+    /// A fresh IPv4 socket and its public mapping as the rendezvous server saw it.
     pub v4: Option<(Arc<UdpSocket>, SocketAddr)>,
+    /// The IPv6 punch socket and its local address (reachable as is).
     pub v6: Option<(Arc<UdpSocket>, SocketAddr)>,
 }
 
 impl Local {
+    /// No endpoint at all (nothing to punch with).
     pub fn is_empty(&self) -> bool {
         self.v4.is_none() && self.v6.is_none()
     }
@@ -85,11 +88,15 @@ impl Local {
 /// The peer's endpoints from a `"p"` object, each checked for its family.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Remote {
+    /// The peer's public IPv4 endpoint.
     pub v4: Option<SocketAddr>,
+    /// The peer's global IPv6 endpoint.
     pub v6: Option<SocketAddr>,
 }
 
 impl Remote {
+    /// Reads `{"v4": …, "v6": …}`; an endpoint of the wrong family or not
+    /// usable as a public endpoint is dropped.
     pub fn from_json(v: &Value) -> Self {
         let get = |k: &str| -> Option<SocketAddr> {
             v.get(k)?
@@ -104,6 +111,7 @@ impl Remote {
         }
     }
 
+    /// No endpoint at all (nothing to punch with).
     pub fn is_empty(&self) -> bool {
         self.v4.is_none() && self.v6.is_none()
     }
@@ -130,9 +138,7 @@ pub fn usable_remote(a: &SocketAddr) -> bool {
     a.port() != 0
         && match a.ip() {
             IpAddr::V4(v) => public_v4(&v),
-            IpAddr::V6(v) => {
-                v.to_ipv4_mapped().is_none() && crate::is_usable_ipv6(&v)
-            }
+            IpAddr::V6(v) => v.to_ipv4_mapped().is_none() && crate::is_usable_ipv6(&v),
         }
 }
 

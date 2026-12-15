@@ -2913,6 +2913,13 @@ pub fn main_get_common(key: String) -> String {
     if key == "qrd-lan-status" {
         return crate::qrd_lan::status_json();
     }
+    // Doc 36 §5.3: the Linux setup page.
+    if key == "qrd-linux-status" {
+        #[cfg(target_os = "linux")]
+        return crate::platform::linux::qrd_status_json();
+        #[cfg(not(target_os = "linux"))]
+        return "".to_owned();
+    }
     // S6b (doc 17 §3.3): backup ID servers with a TCP check each.
     if key == "qrd-id-servers-status" {
         return crate::qrd_id_servers::status_json();

@@ -267,6 +267,13 @@ pub fn set_last_changed_resolution(display_name: &str, original: (i32, i32), cha
 #[inline]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn restore_resolutions() {
+    // QRDesk (doc 36 A.21): Mutter's whole layout is put back, not one size after another.
+    #[cfg(target_os = "linux")]
+    if !is_x11() && scrap::wayland::mutter::is_available() {
+        scrap::wayland::mutter::restore_modes();
+        CHANGED_RESOLUTIONS.write().unwrap().clear();
+        return;
+    }
     for (name, res) in CHANGED_RESOLUTIONS.read().unwrap().iter() {
         let (w, h) = res.original;
         log::info!("Restore resolution of display '{}' to ({}, {})", name, w, h);
@@ -419,7 +426,13 @@ pub(super) fn get_original_resolution(
         .parse::<u32>()
         .map(crate::vdisplay::is_vd)
         .unwrap_or(false);
-    #[cfg(not(any(windows, target_os = "macos")))]
+    // QRDesk (doc 36 A.12 item 3): our Mutter virtual monitor, likewise (any size, by recreating it).
+    #[cfg(target_os = "linux")]
+    let is_rustdesk_virtual_display = {
+        let _ = display_name;
+        !is_x11() && scrap::wayland::mutter::is_virtual_active()
+    };
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let is_rustdesk_virtual_display = false;
     Some(if is_rustdesk_virtual_display {
         Resolution {
@@ -504,6 +517,8 @@ pub(super) fn update_sync_displays(all: &Vec<Display>) -> Vec<DisplayInfo> {
     let use_logical_scale = !is_x11()
         && crate::is_server()
         && scrap::wayland::display::get_displays().displays.len() > 1;
+    #[cfg(target_os = "linux")]
+    scrap::wayland::mutter::set_logical_input(use_logical_scale);
     let displays = all
         .iter()
         .map(|d| {

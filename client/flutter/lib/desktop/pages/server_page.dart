@@ -67,6 +67,12 @@ class _DesktopServerPageState extends State<DesktopServerPage>
   }
 
   @override
+  void onWindowMove() {
+    qrdOnCmWindowMove();
+    super.onWindowMove();
+  }
+
+  @override
   void onWindowClose() {
     if (qrdCmCloseAction(
             isCm: desktopType == DesktopType.cm,

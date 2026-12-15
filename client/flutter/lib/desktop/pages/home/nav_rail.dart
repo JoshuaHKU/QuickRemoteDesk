@@ -248,12 +248,8 @@ class _AccountBoxState extends State<_AccountBox> {
                         color: MyTheme.accentFg(context),
                         decoration: TextDecoration.underline)),
               ),
-            Text(
-                _server.isEmpty
-                    ? qrdNoServerStatus()
-                    : _server,
-                overflow: TextOverflow.ellipsis,
-                style: small),
+            Text(_server.isEmpty ? qrdNoServerStatus() : _server,
+                overflow: TextOverflow.ellipsis, style: small),
           ],
         );
       }),

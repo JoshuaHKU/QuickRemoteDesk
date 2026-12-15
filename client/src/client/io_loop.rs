@@ -450,6 +450,15 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = status_timer.tick() => {
+                            // Doc 36 A.17: the deferred password box.
+                            let due = {
+                                let lc = self.handler.lc.read().unwrap();
+                                lc.qrd_password_prompt_at.map_or(false, |t| Instant::now() >= t)
+                            };
+                            if due {
+                                self.handler.lc.write().unwrap().qrd_password_prompt_at = None;
+                                self.handler.msgbox("input-password", "Password Required", "", "");
+                            }
                             if self.handler.is_restarting_remote_device()
                                 && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
@@ -1601,132 +1610,139 @@ impl<T: InvokeUiSession> Remote<T> {
                         .handle_hash(&self.handler.password.clone(), hash, peer)
                         .await;
                 }
-                Some(message::Union::LoginResponse(lr)) => match lr.union {
-                    Some(login_response::Union::Error(err)) => {
-                        if err == client::REQUIRE_2FA {
-                            self.handler.lc.write().unwrap().enable_trusted_devices =
-                                lr.enable_trusted_devices;
-                        }
-                        if !self.handler.handle_login_error(&err) {
-                            return false;
-                        }
-                    }
-                    Some(login_response::Union::PeerInfo(pi)) => {
-                        self.handler.lc.write().unwrap().qrd_ttff.mark_peer_info();
-                        // QRDesk 1.0 b32: both sides can move the
-                        // session between paths; the path finder takes over.
-                        if pi.qrd_path_v >= 1
-                            && crate::qrd_pathfinder::enabled()
-                            && (self.handler.is_default()
-                                || self.handler.is_view_camera()
-                                || self.handler.is_file_transfer())
-                        {
-                            if let Some(ctl) = peer.qrd_wrap(self.qrd_stream_type, true) {
-                                // b39: authenticated control frames when the
-                                // peer answered version 2.
-                                ctl.set_version(hbb_common::qrd_mig::negotiate(pi.qrd_path_v));
-                                // A session pinned to the relay stays on it.
-                                let pin_relay = self.handler.is_force_relay()
-                                    || crate::qrd_candidates::path_prefer()
-                                        == crate::qrd_candidates::PathPrefer::Relay;
-                                // 13 P1: the quality bar and padlock follow
-                                // the path the session moved to.
-                                let ui = self.handler.ui_handler.clone();
-                                crate::qrd_pathfinder::spawn_controller(
-                                    ctl,
-                                    self.handler.get_id(),
-                                    self.qrd_stream_type.to_owned(),
-                                    self.qrd_first_addr,
-                                    pin_relay,
-                                    Some(Box::new(move |kind, path| {
-                                        ui.qrd_path_changed(kind, path)
-                                    })),
-                                );
+                Some(message::Union::LoginResponse(lr)) => {
+                    // Doc 36 A.17: the login has an outcome; a deferred password box is moot.
+                    self.handler.lc.write().unwrap().qrd_password_prompt_at = None;
+                    match lr.union {
+                        Some(login_response::Union::Error(err)) => {
+                            if err == client::REQUIRE_2FA {
+                                self.handler.lc.write().unwrap().enable_trusted_devices =
+                                    lr.enable_trusted_devices;
                             }
-                        }
-                        let peer_version = pi.version.clone();
-                        let peer_platform = pi.platform.clone();
-                        self.set_peer_info(&pi);
-                        if self.handler.is_view_camera() {
-                            if !self.check_view_camera_support(&peer_version, &peer_platform) {
-                                self.handler.lc.write().unwrap().handle_peer_info(&pi);
+                            if !self.handler.handle_login_error(&err) {
                                 return false;
                             }
                         }
-                        if self.handler.is_terminal() {
-                            if !self.check_terminal_support(&peer_version) {
-                                self.handler.lc.write().unwrap().handle_peer_info(&pi);
-                                return false;
-                            }
-                        }
-                        self.handler.handle_peer_info(pi);
-                        #[cfg(all(target_os = "windows", not(feature = "flutter")))]
-                        self.check_clipboard_file_context();
-                        if self.handler.is_default() {
-                            #[cfg(feature = "flutter")]
-                            #[cfg(not(target_os = "ios"))]
-                            let rx = Client::try_start_clipboard(None);
-                            #[cfg(not(feature = "flutter"))]
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            let rx = Client::try_start_clipboard(Some(
-                                crate::client::ClientClipboardContext {
-                                    cfg: self.handler.get_permission_config(),
-                                    tx: self.sender.clone(),
-                                    #[cfg(feature = "unix-file-copy-paste")]
-                                    is_file_supported: crate::is_support_file_copy_paste(
-                                        &peer_version,
-                                    ),
-                                },
-                            ));
-                            // To make sure current text clipboard data is updated.
-                            #[cfg(not(target_os = "ios"))]
-                            if let Some(mut rx) = rx {
-                                timeout(CLIPBOARD_INTERVAL, rx.recv()).await.ok();
-                            }
-
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            if self.handler.lc.read().unwrap().sync_init_clipboard.v {
-                                if let Some(msg_out) = crate::clipboard::get_current_clipboard_msg(
-                                    &peer_version,
-                                    &peer_platform,
-                                    crate::clipboard::ClipboardSide::Client,
-                                ) {
-                                    let sender = self.sender.clone();
-                                    let permission_config = self.handler.get_permission_config();
-                                    tokio::spawn(async move {
-                                        if permission_config.is_text_clipboard_required() {
-                                            sender.send(Data::Message(msg_out)).ok();
-                                        }
-                                    });
+                        Some(login_response::Union::PeerInfo(pi)) => {
+                            self.handler.lc.write().unwrap().qrd_ttff.mark_peer_info();
+                            // QRDesk 1.0 b32: both sides can move the
+                            // session between paths; the path finder takes over.
+                            if pi.qrd_path_v >= 1
+                                && crate::qrd_pathfinder::enabled()
+                                && (self.handler.is_default()
+                                    || self.handler.is_view_camera()
+                                    || self.handler.is_file_transfer())
+                            {
+                                if let Some(ctl) = peer.qrd_wrap(self.qrd_stream_type, true) {
+                                    // b39: authenticated control frames when the
+                                    // peer answered version 2.
+                                    ctl.set_version(hbb_common::qrd_mig::negotiate(pi.qrd_path_v));
+                                    // A session pinned to the relay stays on it.
+                                    let pin_relay = self.handler.is_force_relay()
+                                        || crate::qrd_candidates::path_prefer()
+                                            == crate::qrd_candidates::PathPrefer::Relay;
+                                    // 13 P1: the quality bar and padlock follow
+                                    // the path the session moved to.
+                                    let ui = self.handler.ui_handler.clone();
+                                    crate::qrd_pathfinder::spawn_controller(
+                                        ctl,
+                                        self.handler.get_id(),
+                                        self.qrd_stream_type.to_owned(),
+                                        self.qrd_first_addr,
+                                        pin_relay,
+                                        Some(Box::new(move |kind, path| {
+                                            ui.qrd_path_changed(kind, path)
+                                        })),
+                                    );
                                 }
                             }
-                            // to-do: Android, is `sync_init_clipboard` really needed?
-                            // https://github.com/rustdesk/rustdesk/discussions/9010
+                            let peer_version = pi.version.clone();
+                            let peer_platform = pi.platform.clone();
+                            self.set_peer_info(&pi);
+                            if self.handler.is_view_camera() {
+                                if !self.check_view_camera_support(&peer_version, &peer_platform) {
+                                    self.handler.lc.write().unwrap().handle_peer_info(&pi);
+                                    return false;
+                                }
+                            }
+                            if self.handler.is_terminal() {
+                                if !self.check_terminal_support(&peer_version) {
+                                    self.handler.lc.write().unwrap().handle_peer_info(&pi);
+                                    return false;
+                                }
+                            }
+                            self.handler.handle_peer_info(pi);
+                            #[cfg(all(target_os = "windows", not(feature = "flutter")))]
+                            self.check_clipboard_file_context();
+                            if self.handler.is_default() {
+                                #[cfg(feature = "flutter")]
+                                #[cfg(not(target_os = "ios"))]
+                                let rx = Client::try_start_clipboard(None);
+                                #[cfg(not(feature = "flutter"))]
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                let rx = Client::try_start_clipboard(Some(
+                                    crate::client::ClientClipboardContext {
+                                        cfg: self.handler.get_permission_config(),
+                                        tx: self.sender.clone(),
+                                        #[cfg(feature = "unix-file-copy-paste")]
+                                        is_file_supported: crate::is_support_file_copy_paste(
+                                            &peer_version,
+                                        ),
+                                    },
+                                ));
+                                // To make sure current text clipboard data is updated.
+                                #[cfg(not(target_os = "ios"))]
+                                if let Some(mut rx) = rx {
+                                    timeout(CLIPBOARD_INTERVAL, rx.recv()).await.ok();
+                                }
 
-                            #[cfg(feature = "flutter")]
-                            #[cfg(not(target_os = "ios"))]
-                            crate::flutter::update_text_clipboard_required();
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                if self.handler.lc.read().unwrap().sync_init_clipboard.v {
+                                    if let Some(msg_out) =
+                                        crate::clipboard::get_current_clipboard_msg(
+                                            &peer_version,
+                                            &peer_platform,
+                                            crate::clipboard::ClipboardSide::Client,
+                                        )
+                                    {
+                                        let sender = self.sender.clone();
+                                        let permission_config =
+                                            self.handler.get_permission_config();
+                                        tokio::spawn(async move {
+                                            if permission_config.is_text_clipboard_required() {
+                                                sender.send(Data::Message(msg_out)).ok();
+                                            }
+                                        });
+                                    }
+                                }
+                                // to-do: Android, is `sync_init_clipboard` really needed?
+                                // https://github.com/rustdesk/rustdesk/discussions/9010
 
-                            #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
-                            crate::flutter::update_file_clipboard_required();
+                                #[cfg(feature = "flutter")]
+                                #[cfg(not(target_os = "ios"))]
+                                crate::flutter::update_text_clipboard_required();
 
-                            // on connection established client
-                            #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            crate::plugin::handle_listen_event(
-                                crate::plugin::EVENT_ON_CONN_CLIENT.to_owned(),
-                                self.handler.get_id(),
-                            );
+                                #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
+                                crate::flutter::update_file_clipboard_required();
+
+                                // on connection established client
+                                #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                crate::plugin::handle_listen_event(
+                                    crate::plugin::EVENT_ON_CONN_CLIENT.to_owned(),
+                                    self.handler.get_id(),
+                                );
+                            }
+
+                            if self.handler.is_file_transfer() {
+                                self.handler.load_last_jobs();
+                            }
+
+                            self.is_connected = true;
                         }
-
-                        if self.handler.is_file_transfer() {
-                            self.handler.load_last_jobs();
-                        }
-
-                        self.is_connected = true;
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
                 Some(message::Union::CursorData(cd)) => {
                     self.handler.set_cursor_data(cd);
                 }

@@ -32,7 +32,9 @@ pub struct TcpPeer(pub IpAddr);
 #[async_trait]
 impl<B: Send> axum::extract::FromRequest<B> for TcpPeer {
     type Rejection = std::convert::Infallible;
-    async fn from_request(req: &mut axum::extract::RequestParts<B>) -> Result<Self, Self::Rejection> {
+    async fn from_request(
+        req: &mut axum::extract::RequestParts<B>,
+    ) -> Result<Self, Self::Rejection> {
         let ip = req
             .extensions()
             .get::<axum::extract::ConnectInfo<PeerAddr>>()
@@ -55,6 +57,7 @@ fn refusal_log_due() -> bool {
     w.1 <= 10
 }
 
+/// Unix time in seconds (the timestamp in the signed cluster header).
 fn now_secs() -> i64 {
     qrd::now_ms() / 1000
 }
@@ -96,7 +99,10 @@ async fn admit(
         return Err(refuse(StatusCode::NOT_FOUND, "no cluster"));
     };
     let pk = crate::tls_pinned::public_key(sk);
-    let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path());
+    let pq = uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or(uri.path());
     let header = headers
         .get("x-qrd-cluster")
         .and_then(|v| v.to_str().ok())
@@ -111,13 +117,26 @@ async fn admit(
     }
     let nonce = match refusal {
         Some(r) => Err(r),
-        None => super::verify_request(&pk, method.as_str(), pq, body, header, now_secs(), super::first_use),
+        None => super::verify_request(
+            &pk,
+            method.as_str(),
+            pq,
+            body,
+            header,
+            now_secs(),
+            super::first_use,
+        ),
     };
     match nonce {
         Ok(n) => Ok((n, sk.clone())),
         Err(r) => {
             if refusal_log_due() {
-                log::warn!("cluster: refused {} {} from {ip}: {}", method, uri.path(), r.as_str());
+                log::warn!(
+                    "cluster: refused {} {} from {ip}: {}",
+                    method,
+                    uri.path(),
+                    r.as_str()
+                );
             }
             if refusal_alarm_due(ip) {
                 qrd::insert_server_alarm(
@@ -135,11 +154,15 @@ async fn admit(
 /// A JSON answer signed over its body and the request nonce.
 fn signed(sk: &sodiumoxide::crypto::sign::SecretKey, nonce: &str, body: Value) -> Response {
     let body = body.to_string();
-    let sig = sodiumoxide::crypto::sign::sign_detached(&super::response_message(nonce, body.as_bytes()), sk);
+    let sig = sodiumoxide::crypto::sign::sign_detached(
+        &super::response_message(nonce, body.as_bytes()),
+        sk,
+    );
     let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut()
         .insert("content-type", HeaderValue::from_static("application/json"));
-    resp.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
     if let Ok(v) = HeaderValue::from_str(&base64::encode(sig.to_bytes())) {
         resp.headers_mut().insert("x-qrd-cluster-sig", v);
     }
@@ -163,8 +186,19 @@ pub async fn changes(
     let their_log = q.get("log").cloned().unwrap_or_default();
     let nboot = q.get("nboot").cloned().unwrap_or_default();
     let nseq: u64 = q.get("nseq").and_then(|s| s.parse().ok()).unwrap_or(0);
-    let wait = Duration::from_secs(q.get("wait").and_then(|s| s.parse().ok()).unwrap_or(0)).min(MAX_WAIT);
-    match answer_changes(&state.db, super::role(), since, &their_log, &nboot, nseq, wait).await {
+    let wait =
+        Duration::from_secs(q.get("wait").and_then(|s| s.parse().ok()).unwrap_or(0)).min(MAX_WAIT);
+    match answer_changes(
+        &state.db,
+        super::role(),
+        since,
+        &their_log,
+        &nboot,
+        nseq,
+        wait,
+    )
+    .await
+    {
         Ok(v) => signed(&sk, &nonce, v),
         Err(e) => crate::api::db_error(&e),
     }
@@ -216,7 +250,10 @@ pub async fn answer_changes(
 }
 
 /// The body of a `snapshot` answer.
-pub async fn answer_snapshot(db: &crate::database::Database, me: Role) -> hbb_common::ResultType<Value> {
+pub async fn answer_snapshot(
+    db: &crate::database::Database,
+    me: Role,
+) -> hbb_common::ResultType<Value> {
     let mut body = store::snapshot(db).await?;
     body["log"] = json!(store::log_id(db).await?);
     body["role"] = json!(me.letter());
@@ -237,7 +274,11 @@ pub async fn snapshot(
     };
     match answer_snapshot(&state.db, super::role()).await {
         Ok(body) => {
-            log::info!("cluster: snapshot sent to {ip} (log {}, seq {})", body["log"], body["seq"]);
+            log::info!(
+                "cluster: snapshot sent to {ip} (log {}, seq {})",
+                body["log"],
+                body["seq"]
+            );
             signed(&sk, &nonce, body)
         }
         Err(e) => crate::api::db_error(&e),
@@ -352,27 +393,28 @@ impl Https {
         // certificate -- the snapshot carries password hashes and device
         // secrets, and a public certificate is one DNS change away.
         let public = super::public_ca_allowed();
-        let http = match crate::relay_hb::pinned::client(b, cfg.ca_pem.as_deref(), server_pk, public) {
-            Ok(c) => c,
-            // Non-Linux (development only): the private CA, system roots
-            // only when allowed; no key-bound certificate.
-            Err(e) if cfg!(any(target_os = "macos", target_os = "windows")) => {
-                log::debug!("cluster: {e}; private CA only");
-                let mut b = reqwest::Client::builder()
-                    .connect_timeout(Duration::from_secs(5))
-                    .no_proxy()
-                    .tls_built_in_root_certs(public);
-                if let Some(pem) = &cfg.ca_pem {
-                    for one in crate::relay_hb::pem_certs(pem) {
-                        if let Ok(c) = reqwest::Certificate::from_pem(&one) {
-                            b = b.add_root_certificate(c);
+        let http =
+            match crate::relay_hb::pinned::client(b, cfg.ca_pem.as_deref(), server_pk, public) {
+                Ok(c) => c,
+                // Non-Linux (development only): the private CA, system roots
+                // only when allowed; no key-bound certificate.
+                Err(e) if cfg!(any(target_os = "macos", target_os = "windows")) => {
+                    log::debug!("cluster: {e}; private CA only");
+                    let mut b = reqwest::Client::builder()
+                        .connect_timeout(Duration::from_secs(5))
+                        .no_proxy()
+                        .tls_built_in_root_certs(public);
+                    if let Some(pem) = &cfg.ca_pem {
+                        for one in crate::relay_hb::pem_certs(pem) {
+                            if let Ok(c) = reqwest::Certificate::from_pem(&one) {
+                                b = b.add_root_certificate(c);
+                            }
                         }
                     }
+                    b.build().map_err(|e| e.to_string())?
                 }
-                b.build().map_err(|e| e.to_string())?
-            }
-            Err(e) => return Err(e),
-        };
+                Err(e) => return Err(e),
+            };
         Ok(Https { base, http })
     }
 }
@@ -388,7 +430,11 @@ impl Transport for Https {
         timeout: Duration,
     ) -> Result<(u16, String, Vec<u8>), String> {
         let url = format!("{}{}", self.base, path_query);
-        let mut rq = if method == "POST" { self.http.post(url) } else { self.http.get(url) };
+        let mut rq = if method == "POST" {
+            self.http.post(url)
+        } else {
+            self.http.get(url)
+        };
         rq = rq.header("x-qrd-cluster", auth).timeout(timeout);
         if let Some(b) = body {
             rq = rq.header("content-type", "application/json").body(b);
@@ -404,7 +450,7 @@ impl Transport for Https {
         // Doc 29 (cluster audit F8): read at most this much before the
         // signature can be checked.
         let max = answer_limit(path_query);
-        if r.content_length().map_or(false, |n| n > max as u64) {
+        if r.content_length().is_some_and(|n| n > max as u64) {
             return Err(format!("answer larger than {max} bytes"));
         }
         let mut r = r;
@@ -455,20 +501,30 @@ pub async fn call_peer(
 /// Where the pull task is.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct Cursor {
+    /// The peer's change-log id (`store::log_id`: new for a replaced or
+    /// restored database).
     pub log: String,
+    /// Last change applied from that log.
     pub seq: i64,
 }
 
 impl Cursor {
+    /// Reads the stored form `<log id>:<seq>`; `None` when malformed.
     pub fn parse(s: &str) -> Option<Cursor> {
         let (l, s) = s.split_once(':')?;
-        Some(Cursor { log: l.to_owned(), seq: s.parse().ok()? })
+        Some(Cursor {
+            log: l.to_owned(),
+            seq: s.parse().ok()?,
+        })
     }
+    /// The stored form, `<log id>:<seq>` (see `parse`).
     pub fn encode(&self) -> String {
         format!("{}:{}", self.log, self.seq)
     }
 }
 
+/// `qrd_cluster_meta` key under which the pull cursor into the peer's change
+/// log is kept.
 pub const CURSOR_KEY: &str = "peer_cursor";
 
 /// What one pull did.
@@ -492,7 +548,11 @@ pub struct Puller {
 impl Puller {
     /// One `changes` round (waiting up to `wait`).
     pub async fn pull_once(&mut self, wait: Duration) -> Result<PullResult, String> {
-        let sk = self.state.sk().cloned().ok_or("server runs without a key")?;
+        let sk = self
+            .state
+            .sk()
+            .cloned()
+            .ok_or("server runs without a key")?;
         let me = self.role;
         let cur = store::meta_get(&self.state.db, CURSOR_KEY)
             .await
@@ -508,7 +568,15 @@ impl Puller {
             self.nseq,
             wait.as_secs()
         );
-        let v = call_peer(self.transport.as_ref(), &sk, "GET", &pq, None, wait + Duration::from_secs(15)).await?;
+        let v = call_peer(
+            self.transport.as_ref(),
+            &sk,
+            "GET",
+            &pq,
+            None,
+            wait + Duration::from_secs(15),
+        )
+        .await?;
         let peer_log = v["log"].as_str().unwrap_or("").to_owned();
         // They go back into the next request's URL and into the cursor
         // (doc 29, cluster audit F11): an honest peer sends short hex.
@@ -521,7 +589,11 @@ impl Puller {
         if peer_role == me.letter() {
             return Err(format!(
                 "the peer has the same role ({}); exactly one server must set QRD_ROLE=backup",
-                if me == Role::Primary { "primary" } else { "backup" }
+                if me == Role::Primary {
+                    "primary"
+                } else {
+                    "backup"
+                }
             ));
         }
         let keys: Vec<(u8, String)> = v["nonces"]
@@ -552,9 +624,17 @@ impl Puller {
                          backup before now are not copied here"
                     );
                 }
-                store::meta_set(&self.state.db, CURSOR_KEY, &Cursor { log: peer_log, seq: last }.encode())
-                    .await
-                    .map_err(|e| e.to_string())?;
+                store::meta_set(
+                    &self.state.db,
+                    CURSOR_KEY,
+                    &Cursor {
+                        log: peer_log,
+                        seq: last,
+                    }
+                    .encode(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
             }
             return Ok(out);
         }
@@ -572,7 +652,14 @@ impl Puller {
             &self.state.db,
             me,
             changes,
-            Some((CURSOR_KEY.to_owned(), Cursor { log: peer_log, seq: next }.encode())),
+            Some((
+                CURSOR_KEY.to_owned(),
+                Cursor {
+                    log: peer_log,
+                    seq: next,
+                }
+                .encode(),
+            )),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -588,7 +675,13 @@ impl Puller {
         Ok(out)
     }
 
-    async fn take_snapshot(&mut self, sk: &sodiumoxide::crypto::sign::SecretKey) -> Result<(), String> {
+    /// Fetches the peer's full snapshot and replaces the local account data with
+    /// it, moving the cursor to the snapshot's log position (backup only: the
+    /// primary never replaces its own data).
+    async fn take_snapshot(
+        &mut self,
+        sk: &sodiumoxide::crypto::sign::SecretKey,
+    ) -> Result<(), String> {
         let v = call_peer(
             self.transport.as_ref(),
             sk,
@@ -603,7 +696,14 @@ impl Puller {
         let n = store::apply_snapshot(
             &self.state.db,
             v,
-            (CURSOR_KEY.to_owned(), Cursor { log: log.clone(), seq }.encode()),
+            (
+                CURSOR_KEY.to_owned(),
+                Cursor {
+                    log: log.clone(),
+                    seq,
+                }
+                .encode(),
+            ),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -618,7 +718,10 @@ impl Puller {
 
 /// Reloads what depends on applied rows and raises conflict alarms.
 async fn after_apply(state: &QrdState, a: &store::Applied) {
-    if a.tables.iter().any(|t| t == "qrd_relay" || t == "qrd_idsrv") {
+    if a.tables
+        .iter()
+        .any(|t| t == "qrd_relay" || t == "qrd_idsrv")
+    {
         crate::relays::reload(&state.db).await;
     }
     if a.tables.iter().any(|t| t == "peer" || t == "user") {
@@ -672,7 +775,16 @@ pub async fn run(mut p: Puller) {
             Err(e) => {
                 fails += 1;
                 log::warn!("cluster: pull failed ({fails}): {e}");
-                set_state(if fails >= super::DOWN_AFTER { "unreachable" } else { "retrying" }, Some(e.clone()), fails, None);
+                set_state(
+                    if fails >= super::DOWN_AFTER {
+                        "unreachable"
+                    } else {
+                        "retrying"
+                    },
+                    Some(e.clone()),
+                    fails,
+                    None,
+                );
                 if fails == super::DOWN_AFTER {
                     qrd::record_server_alarm(
                         &p.state,
@@ -691,6 +803,8 @@ pub async fn run(mut p: Puller) {
     }
 }
 
+/// Updates the pull state shown in the status: `since_ms` moves only when
+/// the state changes; an error or success time is kept until replaced.
 fn set_state(state: &'static str, err: Option<String>, fails: u32, ok_at: Option<i64>) {
     super::with_status(|s: &mut Status| {
         if s.state != state {
@@ -716,7 +830,11 @@ async fn persist_status(state: &QrdState) {
     let st = super::status();
     {
         let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if l.1 == st.state && l.0.map(|t| t.elapsed() < Duration::from_secs(10)).unwrap_or(false) {
+        if l.1 == st.state
+            && l.0
+                .map(|t| t.elapsed() < Duration::from_secs(10))
+                .unwrap_or(false)
+        {
             return;
         }
         *l = (Some(Instant::now()), st.state);
@@ -773,10 +891,12 @@ static PROBE_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::
 /// entries hourly and, with a peer, starts the pull task.
 pub fn spawn(state: QrdState, rendezvous_port: i32, tls_cert: &str) {
     PROBE_PORT.store(rendezvous_port as u16, std::sync::atomic::Ordering::Relaxed);
-    let (cfg, cfg_ok) = match super::config_from(|k| crate::common::get_arg(k), tls_cert) {
+    let (cfg, cfg_ok) = match super::config_from(crate::common::get_arg, tls_cert) {
         Ok(c) => (c, true),
         Err(e) => {
-            log::error!("cluster: {e}; running without a cluster peer until the configuration is fixed");
+            log::error!(
+                "cluster: {e}; running without a cluster peer until the configuration is fixed"
+            );
             (super::Config::default(), false)
         }
     };
@@ -792,7 +912,9 @@ pub fn spawn(state: QrdState, rendezvous_port: i32, tls_cert: &str) {
         }
         loop {
             match store::purge(&db, qrd::now_ms()).await {
-                Ok((a, b)) if a + b > 0 => log::info!("cluster: purged {a} log entries, {b} tombstones"),
+                Ok((a, b)) if a + b > 0 => {
+                    log::info!("cluster: purged {a} log entries, {b} tombstones")
+                }
                 Ok(_) => {}
                 Err(e) => log::warn!("cluster: purge failed: {e}"),
             }
@@ -814,7 +936,11 @@ pub fn spawn(state: QrdState, rendezvous_port: i32, tls_cert: &str) {
     *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((t.clone(), sk));
     log::info!(
         "cluster: {} server, mirroring with {peer}",
-        if cfg.role == Role::Backup { "backup" } else { "primary" }
+        if cfg.role == Role::Backup {
+            "backup"
+        } else {
+            "primary"
+        }
     );
     tokio::spawn(run(Puller {
         state,

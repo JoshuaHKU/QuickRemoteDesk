@@ -55,6 +55,7 @@ class QrdResult<T> {
       : ok = false,
         data = null;
 
+  /// The translation key to show for [code] (see [qrdErrorKey]).
   String get errorKey => qrdErrorKey(code);
 
   @override
@@ -78,6 +79,8 @@ QrdResult<T>? _errorOf<T>(dynamic e) {
   return QrdResult.failure('server_error', s);
 }
 
+/// Error code (see [kQrdErrorCodes]) for an HTTP status without an `error`
+/// body.
 String _statusCode(int status) {
   switch (status) {
     case 401:

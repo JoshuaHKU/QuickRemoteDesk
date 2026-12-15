@@ -30,11 +30,13 @@ class QrdCmActivity {
     }
   }
 
+  /// [kind] 类活动是否在 [kQrdActivityExpiry] 之内出现过（指示是否亮着）。
   bool isActive(int kind, DateTime now) {
     final t = _last[kind];
     return t != null && now.difference(t) < kQrdActivityExpiry;
   }
 
+  /// 是否有任何一类活动亮着。
   bool anyActive(DateTime now) => kQrdActKinds.any((k) => isActive(k, now));
 
   /// 当前亮着的位集。

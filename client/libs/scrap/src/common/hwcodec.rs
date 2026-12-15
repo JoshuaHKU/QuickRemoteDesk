@@ -522,7 +522,7 @@ impl HwCodecConfig {
         let config = serde_json::from_str(&config).unwrap_or_default();
         log::info!("set hwcodec config");
         log::debug!("{config:?}");
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         hbb_common::config::common_store(
             &HwCodecConfig2 {
                 config: serde_json::to_string_pretty(&config).unwrap_or_default(),
@@ -599,7 +599,7 @@ impl HwCodecConfig {
                 ..Default::default()
             }
         }
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             let config = CONFIG.lock().unwrap().clone();
             match config {
@@ -608,8 +608,9 @@ impl HwCodecConfig {
                     log::info!("try load cached hwcodec config");
                     let c = hbb_common::config::common_load::<HwCodecConfig2>("_hwcodec");
                     let c: HwCodecConfig = serde_json::from_str(&c.config).unwrap_or_default();
-                    let new_signature = hwcodec::common::get_gpu_signature();
-                    if c.signature == new_signature {
+                    let new_signature = gpu_signature();
+                    // QRDesk (doc 36 §6.5): Linux had no cache (hwcodec's signature is 0 there).
+                    if c.signature == new_signature && c.signature != 0 {
                         log::debug!("load cached hwcodec config: {c:?}");
                         *CONFIG.lock().unwrap() = Some(c.clone());
                         c
@@ -623,10 +624,6 @@ impl HwCodecConfig {
                     }
                 }
             }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            CONFIG.lock().unwrap().clone().unwrap_or_default()
         }
         #[cfg(target_os = "ios")]
         {
@@ -701,14 +698,23 @@ pub fn check_available_hwcodec() -> String {
     let vram_string = vram.2;
     #[cfg(not(feature = "vram"))]
     let vram_string = "".to_owned();
+    #[allow(unused_mut)]
+    let mut ram_encode = Encoder::available_encoders(ctx.clone(), Some(vram_string));
+    // QRDesk (doc 36 §6.3): hwcodec leaves hevc_vaapi out; try it on Intel/AMD.
+    #[cfg(target_os = "linux")]
+    if !ram_encode.iter().any(|c| c.format == DataFormat::H265) {
+        if let Some(c) = qrd_linux::probe_hevc_vaapi(&ctx) {
+            ram_encode.push(c);
+        }
+    }
     let c = HwCodecConfig {
-        ram_encode: Encoder::available_encoders(ctx, Some(vram_string)),
+        ram_encode,
         ram_decode: Decoder::available_decoders(),
         #[cfg(feature = "vram")]
         vram_encode: vram.0,
         #[cfg(feature = "vram")]
         vram_decode: vram.1,
-        signature: hwcodec::common::get_gpu_signature(),
+        signature: gpu_signature(),
     };
     log::debug!("{c:?}");
     serde_json::to_string(&c).unwrap_or_default()
@@ -760,4 +766,165 @@ pub fn start_check_process() {
     ONCE.call_once(|| {
         std::thread::spawn(f);
     });
+}
+
+/// The signature the cached probe result is checked against.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn gpu_signature() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        qrd_linux::gpu_signature()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        hwcodec::common::get_gpu_signature()
+    }
+}
+
+/// QRDesk (doc 36 §6.3, §6.5): Linux pieces hwcodec does not have.
+#[cfg(target_os = "linux")]
+pub(crate) mod qrd_linux {
+    use super::*;
+    use std::hash::{Hash, Hasher};
+
+    /// Local option: `Y` tries hevc_vaapi on any VA-API GPU, `N` never, empty: by driver list.
+    pub const OPTION_HEVC_VAAPI: &str = "qrd-linux-hevc-vaapi";
+    /// Kernel drivers whose VA-API HEVC encoders (iHD, radeonsi) are known good.
+    const VAAPI_HEVC_DRIVERS: [&str; 3] = ["i915", "xe", "amdgpu"];
+    const NVENC_LIBS: [&str; 2] = [
+        "/usr/lib/x86_64-linux-gnu/libnvidia-encode.so.1",
+        "/usr/lib64/libnvidia-encode.so.1",
+    ];
+
+    /// Kernel driver of each render node, e.g. `["nvidia"]`.
+    pub fn render_drivers() -> Vec<String> {
+        let mut v = vec![];
+        if let Ok(rd) = std::fs::read_dir("/sys/class/drm") {
+            let mut names: Vec<_> = rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with("renderD"))
+                .collect();
+            names.sort();
+            for n in names {
+                if let Ok(t) = std::fs::read_link(format!("/sys/class/drm/{n}/device/driver")) {
+                    if let Some(d) = t.file_name() {
+                        v.push(d.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    pub fn vaapi_allowed(option: &str, drivers: &[String]) -> bool {
+        match option.trim() {
+            "Y" => true,
+            "N" => false,
+            _ => drivers
+                .iter()
+                .any(|d| VAAPI_HEVC_DRIVERS.contains(&d.as_str())),
+        }
+    }
+
+    /// Changes when a GPU, its driver or the NVENC library changes, or when the
+    /// hevc_vaapi option does: then the probe runs again instead of using the cache.
+    pub fn gpu_signature() -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Ok(rd) = std::fs::read_dir("/sys/class/drm") {
+            let mut cards: Vec<_> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .map(|n| {
+                            let n = n.to_string_lossy();
+                            n.starts_with("card") && !n.contains('-')
+                        })
+                        .unwrap_or(false)
+                })
+                .collect();
+            cards.sort();
+            for c in cards {
+                for f in ["vendor", "device"] {
+                    std::fs::read_to_string(c.join("device").join(f))
+                        .unwrap_or_default()
+                        .hash(&mut h);
+                }
+            }
+        }
+        render_drivers().hash(&mut h);
+        std::fs::read_to_string("/proc/driver/nvidia/version")
+            .unwrap_or_default()
+            .hash(&mut h);
+        for lib in NVENC_LIBS {
+            if let Ok(m) = std::fs::metadata(lib) {
+                m.len().hash(&mut h);
+                m.modified().ok().hash(&mut h);
+            }
+        }
+        hbb_common::config::Config::get_option(OPTION_HEVC_VAAPI).hash(&mut h);
+        // 0 means "no signature" to the cache check.
+        h.finish().max(1)
+    }
+
+    /// The same test hwcodec runs on its own list: one frame, a key frame, in time.
+    pub fn probe_hevc_vaapi(ctx: &EncodeContext) -> Option<CodecInfo> {
+        let option = hbb_common::config::Config::get_option(OPTION_HEVC_VAAPI);
+        let drivers = render_drivers();
+        if !vaapi_allowed(&option, &drivers) {
+            log::info!("hevc_vaapi not tried (drivers {drivers:?}, option {option:?})");
+            return None;
+        }
+        let c = EncodeContext {
+            name: "hevc_vaapi".to_owned(),
+            mc_name: None,
+            ..ctx.clone()
+        };
+        let (_, _, len) =
+            ffmpeg_linesize_offset_length(c.pixfmt, c.width as _, c.height as _, c.align as _)
+                .ok()?;
+        let yuv = vec![0u8; len as usize];
+        let mut e = Encoder::new(c).ok()?;
+        let start = std::time::Instant::now();
+        let ok = match e.encode(&yuv, 0) {
+            Ok(frames) => {
+                frames.len() == 1 && frames[0].key == 1 && start.elapsed().as_millis() < 1000
+            }
+            Err(_) => false,
+        };
+        log::info!(
+            "hevc_vaapi probe (drivers {drivers:?}): {}",
+            if ok { "ok" } else { "failed" }
+        );
+        ok.then(|| CodecInfo {
+            name: "hevc_vaapi".to_owned(),
+            format: DataFormat::H265,
+            priority: hwcodec::ffmpeg_ram::Priority::Good as _,
+            ..Default::default()
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn vaapi_driver_list() {
+            let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+            assert!(!vaapi_allowed("", &s(&["nvidia"])));
+            assert!(vaapi_allowed("", &s(&["nvidia", "amdgpu"])));
+            assert!(vaapi_allowed("", &s(&["i915"])));
+            assert!(vaapi_allowed("Y", &s(&["nouveau"])));
+            assert!(!vaapi_allowed("N", &s(&["i915"])));
+            assert!(!vaapi_allowed("", &[]));
+        }
+
+        #[test]
+        fn signature_is_stable_and_nonzero() {
+            let a = gpu_signature();
+            assert_ne!(a, 0);
+            assert_eq!(a, gpu_signature());
+        }
+    }
 }

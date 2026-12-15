@@ -64,6 +64,8 @@ pub struct Table {
     del_cond: Option<&'static str>,
 }
 
+/// The tables mirrored between the two servers, with how each is keyed and
+/// which rows stay local (web sessions, expired tokens).
 pub const TABLES: [Table; 8] = [
     Table {
         name: "user",
@@ -134,6 +136,8 @@ pub const TABLES: [Table; 8] = [
     },
 ];
 
+/// The mirrored table called `name`; `None` for a table the peer must not
+/// write (a change naming it is skipped).
 pub fn table(name: &str) -> Option<&'static Table> {
     TABLES.iter().find(|t| t.name == name)
 }
@@ -143,7 +147,9 @@ impl Table {
         self.pk_sql.replace("{r}", r)
     }
     fn cond(&self, r: &str) -> String {
-        self.cond.map(|c| format!(" and {}", c.replace("{r}", r))).unwrap_or_default()
+        self.cond
+            .map(|c| format!(" and {}", c.replace("{r}", r)))
+            .unwrap_or_default()
     }
     fn del_cond(&self) -> String {
         match self.del_cond {
@@ -230,7 +236,12 @@ pub fn trigger_sql() -> Vec<(String, String)> {
                 t.pk(r)
             )
         };
-        let untomb = |r: &str| format!("delete from qrd_tombstone where tbl='{n}' and pk={};", t.pk(r));
+        let untomb = |r: &str| {
+            format!(
+                "delete from qrd_tombstone where tbl='{n}' and pk={};",
+                t.pk(r)
+            )
+        };
         let tomb = format!(
             "insert or replace into qrd_tombstone(tbl, pk, at, origin) values('{n}', {}, {NOW}, {ORIGIN});",
             t.pk("old")
@@ -345,11 +356,18 @@ pub(crate) async fn install_triggers(c: &mut DbConn) -> Result<(), sqlx::Error> 
     .fetch_all(c.deref_mut())
     .await?
     .iter()
-    .map(|r| (r.get::<String, _>(0), r.get::<Option<String>, _>(1).unwrap_or_default()))
+    .map(|r| {
+        (
+            r.get::<String, _>(0),
+            r.get::<Option<String>, _>(1).unwrap_or_default(),
+        )
+    })
     .collect();
     let wanted: HashSet<&str> = want.iter().map(|(n, _)| n.as_str()).collect();
     let same = have.len() == want.len()
-        && want.iter().all(|(n, s)| have.get(n).map(|h| h == s).unwrap_or(false));
+        && want
+            .iter()
+            .all(|(n, s)| have.get(n).map(|h| h == s).unwrap_or(false));
     let has_id: i64 = sqlx::query("select count(*) from qrd_cluster_meta where k='log_id'")
         .fetch_one(c.deref_mut())
         .await?
@@ -357,7 +375,9 @@ pub(crate) async fn install_triggers(c: &mut DbConn) -> Result<(), sqlx::Error> 
     if same && has_id > 0 {
         return Ok(());
     }
-    sqlx::query("begin immediate").execute(c.deref_mut()).await?;
+    sqlx::query("begin immediate")
+        .execute(c.deref_mut())
+        .await?;
     let r = async {
         for n in have.keys() {
             if !wanted.contains(n.as_str()) || !same {
@@ -378,11 +398,14 @@ pub(crate) async fn install_triggers(c: &mut DbConn) -> Result<(), sqlx::Error> 
         Ok::<_, sqlx::Error>(())
     }
     .await;
-    crate::database::finish_tx(c, r).await.map_err(|e| sqlx::Error::Protocol(e.to_string()))
+    crate::database::finish_tx(c, r)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.to_string()))
 }
 
 // ------------------------------------------------------------------ meta
 
+/// A value of `qrd_cluster_meta` (cursor, log id, origin letter, ...).
 pub async fn meta_get(db: &Database, k: &str) -> ResultType<Option<String>> {
     let k = k.to_owned();
     db.with_conn(|mut c| async move {
@@ -395,6 +418,7 @@ pub async fn meta_get(db: &Database, k: &str) -> ResultType<Option<String>> {
     .await
 }
 
+/// Sets a `qrd_cluster_meta` value (insert or replace).
 pub async fn meta_set(db: &Database, k: &str, v: &str) -> ResultType<()> {
     let (k, v) = (k.to_owned(), v.to_owned());
     db.with_conn(|mut c| async move {
@@ -408,6 +432,7 @@ pub async fn meta_set(db: &Database, k: &str, v: &str) -> ResultType<()> {
     .await
 }
 
+/// Removes these `qrd_cluster_meta` keys (missing ones are fine).
 pub async fn meta_del(db: &Database, keys: &[&str]) -> ResultType<()> {
     let keys: Vec<String> = keys.iter().map(|s| s.to_string()).collect();
     db.with_conn(|mut c| async move {
@@ -486,6 +511,7 @@ enum KeyBind {
 
 type Q<'q> = sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>;
 
+/// Binds the primary-key values of `key_where` to `q`, in order.
 fn bind_keys<'q>(mut q: Q<'q>, keys: &'q [KeyBind]) -> Q<'q> {
     for k in keys {
         q = match k {
@@ -497,6 +523,8 @@ fn bind_keys<'q>(mut q: Q<'q>, keys: &'q [KeyBind]) -> Q<'q> {
     q
 }
 
+/// Decodes lower- or upper-case hex (blob keys such as `user.guid`); `None`
+/// for odd length or a non-hex digit.
 pub fn unhex(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 {
         return None;
@@ -522,10 +550,13 @@ pub struct Change {
 }
 
 impl Change {
+    /// Wire form of one change in a `changes` answer.
     pub fn to_json(&self) -> Value {
         json!({"tbl": self.tbl, "pk": self.pk, "op": self.op, "at": self.at,
                "origin": self.origin, "row": self.row})
     }
+    /// Parses one change from the peer; `None` when a field is missing or has
+    /// the wrong type (`row` is kept only when it is an object).
     pub fn from_json(v: &Value) -> Option<Change> {
         Some(Change {
             tbl: v["tbl"].as_str()?.to_owned(),
@@ -553,10 +584,12 @@ pub struct Batch {
 
 /// Highest sequence number ever assigned (survives deleted rows).
 async fn last_seq(c: &mut DbConn) -> Result<i64, sqlx::Error> {
-    Ok(sqlx::query("select coalesce((select seq from sqlite_sequence where name='qrd_changelog'), 0)")
-        .fetch_one(c.deref_mut())
-        .await?
-        .get(0))
+    Ok(sqlx::query(
+        "select coalesce((select seq from sqlite_sequence where name='qrd_changelog'), 0)",
+    )
+    .fetch_one(c.deref_mut())
+    .await?
+    .get(0))
 }
 
 /// Entries after `since`, each with its current row, deduplicated.
@@ -571,6 +604,9 @@ pub async fn collect(db: &Database, since: i64) -> ResultType<Batch> {
     .await
 }
 
+/// [`collect`] inside its read transaction: a `reset` batch when `since` is
+/// older than the oldest kept entry, else up to a page of entries with the
+/// rows as they are now.
 async fn collect_in(c: &mut DbConn, since: i64) -> Result<Batch, sqlx::Error> {
     let last = last_seq(c).await?;
     let min: Option<i64> = sqlx::query("select min(seq) from qrd_changelog")
@@ -602,12 +638,20 @@ async fn collect_in(c: &mut DbConn, since: i64) -> Result<Batch, sqlx::Error> {
     let log: Vec<(String, String, i64, String)> = rows
         .iter()
         .filter_map(|r| {
-            let v = (r.try_get(1).ok()?, r.try_get(2).ok()?, r.try_get(4).ok()?, r.try_get(5).ok()?);
+            let v = (
+                r.try_get(1).ok()?,
+                r.try_get(2).ok()?,
+                r.try_get(4).ok()?,
+                r.try_get(5).ok()?,
+            );
             Some(v)
         })
         .collect();
     if log.len() != rows.len() {
-        log::warn!("cluster: {} changelog row(s) unreadable, skipped", rows.len() - log.len());
+        log::warn!(
+            "cluster: {} changelog row(s) unreadable, skipped",
+            rows.len() - log.len()
+        );
     }
     // Latest entry per row; each row is shipped once, in log order.
     let mut latest: HashMap<(String, String), usize> = HashMap::new();
@@ -621,7 +665,9 @@ async fn collect_in(c: &mut DbConn, since: i64) -> Result<Batch, sqlx::Error> {
     for i in picks {
         let (tbl, pk, at, origin) = log[i].clone();
         let Some(t) = table(&tbl) else { continue };
-        let Some((wh, keys)) = key_where(t, &pk) else { continue };
+        let Some((wh, keys)) = key_where(t, &pk) else {
+            continue;
+        };
         if !cols.contains_key(&tbl) {
             let cs = columns(c, &tbl).await?;
             cols.insert(tbl.clone(), json_expr(&cs));
@@ -640,7 +686,14 @@ async fn collect_in(c: &mut DbConn, since: i64) -> Result<Batch, sqlx::Error> {
                 ),
                 _ => (at, origin),
             };
-            changes.push(Change { tbl, pk, op: "U".into(), at, origin, row: Some(row) });
+            changes.push(Change {
+                tbl,
+                pk,
+                op: "U".into(),
+                at,
+                origin,
+                row: Some(row),
+            });
             continue;
         }
         // Gone: ship the delete only when a tombstone says so (rows removed
@@ -651,7 +704,14 @@ async fn collect_in(c: &mut DbConn, since: i64) -> Result<Batch, sqlx::Error> {
             .fetch_optional(c.deref_mut())
             .await?;
         if let Some(tr) = tomb {
-            changes.push(Change { tbl, pk, op: "D".into(), at: tr.get(0), origin: tr.get(1), row: None });
+            changes.push(Change {
+                tbl,
+                pk,
+                op: "D".into(),
+                at: tr.get(0),
+                origin: tr.get(1),
+                row: None,
+            });
         }
     }
     Ok(Batch {
@@ -673,6 +733,8 @@ pub enum Role {
 }
 
 impl Role {
+    /// The `origin` letter this role writes into rows and the change log
+    /// (`P` / `B`).
     pub fn letter(self) -> &'static str {
         match self {
             Role::Primary => "P",
@@ -764,6 +826,10 @@ fn short(pk: &str) -> String {
     pk.chars().take(12).collect::<String>().replace('\n', "/")
 }
 
+/// Applies one change from the peer inside the apply transaction: skips
+/// what this role must not take (configuration from the backup, account
+/// creation or protected columns from the backup, older versions), and
+/// counts what it did in `out`.
 async fn apply_one(
     c: &mut DbConn,
     me: Role,
@@ -781,8 +847,12 @@ async fn apply_one(
         out.skipped += 1;
         return Ok(());
     };
-    if let Err(why) = change_sane(t, ch, crate::qrd::now_ms() as i64) {
-        log::warn!("cluster: change to {}/{} skipped: {why}", t.name, short(&ch.pk));
+    if let Err(why) = change_sane(t, ch, crate::qrd::now_ms()) {
+        log::warn!(
+            "cluster: change to {}/{} skipped: {why}",
+            t.name,
+            short(&ch.pk)
+        );
         out.skipped += 1;
         return Ok(());
     }
@@ -799,7 +869,10 @@ async fn apply_one(
             .collect::<Vec<_>>()
             .join(", ");
         let local: Option<Value> = bind_keys(
-            sqlx::query(&format!("select json_object({cols_json}) from {} where {wh}", t.name)),
+            sqlx::query(&format!(
+                "select json_object({cols_json}) from {} where {wh}",
+                t.name
+            )),
             &keys,
         )
         .fetch_optional(c.deref_mut())
@@ -834,7 +907,10 @@ async fn apply_one(
     };
     if t.kind == Kind::Account {
         let local = bind_keys(
-            sqlx::query(&format!("select updated_at, origin from {} where {wh}", t.name)),
+            sqlx::query(&format!(
+                "select updated_at, origin from {} where {wh}",
+                t.name
+            )),
             &keys,
         )
         .fetch_optional(c.deref_mut())
@@ -852,21 +928,29 @@ async fn apply_one(
                     out.skipped += 1;
                     return Ok(());
                 }
-                bind_keys(sqlx::query(&format!("delete from {} where {wh}", t.name)), &keys)
-                    .execute(c.deref_mut())
-                    .await?;
+                bind_keys(
+                    sqlx::query(&format!("delete from {} where {wh}", t.name)),
+                    &keys,
+                )
+                .execute(c.deref_mut())
+                .await?;
                 out.deleted += 1;
                 out.tables.push(t.name.to_owned());
                 note_peer(t, ch, out);
             }
-            if tomb.map(|(a, o)| remote_wins(ch.at, &ch.origin, a, &o)).unwrap_or(true) {
-                sqlx::query("insert or replace into qrd_tombstone(tbl, pk, at, origin) values(?, ?, ?, ?)")
-                    .bind(t.name)
-                    .bind(&ch.pk)
-                    .bind(ch.at)
-                    .bind(&ch.origin)
-                    .execute(c.deref_mut())
-                    .await?;
+            if tomb
+                .map(|(a, o)| remote_wins(ch.at, &ch.origin, a, &o))
+                .unwrap_or(true)
+            {
+                sqlx::query(
+                    "insert or replace into qrd_tombstone(tbl, pk, at, origin) values(?, ?, ?, ?)",
+                )
+                .bind(t.name)
+                .bind(&ch.pk)
+                .bind(ch.at)
+                .bind(&ch.origin)
+                .execute(c.deref_mut())
+                .await?;
             }
             return Ok(());
         }
@@ -895,9 +979,12 @@ async fn apply_one(
             return Ok(());
         }
     } else if ch.op == "D" {
-        bind_keys(sqlx::query(&format!("delete from {} where {wh}", t.name)), &keys)
-            .execute(c.deref_mut())
-            .await?;
+        bind_keys(
+            sqlx::query(&format!("delete from {} where {wh}", t.name)),
+            &keys,
+        )
+        .execute(c.deref_mut())
+        .await?;
         out.deleted += 1;
         out.tables.push(t.name.to_owned());
         note_peer(t, ch, out);
@@ -922,8 +1009,14 @@ async fn apply_one(
 }
 
 /// `user` columns only the primary changes (doc 29 cluster audit F4).
-pub const PRIMARY_ONLY_USER_COLS: &[&str] =
-    &["name", "password", "email", "status", "is_admin", "created_at"];
+pub const PRIMARY_ONLY_USER_COLS: &[&str] = &[
+    "name",
+    "password",
+    "email",
+    "status",
+    "is_admin",
+    "created_at",
+];
 
 /// `(updated_at|at, origin)` of a local row. A value of the wrong type (left
 /// by an older build or a bad peer) reads as `(0, "")` -- the remote change
@@ -932,7 +1025,10 @@ fn at_origin(r: &sqlx::sqlite::SqliteRow, tbl: &str, pk: &str) -> (i64, String) 
     let at = r.try_get::<Option<i64>, _>(0);
     let o = r.try_get::<Option<String>, _>(1);
     if at.is_err() || o.is_err() {
-        log::warn!("cluster: {tbl}/{} has a malformed updated_at/origin", short(pk));
+        log::warn!(
+            "cluster: {tbl}/{} has a malformed updated_at/origin",
+            short(pk)
+        );
     }
     (
         at.ok().flatten().unwrap_or(0),
@@ -968,16 +1064,14 @@ pub(crate) fn change_sane(t: &Table, ch: &Change, now_ms: i64) -> Result<(), Str
             ("updated_at", other) => return Err(format!("updated_at {other}")),
             // peer.created_at is a datetime text; it decides conflicts.
             ("created_at", Value::String(_) | Value::Null) if t.name == "peer" => {}
-            ("created_at", other) if t.name == "peer" => {
-                return Err(format!("created_at {other}"))
-            }
+            ("created_at", other) if t.name == "peer" => return Err(format!("created_at {other}")),
             ("origin", Value::String(o)) if o == "P" || o == "B" => {}
             ("origin", Value::Null) => {}
             ("origin", other) => return Err(format!("origin {other}")),
             (_, Value::Number(n)) if n.as_i64().is_none() => {
                 // Only `mbps` style measurements are floats; none of them
                 // is a key or a time.
-                if !n.as_f64().map_or(false, f64::is_finite) || k.ends_with("_at") {
+                if !n.as_f64().is_some_and(f64::is_finite) || k.ends_with("_at") {
                     return Err(format!("{k} {n}"));
                 }
             }
@@ -989,7 +1083,11 @@ pub(crate) fn change_sane(t: &Table, ch: &Change, now_ms: i64) -> Result<(), Str
 
 /// The same device ID with a different installation (uuid) on the two
 /// sides: the one registered first stays. `Some(true)`: keep the local row.
-async fn peer_conflict(c: &mut DbConn, ch: &Change, out: &mut Applied) -> Result<Option<bool>, sqlx::Error> {
+async fn peer_conflict(
+    c: &mut DbConn,
+    ch: &Change,
+    out: &mut Applied,
+) -> Result<Option<bool>, sqlx::Error> {
     let Some(row) = &ch.row else { return Ok(None) };
     let local = sqlx::query("select hex(uuid), hex(pk), created_at from peer where id=?")
         .bind(&ch.pk)
@@ -997,9 +1095,18 @@ async fn peer_conflict(c: &mut DbConn, ch: &Change, out: &mut Applied) -> Result
         .await?;
     let Some(l) = local else { return Ok(None) };
     let (l_uuid, l_pk, l_created): (String, String, String) = (
-        l.try_get::<Option<String>, _>(0).ok().flatten().unwrap_or_default(),
-        l.try_get::<Option<String>, _>(1).ok().flatten().unwrap_or_default(),
-        l.try_get::<Option<String>, _>(2).ok().flatten().unwrap_or_default(),
+        l.try_get::<Option<String>, _>(0)
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        l.try_get::<Option<String>, _>(1)
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        l.try_get::<Option<String>, _>(2)
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
     );
     let r_uuid = row["uuid"].as_str().unwrap_or("");
     let r_pk = row["pk"].as_str().unwrap_or("");
@@ -1008,7 +1115,9 @@ async fn peer_conflict(c: &mut DbConn, ch: &Change, out: &mut Applied) -> Result
     }
     let r_created = row["created_at"].as_str().unwrap_or("");
     out.conflicts.push(ch.pk.clone());
-    Ok(Some(!r_created.is_empty() && l_created.as_str() <= r_created))
+    Ok(Some(
+        !r_created.is_empty() && l_created.as_str() <= r_created,
+    ))
 }
 
 /// Insert or update `row` by the table's conflict target.
@@ -1041,7 +1150,10 @@ async fn upsert(
     };
     if t.kind == Kind::Config {
         // A name may have moved to another id on the primary.
-        if let (Some(name), Some(id)) = (row.get("name").and_then(|v| v.as_str()), row.get("id").and_then(|v| v.as_i64())) {
+        if let (Some(name), Some(id)) = (
+            row.get("name").and_then(|v| v.as_str()),
+            row.get("id").and_then(|v| v.as_i64()),
+        ) {
             sqlx::query(&format!("delete from {} where name=? and id<>?", t.name))
                 .bind(name)
                 .bind(id)
@@ -1090,28 +1202,33 @@ pub async fn snapshot(db: &Database) -> ResultType<Value> {
                 let mut raw: Vec<(&'static str, Vec<String>)> = vec![];
                 for t in TABLES.iter().filter(|t| t.kind != Kind::Audit) {
                     let cs = columns(&mut c, t.name).await?;
-                    let wh = t.cond.map(|w| format!(" where {}", w.replace("{r}.", ""))).unwrap_or_default();
-                    let rows: Vec<String> = sqlx::query(&format!("select {} from {}{wh}", json_expr(&cs), t.name))
+                    let wh = t
+                        .cond
+                        .map(|w| format!(" where {}", w.replace("{r}.", "")))
+                        .unwrap_or_default();
+                    let rows: Vec<String> =
+                        sqlx::query(&format!("select {} from {}{wh}", json_expr(&cs), t.name))
+                            .fetch_all(c.deref_mut())
+                            .await?
+                            .iter()
+                            .filter_map(|r| r.try_get::<String, _>(0).ok())
+                            .collect();
+                    raw.push((t.name, rows));
+                }
+                let tombs: Vec<Value> =
+                    sqlx::query("select tbl, pk, at, origin from qrd_tombstone")
                         .fetch_all(c.deref_mut())
                         .await?
                         .iter()
-                        .filter_map(|r| r.try_get::<String, _>(0).ok())
+                        .filter_map(|r| {
+                            Some(json!([
+                                r.try_get::<String, _>(0).ok()?,
+                                r.try_get::<String, _>(1).ok()?,
+                                r.try_get::<i64, _>(2).ok()?,
+                                r.try_get::<String, _>(3).ok()?
+                            ]))
+                        })
                         .collect();
-                    raw.push((t.name, rows));
-                }
-                let tombs: Vec<Value> = sqlx::query("select tbl, pk, at, origin from qrd_tombstone")
-                    .fetch_all(c.deref_mut())
-                    .await?
-                    .iter()
-                    .filter_map(|r| {
-                        Some(json!([
-                            r.try_get::<String, _>(0).ok()?,
-                            r.try_get::<String, _>(1).ok()?,
-                            r.try_get::<i64, _>(2).ok()?,
-                            r.try_get::<String, _>(3).ok()?
-                        ]))
-                    })
-                    .collect();
                 Ok::<_, sqlx::Error>((last, raw, tombs))
             }
             .await;
@@ -1121,7 +1238,10 @@ pub async fn snapshot(db: &Database) -> ResultType<Value> {
         .await?;
     let mut tables = Map::new();
     for (name, rows) in raw {
-        let rows: Vec<Value> = rows.iter().filter_map(|r| serde_json::from_str(r).ok()).collect();
+        let rows: Vec<Value> = rows
+            .iter()
+            .filter_map(|r| serde_json::from_str(r).ok())
+            .collect();
         tables.insert(name.to_owned(), Value::Array(rows));
     }
     Ok(json!({"seq": last, "tables": tables, "tombstones": tombs}))
@@ -1142,8 +1262,16 @@ fn sane_snapshot_rows(t: &Table, rows: &[Value], now_ms: i64) -> Vec<Map<String,
             tbl: t.name.to_owned(),
             pk: String::new(),
             op: "U".into(),
-            at: if t.kind == Kind::Account { o.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(-1) } else { 0 },
-            origin: o.get("origin").and_then(|v| v.as_str()).unwrap_or("P").to_owned(),
+            at: if t.kind == Kind::Account {
+                o.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(-1)
+            } else {
+                0
+            },
+            origin: o
+                .get("origin")
+                .and_then(|v| v.as_str())
+                .unwrap_or("P")
+                .to_owned(),
             row: Some(row.clone()),
         };
         if change_sane(t, &ch, now_ms).is_ok() {
@@ -1153,7 +1281,10 @@ fn sane_snapshot_rows(t: &Table, rows: &[Value], now_ms: i64) -> Vec<Map<String,
         }
     }
     if bad > 0 {
-        log::warn!("cluster: snapshot: {bad} malformed {} row(s) skipped", t.name);
+        log::warn!(
+            "cluster: snapshot: {bad} malformed {} row(s) skipped",
+            t.name
+        );
     }
     out
 }
@@ -1162,7 +1293,11 @@ fn sane_snapshot_rows(t: &Table, rows: &[Value], now_ms: i64) -> Vec<Map<String,
 /// sessions of accounts that no longer exist go too; the local changelog is
 /// cleared, so the primary resets its cursor instead of re-reading rows the
 /// snapshot replaced.
-pub async fn apply_snapshot(db: &Database, snap: Value, cursor: (String, String)) -> ResultType<usize> {
+pub async fn apply_snapshot(
+    db: &Database,
+    snap: Value,
+    cursor: (String, String),
+) -> ResultType<usize> {
     let Some(tables) = snap["tables"].as_object().cloned() else {
         bail!("snapshot without tables");
     };
@@ -1172,7 +1307,7 @@ pub async fn apply_snapshot(db: &Database, snap: Value, cursor: (String, String)
         }
     }
     let tombs = snap["tombstones"].as_array().cloned().unwrap_or_default();
-    let now = crate::qrd::now_ms() as i64;
+    let now = crate::qrd::now_ms();
     let checked: Vec<(&'static Table, Vec<Map<String, Value>>)> = TABLES
         .iter()
         .filter(|t| t.kind != Kind::Audit)
@@ -1231,7 +1366,10 @@ pub async fn apply_snapshot(db: &Database, snap: Value, cursor: (String, String)
         crate::database::finish_tx(&mut c, r).await
     })
     .await;
-    log::info!("cluster: snapshot written in {} ms (write lock held)", started.elapsed().as_millis());
+    log::info!(
+        "cluster: snapshot written in {} ms (write lock held)",
+        started.elapsed().as_millis()
+    );
     r
 }
 

@@ -62,6 +62,7 @@ pub const PROBE_MS: u64 = 3_000;
 /// Handshakes the listener runs at once; more are dropped (cheap flood guard;
 /// each costs a signature and a key pair).
 const MAX_HANDSHAKES: usize = 16;
+/// File (in the config directory) of the pinned LAN device keys.
 const PINS_FILE: &str = "qrd_lan_pins.json";
 /// Fingerprint prefix in the discovery answer: enough to tell devices
 /// apart in a list, too short to be mistaken for the real check.
@@ -69,6 +70,8 @@ const MISC_FP_LEN: usize = 16;
 
 // ------------------------------------------------------------------ options
 
+/// The option as this process sees it: the UI keeps its own copy of the
+/// options, the service reads `Config`.
 fn option(k: &str) -> String {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if !crate::is_server() {
@@ -193,6 +196,7 @@ lazy_static::lazy_static! {
     static ref HANDSHAKES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 }
 
+/// Where the pin store lives (a per-process temp file under test).
 fn pins_path() -> PathBuf {
     // Tests never touch the installed app's file.
     if cfg!(test) {
@@ -239,6 +243,7 @@ impl PinStore {
         res
     }
 
+    /// Reads the pin store from disk (under the store lock).
     pub fn load() -> Self {
         let _l = PINS_LOCK.lock().unwrap();
         Self::load_from(&pins_path())
@@ -362,6 +367,7 @@ pub fn forget(fp: &str) -> bool {
     r
 }
 
+/// Decodes lower/upper-case hex; `None` on odd length or a non-hex digit.
 fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 {
         return None;
@@ -377,12 +383,14 @@ fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
 /// The encrypted-LAN capability of a discovery answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanCap {
+    /// TCP port of the encrypted LAN listener.
     pub port: u16,
     /// Up to 16 lower-case hex digits of the fingerprint; may be empty.
     pub fp: String,
 }
 
 impl LanCap {
+    /// The JSON for `PeerDiscovery.misc` announcing this capability.
     pub fn to_misc(&self) -> String {
         serde_json::json!({"qrd_lan": 1, "port": self.port, "fp": self.fp}).to_string()
     }
@@ -503,15 +511,20 @@ pub fn status_json() -> String {
 /// The encrypted handshake with a LAN device succeeded.
 #[derive(Debug, Clone)]
 pub struct LanSession {
+    /// The device's public key (from its `SignedId`), proved in the handshake.
     pub device_pk: [u8; 32],
     /// The device ID it announced.
     pub id: String,
+    /// Transcript hash of the handshake; the password proof is bound to it.
     pub bind: [u8; 32],
+    /// How the key compares with the pinned one.
     pub check: PinCheck,
+    /// The address the session was made to.
     pub addr: String,
 }
 
 impl LanSession {
+    /// The fingerprint of the device key (as shown to the user for pinning).
     pub fn fingerprint(&self) -> String {
         crate::common::pk_to_fingerprint(self.device_pk.to_vec())
     }
@@ -616,6 +629,7 @@ pub async fn client_handshake(conn: &mut Stream, addr: &str) -> ResultType<Optio
     }))
 }
 
+/// The slice as a 32-byte array; `None` on any other length.
 fn to32(b: &[u8]) -> Option<[u8; 32]> {
     if b.len() != 32 {
         return None;

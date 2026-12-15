@@ -75,7 +75,26 @@ python build.py --portable --flutter --hwcodec --vram
 
 产物是自安装程序 `QRDesk-<版本>-install.exe`（安装与便携两用）。
 
-### 2.4 可选的编译期变量
+### 2.4 Linux（Ubuntu 24.04 / 26.04，x86_64）
+
+在 Ubuntu 24.04 上编译，产物在 24.04 和 26.04 上都能装；在 26.04 上编译的包依赖更新的 glibc，24.04 装不上。只有 26.04 时可以用 24.04 的容器。
+
+```bash
+sudo apt install build-essential clang cmake ninja-build nasm yasm pkg-config git curl zip unzip \
+  python3 dpkg-dev meson autoconf automake libtool autoconf-archive m4 bison flex gperf \
+  libgtk-3-dev libxcb-randr0-dev libxdo-dev libxfixes-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+  libasound2-dev libpulse-dev libpam0g-dev libssl-dev libgstreamer1.0-dev \
+  libgstreamer-plugins-base1.0-dev libva-dev libdrm-dev libegl-dev libgles2-mesa-dev libgbm-dev \
+  libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libudev-dev libcap-dev libseccomp-dev \
+  libclang-dev llvm-dev libunwind-dev libayatana-appindicator3-dev
+cd client
+python3 build.py --flutter --hwcodec
+# 产物：qrdesk_<版本>+<build>_amd64.deb
+```
+
+编译脚本会检查产物需要的 glibc 版本。`--drm`（以 root 直接读显卡画面）是上游的实验功能，会绕过桌面的屏幕共享授权，公开版不带。
+
+### 2.5 可选的编译期变量
 
 | 变量 | 作用 |
 |---|---|
@@ -84,7 +103,7 @@ python build.py --portable --flutter --hwcodec --vram
 
 两者都不设，就是一个不检查更新、只信任公共证书的通用客户端。
 
-### 2.5 测试
+### 2.6 测试
 
 ```bash
 cd client
@@ -95,9 +114,9 @@ cargo test --lib --features flutter -- qrd_ vdisplay video_qos http_client commo
 (cd ../server && cargo test)
 ```
 
-Rust 测试里有一部分会读写本地配置；在一台装着 QRDesk 的机器上运行时，建议设一个临时的 `HOME`（macOS）或 `APPDATA`（Windows），以免改动真实配置。
+Rust 测试里有一部分会读写本地配置；在一台装着 QRDesk 的机器上运行时，建议设一个临时的 `HOME`（macOS、Linux）或 `APPDATA`（Windows），以免改动真实配置。
 
-### 2.6 发布检查
+### 2.7 发布检查
 
 - 版本号在 `client/flutter/pubspec.yaml`（`1.0.0+<build>`），build 号每次发布严格递增；`Cargo.toml` 的版本要与主版本一致。
-- 签名前确认产物就是这次编译的：macOS 看 `Info.plist` 的 `CFBundleVersion`，Windows 看 `QRDesk.exe` 的文件版本。
+- 签名前确认产物就是这次编译的：macOS 看 `Info.plist` 的 `CFBundleVersion`，Windows 看 `QRDesk.exe` 的文件版本，Linux 看 `dpkg-deb -f <包> Version`。

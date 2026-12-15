@@ -2,16 +2,17 @@
 
 # QuickRemoteDesk
 
-**QRDesk** 是一款兼容 Windows / macOS 的极速远程桌面工具，基于开源的 [RustDesk](https://github.com/rustdesk/rustdesk) 及其服务端 [rustdesk-server](https://github.com/rustdesk/rustdesk-server) 深度改造，按 **AGPL-3.0** 发布。
+**QRDesk** 是一款兼容 Windows / macOS / Linux（Ubuntu）的极速远程桌面工具，基于开源的 [RustDesk](https://github.com/rustdesk/rustdesk) 及其服务端 [rustdesk-server](https://github.com/rustdesk/rustdesk-server) 深度改造，按 **AGPL-3.0** 发布。
 
 它专门面向低带宽环境，针对 Windows 远程控制 Mac 的场景做了深度优化。主要特性：
 
-1. **Windows 与 macOS 互联互控**：Windows 和 Mac 之间可以互相控制。
+1. **Windows、macOS、Linux 互联互控**：三种系统之间可以互相控制。
 2. **macOS 被控端 CPU 占用降低约 80%**：只有上游版本的 1/5。
 3. **低带宽深度优化**：针对跨境、超远距离连接等低带宽场景做了深度优化，极低带宽也能连接，弱网下画面依然流畅可用。
 4. **自建服务器，同账号设备免密互联**：服务器和中继都自己部署。适合企业或团队里一个人要同时管理多台设备的场景，尤其是 Windows 和 Mac 混用的环境。
 5. **macOS 虚拟屏、隐私屏**：Mac mini 等小主机不接显示器，也能高清远控。
-6. **IPv6 直连优化**：只有 IPv6 公网地址时，也能自建服务器并完成管理。IPv6 直连走 UDP（KCP）；局域网、VPN 私网直连 TCP 和 UDP 都支持。
+6. **Linux（Ubuntu GNOME Wayland）**：不弹授权框就能远程控制 Ubuntu 24.04 / 26.04 的 Wayland 桌面，包括登录界面和没接显示器的主机。
+7. **IPv6 直连优化**：只有 IPv6 公网地址时，也能自建服务器并完成管理。IPv6 直连走 UDP（KCP）；局域网、VPN 私网直连 TCP 和 UDP 都支持。
 
 QRDesk **不内置任何公共服务器**，使用前需要先部署自己的服务端。服务端包括三个程序：
 
@@ -48,14 +49,19 @@ QRDesk **不内置任何公共服务器**，使用前需要先部署自己的服
 
 ---
 
-## 一、Windows 与 macOS 互联互控
+## 一、Windows、macOS 与 Linux 互联互控
 
-- **双向控制**：Windows 控制 Mac、Mac 控制 Windows、同平台互控都支持，安装包分别是 Windows 安装程序和 macOS 压缩包。
+- **双向控制**：Windows、Mac、Linux 之间任意互控，同平台互控也支持。安装包分别是 Windows 安装程序、macOS 压缩包和 Ubuntu 的 `.deb`。
 - **Mac 被控端**：
   - 远程打开 FileVault 加密的 Mac，可以做“安全重启”：带着解锁凭据重启，不用到现场输入密码；
   - 可以远程注销；
   - 首次启动会引导授予“屏幕录制”和“辅助功能”权限。
 - **Windows 被控端**：以系统服务运行，锁屏、登录界面和 UAC 弹窗都能控制。
+- **Linux 被控端**（Ubuntu 24.04 / 26.04，GNOME Wayland）：
+  - 画面和键鼠直接走 GNOME 的 Mutter 接口，不弹“选择要分享的画面”授权框；
+  - 没接显示器时自动建一块虚拟屏，尺寸和缩放跟随控制端；接了显示器时可以在会话中切换它的分辨率，断开后恢复；
+  - 可以在登录界面远程登录；锁屏时连接会解锁，断开后重新锁上；
+  - 能显示远端真实的指针形状；可以远程注销和重启。
 - **被控端提示窗**：
   - 有连接时不能关闭，同账号连接也会显示，被控端的人始终知道谁在用这台电脑；
   - 可以收起成贴边小条，授权后会自动让开；
@@ -207,13 +213,14 @@ RustDesk 在 macOS 上没有虚拟显示屏。QRDesk 用系统自带的 CGVirtua
 |---|---|
 | Windows 10/11 x64 | 支持，经过测试 |
 | macOS 12.3+（Apple Silicon） | 支持，经过测试；Intel Mac 未测试 |
-| Linux、Android、iOS | **不支持**。上游代码还在仓库里，但能不能编译、能不能工作都没有验证，本项目新增的功能也没有为这些平台实现。欢迎自己尝试，但请不要据此提交问题 |
+| Ubuntu 24.04 / 26.04 x86_64，GNOME Wayland | 支持，经过测试。暂无隐私屏和可管理的虚拟显示屏；其他发行版、桌面环境和 X11 会话未测试 |
+| Android、iOS | **不支持**。上游代码还在仓库里，但能不能编译、能不能工作都没有验证，本项目新增的功能也没有为这些平台实现。欢迎自己尝试，但请不要据此提交问题 |
 | 服务端 | Linux x86_64 + systemd（在 Ubuntu 22.04 / 24.04 上测试） |
 
 ## 快速开始
 
 1. **部署服务端**：按 [docs/install-server.md](docs/install-server.md) 在 Linux 服务器上安装 QRDeskServer 和 QRDeskRelay。账号 API 走 HTTPS：有域名时可用公共 CA 签发的证书；没有域名也行，服务器会自动生成一张由服务器 Key 认证的证书，客户端填 IP 和 Key 即可。
-2. **安装客户端**：从 [Releases](https://github.com/JoshuaHKU/QuickRemoteDesk/releases) 下载 Windows 安装包或 macOS 压缩包，按 [docs/install-client.md](docs/install-client.md) 安装。Mac 上要授予“屏幕录制”和“辅助功能”权限。
+2. **安装客户端**：从 [Releases](https://github.com/JoshuaHKU/QuickRemoteDesk/releases) 下载 Windows 安装包、macOS 压缩包或 Ubuntu 的 `.deb`，按 [docs/install-client.md](docs/install-client.md) 安装。Mac 上要授予“屏幕录制”和“辅助功能”权限。
 3. **首次启动**：在向导里填服务器域名或 IP 和 Key，逐项测试连通。然后登录账号，同账号的设备就会出现在“我的设备”里。
 
 ## 目录
@@ -231,7 +238,7 @@ RustDesk 在 macOS 上没有虚拟显示屏。QRDesk 用系统自带的 CGVirtua
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | 详细设计：组件、端口、协议扩展、账号与设备 API、版本分发、管理台、安全模型 |
 | [docs/install-server.md](docs/install-server.md) | 服务端安装：编译、目录与账号、TLS 证书、systemd、防火墙 |
-| [docs/install-client.md](docs/install-client.md) | 客户端安装：Windows、macOS、首次向导、预置服务器的安装包 |
+| [docs/install-client.md](docs/install-client.md) | 客户端安装：Windows、macOS、Linux、首次向导、预置服务器的安装包 |
 | [docs/operations.md](docs/operations.md) | 运维：账号、设备、访问记录、告警、版本分发、备份与恢复、升级、版本兼容、日志与排障 |
 | [docs/build.md](docs/build.md) | 从源码编译客户端和服务端 |
 | [server/docs/environment-variables.md](server/docs/environment-variables.md) | 服务端全部配置项与环境变量 |

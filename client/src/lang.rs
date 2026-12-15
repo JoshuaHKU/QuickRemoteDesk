@@ -484,6 +484,8 @@ mod fork_translation_tests {
             ("qrd_path_", &["direct", "ipv6", "private", "relay"]),
             // network_tab.dart
             ("qrd_path_prefer_", &["auto", "private", "relay"]),
+            // qrd_linux_setup.dart (doc 36 §5.3)
+            ("qrd_lnx_capture_", &["mutter", "portal", "x11"]),
             // qrd_api.dart kQrdErrorCodes
             (
                 "qrd_err_",

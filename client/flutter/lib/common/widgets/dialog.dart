@@ -1468,8 +1468,19 @@ void showRestartRemoteDevice(PeerInfo pi, String id, SessionID sessionId,
                   child: Text(translate("Restart remote device"))
                       .paddingOnly(left: 10)),
             ]),
-            content: Text(
-                "${translate('Are you sure you want to restart')} \n${pi.username}@${pi.hostname}($id) ?"),
+            content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                      "${translate('Are you sure you want to restart')} \n${pi.username}@${pi.hostname}($id) ?"),
+                  // Doc 36 §5.2: an encrypted disk (LUKS; or FileVault without
+                  // auth-restart) waits for its passphrase after the restart.
+                  if (pi.platformAdditions['qrd_fv'] == 1)
+                    Text(translate('qrd_restart_disk_unlock_warning'),
+                            style: const TextStyle(color: Colors.orange))
+                        .paddingOnly(top: 10),
+                ]),
             actions: [
               dialogButton(
                 "Cancel",

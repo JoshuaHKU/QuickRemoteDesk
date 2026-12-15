@@ -26,6 +26,13 @@ fn main() -> ResultType<()> {
         -k, --key=[KEY] 'Only allow the client with the same key'
         --init 'Create the database if it does not exist (only needed when this data directory has been used before)'",
     );
+    // b51 (doc 33 §9.4): service file > console settings > .env > default.
+    let _ = ARG_HOOKS.set(ArgHooks {
+        before: svcconfig::note_service_env,
+        env_file: svcconfig::note_env_file,
+        service: svcconfig::note_service,
+        after: svcconfig::apply_at_startup,
+    });
     init_args(&args, "QRDeskServer", "QRDesk ID/Rendezvous Server");
     let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
     if port < 3 {

@@ -18,7 +18,7 @@
 //! detached ed25519 signature over [`message`]. This file is kept identical in
 //! the client's and the server's copy of hbb_common.
 
-use crate::base64;
+use crate::base64::{self, Engine as _};
 use sodiumoxide::crypto::sign;
 
 /// Domain separation: the server key also signs `IdPk` and cluster requests.
@@ -32,7 +32,7 @@ pub const LEN: usize = 8 + sign::SIGNATUREBYTES;
 pub fn message(target: &str, requester_id: &str, requester_pk: &[u8], ts: i64) -> Vec<u8> {
     format!(
         "{DOMAIN}\n{target}\n{requester_id}\n{}\n{ts}",
-        base64::encode(requester_pk)
+        base64::engine::general_purpose::STANDARD.encode(requester_pk)
     )
     .into_bytes()
 }
@@ -103,9 +103,7 @@ mod tests {
         let now = 1_800_000_000;
         let g = sign_grant(&ssk, "222222222", "111111111", &rpk.0, now);
         assert_eq!(g.len(), LEN);
-        let ok = |g: &[u8], t: &str, r: &str, k: &[u8], n: i64| {
-            verify_grant(&spk.0, g, t, r, k, n)
-        };
+        let ok = |g: &[u8], t: &str, r: &str, k: &[u8], n: i64| verify_grant(&spk.0, g, t, r, k, n);
         assert_eq!(ok(&g, "222222222", "111111111", &rpk.0, now), Ok(()));
         assert_eq!(ok(&g, "222222222", "111111111", &rpk.0, now + 300), Ok(()));
         assert!(ok(&g, "222222222", "111111111", &rpk.0, now + 301).is_err());
@@ -119,7 +117,10 @@ mod tests {
         let g2 = sign_grant(&bad, "222222222", "111111111", &rpk.0, now);
         assert!(ok(&g2, "222222222", "111111111", &rpk.0, now).is_err());
         // Empty, truncated, tampered time.
-        assert_eq!(ok(&[], "222222222", "111111111", &rpk.0, now), Err("no server grant"));
+        assert_eq!(
+            ok(&[], "222222222", "111111111", &rpk.0, now),
+            Err("no server grant")
+        );
         assert!(ok(&g[..70], "222222222", "111111111", &rpk.0, now).is_err());
         let mut g3 = g.clone();
         g3[7] ^= 1;

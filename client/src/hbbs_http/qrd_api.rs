@@ -85,6 +85,9 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// The bytes this device signs for a request (`QRD1Q`...). Byte-identical to the server.
+/// Legacy Sig1 format: since b39 the client only sends Sig2
+/// ([`request_message_v2`]); kept for the tests that pin the server format.
+#[cfg(test)]
 pub fn request_message(method: &str, path: &str, ts: &str, body: &[u8]) -> Vec<u8> {
     format!(
         "QRD1Q\n{}\n{}\n{}\n{}",
@@ -293,6 +296,7 @@ pub fn cached_relays() -> Vec<crate::qrd_relay_probe::RelayInfo> {
     }
 }
 
+/// Drops the cached caps, so the next use fetches them again.
 pub fn forget_caps() {
     *CAPS.lock().unwrap() = None;
 }
@@ -381,7 +385,9 @@ pub struct SignedResponse {
     pub verified: bool,
 }
 
-/// `(X-Qrd-Id, X-Qrd-Ts, X-Qrd-Sig)` for a request signed with this device's key.
+/// `(X-Qrd-Id, X-Qrd-Ts, X-Qrd-Sig)` for a request signed with this device's key
+/// (legacy Sig1; only the interop tests still use it, see [`sign_request_v2`]).
+#[cfg(test)]
 pub fn sign_request(method: &str, path: &str, body: &[u8]) -> ResultType<(String, String, String)> {
     let kp = Config::get_key_pair();
     let sk = sign::SecretKey::from_slice(&kp.0)
@@ -675,6 +681,8 @@ fn hardware_ports() -> HashMap<String, (String, String)> {
     map
 }
 
+/// Whether `i` is a wired adapter (a hint for Wake-on-LAN, see `wol_hint`): the
+/// hardware port on macOS, no `wireless` entry on Linux, else the adapter type.
 fn is_wired(i: &default_net::Interface) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -757,6 +765,8 @@ pub fn wol_hint(nics: &[Value]) -> Value {
     v
 }
 
+/// Windows: whether any physical adapter that is up has Wake-on-Magic-Packet
+/// enabled (`null` when PowerShell gave no answer). Cached for six hours.
 #[cfg(windows)]
 fn windows_magic_packet() -> Value {
     // Get-NetAdapterPowerManagement exposes WakeOnMagicPacket. PowerShell is
@@ -1705,8 +1715,8 @@ mod tests {
 
     #[test]
     fn mac_and_broadcast() {
-        assert!(usable_mac("d0:11:e5:bc:f2:13"));
-        assert!(!usable_mac("5a:e7:ef:d3:0a:52"));
+        assert!(usable_mac("d0:00:5e:00:53:01"));
+        assert!(!usable_mac("5a:00:5e:00:53:03"));
         assert_eq!(
             directed_broadcast("192.168.1.10".parse().unwrap(), 24),
             "192.168.1.255".parse::<Ipv4Addr>().unwrap()

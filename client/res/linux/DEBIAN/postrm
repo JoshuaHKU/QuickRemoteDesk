@@ -1,0 +1,25 @@
+#!/bin/sh
+# QRDesk (doc 36 §3.4).
+set -e
+
+# qrdesk and qrdesk-drm share their files: purging what is left of one variant must not
+# touch the other one, installed in its place.
+if [ "$1" = purge ] && [ -e /usr/share/qrdesk/qrdesk ]; then
+	exit 0
+fi
+
+case "$1" in
+	remove|purge)
+		rm -f /usr/bin/qrdesk /usr/lib/systemd/system/qrdesk.service
+		if [ -d /run/systemd/system ]; then
+			systemctl daemon-reload || true
+		fi
+		;;
+esac
+case "$1" in
+	purge)
+		rm -rf /root/.config/qrdesk || true
+		;;
+esac
+
+exit 0

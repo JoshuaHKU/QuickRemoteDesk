@@ -14,6 +14,7 @@
 //! The geometry helpers below are plain Rust and built on every platform so
 //! they are unit-tested on the Mac too.
 
+/// A screen rectangle in physical pixels (right / bottom exclusive, as `RECT`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Rect {
     pub left: i32,
@@ -23,6 +24,7 @@ pub(super) struct Rect {
 }
 
 impl Rect {
+    /// A rectangle from its edges.
     pub fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
         Self {
             left,
@@ -31,12 +33,15 @@ impl Rect {
             bottom,
         }
     }
+    /// Width (negative if inverted).
     pub fn width(&self) -> i32 {
         self.right - self.left
     }
+    /// Height (negative if inverted).
     pub fn height(&self) -> i32 {
         self.bottom - self.top
     }
+    /// No area: nothing to cover.
     pub fn is_empty(&self) -> bool {
         self.width() <= 0 || self.height() <= 0
     }
@@ -107,19 +112,25 @@ mod imp {
     };
 
     const WDA_EXCLUDEFROMCAPTURE: DWORD = 0x11;
+    /// Thread message: take the windows down and end the thread.
     const WM_QRD_QUIT: UINT = WM_APP + 0x51;
+    /// Thread message: the display changed, rebuild the windows.
     const WM_QRD_REBUILD: UINT = WM_APP + 0x52;
+    /// How often topmost is re-asserted and the monitors are re-checked.
     const TOPMOST_INTERVAL_MS: UINT = 500;
+    /// How long `turn_on_privacy` waits for the windows to come up.
     const START_TIMEOUT: Duration = Duration::from_secs(5);
     const CLASS_NAME: &str = "QRDeskPrivacyScreen";
     const WINDOW_NAME: &str = "QRDesk privacy screen";
     const TEXT_COLOR: u32 = 0x00E6E6E6; // COLORREF, light grey
 
+    /// Whether this Windows can exclude a window from capture (10 2004+).
     pub fn is_supported() -> bool {
         // Same check as upstream's exclude-from-capture mode: Win10 2004.
         super::super::win_exclude_from_capture::is_supported()
     }
 
+    /// NUL-terminated UTF-16 for the Win32 W functions.
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
@@ -137,6 +148,8 @@ mod imp {
     }
 
     impl Worker {
+        /// Starts the window thread and waits (up to `START_TIMEOUT`) until its
+        /// windows are up; `notice` is the text to show, `None` for black.
         fn start(notice: Option<String>) -> ResultType<Self> {
             let (tx, rx) = channel();
             let handle = std::thread::Builder::new()
@@ -157,6 +170,7 @@ mod imp {
             }
         }
 
+        /// Tells the window thread to quit and joins it.
         fn stop(&mut self) {
             unsafe {
                 if FALSE == PostThreadMessageW(self.thread_id, WM_QRD_QUIT, 0, 0) {
@@ -180,6 +194,8 @@ mod imp {
         }
     }
 
+    /// Privacy mode "black screen" / "notice" (by `impl_key`) drawn by this
+    /// process; `conn_id` is the connection that turned it on.
     pub struct PrivacyModeImpl {
         impl_key: String,
         conn_id: i32,
@@ -187,6 +203,7 @@ mod imp {
     }
 
     impl PrivacyModeImpl {
+        /// Off, for the mode named `impl_key`.
         pub fn new(impl_key: &str) -> Self {
             Self {
                 impl_key: impl_key.to_owned(),
@@ -195,6 +212,7 @@ mod imp {
             }
         }
 
+        /// Takes the windows down, if up.
         fn stop_windows(&mut self) {
             if let Some(mut w) = self.worker.take() {
                 w.stop();
@@ -310,6 +328,8 @@ mod imp {
         f(-4);
     }
 
+    /// `EnumDisplayMonitors` callback: appends each monitor's rectangle to the
+    /// `Vec<Rect>` passed in `lparam`.
     unsafe extern "system" fn enum_monitor_proc(
         hmon: HMONITOR,
         _hdc: HDC,
@@ -326,6 +346,7 @@ mod imp {
         TRUE
     }
 
+    /// The rectangles to cover, one per distinct monitor.
     fn monitor_rects() -> Vec<Rect> {
         let mut rects: Vec<Rect> = Vec::new();
         unsafe {
@@ -339,6 +360,8 @@ mod imp {
         normalize_monitor_rects(&rects)
     }
 
+    /// `WM_PAINT`: fills the window black and, in notice mode, draws the notice
+    /// centred in its text box.
     unsafe fn paint(hwnd: HWND) {
         let mut ps: PAINTSTRUCT = zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
@@ -403,6 +426,8 @@ mod imp {
         EndPaint(hwnd, &ps);
     }
 
+    /// Window procedure: paints, never activates, ignores `WM_CLOSE`, and asks
+    /// the thread to rebuild on a display change.
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: UINT,
@@ -426,6 +451,7 @@ mod imp {
         }
     }
 
+    /// Puts the window back on top of the topmost band, without activating it.
     unsafe fn bring_to_top(hwnd: HWND) {
         SetWindowPos(
             hwnd,
@@ -438,6 +464,7 @@ mod imp {
         );
     }
 
+    /// Destroys every window in `windows` and empties it.
     unsafe fn destroy_all(windows: &mut Vec<HWND>) {
         for hwnd in windows.drain(..) {
             DestroyWindow(hwnd);
@@ -496,6 +523,9 @@ mod imp {
         Ok(windows)
     }
 
+    /// The window thread: registers the class, creates the windows, reports its
+    /// thread id on `ready`, then runs the message loop (re-asserting topmost,
+    /// rebuilding on monitor changes) until `WM_QRD_QUIT`.
     fn run(notice: Option<String>, ready: Sender<ResultType<DWORD>>) {
         unsafe {
             set_per_monitor_dpi_aware();
@@ -543,8 +573,7 @@ mod imp {
                         WM_QRD_QUIT => break,
                         WM_TIMER | WM_QRD_REBUILD => {
                             let now = monitor_rects();
-                            if msg.message == WM_QRD_REBUILD || now != rects || windows.is_empty()
-                            {
+                            if msg.message == WM_QRD_REBUILD || now != rects || windows.is_empty() {
                                 log::info!(
                                     "privacy screen: monitors changed ({} -> {}), rebuilding",
                                     rects.len(),
@@ -589,7 +618,10 @@ mod tests {
         // Duplicates (cloned monitors) and empty rects dropped, stable order.
         let v = normalize_monitor_rects(&[a, b, a, Rect::new(5, 5, 5, 100)]);
         assert_eq!(v, vec![b, a]);
-        assert_eq!(normalize_monitor_rects(&[b, a]), normalize_monitor_rects(&[a, b]));
+        assert_eq!(
+            normalize_monitor_rects(&[b, a]),
+            normalize_monitor_rects(&[a, b])
+        );
         assert!(normalize_monitor_rects(&[]).is_empty());
         assert_eq!(b.width(), 2560);
         assert_eq!(b.height(), 1440);

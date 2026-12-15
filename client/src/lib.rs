@@ -97,6 +97,10 @@ pub mod qrd_app_lock;
 pub mod qrd_logout;
 #[cfg(target_os = "macos")]
 pub mod qrd_restart;
+#[cfg(target_os = "linux")]
+pub mod qrd_reboot_linux;
+#[cfg(target_os = "linux")]
+pub mod qrd_gdm_greeter;
 /// legacy 1.7.0: updates from the self-hosted server.
 pub mod qrd_update;
 #[cfg(target_os = "macos")]

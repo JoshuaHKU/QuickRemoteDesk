@@ -45,7 +45,10 @@ pub fn file_mode() -> u32 {
         "640" => 0o640,
         "644" => 0o644,
         _ => {
-            log::warn!("QRD_BACKUP_FILE_MODE={:?} is not 0600, 0640 or 0644; using 0640", v);
+            log::warn!(
+                "QRD_BACKUP_FILE_MODE={:?} is not 0600, 0640 or 0644; using 0640",
+                v
+            );
             0o640
         }
     }
@@ -69,6 +72,35 @@ pub struct Opts {
 }
 
 /// Removes the staging directory however `run` exits.
+/// The options the timer's `QRDesk-utils backup --out <out>` uses, for a
+/// backup made inside the server process (b51 console "back up now"): data
+/// is the working directory, TLS the directory of `QRD_TLS_CERT` (else
+/// `<data>/../tls`), the
+/// recipients in `<data>/backup-recipients.txt`, `age` from `PATH`.
+pub fn service_opts(out: PathBuf) -> Opts {
+    let data = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let tls = std::env::var("QRD_TLS_CERT")
+        .ok()
+        .and_then(|c| Path::new(&c).parent().map(|p| p.to_path_buf()))
+        .or_else(|| data.parent().map(|p| p.join("tls")));
+    let age = std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|d| d.join("age"))
+                .find(|p| p.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/age"));
+    Opts {
+        releases: data.join(crate::qrd_update::release_dir()),
+        data: data.clone(),
+        tls: tls.filter(|p| p.is_dir()),
+        out,
+        recipients: data.join("backup-recipients.txt"),
+        keep: DEFAULT_KEEP,
+        age,
+    }
+}
+
 struct Staging(PathBuf);
 impl Drop for Staging {
     fn drop(&mut self) {
@@ -118,6 +150,8 @@ pub fn check_recipients(p: &Path) -> ResultType<usize> {
     Ok(n)
 }
 
+/// Copies `src` into `dst_dir` under its own name. `Ok(false)` when `src` is
+/// missing or not a regular file (symlinks are not followed).
 fn copy_into(src: &Path, dst_dir: &Path) -> ResultType<bool> {
     let md = match std::fs::symlink_metadata(src) {
         Ok(m) => m,
@@ -132,6 +166,8 @@ fn copy_into(src: &Path, dst_dir: &Path) -> ResultType<bool> {
     Ok(true)
 }
 
+/// Row counts of the main tables, written into the backup's manifest so a
+/// restore drill can be checked against them; -1 for a table that could not be counted.
 async fn counts(db: &Database) -> Vec<(String, i64)> {
     let mut out = Vec::new();
     for t in [
@@ -164,7 +200,9 @@ async fn counts(db: &Database) -> Vec<(String, i64)> {
 /// behind. Remove those of runs that are gone: the process no longer exists
 /// (Linux), or, where that cannot be told, older than a day.
 fn sweep_leftovers(out: &std::path::Path) {
-    let Ok(rd) = std::fs::read_dir(out) else { return };
+    let Ok(rd) = std::fs::read_dir(out) else {
+        return;
+    };
     let me = std::process::id();
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -199,12 +237,13 @@ fn sweep_leftovers(out: &std::path::Path) {
     }
 }
 
+/// Last modified more than a day ago (unreadable times count as not old).
 fn old(e: &std::fs::DirEntry) -> bool {
     e.metadata()
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .map_or(false, |d| d > std::time::Duration::from_secs(86400))
+        .is_some_and(|d| d > std::time::Duration::from_secs(86400))
 }
 
 /// Makes one backup; returns its path.
@@ -258,6 +297,16 @@ pub async fn run(db: &Database, o: &Opts) -> ResultType<PathBuf> {
                 if copy_into(&e.path(), &st.join("tls"))? {
                     files.push(format!("tls/{}", e.file_name().to_string_lossy()));
                 }
+            }
+        }
+    }
+    // b51 (doc 34 §5.3): the console-managed API certificate, current and
+    // previous (pending keys are not kept).
+    for sub in ["live", "prev"] {
+        let d = o.data.join("tls").join(sub);
+        for f in ["fullchain.pem", "key.pem"] {
+            if copy_into(&d.join(f), &st.join("data-tls").join(sub))? {
+                files.push(format!("data-tls/{sub}/{f}"));
             }
         }
     }
@@ -523,7 +572,10 @@ mod tests {
             );
         }
         assert!(!list.contains("big.zip"), "packages must not be backed up");
-        assert!(!list.contains("windows-x64"), "only the configured release store");
+        assert!(
+            !list.contains("windows-x64"),
+            "only the configured release store"
+        );
         // Only the finished file is left: no staging dir, no .part.
         let names: Vec<String> = std::fs::read_dir(&out)
             .unwrap()

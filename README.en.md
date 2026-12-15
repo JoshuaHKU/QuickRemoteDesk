@@ -2,16 +2,17 @@
 
 # QuickRemoteDesk
 
-**QRDesk** is a fast remote desktop tool for Windows and macOS. It is a deep rework of the open-source [RustDesk](https://github.com/rustdesk/rustdesk) and its server [rustdesk-server](https://github.com/rustdesk/rustdesk-server), released under **AGPL-3.0**.
+**QRDesk** is a fast remote desktop tool for Windows, macOS and Linux (Ubuntu). It is a deep rework of the open-source [RustDesk](https://github.com/rustdesk/rustdesk) and its server [rustdesk-server](https://github.com/rustdesk/rustdesk-server), released under **AGPL-3.0**.
 
 It is built for low-bandwidth environments and heavily optimized for controlling a Mac from Windows. Key features:
 
-1. **Windows ⇄ macOS:** Windows and Macs connect to and control each other in both directions.
+1. **Windows ⇄ macOS ⇄ Linux:** the three systems connect to and control each other in every direction.
 2. **About 80% less CPU on a macOS host:** one fifth of what upstream uses.
 3. **Built for low bandwidth:** deep optimization for cross-border and very long-distance connections. Even very low bandwidth is enough to connect, and the picture stays smooth and usable on poor links.
 4. **Self-hosted server, passwordless access between devices on the same account:** you run your own server and relays. This suits companies and teams where one person manages many devices at once, especially a mix of Windows PCs and Macs.
 5. **macOS virtual display and privacy screen:** a Mac mini or other small Mac with no monitor attached can be controlled remotely in high definition.
-6. **Optimized for IPv6 direct connections:** even with only a public IPv6 address you can self-host the server and manage your devices. IPv6 direct connections use UDP (KCP); direct connections over a LAN or VPN support both TCP and UDP.
+6. **Linux (Ubuntu, GNOME on Wayland):** control the Wayland desktop of Ubuntu 24.04 / 26.04 without a screen-sharing prompt, including the login screen and machines with no monitor.
+7. **Optimized for IPv6 direct connections:** even with only a public IPv6 address you can self-host the server and manage your devices. IPv6 direct connections use UDP (KCP); direct connections over a LAN or VPN support both TCP and UDP.
 
 QRDesk has **no built-in public server**: deploy your own before using it. The server side has three programs:
 
@@ -48,14 +49,19 @@ QRDesk has **no built-in public server**: deploy your own before using it. The s
 
 ---
 
-## 1. Windows ⇄ macOS
+## 1. Windows ⇄ macOS ⇄ Linux
 
-- **Both directions:** Windows controls a Mac, a Mac controls Windows, and same-platform control works too. Packages are a Windows installer and a macOS zip.
+- **Every direction:** Windows, Mac and Linux control each other, and same-platform control works too. Packages are a Windows installer, a macOS zip and a `.deb` for Ubuntu.
 - **Mac hosts:**
   - a FileVault-encrypted Mac can be restarted remotely with an authenticated restart, which reboots with the unlock credentials so nobody has to type the password on site;
   - remote log-out;
   - the first launch walks you through granting Screen Recording and Accessibility permissions.
 - **Windows hosts:** run as a system service, so the lock screen, the sign-in screen and UAC prompts can all be controlled.
+- **Linux host** (Ubuntu 24.04 / 26.04, GNOME on Wayland):
+  - picture and input go straight through GNOME's Mutter interfaces, with no "choose what to share" prompt;
+  - with no monitor attached, a virtual monitor is created that follows the controlling side's size and scale; with a monitor, its resolution can be changed during the session and is restored afterwards;
+  - you can sign in remotely at the login screen; a locked session is unlocked when you connect and locked again when you disconnect;
+  - the remote pointer shape is shown; remote log-out and restart work.
 - **Controlled-side prompt window:**
   - cannot be closed while a connection is open, and is shown for same-account connections too, so the person at the computer always knows who is using it;
   - can be collapsed into a small edge strip, and gets out of the way after authorization;
@@ -207,13 +213,14 @@ Many home broadband lines have public IPv6, while IPv4 often sits behind the car
 |---|---|
 | Windows 10/11 x64 | Supported, tested |
 | macOS 12.3+ (Apple Silicon) | Supported, tested; Intel Macs untested |
-| Linux, Android, iOS | **Not supported.** The upstream code is still in the repository, but whether it builds or works has not been checked, and this project's new features were not implemented for these platforms. Feel free to try, but please don't file issues about them |
+| Ubuntu 24.04 / 26.04 x86_64, GNOME on Wayland | Supported and tested. No privacy screen or managed virtual displays yet; other distributions, desktops and X11 sessions are untested |
+| Android, iOS | **Not supported.** The upstream code is still in the repository, but whether it builds or works has not been checked, and this project's new features were not implemented for these platforms. Feel free to try, but please don't file issues about them |
 | Server | Linux x86_64 + systemd (tested on Ubuntu 22.04 / 24.04) |
 
 ## Quick start
 
 1. **Deploy the server:** follow [docs/install-server.en.md](docs/install-server.en.md) to install QRDeskServer and QRDeskRelay on a Linux server. The account API uses HTTPS: with a domain you can use a certificate from a public CA; without one, the server generates a certificate authenticated by its Key, and clients just enter the IP address and the Key.
-2. **Install the client:** download the Windows installer or the macOS zip from [Releases](https://github.com/JoshuaHKU/QuickRemoteDesk/releases), then follow [docs/install-client.en.md](docs/install-client.en.md). On a Mac, grant Screen Recording and Accessibility permissions.
+2. **Install the client:** download the Windows installer, the macOS zip or the Ubuntu `.deb` from [Releases](https://github.com/JoshuaHKU/QuickRemoteDesk/releases), then follow [docs/install-client.en.md](docs/install-client.en.md). On a Mac, grant Screen Recording and Accessibility permissions.
 3. **First launch:** enter the server's domain name or IP address and the Key in the wizard and test connectivity item by item. Then sign in, and the devices on your account appear in "My devices".
 
 ## Layout
@@ -231,7 +238,7 @@ Many home broadband lines have public IPv6, while IPv4 often sits behind the car
 |---|---|
 | [docs/architecture.en.md](docs/architecture.en.md) | Detailed design: components, ports, protocol extensions, account and device API, release distribution, admin console, security model |
 | [docs/install-server.en.md](docs/install-server.en.md) | Server installation: building, directories and accounts, TLS certificates, systemd, firewall |
-| [docs/install-client.en.md](docs/install-client.en.md) | Client installation: Windows, macOS, first-run wizard, installers with a preset server |
+| [docs/install-client.en.md](docs/install-client.en.md) | Client installation: Windows, macOS, Linux, first-run wizard, installers with a preset server |
 | [docs/operations.en.md](docs/operations.en.md) | Operations: accounts, devices, access records, alerts, release distribution, backup and restore, upgrades, version compatibility, logs and troubleshooting |
 | [docs/build.en.md](docs/build.en.md) | Building the client and server from source |
 | [server/docs/environment-variables.md](server/docs/environment-variables.md) | Every server option and environment variable |

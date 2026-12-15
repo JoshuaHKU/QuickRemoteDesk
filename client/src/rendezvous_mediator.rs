@@ -485,6 +485,20 @@ impl RendezvousMediator {
         server: &ServerPtr,
         update_latency: &mut impl FnMut(),
     ) -> ResultType<()> {
+        // Doc 36 A.17: this host process told its connections it is restarting and is about
+        // to exit. A controller reconnecting at once must reach the next one, not log in here
+        // and be dropped a moment later.
+        if crate::server::qrd_is_restarting()
+            && matches!(
+                msg,
+                Some(rendezvous_message::Union::PunchHole(_))
+                    | Some(rendezvous_message::Union::RequestRelay(_))
+                    | Some(rendezvous_message::Union::FetchLocalAddr(_))
+            )
+        {
+            log::info!("restarting: ignoring a connection request");
+            return Ok(());
+        }
         match msg {
             Some(rendezvous_message::Union::RegisterPeerResponse(rpr)) => {
                 update_latency();

@@ -434,7 +434,8 @@ fn run_cursor(sp: MouseCursorService, state: &mut StateCursor) -> ResultType<()>
                 // Past the ceiling, drop the map and start over: the next request for any evicted
                 // shape just recompresses it, and the ceiling comfortably covers every static shape
                 // plus a generous animation window.
-                #[cfg(all(target_os = "linux", feature = "drm"))]
+                // QRDesk: ids of Mutter's shapes are made from the content too (doc 36 A.19).
+                #[cfg(target_os = "linux")]
                 {
                     const CURSOR_CACHE_MAX: usize = 64;
                     if state.cached_cursor_data.len() >= CURSOR_CACHE_MAX {
@@ -673,6 +674,13 @@ pub async fn setup_uinput(minx: i32, maxx: i32, miny: i32, maxy: i32) -> ResultT
 
 #[cfg(target_os = "linux")]
 pub async fn setup_rdp_input() -> ResultType<(), Box<dyn std::error::Error>> {
+    setup_rdp_input_now()
+}
+
+/// The body of `setup_rdp_input`, which awaits nothing: also callable from sync code and from
+/// async code that must stay `Send` (QRDesk: `wayland::check_init` after a new Mutter session).
+#[cfg(target_os = "linux")]
+pub fn setup_rdp_input_now() -> ResultType<(), Box<dyn std::error::Error>> {
     let mut en = ENIGO.lock()?;
     let rdp_info_lock = RDP_SESSION_INFO.lock()?;
     let rdp_info = rdp_info_lock.as_ref().ok_or("RDP session is None")?;
@@ -2372,13 +2380,26 @@ async fn send_sas() -> ResultType<()> {
 #[inline]
 #[cfg(target_os = "linux")]
 pub fn wayland_use_uinput() -> bool {
-    !crate::platform::is_x11() && crate::is_server()
+    !crate::platform::is_x11() && crate::is_server() && !wayland_use_mutter_input()
 }
 
 #[inline]
 #[cfg(target_os = "linux")]
 pub fn wayland_use_rdp_input() -> bool {
-    !crate::platform::is_x11() && !crate::is_server()
+    !crate::platform::is_x11() && (!crate::is_server() || wayland_use_mutter_input())
+}
+
+/// QRDesk (doc 36 A.12 items 1 and 4): on GNOME the server injects input through Mutter's
+/// RemoteDesktop session (the one capture also uses) instead of uinput through the root
+/// service; uinput stays for the DRM capture path, where no Mutter session exists.
+#[inline]
+#[cfg(target_os = "linux")]
+fn wayland_use_mutter_input() -> bool {
+    #[cfg(feature = "drm")]
+    if super::drm_capturer::is_available_cached() {
+        return false;
+    }
+    crate::is_server() && scrap::wayland::mutter::is_available()
 }
 
 #[cfg(target_os = "linux")]

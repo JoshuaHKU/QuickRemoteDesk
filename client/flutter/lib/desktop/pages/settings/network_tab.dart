@@ -139,7 +139,8 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
     final pathPrefer = bind.mainGetOptionSync(key: kOptionQrdPathPrefer);
     return Column(children: [
       // Doc 30 (b50): LAN mode switch.
-      if (!isWeb && !hideServer) _QrdLanModeCard(onChanged: () => setState(() {})),
+      if (!isWeb && !hideServer)
+        _QrdLanModeCard(onChanged: () => setState(() {})),
       _Card(
         title: 'Network',
         children: [

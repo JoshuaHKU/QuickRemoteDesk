@@ -78,6 +78,7 @@ impl Item {
             tls: "",
         }
     }
+    /// The item as the settings dialog reads it.
     fn to_json(&self) -> Value {
         json!({
             "name": self.name,
@@ -130,6 +131,9 @@ pub fn targets(host: &str, relay: &str, api: &str) -> (String, String, String) {
     (id, relay, api)
 }
 
+/// ID server check: a punch request for an ID that cannot exist, sent with
+/// the Key under test. Any answer proves a rendezvous server; a
+/// `LICENSE_MISMATCH` answer means the Key is wrong.
 async fn test_id(id_addr: &str, key: &str) -> Item {
     let mut conn = match socket_client::connect_tcp(id_addr.to_owned(), TCP_TIMEOUT_MS).await {
         Ok(c) => c,
@@ -164,6 +168,7 @@ async fn test_id(id_addr: &str, key: &str) -> Item {
     }
 }
 
+/// Relay check: a TCP connect to its port.
 async fn test_relay_tcp(relay_addr: &str) -> Item {
     match socket_client::connect_tcp(relay_addr.to_owned(), TCP_TIMEOUT_MS).await {
         Ok(_) => Item::new("relay", State::Ok, "", relay_addr),
@@ -184,6 +189,8 @@ fn kcp_syn() -> Vec<u8> {
     p
 }
 
+/// Relay UDP check: up to three KCP SYNs; any answer longer than a header means
+/// UDP gets through. A failure is only a warning (TCP relay still works).
 async fn test_relay_udp(relay_addr: &str) -> Item {
     let udp_port = relay_addr
         .rsplit_once(':')
@@ -227,6 +234,7 @@ async fn test_relay_udp(relay_addr: &str) -> Item {
     )
 }
 
+/// Seconds since the Unix epoch (0 if the clock is before it).
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -279,6 +287,9 @@ pub fn check_caps(
     Ok(())
 }
 
+/// API check: `GET /api/qrd/caps` over the strict TLS client bound to the Key;
+/// the answer must be signed by that Key. Also reports the server version,
+/// certificate kind / days and a measurement of each relay the server lists.
 async fn test_api(api: &str, host: &str, key: &str) -> Item {
     if api.is_empty() {
         return Item::new("api", State::Fail, "api_unreachable", "");
@@ -431,7 +442,10 @@ mod tests {
             classify_http_error("error sending request: client error (Connect): certificate is bound to a different server key"),
             "cert_key_mismatch"
         );
-        assert_eq!(classify_http_error("invalid peer certificate: UnknownIssuer"), "cert_invalid");
+        assert_eq!(
+            classify_http_error("invalid peer certificate: UnknownIssuer"),
+            "cert_invalid"
+        );
         assert_eq!(tls_kind(b"not a certificate"), "ca");
     }
 
@@ -493,8 +507,8 @@ mod tests {
     fn caps_signature_and_key() {
         let (pk, sk) = sign::gen_keypair();
         let (pk2, _) = sign::gen_keypair();
-        let key = hbb_common::base64::encode(pk.0);
-        let wrong = hbb_common::base64::encode(pk2.0);
+        let key = crate::encode64(pk.0);
+        let wrong = crate::encode64(pk2.0);
         let body = br#"{"server":"QRDeskServer","api":3,"features":[]}"#;
         let now = 1_800_000_000i64;
         let ts = now.to_string();
@@ -504,7 +518,7 @@ mod tests {
             .map(|x| format!("{x:02x}"))
             .collect();
         let msg = format!("QRD1R\n/api/qrd/caps\n{ts}\n{hexd}");
-        let sig = hbb_common::base64::encode(sign::sign_detached(msg.as_bytes(), &sk).to_bytes());
+        let sig = crate::encode64(sign::sign_detached(msg.as_bytes(), &sk).to_bytes());
         assert_eq!(check_caps(&key, &ts, &sig, body, now), Ok(()));
         assert_eq!(
             check_caps(&wrong, &ts, &sig, body, now),
@@ -522,7 +536,7 @@ mod tests {
             .map(|x| format!("{x:02x}"))
             .collect();
         let msgo = format!("QRD1R\n/api/qrd/caps\n{ts}\n{hexo}");
-        let sigo = hbb_common::base64::encode(sign::sign_detached(msgo.as_bytes(), &sk).to_bytes());
+        let sigo = crate::encode64(sign::sign_detached(msgo.as_bytes(), &sk).to_bytes());
         assert_eq!(check_caps(&key, &ts, &sigo, other, now), Err("not_qrd"));
     }
 
@@ -558,7 +572,9 @@ mod tests {
     /// A local fake ID server: answers the first frame with `answer` (raw
     /// bytes; `None` closes the connection instead). Returns its address.
     async fn fake_id(answer: Option<Vec<u8>>) -> String {
-        let l = hbb_common::tcp::new_listener("127.0.0.1:0", false).await.unwrap();
+        let l = hbb_common::tcp::new_listener("127.0.0.1:0", false)
+            .await
+            .unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move {
             let (s, a) = l.accept().await.unwrap();
@@ -589,20 +605,27 @@ mod tests {
     #[hbb_common::tokio::test]
     async fn id_check_branches() {
         let it = test_id(&closed_port().await, "k").await;
-        assert_eq!((it.state.clone(), it.reason), (State::Fail, "id_unreachable"));
+        assert_eq!(
+            (it.state.clone(), it.reason),
+            (State::Fail, "id_unreachable")
+        );
 
-        let mismatch = answer(rendezvous_message::Union::PunchHoleResponse(PunchHoleResponse {
-            failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
-            ..Default::default()
-        }));
+        let mismatch = answer(rendezvous_message::Union::PunchHoleResponse(
+            PunchHoleResponse {
+                failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
+                ..Default::default()
+            },
+        ));
         let it = test_id(&fake_id(Some(mismatch)).await, "k").await;
         assert_eq!((it.state.clone(), it.reason), (State::Fail, "key_mismatch"));
 
         // Any other answer (here: ID does not exist) means the key was accepted.
-        let offline = answer(rendezvous_message::Union::PunchHoleResponse(PunchHoleResponse {
-            failure: punch_hole_response::Failure::ID_NOT_EXIST.into(),
-            ..Default::default()
-        }));
+        let offline = answer(rendezvous_message::Union::PunchHoleResponse(
+            PunchHoleResponse {
+                failure: punch_hole_response::Failure::ID_NOT_EXIST.into(),
+                ..Default::default()
+            },
+        ));
         let it = test_id(&fake_id(Some(offline)).await, "k").await;
         assert_eq!(it.state, State::Ok);
 
@@ -613,13 +636,20 @@ mod tests {
         // Hung up without answering.
         let it = test_id(&fake_id(None).await, "k").await;
         assert_eq!(it.state, State::Fail);
-        assert!(["no_answer", "id_unreachable"].contains(&it.reason), "{}", it.reason);
+        assert!(
+            ["no_answer", "id_unreachable"].contains(&it.reason),
+            "{}",
+            it.reason
+        );
     }
 
     #[hbb_common::tokio::test]
     async fn relay_check_branches() {
         let it = test_relay_tcp(&closed_port().await).await;
-        assert_eq!((it.state.clone(), it.reason), (State::Fail, "relay_unreachable"));
+        assert_eq!(
+            (it.state.clone(), it.reason),
+            (State::Fail, "relay_unreachable")
+        );
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let it = test_relay_tcp(&l.local_addr().unwrap().to_string()).await;
         assert_eq!(it.state, State::Ok);
@@ -652,7 +682,10 @@ mod tests {
         }
         assert!(Config::get_rendezvous_servers().is_empty());
         assert_eq!(Config::get_rendezvous_server(), "");
-        assert_eq!(crate::common::get_api_server(String::new(), String::new()), "");
+        assert_eq!(
+            crate::common::get_api_server(String::new(), String::new()),
+            ""
+        );
     }
 
     /// 11 #8: the start-up probes the rendezvous loop runs return at once
@@ -667,7 +700,11 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(matches!(crate::common::test_nat_type_(), Ok(false)));
         crate::common::test_rendezvous_server_();
-        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
         assert_eq!(Config::get_option("local-ip-addr"), "");
         assert_eq!(Config::get_nat_type(), 0);
     }

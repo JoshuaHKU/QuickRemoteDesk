@@ -18,7 +18,9 @@ use hbb_common::{log, qrd_tlspin, sodiumoxide::crypto::sign};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// The key-bound certificate, in the data directory.
 pub const CERT_FILE: &str = "qrd-tls-pinned.crt";
+/// Its private key (written 0600).
 pub const KEY_FILE: &str = "qrd-tls-pinned.key";
 /// Lifetime of a new certificate (and of its binding).
 pub const VALID_DAYS: u64 = 365;
@@ -62,6 +64,7 @@ pub struct Pinned {
 }
 
 impl Pinned {
+    /// SHA-256 fingerprint of the certificate (as shown in caps and doctor).
     pub fn fingerprint(&self) -> String {
         qrd_tlspin::fingerprint(&self.cert)
     }
@@ -104,6 +107,7 @@ pub fn generate(sk: &sign::SecretKey, now: u64) -> Result<Pinned, String> {
     Ok(p)
 }
 
+/// DER bytes as a PEM block with the given label (64-character lines).
 fn pem(label: &str, der: &[u8]) -> String {
     let b = base64::encode(der);
     let mut s = format!("-----BEGIN {label}-----\n");
@@ -118,13 +122,19 @@ fn pem(label: &str, der: &[u8]) -> String {
 /// Reads a stored certificate; `None` if missing, unreadable or not usable
 /// for `sk` until at least `now + RENEW_DAYS`.
 fn load(dir: &Path, sk: &sign::SecretKey, now: u64) -> Option<Pinned> {
-    let cert = crate::listener::load_certs(&dir.join(CERT_FILE)).ok()?.into_iter().next()?;
+    let cert = crate::listener::load_certs(&dir.join(CERT_FILE))
+        .ok()?
+        .into_iter()
+        .next()?;
     let key = crate::listener::load_key(&dir.join(KEY_FILE)).ok()?;
     let not_after = qrd_tlspin::verify(&cert, &public_key(sk), now + RENEW_DAYS * 86400).ok()?;
     // Doc 29 P0-3: a pair left mismatched (a crash between the two renames of
     // `store`, a hand edit) is made anew rather than served.
     if let Err(e) = crate::listener::key_matches(&cert, &key) {
-        log::warn!("key-bound TLS certificate in {} not used: {e}", dir.display());
+        log::warn!(
+            "key-bound TLS certificate in {} not used: {e}",
+            dir.display()
+        );
         return None;
     }
     Some(Pinned {
@@ -134,6 +144,8 @@ fn load(dir: &Path, sk: &sign::SecretKey, now: u64) -> Option<Pinned> {
     })
 }
 
+/// Saves key and certificate, each via a temporary file and rename, key
+/// first so a reader never pairs a new certificate with the old key.
 fn store(dir: &Path, p: &Pinned) -> std::io::Result<()> {
     use std::io::Write;
     let write = |name: &str, body: &str, mode: u32| -> std::io::Result<()> {
@@ -179,6 +191,15 @@ pub fn ensure(dir: &Path, sk: &sign::SecretKey) -> Result<Pinned, String> {
     Ok(p)
 }
 
+/// A new certificate now, stored like `ensure` does (console "replace now").
+/// Clients check the binding to the server key, not the fingerprint, so a
+/// new certificate needs nothing on their side.
+pub fn rotate(dir: &Path, sk: &sign::SecretKey) -> Result<Pinned, String> {
+    let p = generate(sk, now_secs())?;
+    store(dir, &p).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(p)
+}
+
 /// Where the certificate is kept: the working directory (= the data
 /// directory under systemd, see install.sh).
 pub fn dir() -> PathBuf {
@@ -188,12 +209,14 @@ pub fn dir() -> PathBuf {
 /// For caps and doctor: SHA-256 fingerprint of the certificate in service.
 pub static FINGERPRINT: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
 
+/// Records the fingerprint of the certificate now in service.
 pub fn set_fingerprint(fp: String) {
     if let Ok(mut g) = FINGERPRINT.write() {
         *g = fp;
     }
 }
 
+/// The fingerprint of the certificate in service ("" before one is loaded).
 pub fn fingerprint() -> String {
     FINGERPRINT.read().map(|g| g.clone()).unwrap_or_default()
 }
@@ -223,11 +246,18 @@ mod tests {
         );
         // Tampering with the certificate's key breaks the binding.
         let parsed = qrd_tlspin::parse(&p.cert).unwrap();
-        let spki_at = p.cert.windows(parsed.spki.len()).position(|w| w == parsed.spki).unwrap();
+        let spki_at = p
+            .cert
+            .windows(parsed.spki.len())
+            .position(|w| w == parsed.spki)
+            .unwrap();
         let mut bad = p.cert.clone();
         let i = spki_at + parsed.spki.len() - 1;
         bad[i] ^= 1;
-        assert_eq!(qrd_tlspin::verify(&bad, &pk.0, now), Err(qrd_tlspin::PinError::WrongKey));
+        assert_eq!(
+            qrd_tlspin::verify(&bad, &pk.0, now),
+            Err(qrd_tlspin::PinError::WrongKey)
+        );
         // An ordinary certificate has no binding.
         let kp = rcgen::KeyPair::generate().unwrap();
         let plain = rcgen::CertificateParams::new(vec!["x.example".to_owned()])
@@ -250,7 +280,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let m = std::fs::metadata(dir.path().join(KEY_FILE)).unwrap().permissions().mode();
+            let m = std::fs::metadata(dir.path().join(KEY_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(m & 0o777, 0o600);
         }
         // A new server key invalidates the stored certificate.
@@ -295,4 +328,3 @@ mod tests {
         assert!(crate::listener::server_config(&c, &k).is_ok());
     }
 }
-

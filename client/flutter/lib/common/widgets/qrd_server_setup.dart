@@ -22,7 +22,10 @@ import 'package:get/get.dart';
 class QrdTestItem {
   final String name;
   final String state; // ok | warn | fail
+  /// Reason code when not OK, shown as the translation `qrd_test_<reason>`.
   final String reason;
+
+  /// Free-text detail (an address, a version); shown for OK rows only.
   final String detail;
 
   /// API row only (11 #9): the server's version and its certificate's days
@@ -69,6 +72,8 @@ class QrdRelayRow {
   final bool best;
   QrdRelayRow(this.name, this.addr, this.ms, this.udp, this.note, this.best);
 
+  /// Rows from the `relays` JSON list of a test result; anything malformed
+  /// yields an empty list or is skipped.
   static List<QrdRelayRow> parseList(dynamic v) {
     if (v is! List) return const [];
     return v
@@ -149,7 +154,8 @@ class _QrdRelayListViewState extends State<QrdRelayListView> {
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(translate('qrd_relay_list_title'),
-              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500)),
+              style:
+                  const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500)),
           ..._rows.map((r) => Padding(
                 padding: const EdgeInsets.only(left: 8, top: 2),
                 child: Text.rich(TextSpan(children: [
@@ -180,6 +186,8 @@ class QrdTestResult {
   final List<QrdTestItem> items;
   QrdTestResult(this.ok, this.items);
 
+  /// Parses the JSON from `qrdTestServer`; a failed result with no items when
+  /// it does not parse.
   static QrdTestResult parse(String json) {
     try {
       final m = jsonDecode(json) as Map<String, dynamic>;
