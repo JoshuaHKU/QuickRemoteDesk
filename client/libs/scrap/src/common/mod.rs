@@ -42,6 +42,7 @@ cfg_if! {
 }
 
 pub mod codec;
+pub mod frame_time;
 pub mod convert;
 #[cfg(feature = "hwcodec")]
 pub mod hwcodec;
@@ -147,6 +148,28 @@ pub trait TraitCapturer {
 
     #[cfg(feature = "vram")]
     fn set_output_texture(&mut self, texture: bool);
+
+    /// Doc 38 A.3.2: when the system delivered the frame `frame` returned last, if known.
+    fn last_frame_at(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    fn backend(&self) -> CaptureBackend {
+        CaptureBackend::Unknown
+    }
+}
+
+/// How the screen is captured, for the viewer's diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureBackend {
+    Unknown,
+    Sck,
+    Dxgi,
+    Gdi,
+    Mutter,
+    Portal,
+    X11,
+    Drm,
 }
 
 #[derive(Debug, Clone, Copy)]

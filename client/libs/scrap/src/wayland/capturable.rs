@@ -25,6 +25,10 @@ impl<'a> PixelProvider<'a> {
 
 pub trait Recorder {
     fn capture(&mut self, timeout_ms: u64) -> Result<PixelProvider<'_>, Box<dyn Error>>;
+    /// When the compositor delivered the frame captured last, if known.
+    fn last_frame_at(&self) -> Option<std::time::Instant> {
+        None
+    }
 }
 
 pub trait BoxCloneCapturable {

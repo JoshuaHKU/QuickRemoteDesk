@@ -22,7 +22,7 @@ U() { sudo -u qrdesk bash -c 'cd /home/QRDServer/data && exec /home/QRDServer/bi
 | Restart | `systemctl restart QRDeskServer` (ongoing sessions are not affected: sessions go peer-to-peer or through the relay; restarting the relay `QRDeskRelay` drops all relayed sessions) |
 | Self-check | `U doctor --host rd.example.com` (`--host` takes a domain or an IP; the old `--domain` still works); to check ports from outside: `U doctor rd.example.com` |
 
-Before restarting the relay, make sure there are no ongoing relayed sessions (look at recent pairing entries in `QRDeskRelay.log`, or at today's connections under "Overview" in the web admin console).
+Before restarting the relay, make sure there are no ongoing relayed sessions (look at recent pairing entries in `QRDeskRelay.log`, or at today's connections on the Home page in the web admin console).
 
 ## 2. Accounts
 
@@ -59,7 +59,8 @@ U audit purge --days 90
 ```
 
 - Records are kept for 180 days by default (`AUDIT_RETENTION_DAYS`) and purged once an hour.
-- Users configure notification channels (WeCom, Bark, generic Webhook) in the client under Settings › Account & security › Alerts; alerts are sent to the account that owns the device. The server's own alerts (certificate about to expire, admin console logins, changes made in the admin console) are sent to all administrators.
+- Users configure notification channels (WeCom, Bark, generic Webhook) in the client under Settings › Account & security › Alert settings; alerts are sent to the account that owns the device. The server's own alerts (certificate about to expire, admin console logins, changes made in the admin console) are sent to all administrators.
+- Requests to generic webhooks are signed in the [Standard Webhooks](https://www.standardwebhooks.com/) format: the headers `webhook-id` (the same when a notification is retried, so it can be used to drop duplicates), `webhook-timestamp` and `webhook-signature`. The secret (starting with `whsec_`) is shown, copied or replaced in the client's alert settings; give it to the receiver for verification. Channels added earlier get their secret the next time they are saved; until then their notifications are not signed.
 - Server alarms for the cluster and relays: 2012 the primary / backup mirror peer is unreachable or recovered (pushed), 2014 a cluster request was refused (recorded only), 2015 one device ID is a different installation on the two servers (pushed), 2016 controllers reported the same relay failing twice within 30 seconds (pushed, at most once per relay per 10 minutes); see sections 8.3 and 8.4.
 - Notification destinations must not resolve to a private network, loopback or this server. If you really need to deliver to a receiver on the internal network, list its host name in `NOTIFY_ALLOW_HOSTS`.
 
@@ -167,13 +168,14 @@ install -o qrdesk -g qrdesk -m 0644 $R/id_ed25519.pub $D/
 [ -f $R/release.pub ] && install -o qrdesk -g qrdesk -m 0644 $R/release.pub $D/
 [ -f $R/.env ] && install -o qrdesk -g qrdesk -m 0600 $R/.env $D/
 [ -f $R/secret.key ] && install -o qrdesk -g qrdesk -m 0600 $R/secret.key $D/
+[ -d $R/releases ] && cp -r $R/releases $D/ && chown -R qrdesk:qrdesk $D/releases
 install -o root -g qrdesk -m 0640 $R/tls/key.pem /home/QRDServer/tls/
 install -o root -g qrdesk -m 0644 $R/tls/fullchain.pem /home/QRDServer/tls/
 systemctl start QRDeskServer
 shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 ```
 
-4. Take the installers from your archive and republish them with `release add` (the manifests and signatures are in `$R/releases/<platform>/<build>/`).
+4. The backup holds only manifests and signatures, not the installers. Put each installer from your archive into `/home/QRDServer/data/releases/<platform>/<build>/` (same file name as `file` in that directory's `manifest.json`) and `chown qrdesk:qrdesk` it. Do not use `release add`: the database already has these builds and refuses them. Withdraw releases whose installer you no longer have: `U release withdraw <platform> <build>`.
 
 **`id_ed25519` must be restored to the original one**: it corresponds to the Key entered in every client; if it changes, every client's configuration has to be updated one by one. Restore `secret.key` together with the database; otherwise the DDNS secrets in the database cannot be opened and have to be entered again in the console.
 
@@ -182,7 +184,7 @@ We recommend a restore drill once a quarter: restore on a temporary machine foll
 ## 7. Upgrading the server
 
 1. Build the new version ([build.en.md](build.en.md)) and run `cargo test` on a test machine first.
-2. Copy the new binaries to `/home/QRDServer/bin/` (back up the old ones first).
+2. Copy the new binaries to `/home/QRDServer/bin/` (back up the old ones first). When upgrading by hand from v1.0.3 or earlier, also change the log directory and install the new logrotate file: `chown root:qrdesk /home/QRDServer/logs && chmod 750 /home/QRDServer/logs`, then `cp server/systemd/qrdeskserver.logrotate /etc/logrotate.d/qrdeskserver`.
 3. `systemctl restart QRDeskServer`; if the relay has changed, `systemctl restart QRDeskRelay` after confirming there are no relayed sessions.
 4. Run `U doctor --host rd.example.com` and check the logs for `ERROR`.
 
@@ -198,13 +200,13 @@ With primary and backup ID servers (section 8.4), upgrade both to the same versi
 - The compatibility switches default to the strictest setting: `QRD_LOGIN_PLAIN=N` (login must be encrypted), `QRD_RDV_ONLY=Y` (signaling accepts only the rdv credential issued at login), `QRD_RDV_RAW=N` (one-time proofs only), `QRD_LISTPEERS_TOKEN=Y` (the device roster requires login). Every QRDesk client meets them. If a drop-in or `.env` still carries older settings that relax these switches, remove them and restart the service.
 - Two more switches are strict by default as well: `QRD_RDV_P1=N` (same-account access accepts only the new proof bound to the requesting device) and `QRD_SIG_NONCE=Y` (device-signed requests must carry a nonce). Every QRDesk client meets them. An older client without the new proof and nonce signatures cannot check for updates (install a new version by hand) and needs a password even for devices of the same account; setting `QRD_RDV_P1=Y` / `QRD_SIG_NONCE=N` for it weakens security and is not recommended.
 - `QRD_RELAY_REQUIRE_KEY` defaults to `N`. With `Y`, a relay request without the Key is refused ("Key mismatch"), as a punch request without it already is; current clients send the Key in this request, but older test builds of the controlling side can no longer be relayed through the server once it is `Y` (hole punching and direct connections still work). Turn it on after every device is updated; it has no effect when the server runs without `-k`.
-- Signalling and relays have connection limits (loopback exempt, IPv6 counted per /64 as one source): `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN` default to 8192 / 240 (total / new connections per source per minute), `QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN` to 4096 / 120. Raise them only for very many devices or many devices behind one address.
+- Signalling and relays have connection limits (loopback exempt, IPv6 counted per /64 as one source): `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN` default to 8192 / 240 (total / new connections per source per minute), `QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN` to 4096 / 120. One source holds at most 256 at a time (`QRD_SIGNAL_MAX_PER_SOURCE`, `QRD_RELAY_MAX_PER_SOURCE`). Raise them only for very many devices or many devices behind one address.
 - The text runtime console on loopback is off by default (`QRD_RUNTIME_CONSOLE=N`); use the admin console and `U` instead.
 - Upstream RustDesk clients are not supported; with the default settings they can neither log in nor fetch the device roster.
 
 ## 8. Web admin console
 
-Add `QRD_ADMIN_WEB=Y` in a drop-in (by default only localhost may reach it; for LAN access add `QRD_ADMIN_WEB_ALLOW=192.168.1.0/24,...`), restart the service, then visit `https://rd.example.com:21120/admin/` and log in with an administrator account. Pages: Overview, Devices, Access records (exportable to CSV), Accounts, Releases, Relays (section 8.3), DDNS (section 8.2), Settings (access control, section 8.1), Self-check.
+Add `QRD_ADMIN_WEB=Y` in a drop-in (by default only localhost may reach it; for LAN access add `QRD_ADMIN_WEB_ALLOW=192.168.1.0/24,...`), restart the service, then visit `https://rd.example.com:21120/admin/` and log in with an administrator account. Pages: Home, Devices, Activity (Access log, Alarms), Accounts (Accounts, Sign-ins), Releases (Releases, Update status), Network (Relays, ID servers, DDNS), System (Health, Certificates, Backup, Service config, Console access, Operation log). The access log can be exported to CSV; see section 8.3 for relays, 8.2 for DDNS and 8.1 for console access.
 
 Opened by IP address (e.g. `https://192.168.1.10:21120/admin/`), the server presents its key-bound certificate and the browser warns that the connection is not secure. Compare the SHA-256 fingerprint in the browser's certificate details with the "Key-bound TLS certificate" section of `U doctor` or the server's start-up log (`key-bound TLS certificate SHA-256 …`), and proceed only if they match. To get rid of the warning, give the server a domain and a CA certificate and open the console by domain.
 
@@ -215,12 +217,14 @@ Changes you can make in the console (everything else is still done with `U`):
 | Accounts | Create an account, reset a password, enable / disable (the last enabled administrator cannot be disabled) |
 | Devices | Bind to an account, unbind, move between the stable and test channels, register NIC MACs (for remote wake), push an upgrade |
 | Releases | Upload a signed release (installer + manifest + signature, checked like `release add`; needs a release public key configured on the server), promote a test release to stable (a release that has to be signed again reports `needs_resign`; use `release reissue`), withdraw a release |
-| Access records (alarms) | Mark handled; the overview shows the number of unhandled alarms |
-| Relays | Add, edit, enable / disable, remove relays, test (TCP and UDP from the server), create, renew or revoke a relay token; in the "Backup ID servers" section at the bottom, add, edit, enable / disable, remove backup ID servers (section 8.4) |
+| Activity › Alarms | Mark handled; Home shows the number of unhandled alarms |
+| Relays | Add, edit, enable / disable, remove relays, test (TCP and UDP from the server), create, renew or revoke a relay token |
+| Network › ID servers | Add, edit, enable / disable, remove backup ID servers (section 8.4) |
+| System › Certificates, Backup, Service config | Create a certificate request, upload and publish a certificate, roll back, ACME renewal; back up now; change some service settings and restart the service |
 | DDNS | Create, rename, delete configurations, save the secret, test (read-only), update now, enable / disable |
-| Settings | Console whitelist: add or remove LAN addresses or ranges |
+| System › Console access | Console whitelist: add or remove LAN addresses or ranges |
 
-Every change asks for the current administrator's password again in a dialog (failures count towards the login rate limit and lockout), and the request must carry the session's CSRF token. Changes take effect at once (like `kill -USR1`) and are recorded as alarm 2004 "web console action", pushed to administrators; marking alarms handled is recorded but not pushed. Resetting your own password ends your web session; sign in again.
+Changes have three levels: after entering your password once, routine actions need no password for 10 minutes and ordinary changes for 5; actions that are hard to undo (deleting an account or device, granting or revoking admin rights, changing the whitelist, withdrawing a release, publishing or rolling back a certificate, restarting the service, ...) always ask for the password and for the target to be typed again. Wrong passwords count towards the login rate limit and lockout, and the request must carry the session's CSRF token. Changes take effect at once (like `kill -USR1`) and are recorded as alarm 2004 "web console action", pushed to administrators; marking alarms handled is recorded but not pushed. Resetting your own password ends your web session; sign in again.
 
 On a backup server (`QRD_ROLE=backup`, section 8.4) the console header says "backup server", and changes that only the primary may make answer `backup_readonly`. The footer of the console and of its login page links to the source code (AGPL-3.0 section 13); the client installers and zips also carry `LICENSE.txt`, `THIRD_PARTY_LICENSES.txt` and `SOURCE.txt`.
 
@@ -230,9 +234,9 @@ The console answers allowed sources only; everyone else gets 404. The allowed so
 
 - the server itself (loopback), always allowed, so a mistake in the whitelist cannot lock you out;
 - `QRD_ADMIN_WEB_ALLOW` in a drop-in (addresses or ranges separated by commas or spaces), which may hold any address, public ones included;
-- the whitelist under Settings › Access control in the console: LAN addresses or ranges only (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, `fe80::/10`), at most 64 entries, each with an optional note. The page also shows the value of `QRD_ADMIN_WEB_ALLOW` (read-only) and your current address.
+- the whitelist under System › Console access in the console: LAN addresses or ranges only (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, `fe80::/10`), at most 64 entries, each with an optional note. The page also shows the value of `QRD_ADMIN_WEB_ALLOW` (read-only) and your current address.
 
-So the first time you can open the console from the server itself (for example through an SSH tunnel), add the office subnet to the whitelist, and from then on open it directly from the LAN. Changing the whitelist asks for your password again like every other change and is recorded as alarm 2004. On the command line:
+So the first time you can open the console from the server itself (for example through an SSH tunnel), add the office subnet to the whitelist, and from then on open it directly from the LAN. Changing the whitelist always asks for your password and is recorded as alarm 2004. On the command line:
 
 ```bash
 U admin-allow list
@@ -369,7 +373,7 @@ You can install a second QRDeskServer as a **backup ID server** (hot standby): b
    U idsrv list
    U idsrv edit|enable|disable|rm …
    ```
-   or add it in the "Backup ID servers" section at the bottom of the console's Relays page. The list travels in the signed caps; clients have it within an hour and show it as a "from the server" row in Settings › Network › ID/relay server.
+   or add it on the console's Network › ID servers page. The list travels in the signed caps; clients have it within an hour and show it as a "from the server" row in Settings › Network › ID/relay server.
 8. **Relays with the address `auto`**: relay presence and current addresses are not mirrored; only the server a relay reports to knows them. Let it report to both: `QRD_RELAY_REGISTER=https://rd.example.com:21120,https://backup.example.com:21120` (comma-separated, one heartbeat loop per server; the token, `QRD_RELAY_CA` and `QRD_RELAY_SERVER_KEY` serve both). Relays with a fixed address need no change; each server checks them itself.
 9. **Acceptance**: with `QRDeskServer` stopped on the primary, a controlling client connects through the backup after about 3 seconds; My devices still shows, and a password change is sent to the primary. After the primary starts again, the clients' account API moves back within 60 seconds, and bindings and renames made on the backup meanwhile appear on the primary.
 
@@ -409,12 +413,12 @@ You can install a second QRDeskServer as a **backup ID server** (hot standby): b
 | Stays on the relay although both are on the same LAN | A few seconds into the session the peer's private addresses are measured in the background and the session moves if one is clearly better; check the controlling side's `path:` lines (section 10): no `path: migration on` means one side runs an older version or has `qrd-path-migrate` off; `no usable candidates offered` / `none of … answered` means the peer has no usable private address or it is unreachable (firewall); `… switching back` means it got worse after switching and that address is avoided for 24 hours |
 | Connections are noticeably slow on Windows after installing a VPN or virtual adapter | An adapter whose gateway does not answer ARP makes every Windows interface listing take seconds. The client now serves a snapshot refreshed in the background, so only the first listing after the process starts waits; the log line `listing network interfaces took … (gateway ARP); served from a cache` shows that such an adapter is present. If it is still slow, make sure both sides run the latest version, or disable unused virtual adapters |
 | Something copied on one remote device cannot be pasted on another | Is Settings › Remote control › Session windows › "Share the clipboard between remote devices of your account only" on; is this computer signed in and do both devices belong to the account (nothing is forwarded with an older server); is the item over 8 MB; does the target session have "Disable clipboard" or "View only" set; does the controlled side allow the clipboard. Copying files is not included. The reason for not forwarding is in the controlling side's log |
-| Forgot the app password | Quit QRDesk, delete `QRDesk_applock.json` in the user configuration directory (section 5 of [install-client.en.md](install-client.en.md)) and open it again. The server keeps no record, so an administrator cannot reset it |
-| The controlled-side prompt window disappeared | It gets out of the way after authorization: minimized to the Dock on macOS, collapsed into an edge-docked strip on Windows; a new connection, an incoming call or the last disconnect restores it |
+| Forgot the app password | Quit QRDesk, delete `QRDesk_applock.json` in the user configuration directory (section 6 of [install-client.en.md](install-client.en.md)) and open it again. The server keeps no record, so an administrator cannot reset it |
+| The controlled-side prompt window disappeared | It gets out of the way after authorization: while the tray icon can be seen it hides completely, and "Show the connection window" in the icon's menu brings it back; otherwise it is minimized to the Dock on macOS and collapsed into an edge-docked strip on Windows and Linux. A new connection, an incoming call or a new message restores it |
 
 ## 10. Client logs
 
-For connection problems look at the logs of both sides. Directories are listed in section 5 of [install-client.en.md](install-client.en.md): on the controlling side the main window's log directory, on the controlled side the `server` subdirectory. The current file is named like `QRDesk_rCURRENT.log` and rotates daily.
+For connection problems look at the logs of both sides. Directories are listed in section 6 of [install-client.en.md](install-client.en.md): on the controlling side the main window's log directory, on the controlled side the `server` subdirectory. The current file is named like `QRDesk_rCURRENT.log` and rotates daily.
 
 macOS:
 

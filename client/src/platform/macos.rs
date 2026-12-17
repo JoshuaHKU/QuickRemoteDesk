@@ -1025,28 +1025,27 @@ pub fn update_me() -> ResultType<()> {
     } else {
         // `kill -9` may not work without "administrator privileges"
         let update_body = r#"
-on run {app_name, cur_pid, app_dir, user_name}
+on run {app_name, cur_pid, app_dir}
     set app_bundle to "/Applications/" & app_name & ".app"
     set app_bundle_q to quoted form of app_bundle
     set app_dir_q to quoted form of app_dir
-    set user_name_q to quoted form of user_name
 
     set check_source to "test -d " & app_dir_q & " || exit 1;"
     set kill_others to "pids=$(pgrep -x '" & app_name & "' | grep -vx " & cur_pid & " || true); if [ -n \"$pids\" ]; then echo \"$pids\" | xargs kill -9 || true; fi;"
-    set copy_files to "rm -rf " & app_bundle_q & " && ditto " & app_dir_q & " " & app_bundle_q & " && chown -R " & user_name_q & ":staff " & app_bundle_q & " && (xattr -r -d com.apple.quarantine " & app_bundle_q & " || true);"
+    set copy_files to "rm -rf " & app_bundle_q & " && ditto " & app_dir_q & " " & app_bundle_q & " && chown -R root:wheel " & app_bundle_q & " && chmod -R go-w " & app_bundle_q & " && (xattr -r -d com.apple.quarantine " & app_bundle_q & " || true);"
     set sh to "set -e;" & check_source & kill_others & copy_files
 
     do shell script sh with prompt app_name & " wants to update itself" with administrator privileges
 end run
         "#;
-        let active_user = get_active_username();
+        // Doc 43 CP-02: root's, as after a self-update: the LaunchDaemon runs
+        // code from this bundle.
         let status = Command::new("osascript")
             .arg("-e")
             .arg(update_body)
             .arg(app_name.to_string())
             .arg(std::process::id().to_string())
             .arg(app_dir)
-            .arg(active_user)
             .status();
         match status {
             Ok(status) if !status.success() => {

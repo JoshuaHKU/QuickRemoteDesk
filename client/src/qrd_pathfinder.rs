@@ -21,6 +21,7 @@
 //! A session pinned to the relay (`qrd-path-prefer=relay`, or a forced-relay
 //! connection) is never moved off it: no rounds are run for it.
 
+use crate::qrd_diag::{Diag, PathEvent, PathRow};
 use hbb_common::{
     config::Config,
     log,
@@ -366,8 +367,48 @@ pub struct Cand {
     pub bw_bps: Option<f64>,
 }
 
+/// Why a path was taken or given up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    BetterKind,
+    ShorterRtt,
+    MoreBandwidth,
+    NoData,
+    NoPongs,
+    LongerRtt,
+    MoreLoss,
+}
+
+impl Why {
+    /// As written in the log.
+    fn text(self) -> &'static str {
+        match self {
+            Why::BetterKind => "better kind of path, no slower",
+            Why::ShorterRtt => "shorter round trip",
+            Why::MoreBandwidth => "more bandwidth",
+            Why::NoData => "no data for over 1.5 s",
+            Why::NoPongs => "no session pings answered",
+            Why::LongerRtt => "longer round trip",
+            Why::MoreLoss => "more loss",
+        }
+    }
+
+    /// Translation key in the diagnostics panel.
+    fn key(self) -> &'static str {
+        match self {
+            Why::BetterKind => "qrd_why_better_kind",
+            Why::ShorterRtt => "qrd_why_shorter_rtt",
+            Why::MoreBandwidth => "qrd_why_more_bandwidth",
+            Why::NoData => "qrd_why_no_data",
+            Why::NoPongs => "qrd_why_no_pongs",
+            Why::LongerRtt => "qrd_why_longer_rtt",
+            Why::MoreLoss => "qrd_why_more_loss",
+        }
+    }
+}
+
 /// Why the candidate should take over, or None to stay.
-pub fn should_switch(cur: &Current, c: &Cand) -> Option<&'static str> {
+pub fn should_switch(cur: &Current, c: &Cand) -> Option<Why> {
     if c.rtt.got == 0 {
         return None;
     }
@@ -383,15 +424,15 @@ pub fn should_switch(cur: &Current, c: &Cand) -> Option<&'static str> {
     let cur_class = cur.class.unwrap_or(Class::Relay);
     // A better class that is not slower: take it (direct over relay on a tie).
     if c.class < cur_class && (cur.rtt.got == 0 || c.rtt.p50_ms <= cur.rtt.p50_ms + 10.0) {
-        return Some("better kind of path, no slower");
+        return Some(Why::BetterKind);
     }
     // Clearly shorter round trip and enough bandwidth for what flows now.
     if cur.rtt.got > 0 {
         let gain = (cur.rtt.p50_ms * 0.2).max(5.0);
         if c.rtt.p50_ms + gain <= cur.rtt.p50_ms {
             match c.bw_bps {
-                Some(bw) if bw >= cur.rate_bps * 1.2 => return Some("shorter round trip"),
-                None if cur.rate_bps < 1e6 => return Some("shorter round trip"),
+                Some(bw) if bw >= cur.rate_bps * 1.2 => return Some(Why::ShorterRtt),
+                None if cur.rate_bps < 1e6 => return Some(Why::ShorterRtt),
                 _ => {}
             }
         }
@@ -399,25 +440,25 @@ pub fn should_switch(cur: &Current, c: &Cand) -> Option<&'static str> {
     // Much more bandwidth than the session path was measured to have.
     if let (Some(bw), Some(cbw)) = (c.bw_bps, cur.bw_bps) {
         if bw >= cbw * 1.5 && c.rtt.p50_ms <= cur.rtt.p50_ms + 10.0 {
-            return Some("more bandwidth");
+            return Some(Why::MoreBandwidth);
         }
     }
     None
 }
 
 /// Whether the 15 s after a switch were worse than before it.
-pub fn worse_after(before: &Rtt, after: &Rtt, max_gap: Duration) -> Option<&'static str> {
+pub fn worse_after(before: &Rtt, after: &Rtt, max_gap: Duration) -> Option<Why> {
     if max_gap >= Duration::from_millis(1500) {
-        return Some("no data for over 1.5 s");
+        return Some(Why::NoData);
     }
     if after.got == 0 {
-        return Some("no session pings answered");
+        return Some(Why::NoPongs);
     }
     if before.got > 0 && after.p50_ms > before.p50_ms * 1.5 && after.p50_ms > before.p50_ms + 20.0 {
-        return Some("longer round trip");
+        return Some(Why::LongerRtt);
     }
     if after.loss() > before.loss() + 0.02 && after.sent >= 10 {
-        return Some("more loss");
+        return Some(Why::MoreLoss);
     }
     None
 }
@@ -656,6 +697,8 @@ struct Spare {
     addr: Option<SocketAddr>,
     label: String,
     bw_bps: Option<f64>,
+    /// Median round trip, ms, and when it was measured.
+    rtt: Option<(f32, Instant)>,
 }
 
 struct Finder {
@@ -686,6 +729,13 @@ struct Finder {
     observe_for: Duration,
     /// See [`PathNotify`].
     notify: Option<PathNotify>,
+    /// The session's diagnostics (doc 38 A.4), what they were last told and when.
+    /// The number is the connection it belongs to: a reconnected session has a new finder.
+    diag: Option<(std::sync::Arc<Diag>, u32)>,
+    cur_rtt: Option<(f32, Instant)>,
+    last_publish: Option<Instant>,
+    /// Address the session started on, for the diagnostics only.
+    first: (u32, Option<SocketAddr>),
 }
 
 impl Finder {
@@ -743,7 +793,79 @@ impl Finder {
             switch_wait: SWITCH_WAIT,
             observe_for: OBSERVE_FOR,
             notify: None,
+            diag: None,
+            cur_rtt: None,
+            last_publish: None,
+            first: (first, first_addr),
         }
+    }
+
+    /// Tells the diagnostics the paths as they are now.
+    fn publish(&mut self) {
+        let Some((d, _)) = self.diag.as_ref().filter(|(d, round)| d.round() == *round) else {
+            return;
+        };
+        self.last_publish = Some(Instant::now());
+        let sp = self.session_path();
+        let (class, label, addr, bw_bps) = self.current_class.get(&sp).cloned().unwrap_or((
+            Class::Relay,
+            String::new(),
+            None,
+            None,
+        ));
+        let first_addr = |id: u32| self.first.1.filter(|_| id == self.first.0);
+        d.set_paths(
+            PathRow {
+                class: class.ui_name(),
+                label,
+                addr: addr.or_else(|| first_addr(sp)),
+                rtt: self.cur_rtt,
+                bw_bps,
+            },
+            self.spares
+                .iter()
+                .filter(|s| s.probe.id() != sp)
+                .map(|s| PathRow {
+                    class: s.class.ui_name(),
+                    label: s.label.clone(),
+                    addr: s.addr.or_else(|| first_addr(s.probe.id())),
+                    rtt: s.rtt,
+                    bw_bps: s.bw_bps,
+                })
+                .collect(),
+        );
+    }
+
+    /// Adds a line to the diagnostics of this connection round and updates the paths shown.
+    fn record(
+        &mut self,
+        kind: &'static str,
+        from: String,
+        to: String,
+        why: Option<Why>,
+        rtt: Option<&Rtt>,
+        bw_bps: Option<f64>,
+    ) {
+        if let Some((d, _)) = self.diag.as_ref().filter(|(d, round)| d.round() == *round) {
+            d.path_event(PathEvent {
+                at: Instant::now(),
+                kind,
+                from,
+                to,
+                why: why.map(Why::key).unwrap_or_default(),
+                p50_ms: rtt.filter(|r| r.got > 0).map(|r| r.p50_ms),
+                bw_bps,
+            });
+        }
+        self.publish();
+    }
+
+    /// Label of session path `id`.
+    fn label_of(&self, id: u32) -> String {
+        self.current_class
+            .get(&id)
+            .map(|x| x.1.clone())
+            .unwrap_or_default()
     }
 
     fn tell(&self, kind: &'static str, class: Class) {
@@ -798,15 +920,21 @@ impl Finder {
                 // The spare we resumed over is the session path now.
                 if let Some(i) = self.spares.iter().position(|s| s.probe.id() == path) {
                     let s = self.spares.remove(i);
+                    let from = self.label_of(self.cur_probe.id());
+                    self.cur_rtt = s.rtt;
                     self.current_class
                         .insert(path, (s.class, s.label.clone(), s.addr, s.bw_bps));
                     self.cur_probe = s.probe;
                     log::info!("path: resumed on {} {}", s.class.name(), s.label);
                     self.tell("resumed", s.class);
+                    self.record("resumed", from, s.label, None, None, s.bw_bps);
                 }
             }
             MigEvent::Switched { path, .. } => self.sending_on = Some(path),
-            MigEvent::Suspended => {}
+            MigEvent::Suspended => {
+                let from = self.label_of(self.session_path());
+                self.record("suspended", from, String::new(), None, None, None);
+            }
         }
     }
 
@@ -814,6 +942,12 @@ impl Finder {
     async fn idle(&mut self, d: Duration) -> bool {
         let end = Instant::now() + d;
         loop {
+            if self
+                .last_publish
+                .map_or(true, |t| t.elapsed() >= Duration::from_secs(1))
+            {
+                self.publish();
+            }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return !self.closed;
@@ -863,7 +997,11 @@ impl Finder {
         }
         // Late pongs are not kept around.
         self.pongs.clear();
-        (Rtt::from_samples(sent.len() as u32, samples), max_gap)
+        let rtt = Rtt::from_samples(sent.len() as u32, samples);
+        if rtt.got > 0 {
+            self.cur_rtt = Some((rtt.p50_ms, Instant::now()));
+        }
+        (rtt, max_gap)
     }
 
     /// Session receive rate in bit/s since `t0`, when the counter stood at
@@ -1018,6 +1156,7 @@ impl Finder {
             addr: Some(addr),
             label: label.to_owned(),
             bw_bps: None,
+            rtt: None,
         });
         Some(id)
     }
@@ -1072,6 +1211,9 @@ impl Finder {
                 None
             };
             s.bw_bps = bw.or(s.bw_bps);
+            if rtt.got > 0 {
+                s.rtt = Some((rtt.p50_ms, Instant::now()));
+            }
             (rtt, bw)
         };
         self.probe_bytes += PROBE_COUNT as u64 * PROBE_SIZE as u64 * 2
@@ -1106,7 +1248,7 @@ impl Finder {
             bw.map(mbps)
                 .unwrap_or_else(|| "bandwidth unknown".to_owned()),
             match verdict {
-                Some(w) => format!("switching ({})", w),
+                Some(w) => format!("switching ({})", w.text()),
                 None => "staying".to_owned(),
             }
         );
@@ -1116,7 +1258,9 @@ impl Finder {
         if cur_rtt.got > 0 {
             self.baseline = Some(cur_rtt.clone());
         }
-        let Some(_) = verdict else {
+        let Some(why) = verdict else {
+            let (from, to) = (self.label_of(sp), self.spares[idx].label.clone());
+            self.record("stayed", from, to, None, Some(&rtt), bw);
             return;
         };
         if let Some(t) = self.last_switch {
@@ -1128,7 +1272,7 @@ impl Finder {
                 return;
             }
         }
-        self.switch_to(id, cur_rtt).await;
+        self.switch_to(id, cur_rtt, why).await;
     }
 
     /// Waits up to `switch_wait` for both directions to move to `to`;
@@ -1161,7 +1305,7 @@ impl Finder {
     /// Moves the session to spare `to`, keeps the old path as the spare, and
     /// watches [`OBSERVE_FOR`]; switches back (and avoids the address) if it is
     /// [`worse_after`] than `before`, else remembers the win.
-    async fn switch_to(&mut self, to: u32, before: Rtt) {
+    async fn switch_to(&mut self, to: u32, before: Rtt, why: Why) {
         let Some(idx) = self.spare_idx(to) else {
             return;
         };
@@ -1184,6 +1328,7 @@ impl Finder {
             .insert(to, (class, label.clone(), addr, bw));
         let spare = self.spares.remove(idx);
         let old_probe = std::mem::replace(&mut self.cur_probe, spare.probe);
+        let old_rtt = std::mem::replace(&mut self.cur_rtt, spare.rtt);
         // The old session path becomes the spare (warm for a resume or a
         // switch back).
         let old = old_probe.id();
@@ -1199,9 +1344,18 @@ impl Finder {
                 probe: old_probe,
                 class: c,
                 addr: a,
-                label: l,
+                label: l.clone(),
                 bw_bps: b,
+                rtt: old_rtt,
             },
+        );
+        self.record(
+            "switched",
+            l.clone(),
+            label.clone(),
+            Some(why),
+            Some(&before),
+            bw,
         );
         log::info!(
             "path: now on {} {}, watching for {:?}",
@@ -1220,7 +1374,7 @@ impl Finder {
                 "path: {} {} worse after the switch ({}: before {}, after {}); switching back",
                 class.name(),
                 label,
-                why,
+                why.text(),
                 before.show(),
                 after.show()
             );
@@ -1237,8 +1391,10 @@ impl Finder {
                 if let Some(i) = self.spare_idx(old) {
                     if self.cur_probe.id() == to {
                         let back = self.spares.remove(i);
+                        self.cur_rtt = back.rtt;
                         let loser = std::mem::replace(&mut self.cur_probe, back.probe);
                         let _ = self.ctl.cmd.send(MigCmd::DropPath(loser.id()));
+                        self.record("reverted", label, l, Some(why), Some(&after), None);
                     }
                 }
             }
@@ -1318,9 +1474,11 @@ pub fn spawn_controller(
     first_addr: Option<SocketAddr>,
     pin_relay: bool,
     notify: Option<PathNotify>,
+    diag: std::sync::Arc<Diag>,
 ) {
     let mut f = Finder::new(ctl, peer, &first_label, first_addr, pin_relay);
     f.notify = notify;
+    f.diag = Some((diag.clone(), diag.round()));
     tokio::spawn(f.run(first_label));
 }
 
@@ -1610,7 +1768,7 @@ mod tests {
             rtt: rtt(10.0, 12.0, 0.0),
             bw_bps: Some(40e6),
         };
-        assert_eq!(should_switch(&cur, &shorter), Some("shorter round trip"));
+        assert_eq!(should_switch(&cur, &shorter), Some(Why::ShorterRtt));
         let narrow = Cand {
             class: Class::Routed,
             rtt: rtt(10.0, 12.0, 0.0),
@@ -1625,7 +1783,7 @@ mod tests {
             rtt: rtt(22.0, 26.0, 0.0),
             bw_bps: Some(50e6),
         };
-        assert_eq!(should_switch(&cur, &wide), Some("more bandwidth"));
+        assert_eq!(should_switch(&cur, &wide), Some(Why::MoreBandwidth));
     }
 
     #[test]
@@ -1634,11 +1792,11 @@ mod tests {
         assert!(worse_after(&before, &rtt(9.0, 12.0, 0.0), Duration::from_millis(300)).is_none());
         assert_eq!(
             worse_after(&before, &rtt(40.0, 60.0, 0.0), Duration::ZERO),
-            Some("longer round trip")
+            Some(Why::LongerRtt)
         );
         assert_eq!(
             worse_after(&before, &rtt(8.0, 10.0, 0.1), Duration::ZERO),
-            Some("more loss")
+            Some(Why::MoreLoss)
         );
         assert!(worse_after(&before, &rtt(8.0, 10.0, 0.0), Duration::from_secs(2)).is_some());
     }
@@ -1787,6 +1945,7 @@ mod tests {
                 addr: Some("10.0.0.9:4000".parse().unwrap()),
                 label: "LAN".to_owned(),
                 bw_bps: None,
+                rtt: None,
             });
             id
         }
@@ -1806,6 +1965,32 @@ mod tests {
             }
             v
         }
+    }
+
+    #[tokio::test]
+    async fn qrd_paths_are_told_to_the_diagnostics() {
+        let mut h = Harness::new().await;
+        let d = std::sync::Arc::new(Diag::default());
+        h.f.diag = Some((d.clone(), d.round()));
+        let s = h.add_spare().await;
+        h.f.publish();
+        let v = d.json(&Default::default());
+        assert_eq!(
+            (&v["path"]["class"], &v["path"]["label"]),
+            (&json!("relay"), &json!("Relay-UDP"))
+        );
+        assert_eq!(v["spares"][0]["addr"], "10.0.0.9:4000");
+        h.f.on_event(MigEvent::Suspended);
+        h.f.on_event(MigEvent::Resumed { path: s });
+        let v = d.json(&Default::default());
+        assert_eq!(
+            (&v["log"][0]["kind"], &v["log"][1]["kind"]),
+            (&json!("resumed"), &json!("suspended"))
+        );
+        assert_eq!(
+            (&v["log"][0]["from"], &v["log"][0]["to"]),
+            (&json!("Relay-UDP"), &json!("LAN"))
+        );
     }
 
     #[tokio::test]
@@ -1853,7 +2038,7 @@ mod tests {
         let mut h = Harness::new().await;
         let first = h.f.cur_probe.id();
         let s = h.add_spare().await;
-        h.f.switch_to(s, rtt(8.0, 9.0, 0.0)).await;
+        h.f.switch_to(s, rtt(8.0, 9.0, 0.0), Why::BetterKind).await;
         assert_eq!(h.f.cur_probe.id(), first);
         assert_eq!(h.f.spare_idx(s), Some(0));
         assert!(h.f.last_switch.is_none());
@@ -1868,7 +2053,7 @@ mod tests {
         // Our sends moved (the peer's QSWO is late); the rollback that
         // follows (no session pongs) never completes.
         h.ev.send(MigEvent::Switched { epoch: 1, path: s }).unwrap();
-        h.f.switch_to(s, rtt(8.0, 9.0, 0.0)).await;
+        h.f.switch_to(s, rtt(8.0, 9.0, 0.0), Why::BetterKind).await;
         assert_eq!(h.f.cur_probe.id(), s, "the half-finished switch is adopted");
         assert_eq!(h.f.spare_idx(first), Some(0), "the old path is the spare");
         assert_eq!(
@@ -1890,7 +2075,7 @@ mod tests {
             sleep(Duration::from_millis(450)).await;
             let _ = ev.send(MigEvent::PathClosed(first));
         });
-        h.f.switch_to(s, rtt(8.0, 9.0, 0.0)).await;
+        h.f.switch_to(s, rtt(8.0, 9.0, 0.0), Why::BetterKind).await;
         assert_eq!(h.f.cur_probe.id(), s);
         assert!(h.f.spares.is_empty());
         assert_eq!(h.cmds(), vec![format!("switch {}", s)]);
@@ -1915,7 +2100,7 @@ mod tests {
             });
             stats.session_path.store(first as u64, Ordering::SeqCst);
         });
-        h.f.switch_to(s, rtt(8.0, 9.0, 0.0)).await;
+        h.f.switch_to(s, rtt(8.0, 9.0, 0.0), Why::BetterKind).await;
         assert_eq!(h.f.cur_probe.id(), first);
         assert!(h.f.spares.is_empty());
         assert_eq!(

@@ -1457,6 +1457,58 @@ fn get_install_info_with_subkey(subkey: String) -> (String, String, String, Stri
     (subkey, path, start_menu, exe)
 }
 
+/// Commands that keep ordinary users from replacing the files of an
+/// installation outside Program Files, where a new folder usually inherits
+/// "Authenticated Users: Modify" while the service runs its exe as SYSTEM
+/// (doc 43, CP-03). Empty when there is nothing to do: below Program Files the
+/// inherited rights are right, and a folder that is not clearly ours (a drive
+/// root, or other people's files) is left alone.
+///
+/// Only the folder itself is changed; Windows passes the new inherited rights
+/// on to what is in it. No `/T`: it would follow a junction planted inside.
+fn qrd_protect_install_dir_cmd(path: &str) -> String {
+    let program_files: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .collect();
+    if !qrd_needs_own_acl(path, &program_files) {
+        return String::new();
+    }
+    let dir = Path::new(path);
+    let exe = dir.join(format!("{}.exe", crate::get_app_name()));
+    let empty = match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !empty && !exe.is_file() {
+        log::warn!("The install folder holds other files; its permissions are left as they are");
+        return String::new();
+    }
+    // SYSTEM and Administrators: full control. Users: read and execute.
+    format!(
+        "
+icacls \"{path}\" /reset /Q
+icacls \"{path}\" /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\" /Q
+icacls \"{path}\" /setowner \"*S-1-5-32-544\" /Q
+"
+    )
+}
+
+/// Outside Program Files a folder may inherit write access for every user; a drive or share
+/// root is left alone.
+fn qrd_needs_own_acl(path: &str, program_files: &[String]) -> bool {
+    let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let p = norm(path);
+    // "", "d:" and "\\server\share" have no folder of their own.
+    if Path::new(&format!("{p}\\")).file_name().is_none() {
+        return false;
+    }
+    !program_files
+        .iter()
+        .map(|f| norm(f))
+        .any(|f| !f.is_empty() && (p == f || p.starts_with(&format!("{f}\\"))))
+}
+
 pub fn copy_raw_cmd(src_raw: &str, _raw: &str, _path: &str) -> ResultType<String> {
     let main_raw = format!(
         "XCOPY \"{}\" \"{}\" /Y /E /H /C /I /K /R /Z",
@@ -1739,6 +1791,7 @@ copy /Y \"{tmp_path}\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\
 {uninstall_str}
 chcp 65001
 md \"{path}\"
+{protect_dir}
 {copy_exe}
 reg add {subkey} /f
 reg add {subkey} /f /v DisplayIcon /t REG_SZ /d \"{display_icon}\"
@@ -1777,6 +1830,7 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
         ),
         sleep = if debug { "timeout 300" } else { "" },
         dels = if debug { "" } else { &dels },
+        protect_dir = qrd_protect_install_dir_cmd(&path),
         copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
         import_config = get_import_config(&exe),
     );
@@ -3487,10 +3541,13 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
         "
 chcp 65001
 sc stop {app_name}
+echo 1> \"{path}\\{upgrading}\"
 taskkill /F /IM {app_name}.exe{filter}
 {reg_cmd}
+{protect_dir}
 {copy_exe}
 {rename_exe}
+del /f /q \"{path}\\{upgrading}\"
 {remove_meta_toml}
 {restore_service_cmd}
 {uninstall_printer_cmd}
@@ -3498,6 +3555,8 @@ taskkill /F /IM {app_name}.exe{filter}
 {sleep}
     ",
         app_name = app_name,
+        upgrading = crate::qrd_update::UPGRADING_FILE,
+        protect_dir = qrd_protect_install_dir_cmd(&path),
         copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
         rename_exe = rename_exe_cmd(&src_exe, &path)?,
         remove_meta_toml = remove_meta_toml_cmd(is_msi.unwrap_or(true), &path),
@@ -4726,6 +4785,44 @@ mod tests {
         assert_eq!(chr, Some('a'));
         let chr = get_char_from_vk(VK_ESCAPE as u32); // VK_ESC
         assert_eq!(chr, None)
+    }
+
+    #[test]
+    fn qrd_only_folders_outside_program_files_get_their_own_acl() {
+        let pf = [
+            "C:\\Program Files".to_owned(),
+            "C:\\Program Files (x86)".to_owned(),
+        ];
+        for p in [
+            r"D:\Apply\QuickRemoteDesk",
+            r"C:\QRDesk",
+            r"C:\Program Files2\QRDesk",
+        ] {
+            assert!(qrd_needs_own_acl(p, &pf), "{p}");
+        }
+        for p in [
+            r"C:\Program Files\QRDesk",
+            r"c:\program files\QRDesk\",
+            r"D:",
+            r"D:\",
+            "",
+        ] {
+            assert!(!qrd_needs_own_acl(p, &pf), "{p}");
+        }
+    }
+
+    #[test]
+    fn qrd_protect_install_dir_leaves_foreign_folders_alone() {
+        let d = std::env::temp_dir().join(format!("qrd-acl-{}", uuid::Uuid::new_v4().simple()));
+        let p = d.to_string_lossy().into_owned();
+        assert!(qrd_protect_install_dir_cmd(&p).contains("icacls"));
+        std::fs::create_dir(&d).unwrap();
+        assert!(qrd_protect_install_dir_cmd(&p).contains("icacls"));
+        std::fs::write(d.join("other.txt"), "x").unwrap();
+        assert!(qrd_protect_install_dir_cmd(&p).is_empty());
+        std::fs::write(d.join(format!("{}.exe", crate::get_app_name())), "x").unwrap();
+        assert!(qrd_protect_install_dir_cmd(&p).contains("icacls"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

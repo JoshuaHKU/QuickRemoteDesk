@@ -62,6 +62,8 @@ class PlatformFFI {
   final _toAndroidChannel = const MethodChannel('mChannel');
 
   RustdeskImpl get ffiBind => _ffiBind;
+  @visibleForTesting
+  set ffiBind(RustdeskImpl v) => _ffiBind = v;
   F3? _session_get_rgba;
   F3Dims? _session_get_rgba_dims;
 

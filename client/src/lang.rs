@@ -515,6 +515,23 @@ mod fork_translation_tests {
                     "insecure_api_server",
                 ],
             ),
+            // qrd_quality.dart, the diagnostics panel; why: qrd_pathfinder.rs
+            (
+                "qrd_diag_ev_",
+                &["switched", "reverted", "suspended", "resumed", "stayed"],
+            ),
+            (
+                "qrd_why_",
+                &[
+                    "better_kind",
+                    "shorter_rtt",
+                    "more_bandwidth",
+                    "no_data",
+                    "no_pongs",
+                    "longer_rtt",
+                    "more_loss",
+                ],
+            ),
             // qrd_features.dart: wake dialog, records, alert channels and flags
             ("qrd_wake_", &["queued", "sent", "online", "timeout", "failed"]),
             ("qrd_records_", &["conn", "file", "alarm"]),

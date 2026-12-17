@@ -173,6 +173,7 @@ class ServerModel with ChangeNotifier {
           } else {
             _zeroClientLengthCounter = 0;
             if (!hideCm) showCmWindow();
+            if (!hideCm) qrdCheckCmTray();
           }
         }
       }
@@ -583,7 +584,7 @@ class ServerModel with ChangeNotifier {
       if (desktopType == DesktopType.cm && !hideCm) {
         showCmWindow();
         // 新连接总要让人看见（同账号也一样），已授权的 3 秒后再自动让开
-        // （Windows 收成小条，macOS 最小化）。
+        // （见 qrdAutoHideCm）。
         qrdExpandCm();
         qrdSyncMacWindowButtons();
         _scheduleQrdAutoCollapse(client);
@@ -611,15 +612,63 @@ class ServerModel with ChangeNotifier {
         .updateConnIdOfKey(MessageKey(client.peerId, client.id));
   }
 
-  /// 授权 3 秒后让开提示窗：Windows 收起成贴边小条，macOS 最小化到 Dock
-  /// （见 qrdAutoHideCm）。新连接、来电、全部断开时会自动还原。
+  /// 授权 3 秒后让开提示窗：托盘图标看得见就隐藏，否则收成小条或最小化
+  /// （见 qrdAutoHideCm）。新连接、来电、来消息时会自动还原。
   void _scheduleQrdAutoCollapse(Client client) {
     if (!client.authorized || !isDesktop) return;
-    cmHiddenTimer?.cancel();
+    _qrdAutoCollapseSoon();
+  }
+
+  /// 重新计时 3 秒。点一下窗口、收到消息或从托盘叫出窗口都会取消；聊天开着时不让开。
+  void _qrdAutoCollapseSoon() {
+    cancelQrdAutoHide();
     cmHiddenTimer = Timer(const Duration(seconds: 3), () {
       cmHiddenTimer = null;
+      if (parent.target?.chatModel.isShowCMSidePage ?? false) return;
       qrdAutoHideCm();
     });
+  }
+
+  void cancelQrdAutoHide() {
+    cmHiddenTimer?.cancel();
+    cmHiddenTimer = null;
+  }
+
+  /// 托盘菜单里改了权限（文档 45），窗口里的开关跟着变。
+  void onQrdCmPermissions(Map<String, dynamic> evt) {
+    final c = Client.fromJson(jsonDecode(evt['client']));
+    final mine = _clients.firstWhereOrNull((e) => e.id == c.id);
+    if (mine == null) return;
+    mine
+      ..keyboard = c.keyboard
+      ..clipboard = c.clipboard
+      ..audio = c.audio
+      ..file = c.file
+      ..restart = c.restart
+      ..recording = c.recording
+      ..blockInput = c.blockInput
+      ..privacyMode = c.privacyMode;
+    notifyListeners();
+  }
+
+  /// 托盘菜单要求显示窗口：原样、某个连接的聊天，或说明为什么没有打开权限。
+  Future<void> onQrdCmShow(Map<String, dynamic> evt) async {
+    final id = int.tryParse(evt['id']?.toString() ?? '') ?? 0;
+    cancelQrdAutoHide();
+    await qrdExpandCm();
+    await windowOnTop(null);
+    final client = _clients.firstWhereOrNull((c) => c.id == id);
+    if (client != null) {
+      jumpTo(id);
+      if (evt['chat'] == 'true') {
+        await parent.target?.chatModel
+            .showChatPage(MessageKey(client.peerId, client.id));
+      }
+    }
+    if (evt['refused'] == 'true') {
+      showToast(translate('qrd_cm_grant_refused'),
+          timeout: const Duration(seconds: 6));
+    }
   }
 
   /// 服务进程发来的“正在使用”活动。
@@ -743,6 +792,7 @@ class ServerModel with ChangeNotifier {
     try {
       final id = int.parse(evt['id'] as String);
       final close = (evt['close'] as String) == 'true';
+      final waiting = _clients.any((c) => c.id == id && !c.authorized);
       if (_clients.any((c) => c.id == id)) {
         final index = _clients.indexWhere((client) => client.id == id);
         if (index >= 0) {
@@ -760,8 +810,17 @@ class ServerModel with ChangeNotifier {
         hideCmWindow();
       } else if (desktopType == DesktopType.cm &&
           !_clients.any((c) => !c.disconnected)) {
-        // 都断开了，展开以便看到结果并关闭。
-        qrdExpandCm();
+        // 都断开了，展开以便看到结果并关闭；已隐藏到托盘的不再弹出。
+        if (qrdForgetIfInTray()) {
+          _clients.clear();
+          tabController.state.value.tabs.clear();
+          hideCmWindow();
+        } else {
+          qrdExpandCm();
+        }
+      } else if (desktopType == DesktopType.cm && waiting) {
+        // 为这个请求弹出的窗口，请求没了就让开。
+        _qrdAutoCollapseSoon();
       }
       if (desktopType == DesktopType.cm) qrdSyncMacWindowButtons();
       if (isAndroid) androidUpdatekeepScreenOn();
@@ -803,11 +862,14 @@ class ServerModel with ChangeNotifier {
             showVoiceCallDialog(client);
           } else {
             // Has incoming phone call, let's set the window on top.
-            Future.delayed(Duration.zero, () {
-              qrdExpandCm();
+            Future.delayed(Duration.zero, () async {
+              await qrdExpandCm();
               windowOnTop(null);
             });
           }
+        } else if (!client.inVoiceCall && desktopType == DesktopType.cm) {
+          // 来电已拒绝或通话结束。
+          _qrdAutoCollapseSoon();
         }
         notifyListeners();
       }

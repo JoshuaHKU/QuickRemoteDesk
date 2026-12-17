@@ -16,6 +16,8 @@ mod client;
 mod lan;
 mod qrd_candidates;
 mod qrd_repunch;
+pub mod qrd_diag;
+pub mod qrd_mcp;
 pub mod qrd_pathfinder;
 // b29: interface list without blocking on Windows gateway ARP.
 pub mod qrd_ifaces;
@@ -79,6 +81,10 @@ mod hbbs_http;
 
 /// 被控端提示窗（CM）的纯逻辑。
 pub mod qrd_cm;
+
+/// The host's connection window inside the tray menu (doc 45).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_cm_tray;
 
 /// "Test connection" for the first-run wizard and Network settings.
 pub mod qrd_server_test;

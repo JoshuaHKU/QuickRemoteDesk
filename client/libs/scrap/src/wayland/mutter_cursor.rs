@@ -375,13 +375,36 @@ fn major(version: &str) -> Option<u32> {
     version.split('.').next()?.trim().parse().ok()
 }
 
+/// "GNOME 50.1" once known; asks in the background, so it never holds up a login.
+pub fn desktop_version() -> Option<String> {
+    static VERSION: Mutex<Option<String>> = Mutex::new(None);
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    let v = VERSION.lock().unwrap().clone();
+    if v.is_none() && !ASKING.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            if let Ok(v) = SyncConnection::new_session()
+                .map_err(Into::into)
+                .and_then(|c| shell_version(&c))
+            {
+                *VERSION.lock().unwrap() = Some(format!("GNOME {v}"));
+            }
+            ASKING.store(false, Ordering::SeqCst);
+        });
+    }
+    v
+}
+
+fn shell_version(conn: &SyncConnection) -> ResultType<String> {
+    Ok(conn
+        .with_proxy("org.gnome.Shell", "/org/gnome/Shell", TIMEOUT)
+        .get("org.gnome.Shell", "ShellVersion")?)
+}
+
 /// Records the desktop until the monitors change, the stream ends or nobody asks any more.
 fn record() -> ResultType<()> {
     let conn = SyncConnection::new_session()?;
     // Asked before anything is recorded; without an answer nothing is.
-    let version: String = conn
-        .with_proxy("org.gnome.Shell", "/org/gnome/Shell", TIMEOUT)
-        .get("org.gnome.Shell", "ShellVersion")?;
+    let version = shell_version(&conn)?;
     let Some(major) = major(&version) else {
         bail!("unknown GNOME Shell version {version:?}");
     };

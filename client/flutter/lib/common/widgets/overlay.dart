@@ -559,6 +559,7 @@ class IOSDraggableState extends State<IOSDraggable> {
   }
 }
 
+/// Mobile only; the desktop has the connection panel (qrd_diag_panel.dart).
 class QualityMonitor extends StatelessWidget {
   final QualityMonitorModel qualityMonitorModel;
   QualityMonitor(this.qualityMonitorModel);
@@ -589,9 +590,7 @@ class QualityMonitor extends StatelessWidget {
           builder: (context, qualityMonitorModel, child) => !qualityMonitorModel
                   .show
               ? const SizedBox.shrink()
-              : (isDesktop || isWebDesktop)
-                  ? QrdQualityBar(model: qualityMonitorModel)
-                  : Container(
+              : Container(
                       constraints: BoxConstraints(maxWidth: 200),
                       padding: const EdgeInsets.all(8),
                       color: MyTheme.canvasColor.withAlpha(150),
@@ -635,68 +634,6 @@ class QualityMonitor extends StatelessWidget {
                         ],
                       ),
                     )));
-}
-
-/// The data bar, desktop's replacement for the
-/// quality monitor box. Same option (`show-quality-monitor`); the toolbar's
-/// quality badge toggles it.
-class QrdQualityBar extends StatelessWidget {
-  final QualityMonitorModel model;
-  const QrdQualityBar({Key? key, required this.model}) : super(key: key);
-
-  @override
-  Widget build(BuildContext context) {
-    final d = model.data;
-    final codec = d.codecFormat;
-    final hw =
-        codec != null && (codec.startsWith('H264') || codec.startsWith('H265'));
-    final path = model.path;
-    final items = <(String, String)>[
-      ('qrd_q_delay', d.delay == null ? '-' : '${d.delay} ms'),
-      ('qrd_q_fps', d.fps ?? '-'),
-      (
-        'qrd_q_bitrate',
-        '${d.speed ?? '-'} / ${d.targetBitrate == null ? '-' : '${d.targetBitrate} kb'}'
-      ),
-      (
-        'qrd_q_codec',
-        codec == null
-            ? '-'
-            : '$codec ${translate(hw ? 'qrd_q_hw' : 'qrd_q_sw')} · ${d.chroma ?? '-'}'
-      ),
-      ('qrd_frame_size', model.frameSizeText()),
-      ('qrd_q_path', path.isEmpty ? '-' : translate('qrd_path_$path')),
-      ('qrd_q_decode', d.decodeMs == null ? '-' : '${d.decodeMs} ms'),
-      ('qrd_q_encode', d.encodeMs == null ? '-' : '${d.encodeMs} ms'),
-      (
-        'qrd_q_ttff',
-        d.ttffMs == null ? '-' : '${(d.ttffMs! / 1000).toStringAsFixed(2)} s'
-      ),
-    ];
-    const label = TextStyle(color: Color(0xFFB8C0CC), fontSize: 11);
-    const value = TextStyle(color: Colors.white, fontSize: 12);
-    return Container(
-      constraints: const BoxConstraints(maxWidth: 760),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: Colors.black.withOpacity(0.62),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Wrap(
-        spacing: 14,
-        runSpacing: 4,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          QrdQualityDot(level: model.level),
-          for (final (k, v) in items)
-            Text.rich(TextSpan(children: [
-              TextSpan(text: '${translate(k)} ', style: label),
-              TextSpan(text: v, style: value),
-            ])),
-        ],
-      ),
-    );
-  }
 }
 
 Color qrdQualityColor(QrdQualityLevel l) => switch (l) {

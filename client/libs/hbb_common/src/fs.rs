@@ -487,6 +487,33 @@ pub fn validate_file_name_no_traversal(name: &str) -> ResultType<()> {
     Ok(())
 }
 
+/// Whether `name` is one path component: what a peer may call an entry of a
+/// directory listing. The controlling side joins these names to a local
+/// directory when it downloads, so a separator or `..` in them would choose
+/// where the file lands (doc 43, FL-01). `windows`: the rules of the side that
+/// joins; drives ("C:") are only listed, never joined, and are not names here.
+pub fn is_single_file_name(name: &str, windows: bool) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(|c| c == '/' || c == '\0' || (windows && (c == '\\' || c == ':')))
+}
+
+/// Drops the entries of a peer's directory listing whose name is not a single
+/// component. Drives are kept: they can be opened but not transferred.
+pub fn retain_listable_entries(entries: &mut Vec<FileEntry>) -> usize {
+    let before = entries.len();
+    entries.retain(|e| {
+        let b = e.name.as_bytes();
+        let drive = e.entry_type == FileType::DirDrive.into()
+            && b.len() == 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':';
+        drive || is_single_file_name(&e.name, cfg!(windows))
+    });
+    before - entries.len()
+}
+
 fn validate_transfer_file_names(files: &[FileEntry]) -> ResultType<()> {
     // Single-file transfer may use an empty relative name, because
     // the destination file path is carried by transfer metadata.
@@ -1104,7 +1131,11 @@ impl TransferJob {
 
     async fn set_stream_offset(&mut self, file_num: usize, offset: u64) {
         if let DataSource::FilePath(p) = &self.data_source {
-            let entry = &self.files[file_num];
+            // The number comes from the peer (doc 43, CP-05).
+            let Some(entry) = self.files.get(file_num) else {
+                log::warn!("No file {} in job {}", file_num, self.id);
+                return;
+            };
             let Some(path) = self.resolve_entry_path(p, &entry.name) else {
                 return;
             };
@@ -1601,6 +1632,55 @@ mod tests {
             expected,
             err
         );
+    }
+
+    #[test]
+    fn listing_names_are_single_components() {
+        for ok in [
+            "a.txt",
+            "..a",
+            "...",
+            "a b",
+            "\u{4e2d}\u{6587}.txt",
+            ".hidden",
+        ] {
+            assert!(is_single_file_name(ok, false), "{ok}");
+            assert!(is_single_file_name(ok, true), "{ok}");
+        }
+        for bad in ["", ".", "..", "/etc/x", "../x", "a/../../x", "a\0b"] {
+            assert!(!is_single_file_name(bad, false), "{bad:?}");
+            assert!(!is_single_file_name(bad, true), "{bad:?}");
+        }
+        for bad in ["..\\x", "a   \\..\\x", "C:", "C:x", "a:stream", "\\\\h\\s"] {
+            assert!(!is_single_file_name(bad, true), "{bad:?}");
+        }
+        // Legal names on Unix.
+        assert!(is_single_file_name("a:b\\c", false));
+    }
+
+    #[test]
+    fn listing_drops_paths_and_keeps_drives() {
+        let drive = |n: &str| FileEntry {
+            entry_type: FileType::DirDrive.into(),
+            ..new_file_entry(n)
+        };
+        let mut v = vec![
+            new_file_entry("ok.txt"),
+            new_file_entry("x/../../evil"),
+            drive("C:"),
+            drive("../x"),
+        ];
+        assert_eq!(retain_listable_entries(&mut v), 2);
+        let names: Vec<_> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["ok.txt", "C:"]);
+    }
+
+    #[tokio::test]
+    async fn offset_for_a_missing_file_is_ignored() {
+        let mut job = new_validation_job(7);
+        job.set_stream_offset(usize::MAX, 1).await;
+        job.set_stream_offset(0, 1).await;
+        assert!(job.data_stream.is_none());
     }
 
     #[test]

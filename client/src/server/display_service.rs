@@ -317,7 +317,18 @@ pub fn new() -> GenericService {
     svc.sp
 }
 
-fn displays_to_msg(displays: Vec<DisplayInfo>) -> Message {
+/// Doc 38 B.7: `Host` changed while a controller is connected. Goes with the displays as
+/// they are, because a controller takes the list from every `PeerInfo`.
+pub(super) fn qrd_agent_msg(h: crate::qrd_mcp::host::Host) -> Option<Message> {
+    let displays = get_sync_displays();
+    (!displays.is_empty()).then(|| displays_to_msg(displays, Some(h)))
+}
+
+/// `agent` adds what this computer says about AI assistants.
+fn displays_to_msg(
+    displays: Vec<DisplayInfo>,
+    agent: Option<crate::qrd_mcp::host::Host>,
+) -> Message {
     let mut pi = PeerInfo {
         ..Default::default()
     };
@@ -332,6 +343,13 @@ fn displays_to_msg(displays: Vec<DisplayInfo>) -> Message {
     #[cfg(target_os = "macos")]
     if crate::platform::is_installed() {
         let m = crate::vdisplay::platform_additions();
+        pi.platform_additions = serde_json::to_string(&m).unwrap_or_default();
+    }
+
+    if let Some(h) = agent {
+        let mut m: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&pi.platform_additions).unwrap_or_default();
+        m.extend(crate::qrd_mcp::host::additions(h));
         pi.platform_additions = serde_json::to_string(&m).unwrap_or_default();
     }
 
@@ -379,7 +397,7 @@ pub fn check_displays_changed() -> ResultType<()> {
 
 fn get_displays_msg() -> Option<Message> {
     let displays = SYNC_DISPLAYS.lock().unwrap().get_update_sync_displays()?;
-    Some(displays_to_msg(displays))
+    Some(displays_to_msg(displays, None))
 }
 
 fn run(sp: EmptyExtraFieldService) -> ResultType<()> {

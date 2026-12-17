@@ -11,6 +11,7 @@ import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/common/widgets/overlay.dart' show QrdQualityDot;
 import 'package:flutter_hbb/common/qrd_quality.dart';
+import 'package:flutter_hbb/common/widgets/qrd_diag_panel.dart';
 import 'package:flutter_hbb/common/widgets/qrd_features.dart'
     show qrdPeerUpdateOffer, showDeviceUpdateDialog;
 import 'package:flutter_hbb/common/widgets/qrd_multi_display.dart';

@@ -51,7 +51,8 @@ sudo ./install.sh --host 192.168.1.10 --port 21116
 sudo useradd --system --home /home/QRDServer --shell /usr/sbin/nologin qrdesk
 sudo mkdir -p /home/QRDServer/{bin,data,tls,logs,backup}
 sudo cp target/release/{QRDeskServer,QRDeskRelay,QRDesk-utils} /home/QRDServer/bin/
-sudo chown -R qrdesk:qrdesk /home/QRDServer/data /home/QRDServer/logs /home/QRDServer/backup
+sudo chown -R qrdesk:qrdesk /home/QRDServer/data /home/QRDServer/backup
+sudo chown root:qrdesk /home/QRDServer/logs && sudo chmod 750 /home/QRDServer/logs
 sudo chmod 750 /home/QRDServer/data /home/QRDServer/backup
 sudo chown root:qrdesk /home/QRDServer/tls && sudo chmod 750 /home/QRDServer/tls
 ```
@@ -77,7 +78,7 @@ Key 绑定证书的两个文件不需要备份（加密备份里也没有它们�
 
 要用 CA 证书时，把证书链（叶证书在前）放到 `/home/QRDServer/tls/fullchain.pem`，私钥放到 `key.pem`。私钥支持 PKCS#8、RSA（PKCS#1）和 SEC1 EC。
 
-用 acme.sh 续期时，把 reloadcmd 设成 `systemctl reload QRDeskServer`：服务收到 SIGHUP 重新加载证书，不断开现有连接。不设也行，服务每 10 分钟检查证书文件是否变化。证书 20 天内到期时服务器会给管理员推送告警。
+用 acme.sh 续期时，把 reloadcmd 设成 `systemctl reload QRDeskServer`：服务收到 SIGHUP 重新加载证书，不断开现有连接。不设也行，服务每 10 分钟检查证书文件是否变化。证书快到期时（剩 30、14、7、3、1、0 天）服务器会给管理员推送告警。
 
 ## 5. systemd
 
@@ -95,7 +96,7 @@ sudo systemctl enable --now QRDeskServer QRDeskRelay
 - 其他配置写在 `/home/QRDServer/data/.env` 或 systemd drop-in（`/etc/systemd/system/QRDeskServer.service.d/*.conf` 的 `Environment=`），全部选项见 [environment-variables.md](../server/docs/environment-variables.md)。较新加入、运维常用的几项：
   - `QRD_ROLE`（`primary` / `backup`，默认 primary）、`QRD_CLUSTER_PEER`（另一台的 `https://主机:端口`，即它的基准端口 +4；`backup` 时必填）、`QRD_CLUSTER_CA`（对端证书的 CA，PEM 文件；不设时用本机 `QRD_TLS_CERT` 证书链末尾的 CA）、`QRD_CLUSTER_ALLOW`（另外允许的集群来源网段；对端地址的同一 IPv6 /64 自动允许）、`QRD_CLUSTER_PUBLIC_CA`（默认 N；Y 时对端证书也可以是公共 CA 签发）：主备 ID 服务器，见 [operations.md](operations.md) 第 8.4 节。
   - `QRD_RELAY_REQUIRE_KEY`（默认 N）：Y 时不带 Key 的中继请求一律拒绝，见 [operations.md](operations.md) 第 7.1 节。
-  - `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN`（8192 / 240）、`QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN`（4096 / 120）：信令与中继的连接总数和每个来源每分钟新建连接的上限（IPv6 按 /64，回环不受限）。
+  - `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN`（8192 / 240）、`QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN`（4096 / 120）：信令与中继的连接总数和每个来源每分钟新建连接的上限（IPv6 按 /64，回环不受限）。`QRD_SIGNAL_MAX_PER_SOURCE`、`QRD_RELAY_MAX_PER_SOURCE`（各 256）：每个来源同时持有的连接；`QRD_RELAY_WS_MAX_CONN`（32）：WebSocket 中继连接总数，包括经本机反向代理来的。
   - `QRD_RUNTIME_CONSOLE`（默认 N）：回环上的文本运行时控制台。
   - `QRD_BACKUP_FILE_MODE`（默认 0640，可选 0600 / 0640 / 0644）：写在 `qrdesk-backup.service` 的 drop-in 里。
   - 中继的 `QRD_RELAY_REGISTER` 可以是逗号分隔的多个主服务器地址（主备 ID 服务器时同时向两台报到）。
@@ -158,4 +159,4 @@ sudo ufw allow 21116:21117/udp
 
 备用 ID 服务器（[operations.md](operations.md) 第 8.4 节）与主服务器放行同样的端口（至少 21116 TCP/UDP、21120 TCP，本机跑中继时再加 21117 TCP/UDP）；两台服务器之间的 21120 要互通。
 
-客户端设备上的端口与这里无关：客户端开启“允许 IP 直接访问”时在本机监听 21118（明文），开启局域网加密连接时监听 21121，见 [install-client.md](install-client.md) 第 4.3 节。服务器的 WebSocket 端口恰好也是 21118，两者不是一回事。
+客户端设备上的端口与这里无关：客户端开启“允许 IP 直接访问”时在本机监听 21118（明文），开启局域网加密连接时监听 21121，见 [install-client.md](install-client.md) 第 5.3 节。服务器的 WebSocket 端口恰好也是 21118，两者不是一回事。

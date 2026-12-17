@@ -67,6 +67,9 @@ const SYN_FLAG: u8 = 0x01;
 const MAX_SESSIONS: usize = 256;
 /// New sessions accepted per source IP within `PER_IP_WINDOW`.
 pub(crate) const PER_IP_NEW: usize = 8;
+/// Live sessions per source (doc 43 SC-02): above it the client falls back to
+/// the TCP relay, and the rest of the table stays free for others.
+const PER_IP_LIVE: usize = 64;
 const PER_IP_WINDOW: Duration = Duration::from_secs(30);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Datagrams waiting for one session task; full means dropped (29b A5).
@@ -251,6 +254,14 @@ pub fn parse_hello(pkt: &[u8]) -> Option<u8> {
         }
     }
     None
+}
+
+/// Live sessions from `ip`'s source.
+fn live_from(entries: impl Iterator<Item = IpAddr>, ip: IpAddr) -> usize {
+    let src = crate::conngate::source_key(ip);
+    entries
+        .filter(|e| crate::conngate::source_key(*e) == src)
+        .count()
 }
 
 /// Sessions opened from `ip`'s source within `PER_IP_WINDOW`. Doc 29 (29b
@@ -541,6 +552,7 @@ pub async fn serve(
     let mut sessions: HashMap<SocketAddr, Entry> = HashMap::new();
     let mut buf = vec![0u8; 2048];
     let mut last_sweep = Instant::now();
+    let mut last_refusal: Option<Instant> = None;
     loop {
         let (n, addr, local) = match udp.recv_from(&mut buf).await {
             Ok(x) => x,
@@ -582,13 +594,19 @@ pub async fn serve(
         }
         sessions.retain(|_, e| !e.tx.is_closed());
         let recent = recent_from(sessions.values().map(|e| (e.ip, e.created)), ip);
-        if sessions.len() >= MAX_SESSIONS || recent >= PER_IP_NEW {
-            log::warn!(
-                "relay udp: refusing a session from {} ({} live, {} new from it)",
-                addr,
-                sessions.len(),
-                recent
-            );
+        let live = live_from(sessions.values().map(|e| e.ip), ip);
+        if sessions.len() >= MAX_SESSIONS || recent >= PER_IP_NEW || live >= PER_IP_LIVE {
+            // Anyone can send hellos: one line a minute.
+            if last_refusal.map_or(true, |t| t.elapsed() > Duration::from_secs(60)) {
+                last_refusal = Some(Instant::now());
+                log::warn!(
+                    "relay udp: refusing a session from {} ({} live, {} from it, {} new from it; logged once a minute)",
+                    addr,
+                    sessions.len(),
+                    live,
+                    recent
+                );
+            }
             continue;
         }
         let (tx, rx) = mpsc::channel(SESSION_QUEUE);
@@ -1042,6 +1060,9 @@ mod tests {
             1
         );
         assert_eq!(recent_from(live.iter().copied(), ip("198.51.100.5")), 0);
+        let ips = || live.iter().map(|(a, _)| *a);
+        assert_eq!(live_from(ips(), ip("2001:db8:5:6::ffff")), 8);
+        assert_eq!(live_from(ips(), ip("198.51.100.4")), 1);
     }
 
     /// The same vector is asserted in QRDesk `kcp_stream.rs`

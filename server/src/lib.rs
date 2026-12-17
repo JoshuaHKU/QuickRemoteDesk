@@ -30,6 +30,7 @@ pub mod secret;
 pub mod switches;
 pub mod tls_pinned;
 pub mod update_source;
+pub mod webhook;
 #[cfg(test)]
 mod tls_tests;
 mod version;

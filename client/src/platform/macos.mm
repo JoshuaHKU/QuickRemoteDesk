@@ -313,6 +313,9 @@ static bool g_privacyModeActive = false;
 // issues with unregistering a callback from within itself, which is not explicitly
 // guaranteed to be safe by Apple documentation.
 static bool g_privacyModeShutdownRequested = false;
+// Doc 43 CP-04: privacy mode ended by itself (a display that cannot be blacked
+// out was plugged in); the Rust side asks with MacPrivacyModeTakeLost.
+static bool g_privacyModeLost = false;
 
 // Timestamp of the last display reconfiguration event (in milliseconds).
 // Used for debouncing rapid successive changes (e.g., multiple resolution changes).
@@ -478,6 +481,7 @@ static void ScheduleAsyncPrivacyModeShutdown(const char* reason) {
         if (g_privacyModeShutdownRequested && g_privacyModeActive) {
             NSLog(@"Executing deferred privacy mode shutdown");
             TurnOffPrivacyModeInternal();
+            g_privacyModeLost = true;
         }
         g_privacyModeShutdownRequested = false;
     });
@@ -828,6 +832,14 @@ static bool TurnOffPrivacyModeInternal() {
     return restoreSuccess;
 }
 
+// Whether privacy mode ended by itself since the last call.
+extern "C" bool MacPrivacyModeTakeLost() {
+    std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+    bool lost = g_privacyModeLost;
+    g_privacyModeLost = false;
+    return lost;
+}
+
 extern "C" bool MacSetPrivacyMode(bool on) {
     std::lock_guard<std::mutex> lock(g_privacyModeMutex);
     if (on) {
@@ -850,7 +862,6 @@ extern "C" bool MacSetPrivacyMode(bool on) {
         uint32_t count = (uint32_t)displays.size();
 
         uint32_t blackoutSuccessCount = 0;
-        uint32_t blackoutAttemptCount = 0;
 
         for (uint32_t i = 0; i < count; i++) {
             CGDirectDisplayID d = displays[i];
@@ -899,7 +910,6 @@ extern "C" bool MacSetPrivacyMode(bool on) {
                 uint32_t capacity = CGDisplayGammaTableCapacity(d);
                 if (capacity > 0) {
                     std::vector<CGGammaValue> zeros(capacity, 0.0f);
-                    blackoutAttemptCount++;
                     CGError error = CGSetDisplayTransferByTable(d, capacity, zeros.data(), zeros.data(), zeros.data());
                     if (error != kCGErrorSuccess) {
                         NSLog(@"MacSetPrivacyMode: Failed to blackout display (ID: %u, UUID: %s, error: %d)", (unsigned)d, uuid.c_str(), error);
@@ -912,9 +922,10 @@ extern "C" bool MacSetPrivacyMode(bool on) {
             }
         }
         
-        // Return false if any display failed to blackout - privacy mode requires ALL displays to be blacked out
-        if (blackoutAttemptCount > 0 && blackoutSuccessCount < blackoutAttemptCount) {
-            NSLog(@"MacSetPrivacyMode: Failed to blackout all displays (%u/%u succeeded)", blackoutSuccessCount, blackoutAttemptCount);
+        // Return false if any display failed to blackout - privacy mode requires ALL displays to be blacked out.
+        // Doc 43 CP-04: counted against the displays present, so one without a usable gamma table fails too.
+        if (blackoutSuccessCount < count) {
+            NSLog(@"MacSetPrivacyMode: Failed to blackout all displays (%u/%u succeeded)", blackoutSuccessCount, count);
             // Clean up: unregister callback and disable event tap since we're failing
             CGDisplayRemoveReconfigurationCallback(DisplayReconfigurationCallback, NULL);
             TeardownEventTapOnMainThread();
@@ -929,6 +940,7 @@ extern "C" bool MacSetPrivacyMode(bool on) {
         }
         
         g_privacyModeActive = true;
+        g_privacyModeLost = false;
         return true;
 
     } else {

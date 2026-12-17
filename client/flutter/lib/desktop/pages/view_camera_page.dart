@@ -10,6 +10,7 @@ import 'package:flutter_hbb/models/state_model.dart';
 
 import '../../consts.dart';
 import '../../common/widgets/overlay.dart';
+import '../../common/widgets/qrd_diag_panel.dart';
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/toolbar.dart';
@@ -76,6 +77,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   String keyboardMode = "legacy";
   bool _isWindowBlur = false;
   final _cursorOverImage = false.obs;
+  DateTime _enteredAt = DateTime(0);
   final _uniqueKey = UniqueKey();
 
   var _blockableOverlayState = BlockableOverlayState();
@@ -128,7 +130,6 @@ class _ViewCameraPageState extends State<ViewCameraPage>
 
     _ffi.ffiModel.updateEventListener(sessionId, widget.id);
     if (!isWeb) bind.pluginSyncUi(syncTo: kAppTypeDesktopRemote);
-    _ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
     _ffi.dialogManager.loadMobileActionsOverlayVisible();
     DesktopMultiWindow.addListener(this);
     // if (!_isCustomCursorInited) {
@@ -153,6 +154,13 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   @override
   void onWindowBlur() {
     super.onWindowBlur();
+    // On X11 grabbing the keyboard as the pointer enters the picture also
+    // arrives here as a blur; nobody left the window then.
+    if (!isLinux ||
+        DateTime.now().difference(_enteredAt) >
+            const Duration(milliseconds: 500)) {
+      _ffi.qualityMonitorModel.closePopup();
+    }
     // On windows, we use `focus` way to handle keyboard better.
     // Now on Linux, there's some rdev issues which will break the input.
     // We disable the `focus` way for non-Windows temporarily.
@@ -363,6 +371,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   }
 
   void enterView(PointerEnterEvent evt) {
+    _enteredAt = DateTime.now();
     _cursorOverImage.value = true;
     _firstEnterImage.value = true;
     if (_onEnterOrLeaveImage4Toolbar != null) {
@@ -468,14 +477,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
       }))
     ];
 
-    paints.add(
-      Positioned(
-        bottom: 12,
-        right: 12,
-        child: _buildRawTouchAndPointerRegion(
-            QualityMonitor(_ffi.qualityMonitorModel), null, null),
-      ),
-    );
+    paints.add(Positioned.fill(child: QrdPanelLayer(ffi: _ffi)));
     return Stack(
       children: paints,
     );

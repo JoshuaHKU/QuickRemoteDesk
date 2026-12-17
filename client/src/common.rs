@@ -27,7 +27,7 @@ use hbb_common::{
     rendezvous_proto::*,
     socket_client,
     sodiumoxide::crypto::{box_, secretbox, sign},
-    timeout,
+    tcp, timeout,
     tls::{get_cached_tls_accept_invalid_cert, get_cached_tls_type, upsert_tls_cache, TlsType},
     tokio::{
         self,
@@ -2335,13 +2335,62 @@ pub fn get_rs_pk(str_base64: &str) -> Option<sign::PublicKey> {
 }
 
 pub fn decode_id_pk(signed: &[u8], key: &sign::PublicKey) -> ResultType<(String, [u8; 32])> {
+    decode_id_pk_enc(signed, key).map(|(id, pk, _)| (id, pk))
+}
+
+/// [`decode_id_pk`] with the session encryption version the device offers.
+pub fn decode_id_pk_enc(
+    signed: &[u8],
+    key: &sign::PublicKey,
+) -> ResultType<(String, [u8; 32], u32)> {
     let res = IdPk::parse_from_bytes(
         &sign::verify(signed, key).map_err(|_| anyhow!("Signature mismatch"))?,
     )?;
     if let Some(pk) = get_pk(&res.pk) {
-        Ok((res.id, pk))
+        Ok((res.id, pk, res.qrd_enc))
     } else {
         bail!("Wrong their public length");
+    }
+}
+
+/// Doc 44, the controller's half: makes the session key for the device that sent
+/// `signed_id` (verified; `their_pk` and `offered` come from it). Send the
+/// message as it is, then use the encryption.
+pub fn qrd_session_key(
+    signed_id: &[u8],
+    their_pk: [u8; 32],
+    offered: u32,
+) -> ResultType<(PublicKey, tcp::Encrypt)> {
+    let (asymmetric_value, symmetric_value, key) = create_symmetric_key_msg(their_pk);
+    let v2 = offered >= tcp::QRD_ENC_VERSION;
+    let enc = if v2 {
+        tcp::Encrypt::new_v2(key, &[signed_id, &asymmetric_value, &symmetric_value], true)?
+    } else {
+        tcp::Encrypt::new(key)
+    };
+    Ok((
+        PublicKey {
+            asymmetric_value,
+            symmetric_value,
+            qrd_enc: if v2 { tcp::QRD_ENC_VERSION } else { 0 },
+            ..Default::default()
+        },
+        enc,
+    ))
+}
+
+/// The controlled side's half: `signed_id` is what it sent, `answer` came back.
+pub fn qrd_accept_session_key(
+    signed_id: &[u8],
+    answer: &PublicKey,
+    our_sk: &box_::SecretKey,
+) -> ResultType<tcp::Encrypt> {
+    let (asym, sym) = (&answer.asymmetric_value, &answer.symmetric_value);
+    let key = tcp::Encrypt::decode(sym, asym, our_sk)?;
+    if answer.qrd_enc >= tcp::QRD_ENC_VERSION {
+        tcp::Encrypt::new_v2(key, &[signed_id, asym, sym], false)
+    } else {
+        Ok(tcp::Encrypt::new(key))
     }
 }
 
@@ -2586,6 +2635,22 @@ fn read_custom_client_upstream(config: &str) {
                 .insert(k, v.to_owned());
         };
     }
+}
+
+/// Doc 43 FL-03: a random code in this user's local settings. The command line
+/// puts it in the `qrdesk://` link it hands to the running window; a web page
+/// does not know it, so the window asks before it opens a link without it.
+/// `create`: make one if there is none (the main window does, whose settings
+/// are the ones compared).
+pub fn qrd_link_code(create: bool) -> String {
+    const KEY: &str = "qrd-link-code";
+    let code = LocalConfig::get_option(KEY);
+    if !code.is_empty() || !create {
+        return code;
+    }
+    let code = uuid::Uuid::new_v4().simple().to_string();
+    LocalConfig::set_option(KEY.to_owned(), code.clone());
+    code
 }
 
 #[inline]
@@ -3403,6 +3468,10 @@ mod tests {
 /// it as "restarting remote device": keeps the last frame and reconnects.
 pub const QRD_CLOSE_HOST_RESTARTING: &str = "qrd-host-restarting";
 
+/// Doc 45: close reason when somebody at the host pressed the desktop's "stop sharing" button.
+/// Older controllers show it as it is and, because of "manually", do not retry.
+pub const QRD_CLOSE_STOPPED_LOCALLY: &str = "Sharing was stopped manually on the remote device";
+
 #[cfg(test)]
 mod qrd_protocol_version_tests {
     use super::PROTOCOL_VERSION;
@@ -3475,5 +3544,88 @@ mod qrd_custom_client_tests {
         // app-name and the server here.
         super::read_custom_client("eyJhcHAtbmFtZSI6IkV2aWwifQ==");
         assert_eq!(crate::get_app_name(), name);
+    }
+}
+
+#[cfg(test)]
+mod qrd_enc_handshake_tests {
+    use super::*;
+
+    struct Sides {
+        signed: Vec<u8>,
+        their_pk: [u8; 32],
+        offered: u32,
+        sk: box_::SecretKey,
+    }
+
+    /// What the controller reads from a device offering `offers`.
+    fn device(offers: u32) -> Sides {
+        let (pk, sk) = sign::gen_keypair();
+        let (bpk, bsk) = box_::gen_keypair();
+        let signed = sign::sign(
+            &IdPk {
+                id: "123456789".into(),
+                pk: bpk.0.to_vec().into(),
+                qrd_enc: offers,
+                ..Default::default()
+            }
+            .write_to_bytes()
+            .unwrap(),
+            &sk,
+        );
+        let mut bad = signed.clone();
+        *bad.last_mut().unwrap() ^= 1; // the version is the last byte
+        assert!(
+            decode_id_pk_enc(&bad, &pk).is_err(),
+            "covered by the signature"
+        );
+        let (_, their_pk, offered) = decode_id_pk_enc(&signed, &pk).unwrap();
+        Sides {
+            signed,
+            their_pk,
+            offered,
+            sk: bsk,
+        }
+    }
+
+    fn talk(c: &mut tcp::Encrypt, d: &mut tcp::Encrypt) -> bool {
+        let mut one = |a: &mut tcp::Encrypt, b: &mut tcp::Encrypt| {
+            let mut f = hbb_common::bytes::BytesMut::from(&a.enc(b"hello")[..]);
+            b.dec(&mut f).is_ok() && &f[..] == b"hello"
+        };
+        one(c, d) && one(d, c)
+    }
+
+    #[test]
+    fn qrd_enc_both_new() {
+        let d = device(2);
+        let (answer, mut c) = qrd_session_key(&d.signed, d.their_pk, d.offered).unwrap();
+        let mut s = qrd_accept_session_key(&d.signed, &answer, &d.sk).unwrap();
+        assert_eq!((c.version(), s.version()), (2, 2));
+        assert!(talk(&mut c, &mut s));
+    }
+
+    #[test]
+    fn qrd_enc_old_peers_use_version_1() {
+        // An old device: no offer. An old controller: ignores it.
+        for (offers, seen) in [(0, 0), (2, 0)] {
+            let d = device(offers);
+            let (answer, mut c) = qrd_session_key(&d.signed, d.their_pk, seen).unwrap();
+            assert_eq!(answer.qrd_enc, 0);
+            let mut s = qrd_accept_session_key(&d.signed, &answer, &d.sk).unwrap();
+            assert_eq!((c.version(), s.version()), (1, 1));
+            assert!(talk(&mut c, &mut s));
+        }
+    }
+
+    /// Taking the version out of the (unsigned) answer ends the connection; it
+    /// does not get version 1.
+    #[test]
+    fn qrd_enc_stripped_answer_is_no_downgrade() {
+        let d = device(2);
+        let (mut answer, mut c) = qrd_session_key(&d.signed, d.their_pk, d.offered).unwrap();
+        answer.qrd_enc = 0;
+        let mut s = qrd_accept_session_key(&d.signed, &answer, &d.sk).unwrap();
+        assert!(!talk(&mut c, &mut s));
     }
 }

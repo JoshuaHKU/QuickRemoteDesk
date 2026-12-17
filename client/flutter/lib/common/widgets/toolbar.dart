@@ -910,17 +910,20 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
   final sessionId = ffi.sessionId;
   final isDefaultConn = ffi.connType == ConnType.defaultConn;
 
-  // show quality monitor
-  final option = 'show-quality-monitor';
-  v.add(TToggleMenu(
-      value: bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option),
-      onChanged: (value) async {
-        if (value == null) return;
-        await bind.sessionToggleOption(sessionId: sessionId, value: option);
-        ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
-      },
-      tag: 'quality_monitor',
-      child: Text(translate('qrd_show_quality_details'))));
+  // show quality monitor; the desktop has the connection panel instead
+  if (!(isDesktop || isWebDesktop)) {
+    final option = 'show-quality-monitor';
+    v.add(TToggleMenu(
+        value:
+            bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option),
+        onChanged: (value) async {
+          if (value == null) return;
+          await bind.sessionToggleOption(sessionId: sessionId, value: option);
+          ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+        },
+        tag: 'quality_monitor',
+        child: Text(translate('qrd_show_quality_details'))));
+  }
   // legacy 1.9: let the host lower its capture resolution on a slow link
   // (unchecked: it keeps the resolution and lowers the frame rate instead).
   if (isDefaultConn) {

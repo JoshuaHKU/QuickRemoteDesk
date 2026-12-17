@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 extern "C" {
     fn MacSetPrivacyMode(on: bool) -> bool;
+    /// True once after privacy was given up because a screen could not be covered.
+    fn MacPrivacyModeTakeLost() -> bool;
     // legacy 1.6.0 (src/platform/macos.mm, macos_qrd.m).
     fn MacSetPrivacyUseGamma(use_gamma: bool);
     fn fr_privacy_physical_count() -> u32;
@@ -63,6 +65,11 @@ impl PrivacyModeImpl {
             std::thread::sleep(std::time::Duration::from_millis(400));
         }
     }
+}
+
+/// Doc 43 CP-04: the native side ended privacy mode by itself (once per time).
+pub fn take_lost() -> bool {
+    unsafe { MacPrivacyModeTakeLost() }
 }
 
 impl PrivacyMode for PrivacyModeImpl {

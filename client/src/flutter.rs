@@ -228,6 +228,19 @@ pub struct FlutterHandler {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     hooks: Arc<RwLock<HashMap<String, SessionHook>>>,
     use_texture_render: Arc<AtomicBool>,
+    /// Doc 38 B: copies frames for the AI that operates the session.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub qrd_tap: Arc<crate::qrd_mcp::frame::Tap>,
+}
+
+/// What the AI tools need to know of the host.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub struct QrdPeer {
+    pub hostname: String,
+    pub platform: String,
+    pub displays: Vec<DisplayInfo>,
+    /// The display shown in the window.
+    pub current: usize,
 }
 
 impl Default for FlutterHandler {
@@ -241,6 +254,8 @@ impl Default for FlutterHandler {
             use_texture_render: Arc::new(
                 AtomicBool::new(crate::ui_interface::use_texture_render()),
             ),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            qrd_tap: Default::default(),
         }
     }
 }
@@ -834,6 +849,10 @@ impl InvokeUiSession for FlutterHandler {
         self.push_event("qrd_path_changed", &[("kind", kind), ("path", path)], &[]);
     }
 
+    fn qrd_encryption(&self, state: &str) {
+        self.push_event("qrd_encryption", &[("v", state)], &[]);
+    }
+
     fn set_fingerprint(&self, fingerprint: String) {
         self.push_event("fingerprint", &[("fingerprint", &fingerprint)], &[]);
     }
@@ -952,6 +971,8 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+        // First: the renderers below may swap the buffer away or skip the frame.
+        self.qrd_tap.offer(display, rgba);
         let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
         self.on_rgba_flutter_texture_render(use_texture_render, display, rgba);
         if !use_texture_render {
@@ -968,6 +989,7 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(feature = "vram")]
     fn on_texture(&self, display: usize, texture: *mut c_void) {
+        self.qrd_tap.offer_gpu(display);
         if !self.use_texture_render.load(Ordering::Relaxed) {
             return;
         }
@@ -1276,6 +1298,23 @@ impl InvokeUiSession for FlutterHandler {
 }
 
 impl FlutterHandler {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn qrd_peer(&self) -> QrdPeer {
+        let shown = self
+            .session_handlers
+            .read()
+            .unwrap()
+            .values()
+            .find_map(|h| h.displays.first().copied());
+        let p = self.peer_info.read().unwrap();
+        QrdPeer {
+            hostname: p.hostname.clone(),
+            platform: p.platform.clone(),
+            displays: p.displays.clone(),
+            current: shown.unwrap_or(p.current_display.max(0) as usize),
+        }
+    }
+
     #[inline]
     fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
         // Give a chance for plugins or etc to hook a rgba data.
@@ -2107,6 +2146,22 @@ pub mod connection_manager {
                 &[("id", &id.to_string()), ("kinds", &kinds.to_string())],
             );
         }
+
+        fn qrd_permissions(&self, client: &crate::ui_cm_interface::Client) {
+            let client_json = serde_json::to_string(&client).unwrap_or("".into());
+            self.push_event("qrd_cm_permissions", &[("client", &client_json)]);
+        }
+
+        fn qrd_show(&self, id: i32, chat: bool, refused: bool) {
+            self.push_event(
+                "qrd_cm_show",
+                &[
+                    ("id", &id.to_string()),
+                    ("chat", &chat.to_string()),
+                    ("refused", &refused.to_string()),
+                ],
+            );
+        }
     }
 
     impl FlutterHandler {
@@ -2524,6 +2579,21 @@ pub fn session_on_waiting_for_image_dialog_show(session_id: SessionID) {
 #[derive(Clone)]
 pub enum SessionHook {
     OnSessionRgba(fn(String, &mut scrap::ImageRgb)),
+}
+
+/// Doc 38 B: takes the answer to a screenshot that the AI tools asked for; false if it is
+/// another one.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn qrd_agent_screenshot(peer: &str, sid: &str, png: &bytes::Bytes) -> bool {
+    let Some(display) = crate::qrd_mcp::screenshot_display(sid) else {
+        return false;
+    };
+    if let Some(s) = sessions::get_session_by_peer_id(peer.to_owned(), ConnType::DEFAULT_CONN) {
+        let (tap, png) = (s.ui_handler.qrd_tap.clone(), png.clone());
+        // Not on the session's network thread.
+        hbb_common::tokio::task::spawn_blocking(move || tap.put_png(display, &png));
+    }
+    true
 }
 
 #[inline]

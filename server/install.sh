@@ -79,19 +79,30 @@ if ! id "$USER_NAME" >/dev/null 2>&1; then
 fi
 run mkdir -p "$ROOT"/{bin,data,tls,logs,backup}
 run chown root:root "$ROOT" "$ROOT/bin"
-run chown -R "$USER_NAME:$USER_NAME" "$ROOT/data" "$ROOT/logs" "$ROOT/backup"
+run chown -R "$USER_NAME:$USER_NAME" "$ROOT/data" "$ROOT/backup"
 run chmod 750 "$ROOT/data" "$ROOT/backup"
 run chown root:"$USER_NAME" "$ROOT/tls"
 run chmod 750 "$ROOT/tls"
-# logrotate rotates these as $USER_NAME (su in qrdeskserver.logrotate), so they
-# must be its files; systemd would create missing ones as root.
+# Doc 43 (SA-01): systemd opens the units' StandardOutput=append: files as root
+# and follows links, so the service account must not be able to swap them: logs/
+# is root's, not writable by it. The services write through the open files and
+# logrotate runs as root (safe, as nobody else can place files there).
+run chown root:"$USER_NAME" "$ROOT/logs"
+run chmod 750 "$ROOT/logs"
+# What an earlier layout let the account leave there (links, extra names of
+# other files) is not touched, only reported.
+if [ -d "$ROOT/logs" ]; then
+  ODD="$(find "$ROOT/logs" -mindepth 1 \( ! -type f -o -links +1 \) -print | head -5)"
+  if [ -n "$ODD" ]; then
+    echo "refusing: $ROOT/logs holds something other than plain log files:" >&2
+    echo "$ODD" >&2; exit 1
+  fi
+fi
 for f in QRDeskServer.log QRDeskServer.error QRDeskRelay.log QRDeskRelay.error; do
   if [ -e "$ROOT/logs/$f" ] || [ -L "$ROOT/logs/$f" ]; then
     if [ -L "$ROOT/logs/$f" ] || [ ! -f "$ROOT/logs/$f" ]; then
       echo "refusing: $ROOT/logs/$f is not a regular file" >&2; exit 1
     fi
-    # -h: change the link itself should the file be swapped for a symlink
-    # after the check above (logs/ belongs to the service account).
     run chown -h "$USER_NAME:$USER_NAME" "$ROOT/logs/$f"
   else
     run install -o "$USER_NAME" -g "$USER_NAME" -m 0640 /dev/null "$ROOT/logs/$f"

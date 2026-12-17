@@ -12,6 +12,7 @@ pub struct Capturer {
     inner: Option<sck::Capturer>,
     frame: Arc<Mutex<Option<sck::Frame>>>,
     display_id: u32,
+    last_frame_at: Option<std::time::Instant>,
 }
 
 /// QRDesk b27 (07 §4 item 10): a capturer dropped for a rebuild is parked
@@ -93,6 +94,7 @@ impl Capturer {
                     inner: Some(p.inner),
                     frame: p.frame,
                     display_id,
+                    last_frame_at: None,
                 });
             }
         }
@@ -117,6 +119,7 @@ impl Capturer {
             inner: Some(inner),
             frame,
             display_id,
+            last_frame_at: None,
         })
     }
 
@@ -168,6 +171,7 @@ impl crate::TraitCapturer for Capturer {
                     }
                     Some(mut frame) => {
                         frame.surface_to_bgra(self.height());
+                        self.last_frame_at = Some(frame.arrived());
                         Ok(Frame::PixelBuffer(PixelBuffer {
                             frame,
                             data: PhantomData,
@@ -195,6 +199,14 @@ impl crate::TraitCapturer for Capturer {
 
             Err(TryLockError::Poisoned(..)) => Err(io::ErrorKind::Other.into()),
         }
+    }
+
+    fn last_frame_at(&self) -> Option<std::time::Instant> {
+        self.last_frame_at
+    }
+
+    fn backend(&self) -> crate::CaptureBackend {
+        crate::CaptureBackend::Sck
     }
 }
 

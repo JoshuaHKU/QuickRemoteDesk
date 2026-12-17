@@ -128,6 +128,37 @@ message QrdEncodeMs {
   uint32 avg_us = 2;
   uint32 max_us = 3;
   uint32 frames = 4;
+  // Doc 38 A.3.1: averages per stage. `avg_us` stays encode + recording +
+  // queueing for older controllers; enc_us = 0 means an older host.
+  uint32 cap_wait_us = 5;
+  uint32 conv_us = 6;
+  uint32 enc_us = 7;
+  uint32 queue_us = 8;
+  uint32 cap_wait_max_us = 9;
+  // Frames that came from the capture; the rest repeat the last one.
+  uint32 new_frames = 10;
+  QrdCapture capture = 11;
+  uint32 encoder = 12;  // 1 software, 2 hardware, 0 not told
+}
+
+enum QrdCapture {
+  QRD_CAP_UNKNOWN = 0;
+  QRD_CAP_SCK = 1;
+  QRD_CAP_QUARTZ = 2;
+  QRD_CAP_DXGI = 3;
+  QRD_CAP_GDI = 4;
+  QRD_CAP_MUTTER = 5;
+  QRD_CAP_PORTAL = 6;
+  QRD_CAP_X11 = 7;
+  QRD_CAP_DRM = 8;
+}
+
+// Doc 38 A.3.3: answer to a MouseEvent with qrd_seq, sent once it was injected.
+message QrdInputEcho {
+  uint32 seq = 1;
+  uint32 queue_us = 2;   // received -> injection starts
+  uint32 inject_us = 3;  // the injection call
+  bool handed_over = 4;  // passed to another process; inject_us is not the real injection
 }
 
 // D2 (design 03 §6.2, §11): the host tells the controller why it changed the
@@ -252,6 +283,8 @@ message MouseEvent {
   sint32 x = 2;
   sint32 y = 3;
   repeated ControlKey modifiers = 4;
+  // Doc 38 A.3.3: 0 = no QrdInputEcho wanted.
+  uint32 qrd_seq = 1000;
 }
 
 enum KeyboardMode{
@@ -758,6 +791,9 @@ message OptionMessage {
   // display, `width << 16 | height`; the host encodes no larger. 0 = not set,
   // negative = no limit (original size, several displays).
   int32 qrd_view_size = 1002;
+  // QRDesk (doc 38 B): an AI assistant on the controller's side operates the session.
+  // Tells the host's user and its audit; no security boundary.
+  BoolOption qrd_agent = 1003;
 }
 
 message TestDelay {
@@ -928,6 +964,7 @@ message Misc {
     QrdEncodeMs qrd_encode_ms = 1004;
     // D4: log out the user session on the host (qrd_logout.rs); restart permission.
     bool qrd_logout = 1005;
+    QrdInputEcho qrd_input_echo = 1006;
   }
 }
 

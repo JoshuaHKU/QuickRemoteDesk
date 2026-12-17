@@ -616,6 +616,7 @@ async fn data_endpoints_are_read_only_and_redacted() {
         .clone();
     assert_eq!(a["devices"], 1);
     assert_eq!(a["channels"][0]["host"], "bark.example.net");
+    assert_eq!(a["channels"][0]["signed"], false);
     let b0 = v["items"]
         .as_array()
         .unwrap()

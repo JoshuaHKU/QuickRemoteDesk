@@ -179,6 +179,12 @@ class _HostState extends State<_Host> with AutomaticKeepAliveClientMixin {
     return _Card(title: 'qrd_security_extras', children: [
       _OptionCheckBox(context, 'qrd_opt_wake_proxy', 'qrd-wake-proxy',
           enabled: enabled),
+      // Doc 38 B.7.
+      _OptionCheckBox(context, 'qrd_opt_allow_agent', kOptQrdAllowAgent,
+          enabled: enabled,
+          optGetter: () =>
+              bind.mainGetOptionSync(key: kOptQrdAllowAgent) != 'N',
+          optSetter: (k, v) => bind.mainSetOption(key: k, value: v ? '' : 'N')),
       if (isMacOS)
         _OptionCheckBox(
             context, 'qrd_opt_lock_on_end', 'qrd-privacy-lock-on-end',

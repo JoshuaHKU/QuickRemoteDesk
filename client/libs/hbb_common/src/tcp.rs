@@ -4,7 +4,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use protobuf::Message;
 use sodiumoxide::crypto::{
-    box_,
+    box_, generichash,
     secretbox::{self, Key, Nonce},
 };
 use std::{
@@ -24,8 +24,37 @@ use tokio_util::codec::Framed;
 pub trait TcpStreamTrait: AsyncRead + AsyncWrite + Unpin {}
 pub struct DynTcpStream(pub Box<dyn TcpStreamTrait + Send + Sync>);
 
+/// Session encryption: XSalsa20-Poly1305 with a frame counter as the nonce.
+///
+/// Version 1 (upstream) uses one key both ways, so frame n of one direction and
+/// frame n of the other share key and nonce. Version 2 (doc 44) has a key per
+/// direction and refuses frames too short to carry a tag.
 #[derive(Clone)]
-pub struct Encrypt(pub Key, pub u64, pub u64);
+pub struct Encrypt {
+    /// The key agreed in the handshake. Version 2 only derives keys from it.
+    base: Key,
+    tx: Key,
+    rx: Key,
+    v2: bool,
+    /// Frames sealed and opened so far: the last nonce used each way.
+    pub sent: u64,
+    pub received: u64,
+}
+
+/// The session encryption version this build offers (`IdPk.qrd_enc`).
+pub const QRD_ENC_VERSION: u32 = 2;
+
+/// Largest piece of tunnel data sealed as one frame.
+const TUNNEL_CHUNK: usize = 256 * 1024;
+pub(crate) fn tunnel_chunks(mut b: Bytes) -> impl Iterator<Item = Bytes> {
+    std::iter::from_fn(move || {
+        if b.is_empty() {
+            return None;
+        }
+        let n = b.len().min(TUNNEL_CHUNK);
+        Some(b.split_to(n))
+    })
+}
 
 pub struct FramedStream(
     pub Framed<DynTcpStream, BytesCodec>,
@@ -246,7 +275,16 @@ impl FramedStream {
     }
 
     pub fn set_key(&mut self, key: Key) {
-        self.2 = Some(Encrypt::new(key));
+        self.set_encrypt(Encrypt::new(key));
+    }
+
+    pub fn set_encrypt(&mut self, enc: Encrypt) {
+        self.2 = Some(enc);
+    }
+
+    /// The session encryption version in use; 0 = none.
+    pub fn enc_version(&self) -> u32 {
+        self.2.as_ref().map_or(0, |e| e.version())
     }
 
     fn get_nonce(seqnum: u64) -> Nonce {
@@ -344,16 +382,67 @@ impl<R: AsyncRead + AsyncWrite + Unpin> TcpStreamTrait for R {}
 
 impl Encrypt {
     pub fn new(key: Key) -> Self {
-        Self(key, 0, 0)
+        Self {
+            base: key.clone(),
+            tx: key.clone(),
+            rx: key,
+            v2: false,
+            sent: 0,
+            received: 0,
+        }
     }
 
+    /// Version 2 (doc 44 §4.2). `transcript`: the handshake values both ends saw,
+    /// in order (`SignedId.id`, the controller's public key, the sealed key).
+    pub fn new_v2(key: Key, transcript: &[&[u8]], controller: bool) -> ResultType<Self> {
+        let hash = |key: Option<&[u8]>, parts: &[&[u8]]| -> ResultType<Vec<u8>> {
+            let e = |_| anyhow::anyhow!("Handshake failed: key derivation");
+            let mut st = generichash::State::new(Some(secretbox::KEYBYTES), key).map_err(e)?;
+            for p in parts {
+                st.update(p).map_err(e)?;
+            }
+            Ok(st.finalize().map_err(e)?.as_ref().to_vec())
+        };
+        let t = hash(None, transcript)?;
+        let derive = |label: &[u8]| -> ResultType<Key> {
+            Key::from_slice(&hash(Some(&key.0), &[label, &t])?)
+                .context("Handshake failed: key derivation")
+        };
+        let c2s = derive(b"qrd-enc-2 c2s")?;
+        let s2c = derive(b"qrd-enc-2 s2c")?;
+        let (tx, rx) = if controller { (c2s, s2c) } else { (s2c, c2s) };
+        Ok(Self {
+            base: key,
+            tx,
+            rx,
+            v2: true,
+            sent: 0,
+            received: 0,
+        })
+    }
+
+    pub fn version(&self) -> u32 {
+        if self.v2 {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// The key agreed in the handshake, to derive other keys from (qrd_mig).
+    pub(crate) fn base_key(&self) -> &[u8] {
+        &self.base.0
+    }
+
+    /// Empty frames are keep-alives and pass as they are; version 1 let 1-byte frames pass
+    /// too, and has to for older peers.
     pub fn dec(&mut self, bytes: &mut BytesMut) -> Result<(), Error> {
-        if bytes.len() <= 1 {
+        if bytes.is_empty() || (bytes.len() == 1 && !self.v2) {
             return Ok(());
         }
-        self.2 += 1;
-        let nonce = FramedStream::get_nonce(self.2);
-        match secretbox::open(bytes, &nonce, &self.0) {
+        self.received += 1;
+        let nonce = FramedStream::get_nonce(self.received);
+        match secretbox::open(bytes, &nonce, &self.rx) {
             Ok(res) => {
                 bytes.clear();
                 bytes.put_slice(&res);
@@ -364,9 +453,9 @@ impl Encrypt {
     }
 
     pub fn enc(&mut self, data: &[u8]) -> Vec<u8> {
-        self.1 += 1;
-        let nonce = FramedStream::get_nonce(self.1);
-        secretbox::seal(&data, &nonce, &self.0)
+        self.sent += 1;
+        let nonce = FramedStream::get_nonce(self.sent);
+        secretbox::seal(data, &nonce, &self.tx)
     }
 
     pub fn decode(
@@ -420,5 +509,81 @@ mod notsent_tests {
         };
         assert_eq!(r, 0);
         assert_eq!(v, NOTSENT_LOWAT);
+    }
+}
+
+#[cfg(test)]
+mod qrd_enc_tests {
+    use super::*;
+
+    fn pair() -> (Encrypt, Encrypt) {
+        let t: [&[u8]; 3] = [b"signed id", &[1; 32], &[2; 48]];
+        let k = Key([7; 32]);
+        (
+            Encrypt::new_v2(k.clone(), &t, true).unwrap(),
+            Encrypt::new_v2(k, &t, false).unwrap(),
+        )
+    }
+
+    fn open(e: &mut Encrypt, ct: &[u8]) -> Option<Vec<u8>> {
+        let mut b = BytesMut::from(ct);
+        e.dec(&mut b).ok().map(|_| b.to_vec())
+    }
+
+    #[test]
+    fn qrd_enc_v2_has_a_key_per_direction() {
+        let (mut c, mut s) = pair();
+        assert_eq!(c.version(), 2);
+        for i in 0..3u8 {
+            let up = c.enc(&[i; 40]);
+            let down = s.enc(&[i; 40]);
+            // Same plaintext, same counter: version 1 gives the same bytes.
+            assert_ne!(up, down);
+            assert_eq!(open(&mut s, &up).unwrap(), [i; 40]);
+            assert_eq!(open(&mut c, &down).unwrap(), [i; 40]);
+        }
+        // A frame sent back to its sender, and one for version 1.
+        let (mut c, _) = pair();
+        let ct = c.enc(b"hello");
+        assert!(open(&mut c, &ct).is_none());
+        assert!(open(&mut Encrypt::new(Key([7; 32])), &ct).is_none());
+        let mut v1 = Encrypt::new(Key([7; 32]));
+        assert_eq!(v1.enc(b"x"), Encrypt::new(Key([7; 32])).enc(b"x"));
+    }
+
+    #[test]
+    fn qrd_enc_v2_depends_on_the_handshake() {
+        let (mut c, _) = pair();
+        let t: [&[u8]; 3] = [b"signed ie", &[1; 32], &[2; 48]];
+        let mut other = Encrypt::new_v2(Key([7; 32]), &t, false).unwrap();
+        assert!(open(&mut other, &c.enc(b"hello")).is_none());
+    }
+
+    #[test]
+    fn qrd_enc_short_frames() {
+        for n in 1..16 {
+            assert!(open(&mut pair().0, &vec![0u8; n]).is_none(), "{n}");
+        }
+        assert_eq!(open(&mut pair().0, &[]).unwrap(), b"");
+        // Version 1 as it always was.
+        assert_eq!(open(&mut Encrypt::new(Key([7; 32])), &[5]).unwrap(), [5]);
+    }
+
+    /// Fixed input, fixed output: the derivation is part of the protocol.
+    #[test]
+    fn qrd_enc_v2_vector() {
+        let hex = |b: Vec<u8>| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let (mut c, mut s) = pair();
+        assert_eq!(hex(c.enc(b"hi")), "556577079b60df616ec2fc8f9909901841e7");
+        assert_eq!(hex(s.enc(b"hi")), "66db1ebfc94bd361f9bfd0d55ddb8f6922fe");
+    }
+
+    #[test]
+    fn qrd_tunnel_data_is_cut_into_frames() {
+        let d: Vec<u8> = (0..TUNNEL_CHUNK * 2 + 5).map(|i| i as u8).collect();
+        let c: Vec<Bytes> = tunnel_chunks(d.clone().into()).collect();
+        assert_eq!(c.len(), 3);
+        assert_eq!(c.concat(), d);
+        assert_eq!(tunnel_chunks(Bytes::new()).count(), 0);
     }
 }

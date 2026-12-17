@@ -43,6 +43,20 @@ impl TraitCapturer for Capturer {
             Capturer::WAYLAND(d) => d.frame(timeout),
         }
     }
+
+    fn last_frame_at(&self) -> Option<std::time::Instant> {
+        match self {
+            Capturer::X11(_) => None,
+            Capturer::WAYLAND(d) => d.last_frame_at(),
+        }
+    }
+
+    fn backend(&self) -> crate::CaptureBackend {
+        match self {
+            Capturer::X11(_) => crate::CaptureBackend::X11,
+            Capturer::WAYLAND(d) => d.backend(),
+        }
+    }
 }
 
 pub enum Display {

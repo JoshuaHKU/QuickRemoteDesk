@@ -10,6 +10,8 @@ import 'package:flutter_hbb/models/state_model.dart';
 
 import '../../consts.dart';
 import '../../common/widgets/overlay.dart';
+import '../../common/widgets/qrd_agent.dart';
+import '../../common/widgets/qrd_diag_panel.dart';
 import '../../common/widgets/remote_input.dart';
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
@@ -107,6 +109,7 @@ class _RemotePageState extends State<RemotePage>
   bool _macOSExplicitFocusRequestPending = false;
   StreamSubscription<DesktopTabState>? _tabStateSubscription;
   final _cursorOverImage = false.obs;
+  DateTime _enteredAt = DateTime(0);
   late RxBool _showRemoteCursor;
   late RxBool _zoomCursor;
   late RxBool _remoteCursorMoved;
@@ -192,7 +195,6 @@ class _RemotePageState extends State<RemotePage>
 
     _ffi.ffiModel.updateEventListener(sessionId, widget.id);
     if (!isWeb) bind.pluginSyncUi(syncTo: kAppTypeDesktopRemote);
-    _ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
     _ffi.dialogManager.loadMobileActionsOverlayVisible();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       // Session option should be set after models.dart/FFI.start
@@ -472,6 +474,13 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowBlur() {
     super.onWindowBlur();
+    // On X11 grabbing the keyboard as the pointer enters the picture also
+    // arrives here as a blur; nobody left the window then.
+    if (!isLinux ||
+        DateTime.now().difference(_enteredAt) >
+            const Duration(milliseconds: 500)) {
+      _ffi.qualityMonitorModel.closePopup();
+    }
     // On windows, we use `focus` way to handle keyboard better.
     // Now on Linux, there's some rdev issues which will break the input.
     // We disable the `focus` way for Linux temporarily.
@@ -829,6 +838,7 @@ class _RemotePageState extends State<RemotePage>
   }
 
   void enterView(PointerEnterEvent evt) {
+    _enteredAt = DateTime.now();
     _ffi.canvasModel.rearmEdgeScroll();
 
     _cursorOverImage.value = true;
@@ -976,14 +986,11 @@ class _RemotePageState extends State<RemotePage>
                   zoomCursor: _zoomCursor,
                 )));
     }
-    paints.add(
-      Positioned(
-        bottom: 12,
-        right: 12,
-        child: _buildRawTouchAndPointerRegion(
-            QualityMonitor(_ffi.qualityMonitorModel), null, null),
-      ),
-    );
+    paints.add(Positioned.fill(child: QrdPanelLayer(ffi: _ffi)));
+    paints.add(Positioned.fill(
+        child: QrdAgentLayer(
+            ffi: _ffi,
+            onAsking: () => widget.tabController?.jumpToByKey(widget.id))));
     return Stack(
       children: paints,
     );

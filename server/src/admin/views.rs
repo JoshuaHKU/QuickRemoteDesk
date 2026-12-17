@@ -1111,7 +1111,7 @@ pub(super) async fn user_detail(
         .as_array()
         .map(|a| {
             a.iter()
-                .map(|c| json!({"kind": c["kind"], "host": url_host(c["url"].as_str().unwrap_or(""))}))
+                .map(|c| json!({"kind": c["kind"], "host": url_host(c["url"].as_str().unwrap_or("")), "signed": c["secret"].is_string()}))
                 .collect()
         })
         .unwrap_or_default();

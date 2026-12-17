@@ -13,7 +13,10 @@
 //! costs nothing and avoids holding a `CVPixelBuffer` lock across threads.
 
 use std::sync::{Arc, Mutex};
-use std::{ops, time::Duration};
+use std::{
+    ops,
+    time::{Duration, Instant},
+};
 
 use screencapturekit::cm::CMTime;
 use screencapturekit::cv::CVPixelBufferLockFlags;
@@ -58,9 +61,15 @@ pub struct Frame {
     /// Pixel rows of this frame. After `Capturer::set_size` a few frames of
     /// the old size can still arrive; the caller drops those by this.
     rows: usize,
+    /// When the stream delivered this frame.
+    arrived: Instant,
 }
 
 impl Frame {
+    pub fn arrived(&self) -> Instant {
+        self.arrived
+    }
+
     /// Pixel rows (the frame's height).
     pub fn rows(&self) -> usize {
         self.rows
@@ -149,6 +158,7 @@ impl<F: Fn(Frame) + Send + Sync + 'static> SCStreamOutputTrait for Output<F> {
         if of_type != SCStreamOutputType::Screen {
             return;
         }
+        let arrived = Instant::now();
 
         match sample.frame_status() {
             // Idle: the desktop is unchanged and carries no pixels. Blank/Suspended
@@ -206,6 +216,7 @@ impl<F: Fn(Frame) + Send + Sync + 'static> SCStreamOutputTrait for Output<F> {
                 pixfmt: crate::Pixfmt::NV12,
                 surface: bridge_surface(&pixel_buffer),
                 rows: y_h,
+                arrived,
             });
             return;
         }
@@ -239,6 +250,7 @@ impl<F: Fn(Frame) + Send + Sync + 'static> SCStreamOutputTrait for Output<F> {
             // BGRA is the fallback path; the zero-copy encoder wants YUV.
             surface: None,
             rows: height,
+            arrived,
         });
     }
 }

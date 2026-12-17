@@ -1390,6 +1390,16 @@ async fn notify_save_refuses_private_targets() {
     let body = json!({"channels": [{"kind": "webhook", "url": "https://8.8.8.8/hook"}]});
     let (s, v) = post_json(&t.app, "/api/qrd/notify", &body, "192.0.2.30", &h).await;
     assert_eq!(s, StatusCode::OK, "{v}");
+    // Saving again without the secret (older clients) keeps it; `rotate` replaces it.
+    let secret = v["channels"][0]["secret"].as_str().unwrap().to_owned();
+    assert!(crate::webhook::valid_secret(&secret));
+    let (_, v) = post_json(&t.app, "/api/qrd/notify", &body, "192.0.2.30", &h).await;
+    assert_eq!(v["channels"][0]["secret"], secret.as_str());
+    let body =
+        json!({"channels": [{"kind": "webhook", "url": "https://8.8.8.8/hook", "rotate": true}]});
+    let (_, v) = post_json(&t.app, "/api/qrd/notify", &body, "192.0.2.30", &h).await;
+    assert_ne!(v["channels"][0]["secret"], secret.as_str());
+    assert!(v["channels"][0].get("rotate").is_none());
 }
 
 #[tokio::test]

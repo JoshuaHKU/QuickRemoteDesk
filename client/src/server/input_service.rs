@@ -795,6 +795,31 @@ fn get_modifier_state(key: Key, en: &mut Enigo) -> bool {
     }
 }
 
+/// Answers a mouse event that carries `qrd_seq` once it was injected (doc 38 A.3.3).
+pub struct QrdEcho {
+    pub seq: u32,
+    pub received: Instant,
+    pub tx: crate::server::Sender,
+}
+
+impl QrdEcho {
+    /// `handed_over`: the elevated service does the input, so the time does not include it.
+    fn reply(&self, started: Instant, handed_over: bool) {
+        let us = |d: Duration| d.as_micros().min(u32::MAX as u128) as u32;
+        let mut misc = Misc::new();
+        misc.set_qrd_input_echo(QrdInputEcho {
+            seq: self.seq,
+            queue_us: us(started.saturating_duration_since(self.received)),
+            inject_us: us(started.elapsed()),
+            handed_over,
+            ..Default::default()
+        });
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.tx.send((Instant::now().into(), Arc::new(msg))).ok();
+    }
+}
+
 #[allow(unreachable_code)]
 pub fn handle_mouse(
     evt: &MouseEvent,
@@ -803,18 +828,33 @@ pub fn handle_mouse(
     argb: u32,
     simulate: bool,
     show_cursor: bool,
+    echo: Option<QrdEcho>,
 ) {
     #[cfg(target_os = "macos")]
     {
         // having GUI (--server has tray, it is GUI too), run main GUI thread, otherwise crash
         let evt = evt.clone();
-        QUEUE.exec_async(move || handle_mouse_(&evt, conn, username, argb, simulate, show_cursor));
+        QUEUE.exec_async(move || {
+            let started = Instant::now();
+            handle_mouse_(&evt, conn, username, argb, simulate, show_cursor);
+            if let Some(e) = echo {
+                e.reply(started, false);
+            }
+        });
         return;
     }
+    let started = Instant::now();
+    #[cfg(windows)]
+    let handed_over = crate::portable_service::client::running();
+    #[cfg(not(windows))]
+    let handed_over = false;
     #[cfg(windows)]
     crate::portable_service::client::handle_mouse(evt, conn, username, argb, simulate, show_cursor);
     #[cfg(not(windows))]
     handle_mouse_(evt, conn, username, argb, simulate, show_cursor);
+    if let Some(e) = echo {
+        e.reply(started, handed_over);
+    }
 }
 
 // to-do: merge handle_mouse and handle_pointer

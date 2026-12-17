@@ -171,6 +171,36 @@ pub struct RendezvousMediator {
     host: String,
     host_prefix: String,
     keep_alive: i32,
+    /// Nonce of the RegisterPk still to be answered; empty when there is none.
+    pk_nonce: Vec<u8>,
+    /// This server returns the nonce (doc 43 CC-08).
+    nonce_echoed: bool,
+}
+
+/// Doc 43 CC-08: whether a RegisterPkResponse answers the request sent with
+/// nonce `sent`. Anyone who can reach this device's UDP port can send one, and a
+/// forged UUID_MISMATCH would make it give up its ID. A server that does not
+/// return nonces (`echoed` false, `got` empty) is recognised by its address; a
+/// plain OK is taken from any of its addresses, as it changes nothing here. After a
+/// server went back to a version without nonces, its OK still counts.
+fn qrd_pk_answer_valid(
+    sent: &[u8],
+    got: &[u8],
+    echoed: bool,
+    from_server: bool,
+    is_ok: bool,
+) -> bool {
+    if sent.is_empty() {
+        return false;
+    }
+    if got.is_empty() {
+        return if echoed {
+            from_server && is_ok
+        } else {
+            from_server || is_ok
+        };
+    }
+    got == sent
 }
 
 /// QRDesk 1.0 b7: how often the UDP registration is
@@ -363,6 +393,8 @@ impl RendezvousMediator {
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
+            pk_nonce: Vec::new(),
+            nonce_echoed: false,
         };
 
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
@@ -412,9 +444,10 @@ impl RendezvousMediator {
             select! {
                 n = socket.next() => {
                     match n {
-                        Some(Ok((bytes, _))) => {
+                        Some(Ok((bytes, from))) => {
                             if let Ok(msg) = Message::parse_from_bytes(&bytes) {
-                                rz.handle_resp(msg.union, Sink::Framed(&mut socket, &addr), &server, &mut update_latency).await?;
+                                let from_server = qrd_is_from(&addr, &from);
+                                rz.handle_resp(msg.union, Sink::Framed(&mut socket, &addr), from_server, &server, &mut update_latency).await?;
                             } else {
                                 log::debug!("Non-protobuf message bytes received: {:?}", bytes);
                             }
@@ -482,6 +515,7 @@ impl RendezvousMediator {
         &mut self,
         msg: Option<rendezvous_message::Union>,
         sink: Sink<'_>,
+        from_server: bool,
         server: &ServerPtr,
         update_latency: &mut impl FnMut(),
     ) -> ResultType<()> {
@@ -508,6 +542,18 @@ impl RendezvousMediator {
                 }
             }
             Some(rendezvous_message::Union::RegisterPkResponse(rpr)) => {
+                if !qrd_pk_answer_valid(
+                    &self.pk_nonce,
+                    &rpr.qrd_nonce,
+                    self.nonce_echoed,
+                    from_server,
+                    rpr.result.enum_value() == Ok(register_pk_response::Result::OK),
+                ) {
+                    log::debug!("RegisterPkResponse ignored: not the answer to our request");
+                    return Ok(());
+                }
+                self.nonce_echoed |= !rpr.qrd_nonce.is_empty();
+                self.pk_nonce.clear();
                 update_latency();
                 match rpr.result.enum_value() {
                     Ok(register_pk_response::Result::OK) => {
@@ -610,6 +656,8 @@ impl RendezvousMediator {
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
+            pk_nonce: Vec::new(),
+            nonce_echoed: false,
         };
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
         let mut last_register_sent: Option<Instant> = None;
@@ -635,7 +683,7 @@ impl RendezvousMediator {
                         continue; // heartbeat
                     }
                     let msg = Message::parse_from_bytes(&bytes)?;
-                    rz.handle_resp(msg.union, Sink::Stream(&mut conn), &server, &mut update_latency).await?
+                    rz.handle_resp(msg.union, Sink::Stream(&mut conn), true, &server, &mut update_latency).await?
                 }
                 _ = timer.tick() => {
                     if SHOULD_EXIT.load(Ordering::SeqCst) {
@@ -1006,6 +1054,10 @@ impl RendezvousMediator {
         let pk = Config::get_key_pair().1;
         let uuid = hbb_common::get_uuid();
         let id = Config::get_id();
+        // Kept until answered: a slow answer to the previous attempt counts.
+        if self.pk_nonce.is_empty() {
+            self.pk_nonce = hbb_common::sodiumoxide::randombytes::randombytes(16);
+        }
         msg_out.set_register_pk(RegisterPk {
             id,
             uuid: uuid.into(),
@@ -1019,6 +1071,7 @@ impl RendezvousMediator {
             // legacy 1.8: left empty on purpose. Account binding moved to the
             // device-signed heartbeat and `/api/qrd/bind`; this message is unsigned.
             account_token: String::new(),
+            qrd_nonce: self.pk_nonce.clone().into(),
             ..Default::default()
         });
         socket.send(&msg_out).await?;
@@ -1162,6 +1215,17 @@ async fn direct_server(server: ServerPtr) {
     }
 }
 
+/// Whether a datagram `from` came from the server at `addr`. A domain name on
+/// either side means a SOCKS5 proxy, and then only the proxy can send to us.
+fn qrd_is_from(addr: &TargetAddr<'_>, from: &TargetAddr<'_>) -> bool {
+    match (addr, from) {
+        (TargetAddr::Ip(a), TargetAddr::Ip(b)) => {
+            hbb_common::try_into_v4(*a) == hbb_common::try_into_v4(*b)
+        }
+        _ => true,
+    }
+}
+
 enum Sink<'a> {
     Framed(&'a mut FramedSocket, &'a TargetAddr<'a>),
     Stream(&'a mut Stream),
@@ -1259,6 +1323,42 @@ impl Drop for CheckIfResendPk {
             Config::set_key_confirmed(false);
             log::info!("Set key_confirmed to false due to pk changed, will resend register_pk");
         }
+    }
+}
+
+#[cfg(test)]
+mod qrd_pk_answer_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_answer_to_our_request_counts() {
+        let n = [7u8; 16];
+        // (sent, got, echoed, from_server, ok) -> valid
+        assert!(qrd_pk_answer_valid(&n, &n, false, true, false));
+        assert!(qrd_pk_answer_valid(&n, &n, true, false, false));
+        assert!(!qrd_pk_answer_valid(&n, &[8u8; 16], false, true, false));
+        assert!(!qrd_pk_answer_valid(&n, &[8u8; 16], false, true, true));
+        // Nothing asked.
+        assert!(!qrd_pk_answer_valid(&[], &[], false, true, true));
+        assert!(!qrd_pk_answer_valid(&[], &n, true, true, false));
+        // An older server: by address, except a harmless OK.
+        assert!(qrd_pk_answer_valid(&n, &[], false, true, false));
+        assert!(!qrd_pk_answer_valid(&n, &[], false, false, false));
+        assert!(qrd_pk_answer_valid(&n, &[], false, false, true));
+        // Not once this server has shown that it returns nonces.
+        assert!(!qrd_pk_answer_valid(&n, &[], true, true, false));
+        // Unless it is an OK from the server's own address.
+        assert!(qrd_pk_answer_valid(&n, &[], true, true, true));
+        assert!(!qrd_pk_answer_valid(&n, &[], true, false, true));
+    }
+
+    #[test]
+    fn server_address_is_compared_in_one_form() {
+        let t = |s: &str| TargetAddr::Ip(s.parse().unwrap());
+        let a = t("198.51.100.4:21116");
+        assert!(qrd_is_from(&a, &t("[::ffff:198.51.100.4]:21116")));
+        assert!(!qrd_is_from(&a, &t("198.51.100.4:21117")));
+        assert!(!qrd_is_from(&a, &t("198.51.100.5:21116")));
     }
 }
 

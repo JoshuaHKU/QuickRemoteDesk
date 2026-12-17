@@ -22,7 +22,7 @@ U() { sudo -u qrdesk bash -c 'cd /home/QRDServer/data && exec /home/QRDServer/bi
 | 重启 | `systemctl restart QRDeskServer`（正在进行的会话不受影响：会话走点对点或中继；重启中继 `QRDeskRelay` 会断开所有中继会话） |
 | 自检 | `U doctor --host rd.example.com`（`--host` 可填域名或 IP；旧写法 `--domain` 仍可用）；从外部检查端口：`U doctor rd.example.com` |
 
-重启中继前，先确认没有正在进行的中继会话（看 `QRDeskRelay.log` 最近的配对记录，或在网页管理台“概览”看今日连接）。
+重启中继前，先确认没有正在进行的中继会话（看 `QRDeskRelay.log` 最近的配对记录，或在网页管理台首页看今日连接）。
 
 ## 2. 账号
 
@@ -59,7 +59,8 @@ U audit purge --days 90
 ```
 
 - 记录默认保留 180 天（`AUDIT_RETENTION_DAYS`），每小时清理一次。
-- 用户在客户端“设置 › 账号与安全 › 提醒”里配置推送渠道（企业微信、Bark、通用 Webhook）；告警发给设备所属账号。服务器自身的告警（证书将到期、管理台登录、管理台上的修改）发给全部管理员。
+- 用户在客户端“设置 › 账号与安全 › 提醒设置”里配置推送渠道（企业微信、Bark、通用 Webhook）；告警发给设备所属账号。服务器自身的告警（证书将到期、管理台登录、管理台上的修改）发给全部管理员。
+- 通用 Webhook 的请求带签名，格式遵循 [Standard Webhooks](https://www.standardwebhooks.com/)：请求头 `webhook-id`（同一条通知重试时不变，可用来去重）、`webhook-timestamp`、`webhook-signature`。密钥（`whsec_` 开头）在客户端的提醒设置里显示、复制或更换，交给接收方验证。以前添加的渠道在下次保存时得到密钥，在那之前发出的通知不带签名。
 - 与集群和中继有关的服务器告警：2012 主备镜像的对端不可达或已恢复（推送）、2014 集群请求被拒绝（只记录）、2015 同一设备 ID 在两台服务器上是不同的安装（推送）、2016 同一台中继 30 秒内被控制端报告连接失败 2 次（推送，同一台中继 10 分钟最多一次），见第 8.3、8.4 节。
 - 推送目的地址不能解析到私网、回环或本服务器。确需推到内网接收端时，在 `NOTIFY_ALLOW_HOSTS` 里列出主机名。
 
@@ -167,13 +168,14 @@ install -o qrdesk -g qrdesk -m 0644 $R/id_ed25519.pub $D/
 [ -f $R/release.pub ] && install -o qrdesk -g qrdesk -m 0644 $R/release.pub $D/
 [ -f $R/.env ] && install -o qrdesk -g qrdesk -m 0600 $R/.env $D/
 [ -f $R/secret.key ] && install -o qrdesk -g qrdesk -m 0600 $R/secret.key $D/
+[ -d $R/releases ] && cp -r $R/releases $D/ && chown -R qrdesk:qrdesk $D/releases
 install -o root -g qrdesk -m 0640 $R/tls/key.pem /home/QRDServer/tls/
 install -o root -g qrdesk -m 0644 $R/tls/fullchain.pem /home/QRDServer/tls/
 systemctl start QRDeskServer
 shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 ```
 
-4. 安装包从你的归档里取出，用 `release add` 重新发布（清单和签名在 `$R/releases/<平台>/<build>/`）。
+4. 备份只含清单和签名，不含安装包。把归档里的每个安装包放进 `/home/QRDServer/data/releases/<平台>/<build>/`（文件名与该目录 `manifest.json` 里的 `file` 相同），并 `chown qrdesk:qrdesk`。不能用 `release add` 重新发布：数据库里已有这些 build，会被拒绝。找不到安装包的版本用 `U release withdraw <平台> <build>` 撤回。
 
 **`id_ed25519` 必须恢复成原来那份**：它对应所有客户端里填的 Key，换了就得逐台修改客户端配置。`secret.key` 要和数据库一起恢复，否则数据库里的 DDNS Secret 解不开，要在管理台重新填。
 
@@ -182,7 +184,7 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 ## 7. 升级服务端
 
 1. 编译新版本（[build.md](build.md)），先在测试机上跑 `cargo test`。
-2. 拷贝新二进制到 `/home/QRDServer/bin/`（先备份旧的）。
+2. 拷贝新二进制到 `/home/QRDServer/bin/`（先备份旧的）。从 v1.0.3 或更早版本手工升级时，还要改日志目录并换上新的 logrotate 文件：`chown root:qrdesk /home/QRDServer/logs && chmod 750 /home/QRDServer/logs`，再 `cp server/systemd/qrdeskserver.logrotate /etc/logrotate.d/qrdeskserver`。
 3. `systemctl restart QRDeskServer`；中继有改动时，确认没有中继会话后再 `systemctl restart QRDeskRelay`。
 4. `U doctor --host rd.example.com`，并看日志里有没有 `ERROR`。
 
@@ -198,13 +200,13 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 - 兼容开关的默认值是最严格的：`QRD_LOGIN_PLAIN=N`（登录必须加密）、`QRD_RDV_ONLY=Y`（信令只认登录时签发的 rdv 凭据）、`QRD_RDV_RAW=N`（只认一次性证明）、`QRD_LISTPEERS_TOKEN=Y`（取设备名册必须登录）。所有 QRDesk 客户端都满足这些要求。如果 drop-in 或 `.env` 里还留着放宽这些开关的旧设置，删掉后重启服务。
 - 另两个开关默认也是严格的：`QRD_RDV_P1=N`（同账号免密只认绑定请求方设备的新式证明）、`QRD_SIG_NONCE=Y`（设备签名请求必须带 nonce）。所有 QRDesk 客户端都满足。不支持新式证明和 nonce 签名的旧客户端无法检查更新（只能手动安装新版），连同账号设备也要输密码；为它们设 `QRD_RDV_P1=Y`、`QRD_SIG_NONCE=N` 会降低安全性，不建议。
 - `QRD_RELAY_REQUIRE_KEY` 默认 `N`。设为 `Y` 后，不带 Key 的中继请求一律拒绝（“Key mismatch”），与打洞请求一致；当前的客户端都在这条请求里带 Key，更早的测试版控制端设 `Y` 后不能再经服务器走中继（打洞和直连不受影响）。全部设备都更新后再打开；服务器没有用 `-k` 启动时无效。
-- 信令与中继有连接数上限（回环不受限，IPv6 按 /64 计一个来源）：`QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN` 默认 8192 / 240（总数 / 每个来源每分钟新建），`QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN` 默认 4096 / 120。设备非常多或很多设备在同一出口地址后面时再调大。
+- 信令与中继有连接数上限（回环不受限，IPv6 按 /64 计一个来源）：`QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN` 默认 8192 / 240（总数 / 每个来源每分钟新建），`QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN` 默认 4096 / 120。每个来源同时最多持有 256 条（`QRD_SIGNAL_MAX_PER_SOURCE`、`QRD_RELAY_MAX_PER_SOURCE`）。设备非常多或很多设备在同一出口地址后面时再调大。
 - 回环上的文本运行时控制台默认关闭（`QRD_RUNTIME_CONSOLE=N`），运维请用管理台和 `U`。
 - 上游 RustDesk 客户端不在支持范围，在默认设置下无法登录或取设备名册。
 
 ## 8. 网页管理台
 
-在 drop-in 里加 `QRD_ADMIN_WEB=Y`（默认只允许本机访问；内网访问加 `QRD_ADMIN_WEB_ALLOW=192.168.1.0/24,...`），重启服务后访问 `https://rd.example.com:21120/admin/`，用管理员账号登录。页面：概览、设备、访问记录（可导出 CSV）、账号、版本、中继（第 8.3 节）、DDNS（第 8.2 节）、设置（访问控制，第 8.1 节）、自检。
+在 drop-in 里加 `QRD_ADMIN_WEB=Y`（默认只允许本机访问；内网访问加 `QRD_ADMIN_WEB_ALLOW=192.168.1.0/24,...`），重启服务后访问 `https://rd.example.com:21120/admin/`，用管理员账号登录。页面：首页、设备、活动（访问记录、告警）、账号（账号、登录会话）、版本发布（版本、更新状态）、网络（中继、ID 服务器、DDNS）、系统（健康检查、证书、备份、服务配置、管理台访问、操作日志）。访问记录可导出 CSV；中继见第 8.3 节，DDNS 见第 8.2 节，管理台访问见第 8.1 节。
 
 用 IP 打开（如 `https://192.168.1.10:21120/admin/`）时，服务器给出的是 Key 绑定证书，浏览器会提示连接不安全。在浏览器的证书详情里核对 SHA-256 指纹，与 `U doctor` 的“Key-bound TLS certificate”一节或服务启动日志（`key-bound TLS certificate SHA-256 …`）一致后再继续。想彻底消除提示，就给服务器配域名和 CA 证书，用域名打开。
 
@@ -215,12 +217,14 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 | 账号 | 新建账号、重置密码、启用 / 停用（不能停用最后一个启用的管理员） |
 | 设备 | 绑定到账号、解绑、在正式 / 测试渠道之间切换、登记网卡 MAC（远程唤醒用）、推送升级 |
 | 版本 | 上传已签名的版本（安装包 + 清单 + 签名，检查同 `release add`；需要服务器配置了发布公钥）、把测试版转为正式版（需要重新签名的版本会提示 `needs_resign`，改用 `release reissue`）、撤回 |
-| 访问记录（告警） | 标记已处理；概览显示未处理告警数 |
-| 中继 | 添加、修改、启用 / 停用、删除中继，测试（从服务器测 TCP 和 UDP），生成、换新、撤销报到令牌；页面下方“备用 ID 服务器”一节添加、修改、启用 / 停用、删除（第 8.4 节） |
+| 活动 › 告警 | 标记已处理；首页显示未处理告警数 |
+| 中继 | 添加、修改、启用 / 停用、删除中继，测试（从服务器测 TCP 和 UDP），生成、换新、撤销报到令牌 |
+| 网络 › ID 服务器 | 添加、修改、启用 / 停用、删除备用 ID 服务器（第 8.4 节） |
+| 系统 › 证书、备份、服务配置 | 生成证书请求、上传和发布证书、回滚，ACME 自动续签；立即备份；改部分服务设置并重启服务 |
 | DDNS | 新建、改名、删除配置，保存 Secret，测试（只读），立即更新，启用 / 停用 |
-| 设置 | 管理台白名单：添加、移除局域网地址或网段 |
+| 系统 › 管理台访问 | 管理台白名单：添加、移除局域网地址或网段 |
 
-每次修改都要在弹窗里再次输入当前管理员的密码（失败计入登录限流与锁定），请求还要带会话的 CSRF 令牌。修改立即生效（等同 `kill -USR1`），并记为告警 2004“网页管理台操作”推送给管理员；标记告警已处理只记录、不推送。重置自己的密码会结束当前网页会话，需重新登录。
+修改分三级：日常操作输入一次密码后 10 分钟内不用再输，一般修改 5 分钟内不用再输；不易撤销的操作（删除账号或设备、授予或取消管理员、改白名单、撤回版本、发布或回滚证书、重启服务等）每次都要密码，并再次输入操作对象。密码输错计入登录限流与锁定，请求还要带会话的 CSRF 令牌。修改立即生效（等同 `kill -USR1`），并记为告警 2004“网页管理台操作”推送给管理员；标记告警已处理只记录、不推送。重置自己的密码会结束当前网页会话，需重新登录。
 
 备用服务器（`QRD_ROLE=backup`，第 8.4 节）的管理台页头标“备用服务器”，只能在主服务器上做的修改回 `backup_readonly`。管理台和登录页的页脚有源代码链接（AGPL-3.0 第 13 条）；客户端安装包和 zip 里也带 `LICENSE.txt`、`THIRD_PARTY_LICENSES.txt`、`SOURCE.txt`。
 
@@ -230,9 +234,9 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 
 - 服务器本机（回环），永远允许，所以白名单改错了也不会把自己锁在外面；
 - drop-in 里的 `QRD_ADMIN_WEB_ALLOW`（逗号或空格分隔的地址或网段），可以写任何地址，包括公网地址；
-- 管理台“设置 › 访问控制”里的白名单：只能加局域网范围内的地址或网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`、`fe80::/10`），最多 64 条，可带备注。页面同时只读显示 `QRD_ADMIN_WEB_ALLOW` 的值和你当前的地址。
+- 管理台“系统 › 管理台访问”里的白名单：只能加局域网范围内的地址或网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`、`fe80::/10`），最多 64 条，可带备注。页面同时只读显示 `QRD_ADMIN_WEB_ALLOW` 的值和你当前的地址。
 
-所以第一次可以从服务器本机打开管理台（例如经 SSH 隧道），把办公网段加进白名单，之后从内网直接访问。改白名单与其他修改一样要重输密码，并记告警 2004。命令行：
+所以第一次可以从服务器本机打开管理台（例如经 SSH 隧道），把办公网段加进白名单，之后从内网直接访问。改白名单每次都要重输密码，并记告警 2004。命令行：
 
 ```bash
 U admin-allow list
@@ -368,7 +372,7 @@ QRDeskServer 维护一份中继名单：服务文件 `-r` 给出的中继（管�
    U idsrv list
    U idsrv edit|enable|disable|rm …
    ```
-   或在管理台“中继”页下方的“备用 ID 服务器”一节添加。名单随签名的 caps 下发，客户端最迟 1 小时后拿到，在“设置 › 网络 › ID/中继服务器”里显示为“来自服务器”的一行。
+   或在管理台“网络 › ID 服务器”页添加。名单随签名的 caps 下发，客户端最迟 1 小时后拿到，在“设置 › 网络 › ID/中继服务器”里显示为“来自服务器”的一行。
 8. **地址为 `auto` 的中继**：中继的在线状态和当前地址不镜像，只有它报到的那台服务器知道。让它同时向两台报到：`QRD_RELAY_REGISTER=https://rd.example.com:21120,https://backup.example.com:21120`（逗号分隔，每台一个心跳循环；令牌、`QRD_RELAY_CA`、`QRD_RELAY_SERVER_KEY` 两台通用）。地址固定的中继不用改，两台各自检查。
 9. **验收**：停主服务器的 `QRDeskServer` 后，主控端约 3 秒后经备用服务器连上被控端；“我的设备”照常显示，改密码提示到主服务器上改。启动主服务器后，客户端账号接口 60 秒内切回，停机期间在备用服务器上做的绑定、改名出现在主服务器上。
 
@@ -408,12 +412,12 @@ QRDeskServer 维护一份中继名单：服务文件 `-r` 给出的中继（管�
 | 同一局域网却一直走中继 | 会话开始几秒后会在后台测量对方的私网地址，明显更好就切过去；看控制端日志的 `path:` 行（第 10 节）：没有 `path: migration on` 说明一端版本较旧或关了 `qrd-path-migrate`；`no usable candidates offered` / `none of … answered` 说明对方没有可用的私网地址或连不上（防火墙）；`… switching back` 说明切过去后变差，24 小时内不再选这个地址 |
 | Windows 上装了 VPN 或虚拟网卡后连接明显变慢 | 网关不回 ARP 的网卡会让 Windows 枚举网卡每次耗时数秒。客户端已改为后台刷新的网卡快照，只有进程启动后第一次会等；日志里的 `listing network interfaces took … (gateway ARP); served from a cache` 说明遇到了这种网卡。如果仍然慢，确认两端都是最新版本，或停用不用的虚拟网卡 |
 | 在一台远程设备上复制的内容粘贴不到另一台 | 设置 › 远程控制 › 会话窗口 ›“仅在本账号的远程设备之间共享剪贴板”是否开着；本机是否已登录，两台设备是否都属于本账号（服务器较旧时不转发）；内容是否超过 8 MB；目标会话是否设了“禁用剪贴板”或“仅查看”；被控端是否允许剪贴板。文件的复制粘贴不在此列。不转发的原因写在控制端日志里 |
-| 忘记进入密码 | 退出 QRDesk，删除用户配置目录（[install-client.md](install-client.md) 第 5 节）下的 `QRDesk_applock.json`，重新打开。服务器上没有任何记录，管理员也无法重置 |
-| 被控端提示窗不见了 | 授权后会自动让开：macOS 上最小化到 Dock，Windows 上收成贴边小条；有新连接、来电或全部断开时自动还原 |
+| 忘记进入密码 | 退出 QRDesk，删除用户配置目录（[install-client.md](install-client.md) 第 6 节）下的 `QRDesk_applock.json`，重新打开。服务器上没有任何记录，管理员也无法重置 |
+| 被控端提示窗不见了 | 授权后会自动让开：托盘图标看得见时完全隐藏，点图标菜单里的“显示连接窗口”可以叫出来；看不见时，macOS 上最小化到 Dock，Windows 和 Linux 上收成贴边小条。有新连接、来电或新消息时自动还原 |
 
 ## 10. 客户端日志
 
-排查连接问题时两端的日志都要看。目录见 [install-client.md](install-client.md) 第 5 节：控制端是主窗口的日志目录，被控端是 `server` 子目录。当前文件名形如 `QRDesk_rCURRENT.log`，每天轮转。
+排查连接问题时两端的日志都要看。目录见 [install-client.md](install-client.md) 第 6 节：控制端是主窗口的日志目录，被控端是 `server` 子目录。当前文件名形如 `QRDesk_rCURRENT.log`，每天轮转。
 
 macOS：
 

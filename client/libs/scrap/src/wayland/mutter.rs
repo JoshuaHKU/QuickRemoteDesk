@@ -687,6 +687,7 @@ pub fn request_session() -> ResultType<(SyncConnection, Vec<PwStreamInfo>, Path<
         let _ = rds.method_call::<(), _, _, _>(format!("{RD}.Session"), "Stop", ());
         bail!("mutter: no stream came up");
     }
+    forget_last_end();
     Ok((conn, streams, rd_session))
 }
 
@@ -749,7 +750,85 @@ pub fn can_create_session() -> bool {
         .is_ok()
 }
 
-/// For the video service, when `pipewire::mutter_session_ended`: start capture again.
+/// What the video service finds when it looks at the session from time to time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    Alive,
+    /// The screen is locked: capture starts again once Mutter allows it.
+    Locked,
+    /// Ended by the desktop (a lock that is over, a monitor change): start capture again.
+    Ended,
+    /// Somebody at this computer pressed the desktop's "stop sharing" button.
+    StoppedByUser,
+}
+
+/// The session was ended by a lock. Holds until the next session.
+static ENDED_BY_LOCK: AtomicBool = AtomicBool::new(false);
+
+lazy_static::lazy_static! {
+    /// The layout's serial when the session was last seen alive.
+    static ref LAYOUT_SERIAL: Mutex<Option<u32>> = Mutex::new(None);
+}
+
+/// Mutter counts this up with every change of the monitor layout.
+fn layout_serial(conn: &SyncConnection) -> Option<u32> {
+    let dc = conn.with_proxy(DC, "/org/gnome/Mutter/DisplayConfig", TIMEOUT);
+    dc.method_call::<(u32, Vec<Monitor>, Vec<LogicalMonitor>, PropMap), _, _, _>(
+        DC,
+        "GetCurrentState",
+        (),
+    )
+    .ok()
+    .map(|s| s.0)
+}
+
+/// Mutter does not say why it ended a session (doc 45, section 6), so everything else that
+/// ends one is ruled out: a lock, a change of the monitors. Asked every few seconds.
+pub(super) fn session_state(conn: &SyncConnection, nodes: &[u32]) -> SessionState {
+    // The virtual monitor goes away with the session, which changes the layout by itself.
+    let real_monitors = nodes.iter().any(|n| stream_connector(*n).is_some());
+    if !streams_gone(conn, nodes) {
+        if real_monitors {
+            if let Some(serial) = layout_serial(conn) {
+                *LAYOUT_SERIAL.lock().unwrap() = Some(serial);
+            }
+        }
+        return SessionState::Alive;
+    }
+    let can_create = can_create_session();
+    if !can_create {
+        ENDED_BY_LOCK.store(true, Ordering::SeqCst);
+    }
+    let layout_changed = real_monitors && {
+        let seen = *LAYOUT_SERIAL.lock().unwrap();
+        // Never seen alive, or no answer now: unknown, so not the user's doing.
+        seen.is_none() || seen != layout_serial(conn)
+    };
+    ended_state(
+        can_create,
+        ENDED_BY_LOCK.load(Ordering::SeqCst),
+        layout_changed,
+    )
+}
+
+/// The decision of `session_state`, without D-Bus.
+fn ended_state(can_create: bool, was_locked: bool, layout_changed: bool) -> SessionState {
+    if !can_create {
+        SessionState::Locked
+    } else if was_locked || layout_changed {
+        SessionState::Ended
+    } else {
+        SessionState::StoppedByUser
+    }
+}
+
+/// For a new session.
+fn forget_last_end() {
+    ENDED_BY_LOCK.store(false, Ordering::SeqCst);
+    *LAYOUT_SERIAL.lock().unwrap() = None;
+}
+
+/// For the video service, on `SessionState::Ended`: start capture again.
 pub fn restart_ended_session() {
     log::info!("mutter: the session was ended by the desktop; starting capture again");
     request_restart();
@@ -856,6 +935,14 @@ mod tests {
         let v = virtual_resolutions();
         assert_eq!(v.first(), Some(&(2560, 1440)));
         assert!(!v.contains(&(3840, 2160)));
+    }
+
+    #[test]
+    fn only_an_unexplained_end_is_the_user() {
+        assert_eq!(ended_state(false, true, false), SessionState::Locked);
+        assert_eq!(ended_state(true, true, false), SessionState::Ended);
+        assert_eq!(ended_state(true, false, true), SessionState::Ended);
+        assert_eq!(ended_state(true, false, false), SessionState::StoppedByUser);
     }
 
     #[test]

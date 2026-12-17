@@ -276,6 +276,10 @@ impl Drop for IpcDrmCapturer {
 }
 
 impl TraitCapturer for IpcDrmCapturer {
+    fn backend(&self) -> scrap::CaptureBackend {
+        scrap::CaptureBackend::Drm
+    }
+
     fn frame<'a>(&'a mut self, timeout: Duration) -> io::Result<Frame<'a>> {
         let deadline = Instant::now() + timeout;
         {

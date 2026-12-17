@@ -17,8 +17,10 @@ pub const ACT_KEYBOARD: u8 = 2;
 pub const ACT_CLIPBOARD: u8 = 4;
 /// 文件：文件传输、文件复制粘贴。
 pub const ACT_FILE: u8 = 8;
+/// 对方的 AI 助手正在操作（文档 38 B.7）；操作期间每秒发一次，CM 据此显示或撤掉标记。
+pub const ACT_AGENT: u8 = 16;
 /// 所有活动类型。
-pub const ACT_ALL: u8 = ACT_MOUSE | ACT_KEYBOARD | ACT_CLIPBOARD | ACT_FILE;
+pub const ACT_ALL: u8 = ACT_MOUSE | ACT_KEYBOARD | ACT_CLIPBOARD | ACT_FILE | ACT_AGENT;
 
 /// 两次发给 CM 的最短间隔。
 pub const ACTIVITY_MIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -81,6 +83,8 @@ pub fn auth_kind(authorized: bool, same_account: bool, primary: i64) -> &'static
 /// 审计告警类型码 `perm_change`。服务端的告警类型是整数；沿用
 /// 1001–1004 之后的私有段。服务端对未知类型码按通用告警入库（名称显示为“安全告警”）。
 pub const QRD_ALARM_PERM_CHANGE: i64 = 1005;
+/// 对方的 AI 助手开始 / 结束操作本机（文档 38 B.7）。
+pub const QRD_ALARM_AGENT: i64 = 1007;
 
 /// CM 里的权限名是否值得记一笔（与 `ipc::Data::SwitchPermission` 的 name 对应）。
 pub fn is_audited_permission(name: &str) -> bool {
@@ -116,8 +120,67 @@ pub fn perm_change_info(
     })
 }
 
+/// The avatar of a peer as the connection manager may show it (doc 43, FL-02).
+/// The peer writes this field itself and a URL is fetched as soon as it is
+/// shown, so: nothing before the connection is authorized, and then only an
+/// embedded image of a sane size or a URL on our own account server.
+pub fn peer_avatar(avatar: &str, authorized: bool, api_server: &str) -> String {
+    const MAX_EMBEDDED: usize = 512 * 1024;
+    let avatar = avatar.trim();
+    let own_url = || {
+        let origin = |s: &str| {
+            let u = url::Url::parse(s).ok()?;
+            (matches!(u.scheme(), "http" | "https") && u.has_host()).then(|| u.origin())
+        };
+        matches!((origin(avatar), origin(api_server)), (Some(a), Some(b)) if a == b)
+    };
+    let ok = authorized
+        && if avatar.starts_with("data:image/") {
+            avatar.len() <= MAX_EMBEDDED
+        } else {
+            own_url()
+        };
+    if ok {
+        avatar.to_owned()
+    } else {
+        String::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn avatar_only_after_authorization_and_from_our_server() {
+        use super::peer_avatar as f;
+        let api = "https://s.example.net:41120";
+        let own = "https://s.example.net:41120/avatar/1";
+        let img = "data:image/png;base64,AAAA";
+        assert_eq!(f(own, true, api), own);
+        assert_eq!(f(img, true, api), img);
+        for a in [own, img] {
+            assert_eq!(f(a, false, api), "");
+        }
+        for a in [
+            "http://192.0.2.1/x",
+            "https://s.example.net/avatar/1",
+            "http://s.example.net:41120/avatar/1",
+            "https://s.example.net:41120@192.0.2.1/x",
+            "file:///etc/hosts",
+            "",
+        ] {
+            assert_eq!(f(a, true, api), "", "{a}");
+        }
+        assert_eq!(f("http://192.0.2.1/x", true, ""), "");
+        assert_eq!(
+            f(
+                &format!("data:image/png;base64,{}", "A".repeat(600_000)),
+                true,
+                api
+            ),
+            ""
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -159,8 +222,8 @@ mod tests {
     #[test]
     fn qrd_activity_ignores_unknown_bits() {
         let mut t = ActivityThrottle::default();
-        assert_eq!(t.note(0xF0, Instant::now()), None);
-        assert_eq!(t.note(0xF0 | ACT_FILE, Instant::now()), Some(ACT_FILE));
+        assert_eq!(t.note(0xE0, Instant::now()), None);
+        assert_eq!(t.note(0xE0 | ACT_FILE, Instant::now()), Some(ACT_FILE));
     }
 
     #[test]

@@ -572,10 +572,19 @@ void showAccessRecordsDialog({String? deviceId}) async {
 void showNotifySettingsDialog() async {
   final cfg = await _call('GET', '/api/qrd/notify');
   if (cfg is! Map) return;
-  final channels = <Map<String, dynamic>>[
-    for (final c in (cfg['channels'] as List? ?? []))
-      {'kind': c['kind'], 'url': TextEditingController(text: c['url'])}
-  ];
+  // `secret` and `saved` (the URL it belongs to) come from the server; only a wish for a
+  // new secret (`rotate`) is sent back (doc 38 C).
+  List<Map<String, dynamic>> fromServer(dynamic v) => [
+        for (final c in (v as List? ?? []))
+          {
+            'kind': c['kind'],
+            'url': TextEditingController(text: c['url']),
+            'saved': c['url'],
+            'secret': c['secret'],
+          }
+      ];
+  final channels = fromServer(cfg['channels']);
+  var closed = false;
   final flags = <String, bool>{
     for (final k in [
       'on_auth',
@@ -592,19 +601,106 @@ void showNotifySettingsDialog() async {
             if ((c['url'] as TextEditingController).text.trim().isNotEmpty)
               {
                 'kind': c['kind'],
-                'url': (c['url'] as TextEditingController).text.trim()
+                'url': (c['url'] as TextEditingController).text.trim(),
+                // Tells two channels with the same URL apart.
+                if (c['rotate'] == true)
+                  'rotate': true
+                else if (c['secret'] != null &&
+                    (c['url'] as TextEditingController).text.trim() ==
+                        c['saved'])
+                  'secret': c['secret'],
               }
         ],
         ...flags,
       };
-  gFFI.dialogManager.show((setState, close, ctx) {
+
+  /// Saves; null when that failed, else whether there are secrets to pass on now.
+  Future<bool?> save(StateSetter setState) async {
+    final known = {for (final c in channels) c['secret']};
+    String url(Map c) => (c['url'] as TextEditingController).text.trim();
+    final sent = [
+      for (final c in channels)
+        if (url(c).isNotEmpty) (c, url(c))
+    ];
+    final r = await _call('POST', '/api/qrd/notify', payload());
+    if (r == null) return null;
+    final stored = r is Map ? (r['channels'] as List? ?? []) : [];
+    var fresh = false;
+    void take() {
+      // In the order sent; the server leaves out what is not an http address.
+      var i = 0;
+      for (final (c, sentUrl) in sent) {
+        if (i >= stored.length || stored[i]['url'] != sentUrl) continue;
+        final secret = stored[i++]['secret'];
+        fresh |= secret != null && !known.contains(secret);
+        c['saved'] = sentUrl;
+        c['secret'] = secret;
+        c['rotate'] = null;
+      }
+    }
+
+    // The dialog may have been closed, or edited, while the request ran.
+    closed ? take() : setState(take);
+    return fresh;
+  }
+
+  Widget secretRow(Map<String, dynamic> c, StateSetter setState) {
+    final secret = c['secret'] as String;
+    final changed =
+        (c['url'] as TextEditingController).text.trim() != c['saved'];
+    final String text;
+    if (c['rotate'] == true) {
+      text = translate('qrd_wh_rotated');
+    } else if (changed) {
+      text = translate('qrd_wh_url_changed');
+    } else {
+      text = '${translate('qrd_wh_secret')}: '
+          '${c['shown'] == true ? secret : 'whsec_••••${secret.substring(secret.length - 4)}'}';
+    }
+    return Padding(
+      padding: const EdgeInsets.only(left: 12),
+      child: Row(children: [
+        Expanded(
+            child: SelectableText(text, style: const TextStyle(fontSize: 12))),
+        if (c['rotate'] != true && !changed) ...[
+          IconButton(
+              iconSize: 16,
+              tooltip: translate('qrd_wh_show'),
+              icon: Icon(c['shown'] == true
+                  ? Icons.visibility_off_outlined
+                  : Icons.visibility_outlined),
+              onPressed: () => setState(() => c['shown'] = c['shown'] != true)),
+          IconButton(
+              iconSize: 16,
+              tooltip: translate('Copy to clipboard'),
+              icon: const Icon(Icons.copy_outlined),
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: secret));
+                showToast(translate('Copied'));
+              }),
+          IconButton(
+              iconSize: 16,
+              tooltip: translate('qrd_wh_rotate'),
+              icon: const Icon(Icons.autorenew),
+              onPressed: () async {
+                if (await _confirm(
+                    'qrd_wh_rotate', translate('qrd_wh_rotate_confirm'))) {
+                  setState(() => c['rotate'] = true);
+                }
+              }),
+        ],
+      ]),
+    );
+  }
+
+  await gFFI.dialogManager.show((setState, close, ctx) {
     return CustomAlertDialog(
       title: Text(translate('qrd_notify_settings')),
       content: SizedBox(
         width: 560,
         child: SingleChildScrollView(
           child: Column(mainAxisSize: MainAxisSize.min, children: [
-            for (final c in channels)
+            for (final c in channels) ...[
               Row(children: [
                 DropdownButton<String>(
                   value: c['kind'],
@@ -619,12 +715,16 @@ void showNotifySettingsDialog() async {
                 Expanded(
                     child: TextField(
                         controller: c['url'],
+                        onChanged: (_) => setState(() {}),
                         decoration: const InputDecoration(
                             isDense: true, hintText: 'https://...'))),
                 IconButton(
                     icon: const Icon(Icons.delete_outline),
                     onPressed: () => setState(() => channels.remove(c))),
               ]),
+              if (c['kind'] == 'webhook' && c['secret'] is String)
+                secretRow(c, setState),
+            ],
             Align(
               alignment: Alignment.centerLeft,
               child: TextButton.icon(
@@ -648,7 +748,7 @@ void showNotifySettingsDialog() async {
       ),
       actions: [
         dialogButton('qrd_send_test', isOutline: true, onPressed: () async {
-          if (await _call('POST', '/api/qrd/notify', payload()) == null) return;
+          if (await save(setState) == null) return;
           final r = await _call('POST', '/api/qrd/notify/test');
           if (r is Map) {
             final res = (r['results'] as List? ?? []);
@@ -662,13 +762,20 @@ void showNotifySettingsDialog() async {
         }),
         dialogButton('Cancel', onPressed: close, isOutline: true),
         dialogButton('Save', onPressed: () async {
-          if (await _call('POST', '/api/qrd/notify', payload()) != null)
-            close();
+          // Stays open with a new secret: the receiver needs it.
+          switch (await save(setState)) {
+            case true:
+              showToast(translate('qrd_wh_saved'));
+            case false:
+              if (!closed) close();
+            case null:
+          }
         }),
       ],
       onCancel: close,
     );
   });
+  closed = true;
 }
 
 // ---------------------------------------------------------------- blacklist

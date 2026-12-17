@@ -738,6 +738,26 @@ fn mark_healthy() -> bool {
 
 /// Called with every verified heartbeat: report how the last update went.
 ///
+/// Windows (doc 38 B.8): the installer is about to replace the program file. An AI client
+/// starts `--mcp` again as soon as it was ended, which would keep the file in use.
+pub const UPGRADING_FILE: &str = "qrd-upgrading";
+
+/// The installer has put its marker next to the program; an older one is a leftover.
+pub fn upgrade_in_progress() -> bool {
+    #[cfg(windows)]
+    {
+        let marker = std::env::current_exe()
+            .ok()
+            .and_then(|e| Some(e.parent()?.join(UPGRADING_FILE)));
+        return marker
+            .and_then(|m| std::fs::metadata(m).ok()?.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(600));
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 /// `qrd-update-pending` = `to|from|ts[|ok]`. The new build reports `ok` only
 /// once its health marker is written (that is what the installer waits for),
 /// and keeps the record for 30 minutes: if the installer still rolls back, the

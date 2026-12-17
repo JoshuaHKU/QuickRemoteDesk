@@ -1210,7 +1210,7 @@ impl MigStream {
         let Some(enc) = enc else {
             unreachable!("checked above")
         };
-        let auth = Arc::new(AuthState::new(&(enc.0).0, controller));
+        let auth = Arc::new(AuthState::new(enc.base_key(), controller));
         let (h, probe, _done) = spawn_framed(
             FramedStream(framed, addr, None, t),
             label,
@@ -1269,6 +1269,11 @@ impl MigStream {
     /// Local address of the path the session started on.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// The session encryption version in use.
+    pub fn enc_version(&self) -> u32 {
+        self.enc.version()
     }
 
     /// How long `send` may wait for queue space; 0 waits forever.
@@ -1331,6 +1336,30 @@ impl MigStream {
         }
     }
 
+    /// Waits until what `send` queued is written, at most `ms`. Dropping the stream stops the
+    /// writer with whatever it still has queued, so the last message needs this.
+    pub async fn flush(&mut self, ms: u64) {
+        let Some(shared) = self.path(self.send_id).map(|p| p.shared.clone()) else {
+            return;
+        };
+        let written = async {
+            loop {
+                let notified = shared.drained.notified();
+                tokio::pin!(notified);
+                // Registered before the check, or a write in between is missed.
+                notified.as_mut().enable();
+                if shared.queued.load(Ordering::SeqCst) == 0 || shared.closed.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(Duration::from_millis(ms), written)
+            .await
+            .ok();
+    }
+
     /// Encrypts one session frame, keeps it for replay and queues it on the send
     /// path; while suspended it is only kept (up to `RING_BYTES_SUSPENDED`).
     fn seal_and_queue(&mut self, data: &[u8]) -> ResultType<()> {
@@ -1340,7 +1369,7 @@ impl MigStream {
         // read yet are kept too (it stopped reading this path when it sent
         // the RESUME), up to the suspended cap.
         let hold = self.pending_resume.is_some() && self.ring.bytes <= RING_BYTES_SUSPENDED;
-        self.ring.push(self.enc.1, ct.clone(), suspended || hold);
+        self.ring.push(self.enc.sent, ct.clone(), suspended || hold);
         if suspended {
             if self.ring.bytes > RING_BYTES_SUSPENDED {
                 bail!("too much queued while resuming");
@@ -1758,14 +1787,14 @@ impl MigStream {
             self.arm_timer(RESUME_TIMEOUT);
         }
         if let Some(p) = self.path(via) {
-            p.push_prio(resume_frame(C_RESUME, epoch, self.enc.2));
+            p.push_prio(resume_frame(C_RESUME, epoch, self.enc.received));
         }
         crate::log::info!(
             "qrd_mig: resume requested over {} (path {}, epoch {}, received {})",
             self.label_of(via),
             via,
             epoch,
-            self.enc.2
+            self.enc.received
         );
     }
 
@@ -1830,7 +1859,7 @@ impl MigStream {
         self.paths.retain(|p| !old.contains(&p.id()));
         self.epoch = epoch;
         if let Some(p) = self.path(via) {
-            p.push_prio(resume_frame(C_RESUME_ACK, epoch, self.enc.2));
+            p.push_prio(resume_frame(C_RESUME_ACK, epoch, self.enc.received));
         }
         crate::log::info!(
             "qrd_mig: resume over {} (path {}, epoch {}): peer received {}, we received {}",
@@ -1838,7 +1867,7 @@ impl MigStream {
             via,
             epoch,
             last,
-            self.enc.2
+            self.enc.received
         );
         self.replay(via, epoch, last)
     }
@@ -2120,6 +2149,20 @@ mod tests {
         let b = recv_b.await.unwrap();
         assert_eq!(a.send_id, id);
         assert_eq!(b.send_id, b.recv_id.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_last_message_arrives_after_a_flush() {
+        let (mut a, _cta, mut b, _ctb) = setup().await;
+        a.send_raw(msg(7)).await.unwrap();
+        a.flush(1000).await;
+        drop(a);
+        let f = tokio::time::timeout(Duration::from_secs(5), b.next())
+            .await
+            .expect("frame in time")
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.to_vec(), msg(7));
     }
 
     #[tokio::test]
@@ -2655,7 +2698,7 @@ mod tests {
     async fn resume_waits_while_the_session_path_is_healthy() {
         let (mut a, _cta, mut b, _ctb, spare, mut ctl_end, c) = session_with_raw_spare().await;
         let bfirst = b.send_id;
-        let resume = c.seal(&resume_frame(C_RESUME, 1, a.enc.2), &[3; 8], 1);
+        let resume = c.seal(&resume_frame(C_RESUME, 1, a.enc.received), &[3; 8], 1);
         ctl_end.send_bytes(resume).await.unwrap();
         // The session keeps flowing to the controlled side: held.
         for i in 0..12 {
@@ -2702,7 +2745,7 @@ mod tests {
         let _ = a.next_timeout(50).await;
         let _ = b.next_timeout(200).await;
         assert!(b.quiet_ping_at.is_some());
-        let resume = c.seal(&resume_frame(C_RESUME, 1, a.enc.2), &[4; 8], 1);
+        let resume = c.seal(&resume_frame(C_RESUME, 1, a.enc.received), &[4; 8], 1);
         ctl_end.send_bytes(resume).await.unwrap();
         let _ = b.next_timeout(300).await;
         assert!(b.pending_resume.is_none());

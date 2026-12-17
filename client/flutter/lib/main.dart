@@ -30,6 +30,8 @@ import 'mobile/pages/home_page.dart';
 import 'mobile/pages/server_page.dart';
 import 'models/platform_model.dart';
 
+import 'package:flutter_hbb/common/widgets/qrd_agent.dart';
+import 'package:flutter_hbb/desktop/pages/qrd_cm_window.dart';
 import 'package:flutter_hbb/plugin/handlers.dart'
     if (dart.library.html) 'package:flutter_hbb/web/plugin/handlers.dart';
 
@@ -42,7 +44,8 @@ Future<void> main(List<String> args) async {
   earlyAssert();
   WidgetsFlutterBinding.ensureInitialized();
 
-  debugPrint("launch args: $args");
+  // Not the arguments themselves: for a session window they carry its password.
+  debugPrint("launch args: ${args.length}");
   kBootArgs = List.from(args);
 
   if (!isDesktop) {
@@ -136,6 +139,9 @@ Future<void> initEnv(String appType) async {
 void runMainApp(bool startService) async {
   // register uni links
   await initEnv(kAppTypeMain);
+  if (isDesktop) qrdAgentInitMain();
+  // Doc 43 FL-03: made here if missing; see handleUriLink.
+  if (isDesktop) bind.mainGetCommonSync(key: 'qrd-link-code');
   checkUpdate();
   // trigger connection status updater
   await bind.mainCheckConnectStatus();
@@ -358,7 +364,8 @@ hideCmWindow({bool isStartup = false}) async {
     if (await windowManager.getOpacity() != 0) {
       await windowManager.setOpacity(0);
       bind.mainHideDock();
-      await windowManager.minimize();
+      // 已隐藏到托盘的窗口再最小化会闪一下。
+      if (!qrdTakeInTray()) await windowManager.minimize();
       await windowManager.hide();
     }
   }

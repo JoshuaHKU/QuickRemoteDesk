@@ -145,6 +145,9 @@ message RegisterPk {
   // devices signed in as the same user. Empty when signed out, which clears the
   // grouping rather than leaving a stale one.
   string account_token = 8;
+  // Doc 43 CC-08: random, returned in the answer, so that a device can tell the
+  // server's answer from a packet somebody else sent it.
+  bytes qrd_nonce = 1001;
 }
 
 message RegisterPkResponse {
@@ -160,6 +163,8 @@ message RegisterPkResponse {
   }
   Result result = 1;
   int32 keep_alive = 2;
+  // `RegisterPk.qrd_nonce` of the request; empty from servers before it.
+  bytes qrd_nonce = 1001;
 }
 
 message PunchHoleResponse {

@@ -237,7 +237,17 @@ impl WsFramedStream {
 
     #[inline]
     pub fn set_key(&mut self, key: Key) {
-        self.encrypt = Some(Encrypt::new(key));
+        self.set_encrypt(Encrypt::new(key));
+    }
+
+    #[inline]
+    pub fn set_encrypt(&mut self, enc: Encrypt) {
+        self.encrypt = Some(enc);
+    }
+
+    #[inline]
+    pub fn enc_version(&self) -> u32 {
+        self.encrypt.as_ref().map_or(0, |e| e.version())
     }
 
     #[inline]
@@ -296,6 +306,14 @@ impl WsFramedStream {
                         }
                     }
                     return Some(Ok(bytes));
+                }
+                // Doc 44: sealed frames are always binary; a text frame would
+                // get past the encryption.
+                WsMessage::Text(_) if self.encrypt.is_some() => {
+                    return Some(Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "unencrypted frame in an encrypted session",
+                    )));
                 }
                 WsMessage::Text(text) => {
                     let bytes = BytesMut::from(text.as_bytes());

@@ -3,7 +3,9 @@
 // 有活动连接时提示窗不能关：关闭按钮隐藏（macOS 红灯置灰），关闭事件改成“收起”；
 // 最小化照常（build 35 起恢复，最小化到 Dock / 任务栏，新连接到来时自动还原）；
 // 收起状态是贴在屏幕边上的一条小窗（窗口本身缩小），显示连接数和“正在使用”指示，
-// 点一下展开。授权后的自动让开：Windows 收成小条，macOS（build 37 起）最小化到 Dock。
+// 点一下展开。
+// 托盘图标看得见时（文档 45），让开就是完全隐藏，连接信息和操作在托盘菜单里；
+// 图标看不见时才用小条（macOS 自动让开时仍最小化到 Dock）。
 // 小条的位置记在本机 LocalConfig（qrd-cm-bar-pos），
 // Windows / macOS 各用自己的小条尺寸；展开时回到右上角的原尺寸。
 
@@ -37,10 +39,82 @@ bool qrdHasActiveConnections() =>
 
 bool _isCm() => desktopType == DesktopType.cm;
 
-/// Collapses the window into the bar (at its saved position, else top right).
+/// 窗口已隐藏，由托盘图标代替（文档 45）。
+bool _inTray = false;
+
+/// 小条是让开的结果：托盘图标重新可见时改为隐藏。用户展开后清除。
+bool _away = false;
+
+String _trayStatus() => bind.mainGetCommonSync(key: 'qrd-cm-tray');
+
+/// 有请求等着接受或有来电时，窗口必须留在屏幕上。
+bool _needsAnswer() => gFFI.serverModel.clients
+    .any((c) => !c.disconnected && (!c.authorized || c.incomingVoiceCall));
+
+/// Hides the window; the tray icon and its menu stand in for it.
+Future<void> _hideInTray() async {
+  if (_inTray) return;
+  _inTray = true;
+  if (gFFI.chatModel.isShowCMSidePage) {
+    await gFFI.chatModel.toggleCMSidePage();
+  }
+  if (qrdCmCollapsed.value) {
+    qrdCmCollapsed.value = false;
+    await qrdSyncMacWindowButtons();
+  }
+  // 上面等待期间可能来了新连接，qrdExpandCm 已把状态改回。
+  if (_inTray) await windowManager.hide();
+}
+
+/// 每半秒由 ServerModel 调用：图标看不见了就换回小条，重新看见就隐藏小条。
+Future<void> qrdCheckCmTray() async {
+  if (!_isCm() || !qrdHasActiveConnections()) return;
+  final status = _trayStatus();
+  if (_inTray) {
+    // macOS 全屏时菜单栏会自动隐藏，所以只在托盘进程没了时才换回。
+    if (isMacOS ? status.isNotEmpty : status == 'visible') return;
+    _inTray = false;
+    if (isMacOS) {
+      await windowManager.show();
+      await windowManager.minimize();
+    } else {
+      await windowManager.show();
+      await _collapseToBar();
+      await windowManager.setAlwaysOnTop(true);
+    }
+  } else if (_away && qrdCmCollapsed.value && status == 'visible') {
+    await _hideInTray();
+  }
+}
+
+/// 最后一个连接断开时窗口若已隐藏，就不再弹出：清掉记录，进程随后退出。
+bool qrdForgetIfInTray() {
+  if (!_isCm() || !_inTray) return false;
+  for (final c in gFFI.serverModel.clients) {
+    bind.cmRemoveDisconnectedConnection(connId: c.id);
+  }
+  return true;
+}
+
+/// 窗口隐藏在托盘里时为 true，并交还状态（整个窗口随后由 hideCmWindow 处理）。
+bool qrdTakeInTray() {
+  final v = _inTray;
+  _inTray = false;
+  _away = false;
+  return v;
+}
+
+/// 收起：托盘图标看得见就完全隐藏，否则收成小条。
 Future<void> qrdCollapseCm() async {
-  if (!_isCm() || qrdCmCollapsed.value) return;
+  if (!_isCm() || qrdCmCollapsed.value || _inTray) return;
   if (gFFI.serverModel.clients.isEmpty) return;
+  _away = true;
+  if (!_needsAnswer() && _trayStatus() == 'visible') return _hideInTray();
+  await _collapseToBar();
+}
+
+/// Collapses the window into the bar (at its saved position, else top right).
+Future<void> _collapseToBar() async {
   // 用户已经最小化了（例如在自动收起的 3 秒内），不去改最小化窗口的尺寸。
   if (await windowManager.isMinimized()) return;
   if (gFFI.chatModel.isShowCMSidePage) {
@@ -58,12 +132,13 @@ Future<void> qrdCollapseCm() async {
   }
 }
 
-/// 授权后自动让开（3 秒计时、点“接受”/“提权”之后）：macOS 最小化到 Dock
-/// （build 37 起，用户提议，小条停在屏幕上反而碍事）；Windows 仍收起成小条。
-/// 手动“收起”按钮和关闭事件不走这里，两个平台都收成小条。
+/// 授权后自动让开（3 秒计时、点“接受”/“提权”之后）：托盘图标看得见就隐藏；
+/// 否则 macOS 最小化到 Dock（build 37 起，用户提议，小条停在屏幕上反而碍事），
+/// 其他平台收成小条。手动“收起”按钮和关闭事件不走这里，不最小化。
 Future<void> qrdAutoHideCm() async {
-  if (!isMacOS) return qrdCollapseCm();
-  if (!_isCm() || gFFI.serverModel.clients.isEmpty) return;
+  if (!_isCm() || gFFI.serverModel.clients.isEmpty || _inTray) return;
+  if (_needsAnswer()) return;
+  if (!isMacOS || _trayStatus() == 'visible') return qrdCollapseCm();
   if (await windowManager.isMinimized()) return;
   if (gFFI.chatModel.isShowCMSidePage) {
     await gFFI.chatModel.toggleCMSidePage();
@@ -81,6 +156,18 @@ Future<void> qrdMinimizeCm() async {
 /// connection, an incoming call or the last disconnect is always seen).
 Future<void> qrdExpandCm() async {
   if (!_isCm()) return;
+  _away = false;
+  if (_inTray) {
+    _inTray = false;
+    await windowManager.setSizeAlignment(
+        kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
+    await windowOnTop(null);
+    // 隐藏期间的位置不一定被窗口管理器记住。
+    await windowManager.setSizeAlignment(
+        kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
+    await qrdSyncMacWindowButtons();
+    return;
+  }
   if (await windowManager.isMinimized()) {
     await windowManager.restore();
   }
@@ -216,6 +303,25 @@ class _QrdActivityIconsState extends State<QrdActivityIcons> {
         icon(kQrdActClipboard, Icons.content_paste_rounded,
             'qrd_cm_act_clipboard'),
         icon(kQrdActFile, Icons.insert_drive_file_outlined, 'qrd_cm_act_file'),
+        // 对方的 AI 助手正在操作（文档 38 B.7）。
+        if (kinds & kQrdActAgent != 0)
+          Tooltip(
+            message: translate('qrd_cm_act_agent'),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+              decoration: BoxDecoration(
+                  color: const Color(0xFFB54708),
+                  borderRadius: BorderRadius.circular(8)),
+              child: Row(mainAxisSize: MainAxisSize.min, children: const [
+                Icon(Icons.smart_toy_outlined, size: 12, color: Colors.white),
+                Text(' AI',
+                    style: TextStyle(
+                        fontSize: 11,
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600)),
+              ]),
+            ),
+          ),
       ],
     );
   }

@@ -72,6 +72,9 @@ class CachedPeerData {
   bool direct = false;
   String streamType = '';
 
+  /// Doc 44: "new", "old" (version 1) or "none"; empty before it is known.
+  String encryption = '';
+
   CachedPeerData();
 
   @override
@@ -85,6 +88,7 @@ class CachedPeerData {
       'secure': secure,
       'direct': direct,
       'streamType': streamType,
+      'encryption': encryption,
     });
   }
 
@@ -104,6 +108,7 @@ class CachedPeerData {
       data.secure = map['secure'];
       data.direct = map['direct'];
       data.streamType = map['streamType'];
+      data.encryption = map['encryption'] ?? '';
       return data;
     } catch (e) {
       debugPrint('Failed to parse CachedPeerData: $e');
@@ -120,6 +125,9 @@ class FfiModel with ChangeNotifier {
   VoidCallback? qrdOnToggleToolbar;
   // legacy 1.6.0: this session is "become a second screen" (qrd_features.dart).
   bool qrdSecondScreen = false;
+
+  /// Doc 44: see [CachedPeerData.encryption].
+  final qrdEncryption = ''.obs;
 
   /// Input blocked in this window only (second screen without "allow input",
   /// or the device card's "Watch"). Not the persisted view-only toggle.
@@ -337,6 +345,7 @@ class FfiModel with ChangeNotifier {
     }, sessionId, peerId);
     updatePrivacyMode(data.updatePrivacyMode, sessionId, peerId);
     setConnectionType(peerId, data.secure, data.direct, data.streamType);
+    qrdEncryption.value = cachedPeerData.encryption = data.encryption;
     await handlePeerInfo(data.peerInfo, peerId, true);
     for (final element in data.cursorDataList) {
       updateLastCursorId(element);
@@ -370,6 +379,14 @@ class FfiModel with ChangeNotifier {
         qrdLastPathConnected(
             peerId, evt['direct'] == 'true', evt['stream_type'] ?? '');
         resetRestartReconnectState();
+        parent.target?.qualityMonitorModel.reset();
+      } else if (name == 'qrd_encryption') {
+        qrdEncryption.value = cachedPeerData.encryption = evt['v'] ?? '';
+      } else if (name == 'qrd_agent') {
+        // Doc 38 B: an AI assistant asks for or operates this session.
+        final wasAsking = qrdAgentAsking;
+        qrdAgent.value = evt['v'] ?? '';
+        if (!wasAsking && qrdAgentAsking) windowOnTop(stateGlobal.windowId);
       } else if (name == 'qrd_path_changed') {
         // 13 P1: the session moved to another path mid-session; the padlock
         // and the quality bar follow, and the quality monitor's path-change
@@ -431,6 +448,10 @@ class FfiModel with ChangeNotifier {
         parent.target?.serverModel.onClientRemove(evt);
       } else if (name == 'qrd_input_activity') {
         parent.target?.serverModel.onQrdInputActivity(evt);
+      } else if (name == 'qrd_cm_permissions') {
+        parent.target?.serverModel.onQrdCmPermissions(evt);
+      } else if (name == 'qrd_cm_show') {
+        parent.target?.serverModel.onQrdCmShow(evt);
       } else if (name == 'update_quality_status') {
         parent.target?.qualityMonitorModel.updateQualityStatus(evt);
       } else if (name == 'update_block_input_state') {
@@ -1091,7 +1112,7 @@ class FfiModel with ChangeNotifier {
     waitForImageShowTimer?.cancel();
     msgBox(sessionId, type, title, text, link, dialogManager,
         hasCancel: hasCancel,
-        reconnect: hasRetry ? reconnect : null,
+        reconnect: hasRetry ? qrdReconnectByUser : null,
         reconnectTimeout: hasRetry ? _reconnects : null);
     _timer?.cancel();
     if (hasRetry) {
@@ -1114,6 +1135,19 @@ class FfiModel with ChangeNotifier {
   void cancelPendingRestoreTimer() {
     _pendingRestoreTimer?.cancel();
     _pendingRestoreTimer = null;
+  }
+
+  /// Doc 38 B.5: what hub.rs last said about this session.
+  final qrdAgent = ''.obs;
+  bool get qrdAgentAsking => qrdAgent.value.contains('"state":"asking"');
+
+  /// The user chose to connect again; unlike the automatic [reconnect] it ends
+  /// an AI assistant's approval.
+  void qrdReconnectByUser(OverlayDialogManager dialogManager,
+      SessionID sessionId, bool forceRelay) {
+    bind.sessionGetCommonSync(
+        sessionId: sessionId, key: 'qrd-agent', param: 'reconnect');
+    reconnect(dialogManager, sessionId, forceRelay);
   }
 
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
@@ -1158,14 +1192,17 @@ class FfiModel with ChangeNotifier {
           dialogButton('Close', onPressed: onClose, isOutline: true),
           if (type == 'relay-hint')
             dialogButton('Connect via relay',
-                onPressed: () => reconnect(dialogManager, sessionId, true),
+                onPressed: () =>
+                    qrdReconnectByUser(dialogManager, sessionId, true),
                 buttonStyle: style,
                 isOutline: true),
           dialogButton('Retry',
-              onPressed: () => reconnect(dialogManager, sessionId, false)),
+              onPressed: () =>
+                  qrdReconnectByUser(dialogManager, sessionId, false)),
           if (type == 'relay-hint2')
             dialogButton('Connect via relay',
-                onPressed: () => reconnect(dialogManager, sessionId, true),
+                onPressed: () =>
+                    qrdReconnectByUser(dialogManager, sessionId, true),
                 buttonStyle: style),
         ],
         onCancel: onClose,
@@ -3631,10 +3668,6 @@ class QualityMonitorData {
   String? chroma;
   // legacy 1.9: received frame size per display, e.g. {0: (960, 540)}.
   Map<int, (int, int)> frameSize = {};
-  // Local decode time, ms.
-  String? decodeMs;
-  // Host encode time, ms (Misc.qrd_encode_ms).
-  String? encodeMs;
   // Latest host quality event, "seq|kind|reason|value".
   String? hostEvent;
   // Time to first frame: connect click (or session start) to the first decoded frame, ms.
@@ -3649,11 +3682,21 @@ class QualityMonitorModel with ChangeNotifier {
 
   QualityMonitorModel(this.parent);
   var _show = false;
-  final _data = QualityMonitorData();
+  var _data = QualityMonitorData();
 
-  // Badge colour and degradation hints.
+  // Level and reason, and the degradation hints.
   final _detector = QrdDegradeDetector();
-  QrdQualityLevel level = QrdQualityLevel.unknown;
+  QrdLink link = QrdLink.connecting;
+  QrdQualityLevel get level => link.level;
+  // When the delay was last reported, and when anything last came in.
+  DateTime _delayAt = DateTime.now();
+  DateTime _dataAt = DateTime.now();
+  bool _heard = false;
+  // The host's first report is 0 when it has measured nothing yet.
+  bool _firstDelay = true;
+  DateTime? _lowFpsSince;
+  // Nothing calls in here once the data stops.
+  Timer? _tick;
   int _targetFps = 30;
   DateTime _targetAt = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -3692,7 +3735,13 @@ class QualityMonitorModel with ChangeNotifier {
       final v = canvas?.qrdViewSizeSent ?? -1;
       if (v > 0) view = (v >> 16, v & 0xffff);
     }
+    final now = DateTime.now();
     return QrdQualitySample(
+      delayAge: now.difference(_delayAt),
+      dataAge: now.difference(_dataAt),
+      heard: _heard,
+      fpsHeld: _lowFpsSince != null &&
+          now.difference(_lowFpsSince!) >= kQrdLowFpsHold,
       delayMs: int.tryParse(_data.delay ?? ''),
       fps: qrdParseFps(_data.fps),
       speedKBs: qrdParseSpeed(_data.speed),
@@ -3710,7 +3759,8 @@ class QualityMonitorModel with ChangeNotifier {
       _refreshTargetFps();
     }
     final s = sample();
-    level = qrdQualityLevel(s);
+    _lowFpsSince = s.fpsLow ? _lowFpsSince ?? DateTime.now() : null;
+    link = qrdLink(s);
     final hints = _detector.feed(s, DateTime.now());
     if (hints.isNotEmpty &&
         bind.mainGetLocalOption(key: kOptQrdDegradeHints) != 'N') {
@@ -3722,6 +3772,67 @@ class QualityMonitorModel with ChangeNotifier {
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+
+  /// The connection panel (qrd_diag_panel.dart), and its diagnostics part.
+  QrdPanelState get panel => _panel;
+  QrdPanelState _panel = QrdPanelState.closed;
+  bool get diagExpanded => _diagExpanded;
+  bool _diagExpanded = false;
+
+  void setPanel(QrdPanelState v) {
+    if (_panel == v) return;
+    _panel = v;
+    notifyListeners();
+  }
+
+  void togglePanel() => setPanel(_panel == QrdPanelState.closed
+      ? QrdPanelState.popup
+      : QrdPanelState.closed);
+
+  void closePopup() {
+    if (_panel == QrdPanelState.popup) setPanel(QrdPanelState.closed);
+  }
+
+  void toggleDiag() {
+    _diagExpanded = !_diagExpanded;
+    notifyListeners();
+  }
+
+  /// Place of the pinned panel: 0 = left / top, 1 = right / bottom. Kept here:
+  /// a reconnect builds the panel anew.
+  Offset? panelShare;
+
+  /// Where the toolbar and the AI bar are in the session's area, null when not
+  /// shown: the panel keeps clear of both, the AI bar of the toolbar.
+  final toolbarGeometry = ValueNotifier<QrdToolbarGeometry?>(null);
+  final agentRect = ValueNotifier<Rect?>(null);
+
+  /// A new connection: nothing of the last one may show.
+  void reset() {
+    _data = QualityMonitorData();
+    _delayAt = _dataAt = DateTime.now();
+    _heard = false;
+    _firstDelay = true;
+    _lowFpsSince = null;
+    link = QrdLink.connecting;
+    notifyListeners();
+  }
+
+  void _startTick() {
+    if (_tick != null || !(isDesktop || isWebDesktop)) return;
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+      final v = qrdLink(sample());
+      if (v == link) return;
+      link = v;
+      notifyListeners();
+    });
+  }
+
+  void close() {
+    _tick?.cancel();
+    _tick = null;
+    _panel = QrdPanelState.closed;
+  }
 
   /// LOCAL FORK: whether this session is a direct peer-to-peer connection.
   ///
@@ -3780,9 +3891,14 @@ class QualityMonitorModel with ChangeNotifier {
   }
 
   updateQualityStatus(Map<String, dynamic> evt) {
+    if (parent.target?.closed == false) _startTick();
     try {
       if (evt.containsKey('speed') && (evt['speed'] as String).isNotEmpty) {
         _data.speed = evt['speed'];
+        if (qrdParseSpeed(_data.speed) > 0) {
+          _dataAt = DateTime.now();
+          _heard = true;
+        }
       }
       if (evt.containsKey('fps') && (evt['fps'] as String).isNotEmpty) {
         final fps = jsonDecode(evt['fps']) as Map<String, dynamic>;
@@ -3806,8 +3922,14 @@ class QualityMonitorModel with ChangeNotifier {
         }
       }
       if (evt.containsKey('delay') && (evt['delay'] as String).isNotEmpty) {
-        _data.delay = evt['delay'];
-        qrdLastPathDelay(parent.target?.id ?? '', evt['delay']);
+        _dataAt = DateTime.now();
+        _heard = true;
+        if (!_firstDelay || evt['delay'] != '0') {
+          _data.delay = evt['delay'];
+          _delayAt = _dataAt;
+          qrdLastPathDelay(parent.target?.id ?? '', evt['delay']);
+        }
+        _firstDelay = false;
       }
       if (evt.containsKey('target_bitrate') &&
           (evt['target_bitrate'] as String).isNotEmpty) {
@@ -3834,14 +3956,6 @@ class QualityMonitorModel with ChangeNotifier {
         }
         _data.frameSize = m;
       }
-      if (evt.containsKey('decode_ms') &&
-          (evt['decode_ms'] as String).isNotEmpty) {
-        _data.decodeMs = evt['decode_ms'];
-      }
-      if (evt.containsKey('encode_ms') &&
-          (evt['encode_ms'] as String).isNotEmpty) {
-        _data.encodeMs = evt['encode_ms'];
-      }
       if (evt.containsKey('host_event') &&
           (evt['host_event'] as String).isNotEmpty) {
         _data.hostEvent = evt['host_event'];
@@ -3852,6 +3966,9 @@ class QualityMonitorModel with ChangeNotifier {
       // The once-a-second tick carries `speed`; judge then.
       if (evt.containsKey('speed') && (evt['speed'] as String).isNotEmpty) {
         _evaluate();
+      } else {
+        // The delay comes on its own; its number and the level show together.
+        link = qrdLink(sample());
       }
       notifyListeners();
     } catch (e) {
@@ -4264,6 +4381,7 @@ class FFI {
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
     closed = true;
+    qualityMonitorModel.close();
     qrdSecondScreenEnd(this);
     qrdLastPathFinish(id);
     if (isWeb) {

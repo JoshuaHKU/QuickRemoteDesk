@@ -596,22 +596,17 @@ pub async fn client_handshake(conn: &mut Stream, addr: &str) -> ResultType<Optio
     let Some(pk) = to32(&si.qrd_device_pk) else {
         bail!("qrd_lan: no device key");
     };
-    let (id, their_box_pk) = crate::common::decode_id_pk(&si.id, &sign::PublicKey(pk))
+    let (id, their_box_pk, offered) = crate::common::decode_id_pk_enc(&si.id, &sign::PublicKey(pk))
         .map_err(|e| anyhow!("qrd_lan: bad signature: {e}"))?;
     if !id.is_empty() && !crate::common::is_valid_untrusted_peer_id(&id) {
         bail!("qrd_lan: bad device id");
     }
-    let (asymmetric_value, symmetric_value, key) =
-        crate::common::create_symmetric_key_msg(their_box_pk);
+    let (answer, enc) = crate::common::qrd_session_key(&si.id, their_box_pk, offered)?;
     let mut out = Message::new();
-    out.set_public_key(PublicKey {
-        asymmetric_value,
-        symmetric_value,
-        ..Default::default()
-    });
+    out.set_public_key(answer);
     let out_frame = out.write_to_bytes()?;
     timeout(CONNECT_TIMEOUT, conn.send_raw(out_frame.clone())).await??;
-    conn.set_key(key);
+    conn.set_encrypt(enc);
     let check = PinStore::load().check(&pk, &id);
     if let PinCheck::Changed { old_fp } = &check {
         log::warn!(
@@ -671,17 +666,18 @@ pub async fn server_handshake(
     let sk = sign::SecretKey(sk_);
     let (our_pk_b, our_sk_b) = box_::gen_keypair();
     let mut msg = Message::new();
+    let signed_id = sign::sign(
+        &IdPk {
+            id,
+            pk: Bytes::from(our_pk_b.0.to_vec()),
+            qrd_enc: hbb_common::tcp::QRD_ENC_VERSION,
+            ..Default::default()
+        }
+        .write_to_bytes()?,
+        &sk,
+    );
     msg.set_signed_id(SignedId {
-        id: sign::sign(
-            &IdPk {
-                id,
-                pk: Bytes::from(our_pk_b.0.to_vec()),
-                ..Default::default()
-            }
-            .write_to_bytes()?,
-            &sk,
-        )
-        .into(),
+        id: signed_id.clone().into(),
         qrd_device_pk: Bytes::from(pk.to_vec()),
         ..Default::default()
     });
@@ -698,10 +694,8 @@ pub async fn server_handshake(
     if k.asymmetric_value.len() != box_::PUBLICKEYBYTES {
         bail!("qrd_lan: the controller did not encrypt");
     }
-    stream.set_key(hbb_common::tcp::Encrypt::decode(
-        &k.symmetric_value,
-        &k.asymmetric_value,
-        &our_sk_b,
+    stream.set_encrypt(crate::common::qrd_accept_session_key(
+        &signed_id, &k, &our_sk_b,
     )?);
     Ok(transcript_hash(&sid_frame, &frame))
 }
@@ -1012,7 +1006,7 @@ mod tests {
         else {
             panic!("not secure");
         };
-        assert!(conn.is_secured());
+        assert_eq!(conn.enc_version(), 2);
         assert_eq!(lan.id, "424242");
         assert_eq!(lan.device_pk, pk.0);
         assert_eq!(lan.check, PinCheck::New);

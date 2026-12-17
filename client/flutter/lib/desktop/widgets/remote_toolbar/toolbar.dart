@@ -35,6 +35,31 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   // (collapsed handle vs expanded toolbar). Updated after every layout pass.
   final _toolbarSize = Rxn<Size>();
   final _toolbarKey = GlobalKey(debugLabel: 'remote_toolbar_root');
+  final _linkKey = GlobalKey(debugLabel: 'remote_toolbar_link');
+  late final Worker _collapseWorker;
+  late final Worker _hideWorker;
+  bool _popupWasOpen = false;
+
+  QualityMonitorModel get _quality => widget.ffi.qualityMonitorModel;
+
+  /// For the panel and the AI bar, which keep clear of the toolbar.
+  void _reportGeometry() {
+    if (!mounted || _dragging.isTrue) return;
+    final area = context.findRenderObject();
+    final bar = hide.value ? null : qrdRectIn(_toolbarKey, area);
+    _quality.toolbarGeometry.value = bar == null
+        ? null
+        : QrdToolbarGeometry(QrdEdge.values.byName(_edge.value.name), bar,
+            collapse.isTrue ? null : qrdRectIn(_linkKey, area));
+  }
+
+  void _onQuality() {
+    final open = _quality.panel == QrdPanelState.popup;
+    // Put off in _debouncerHideProc while it was open.
+    if (_popupWasOpen && !open) triggerAutoHide();
+    _popupWasOpen = open;
+  }
+
   // When false (default), the toolbar stays on the top edge and the drag
   // handle just slides it horizontally — preserving long-standing UX while
   // still fixing the bug where dragging only moved the handle. When true,
@@ -208,6 +233,10 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       widget.state.init(widget.ffi.sessionId);
     });
 
+    _collapseWorker = ever(collapse, (_) => _quality.closePopup());
+    _hideWorker = ever(hide, (_) => _quality.closePopup());
+    _quality.addListener(_onQuality);
+
     _debouncerHide = Debouncer<int>(
       Duration(milliseconds: 5000),
       onChanged: _debouncerHideProc,
@@ -233,6 +262,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   }
 
   _debouncerHideProc(int v) {
+    if (_quality.panel == QrdPanelState.popup) return;
     if (!pin && collapse.isFalse && _isCursorOverImage && _dragging.isFalse) {
       collapse.value = true;
     }
@@ -242,6 +272,9 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   dispose() {
     ++_dockingOptionSyncSerial;
     widget.onEnterOrLeaveImageCleaner(identityHashCode(this));
+    _collapseWorker.dispose();
+    _hideWorker.dispose();
+    _quality.removeListener(_onQuality);
     super.dispose();
   }
 
@@ -255,6 +288,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       }
       // If toolbar is hidden, return empty widget
       if (hide.value) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _reportGeometry());
         return const SizedBox.shrink();
       }
       final edge = _edge.value;
@@ -264,6 +298,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       // match its actual footprint (collapsed handle vs expanded toolbar).
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (_dragging.isTrue) return;
+        _reportGeometry();
         final ro = _toolbarKey.currentContext?.findRenderObject();
         if (ro is RenderBox && ro.hasSize) {
           final s = ro.size;
@@ -275,9 +310,12 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         alignment: _alignmentForEdge(edge, _fraction.value),
         child: KeyedSubtree(
           key: _toolbarKey,
-          child: collapse.isFalse
-              ? _buildToolbar(context, edge, isHorizontal)
-              : _buildDraggableCollapse(context, edge, isHorizontal),
+          child: QrdLayoutReporter(
+            onLayout: _reportGeometry,
+            child: collapse.isFalse
+                ? _buildToolbar(context, edge, isHorizontal)
+                : _buildDraggableCollapse(context, edge, isHorizontal),
+          ),
         ),
       );
 
@@ -416,7 +454,12 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       toolbarItems.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
     }
     if (!isWeb) toolbarItems.add(_RecordMenu());
-    toolbarItems.add(_QualityBadge(ffi: widget.ffi));
+    toolbarItems.add(Padding(
+        padding: const EdgeInsets.symmetric(
+            horizontal: _ToolbarTheme.buttonHMargin,
+            vertical: _ToolbarTheme.buttonVMargin),
+        child: _LinkButton.full(
+            key: _linkKey, ffi: widget.ffi, flat: isHorizontal)));
     toolbarItems.add(_CloseMenu(id: widget.id, ffi: widget.ffi));
     final toolbarBorderRadius = BorderRadius.all(Radius.circular(4.0));
     // innerAxis: how the toolbar icons themselves flow.

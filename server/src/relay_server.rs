@@ -42,7 +42,23 @@ lazy_static::lazy_static! {
         4096,
         "QRD_RELAY_CONN_PER_MIN",
         120,
+        "QRD_RELAY_MAX_PER_SOURCE",
+        256,
     );
+    /// Doc 43 SC-06: WebSocket legs. Each can make the relay hold an unfinished
+    /// message of up to `RELAY_PAIRED_MAX_FRAME`, so together they must stay well
+    /// below the unit's MemoryMax. Counts loopback: a reverse proxy on this host
+    /// brings everybody's connections from there.
+    static ref WS_GATE: crate::conngate::ConnGate = crate::conngate::ConnGate::from_env(
+        "relay (WebSocket)",
+        "QRD_RELAY_WS_MAX_CONN",
+        32,
+        "QRD_RELAY_CONN_PER_MIN",
+        120,
+        "QRD_RELAY_WS_MAX_CONN",
+        32,
+    )
+    .counting_loopback();
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
@@ -560,7 +576,8 @@ async fn handle_connection(
         });
         return;
     }
-    let Ok(permit) = GATE.try_admit(addr.ip()) else {
+    let gate: &crate::conngate::ConnGate = if ws { &WS_GATE } else { &GATE };
+    let Ok(permit) = gate.try_admit(addr.ip()) else {
         return;
     };
     let ip = ip.to_string();
@@ -607,12 +624,15 @@ async fn make_pair(
             }
             Ok(response)
         };
-        let ws_stream = tokio_tungstenite::accept_hdr_async_with_config(
-            stream,
-            callback,
-            Some(crate::conngate::ws_config_relay()),
+        let ws_stream = timeout(
+            crate::conngate::WS_HANDSHAKE_MS,
+            tokio_tungstenite::accept_hdr_async_with_config(
+                stream,
+                callback,
+                Some(crate::conngate::ws_config_relay()),
+            ),
         )
-        .await?;
+        .await??;
         make_pair_(ws_stream, addr, key, limiter).await;
     } else {
         make_pair_(FramedStream::from(stream, addr), addr, key, limiter).await;
@@ -733,7 +753,9 @@ async fn relay(
         tokio::select! {
             res = peer.recv() => {
                 if let Some(Ok(bytes)) = res {
-                    last_recv_time = std::time::Instant::now();
+                    if !bytes.is_empty() {
+                        last_recv_time = std::time::Instant::now();
+                    }
                     let nb = bytes.len() * 8;
                     if blacked || downgrade {
                         blacklist_limiter.consume(nb).await;
@@ -752,7 +774,9 @@ async fn relay(
             },
             res = stream.recv() => {
                 if let Some(Ok(bytes)) = res {
-                    last_recv_time = std::time::Instant::now();
+                    if !bytes.is_empty() {
+                        last_recv_time = std::time::Instant::now();
+                    }
                     let nb = bytes.len() * 8;
                     if blacked || downgrade {
                         blacklist_limiter.consume(nb).await;
@@ -943,6 +967,8 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
                         tungstenite::Message::Binary(bytes) => {
                             Some(Ok(bytes[..].into())) // to-do: poor performance
                         }
+                        // Control frames carry nothing; `relay` does not take
+                        // them for activity.
                         _ => Some(Ok(BytesMut::new())),
                     }
                 }
@@ -954,9 +980,7 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
     }
 
     async fn send_raw(&mut self, bytes: Bytes) -> ResultType<()> {
-        Ok(self
-            .send(tungstenite::Message::Binary(bytes.to_vec()))
-            .await?) // to-do: poor performance
+        Ok(self.send(tungstenite::Message::Binary(bytes)).await?)
     }
 
     fn is_ws(&self) -> bool {

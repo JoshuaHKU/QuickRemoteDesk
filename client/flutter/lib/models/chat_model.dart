@@ -355,7 +355,10 @@ class ChatModel with ChangeNotifier {
     }
     if (text.isEmpty) return;
     if (desktopType == DesktopType.cm) {
+      // A message just before the window gets out of the way must stay in sight.
+      session.serverModel.cancelQrdAutoHide();
       await showCmWindow();
+      await qrdExpandCm();
     }
     String? peerId;
     if (id == clientModeID) {

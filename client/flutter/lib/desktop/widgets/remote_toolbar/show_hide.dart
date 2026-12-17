@@ -284,6 +284,9 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
       children: [
         _buildDraggable(context),
         Obx(() => collapse.isTrue
+            ? _LinkButton.dot(ffi: widget.ffi)
+            : const Offstage()),
+        Obx(() => collapse.isTrue
             ? _MinimizedMonitorSwitchButton(id: widget.id, ffi: widget.ffi)
             : const Offstage()),
         Obx(() => buttonWrapper(

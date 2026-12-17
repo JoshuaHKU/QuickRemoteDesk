@@ -1330,7 +1330,13 @@ pub fn main_set_env(key: String, value: Option<String>) -> SyncReturn<()> {
 pub fn main_set_local_option(key: String, value: String) {
     let is_texture_render_key = key.eq(config::keys::OPTION_TEXTURE_RENDER);
     let is_d3d_render_key = key.eq(config::keys::OPTION_ALLOW_D3D_RENDER);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let is_mcp_key = key == crate::qrd_mcp::OPTION_ENABLE;
     set_local_option(key, value.clone());
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if is_mcp_key {
+        crate::qrd_mcp::hub::switched();
+    }
     let is_render_target =
         |session: &crate::flutter::FlutterSession| session.is_default() || session.is_view_camera();
     if is_texture_render_key {
@@ -1904,6 +1910,8 @@ pub fn cm_get_clients_length() -> usize {
 
 pub fn main_init(app_dir: String, custom_client_config: String) {
     initialize(&app_dir, &custom_client_config);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    crate::qrd_mcp::hub::switched();
 }
 
 pub fn main_device_id(id: String) {
@@ -2906,6 +2914,20 @@ pub fn main_get_common(key: String) -> String {
         #[cfg(not(target_os = "macos"))]
         return "".to_owned();
     }
+    // Doc 45: whether the tray icon can stand in for the connection window.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if key == "qrd-cm-tray" {
+        return crate::qrd_cm_tray::tray_status().to_owned();
+    }
+    // Doc 38 B: AI assistants; "qrd-agent:<command>" answers with the state.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(cmd) = key.strip_prefix("qrd-agent:") {
+        return crate::qrd_mcp::hub::main_window(cmd);
+    }
+    // Doc 43 FL-03.
+    if key == "qrd-link-code" {
+        return crate::common::qrd_link_code(true);
+    }
     // Doc 30 (b50): pinned LAN devices; this device's LAN listener.
     if key == "qrd-lan-pins" {
         return crate::qrd_lan::pins_json();
@@ -3177,6 +3199,12 @@ pub fn main_set_common(_key: String, _value: String) {
         }
         return;
     }
+    // Doc 38 V2, A.4: the connection window has nothing left to show.
+    #[cfg(target_os = "linux")]
+    if _key == "qrd-quit-cm" {
+        crate::ui_cm_interface::quit_cm();
+        return;
+    }
     #[cfg(target_os = "windows")]
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
         std::thread::spawn(move || {
@@ -3353,6 +3381,20 @@ pub fn session_get_common(session_id: SessionID, key: String, param: String) -> 
                 }
                 _ => "".to_owned(),
             }
+        } else if key == "qrd-diag" {
+            // Doc 38 A: asked once a second while the diagnostics panel is open.
+            let (diag, decode_us) = {
+                let lc = s.lc.read().unwrap();
+                (lc.qrd_diag.clone(), lc.qrd_decode_us.clone())
+            };
+            diag.json(&decode_us).to_string()
+        } else if key == "qrd-agent" {
+            // Doc 38 B: the bar and the question in the session window.
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let v = crate::qrd_mcp::hub::window(&session_id, &param);
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let v = "".to_owned();
+            v
         } else if key == "qrd-view-size" {
             // 1.9 b108: set, not get; see `qrd_set_view_size`.
             if let Ok(v) = param.parse::<i32>() {

@@ -9,10 +9,8 @@
     compress
     delaycompress
     copytruncate
-    # Rotate as the service account. logs/ belongs to qrdesk,
-    # so as root a compromised service could swap a log for a symlink and have
-    # root copy or truncate any file. install.sh makes the log files qrdesk's
-    # (systemd would otherwise create them as root, and qrdesk could not
-    # truncate them).
-    su qrdesk qrdesk
+    # Runs as root: logs/ is root:qrdesk 0750 (doc 43 SA-01), so the service
+    # account cannot swap a log for a symlink. With an older layout, where
+    # logs/ belongs to qrdesk, run install.sh again or fix the directory first:
+    #   chown root:qrdesk /home/QRDServer/logs; chmod 750 /home/QRDServer/logs
 }

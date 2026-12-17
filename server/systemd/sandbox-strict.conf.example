@@ -19,7 +19,7 @@
 #      QRDeskServer only reads backup/ for the health page, so backup/ is not
 #      listed here. Run `systemctl start qrdesk-backup` once and check the
 #      health page afterwards.
-#   5. Log rotation (logrotate as qrdesk, copytruncate) and log writing.
+#   5. Log rotation (logrotate, copytruncate) and log writing.
 #
 # What each service writes, from the code:
 #   QRDeskServer: data/ (db_v2.sqlite3 + -wal/-shm, releases/, QRDeskServer.pid,

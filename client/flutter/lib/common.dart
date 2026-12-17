@@ -32,6 +32,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 
 import '../consts.dart';
+import 'common/qrd/qrd_link_confirm.dart';
 import 'common/widgets/overlay.dart';
 import 'mobile/pages/file_manager_page.dart';
 import 'mobile/pages/remote_page.dart';
@@ -853,6 +854,9 @@ class OverlayDialogManager {
     mobileActionsOverlayVisible.value =
         bind.getLocalFlutterOption(k: kOptionShowMobileAction) != 'N';
   }
+
+  /// Whether [show] has an overlay to show on.
+  bool get ready => _overlayKeyState.state != null;
 
   void setOverlayState(OverlayKeyState overlayKeyState) {
     _overlayKeyState = overlayKeyState;
@@ -2283,7 +2287,6 @@ Future<bool> initUniLinks() async {
   // check cold boot
   try {
     final initialLink = await getInitialLink();
-    print("initialLink: $initialLink");
     if (initialLink == null || initialLink.isEmpty) {
       return false;
     }
@@ -2310,7 +2313,8 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
   }
 
   final sub = uriLinkStream.listen((Uri? uri) {
-    debugPrint("A uri was received: $uri. handleByFlutter $handleByFlutter");
+    // The query may carry a password.
+    debugPrint("A uri was received. handleByFlutter $handleByFlutter");
     if (uri != null) {
       if (handleByFlutter) {
         handleUriLink(uri: uri);
@@ -2340,7 +2344,16 @@ setEnvTerminalAdmin() {
 }
 
 // uri link handler
-bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
+//
+// Anybody can put a qrdesk:// link in a web page or a mail, and it may name its
+// own server, key and password. [fromLink]: the arguments come from such a link,
+// so ask before opening it (doc 43 FL-03). Links made by this computer's own
+// command line carry its code and are not asked about.
+bool handleUriLink(
+    {List<String>? cmdArgs,
+    Uri? uri,
+    String? uriString,
+    bool fromLink = false}) {
   List<String>? args;
   if (cmdArgs != null && cmdArgs.isNotEmpty) {
     args = cmdArgs;
@@ -2349,14 +2362,17 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
       final uri = Uri.tryParse(args[0]);
       if (uri != null) {
         args = urlLinkToCmdArgs(uri);
+        fromLink = !_isOwnLink(uri);
       }
     }
   } else if (uri != null) {
     args = urlLinkToCmdArgs(uri);
+    fromLink = !_isOwnLink(uri);
   } else if (uriString != null) {
     final uri = Uri.tryParse(uriString);
     if (uri != null) {
       args = urlLinkToCmdArgs(uri);
+      fromLink = !_isOwnLink(uri);
     }
   }
   if (args == null) {
@@ -2373,6 +2389,7 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   String? password;
   String? switchUuid;
   bool? forceRelay;
+  bool terminalAdmin = false;
   for (int i = 0; i < args.length; i++) {
     switch (args[i]) {
       case '--connect':
@@ -2407,7 +2424,7 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         i++;
         break;
       case '--terminal-admin':
-        setEnvTerminalAdmin();
+        terminalAdmin = true;
         type = UriLinkType.terminal;
         id = args[i + 1];
         i++;
@@ -2427,10 +2444,20 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         break;
     }
   }
-  if (type != null && id != null && QrdAppLock.holdLink(args)) {
+  if (type != null &&
+      id != null &&
+      QrdAppLock.holdLink(args, fromLink: fromLink)) {
     return false;
   }
   if (type != null && id != null) {
+    if (isDesktop &&
+        fromLink &&
+        qrdLinkNeedsConfirm(type, id,
+            password: password, switchUuid: switchUuid)) {
+      qrdConfirmLink(type, id, password != null, args);
+      return false; // the main window shows the question
+    }
+    if (terminalAdmin) setEnvTerminalAdmin();
     switch (type) {
       case UriLinkType.remoteDesktop:
         Future.delayed(Duration.zero, () {
@@ -2476,6 +2503,15 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   }
 
   return false;
+}
+
+/// Whether the link was made by this program for its own user (a command line or a
+/// shortcut): it carries a code from the local settings, which a web page cannot know.
+bool _isOwnLink(Uri uri) {
+  final code = uri.queryParameters['qrd_local'] ?? '';
+  return isDesktop &&
+      code.isNotEmpty &&
+      code == bind.mainGetCommonSync(key: 'qrd-link-code');
 }
 
 List<String>? urlLinkToCmdArgs(Uri uri) {

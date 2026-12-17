@@ -49,6 +49,7 @@ fn make_tray() -> hbb_common::ResultType<()> {
         icon = include_bytes!("../res/tray-icon.ico");
     }
 
+    // `icon` is replaced by this while somebody is connected (doc 45).
     let (icon_rgba, icon_width, icon_height) = {
         let image = load_icon_from_asset()
             .unwrap_or(image::load_from_memory(icon).context("Failed to open icon path")?)
@@ -57,6 +58,18 @@ fn make_tray() -> hbb_common::ResultType<()> {
         let rgba = image.into_raw();
         (rgba, width, height)
     };
+    #[cfg(feature = "flutter")]
+    let connected_icon = tray_icon::Icon::from_rgba(
+        crate::qrd_cm_tray::connected_icon(
+            &icon_rgba,
+            icon_width,
+            icon_height,
+            cfg!(target_os = "macos"),
+        ),
+        icon_width,
+        icon_height,
+    )
+    .context("Failed to draw icon")?;
     let icon = tray_icon::Icon::from_rgba(icon_rgba, icon_width, icon_height)
         .context("Failed to open icon")?;
 
@@ -92,6 +105,11 @@ fn make_tray() -> hbb_common::ResultType<()> {
         tray_menu.append(&i).ok();
         i
     };
+    // Doc 38 B.9: in the menu while AI assistants may connect.
+    #[cfg(feature = "flutter")]
+    let agent_stop_i = MenuItem::new(translate("qrd_agent_stop_all".to_owned()), true, None);
+    #[cfg(feature = "flutter")]
+    let (mut agent_shown, mut agent_looked) = (false, None::<std::time::Instant>);
     let tooltip = |count: usize| {
         if count == 0 {
             format!(
@@ -112,6 +130,10 @@ fn make_tray() -> hbb_common::ResultType<()> {
     // QRDesk: "Virtual displays" submenu (macOS virtual displays).
     #[cfg(target_os = "macos")]
     let mut vd_tray = vd_tray::VdTray::new();
+
+    // Doc 45: the connections, above everything else in the menu.
+    #[cfg(feature = "flutter")]
+    let mut cm_menu = crate::qrd_cm_tray::CmMenu::new();
 
     let menu_channel = MenuEvent::receiver();
     let tray_channel = TrayEvent::receiver();
@@ -155,6 +177,23 @@ fn make_tray() -> hbb_common::ResultType<()> {
         use tao::platform::macos::EventLoopExtMacOS;
         event_loop.set_activation_policy(tao::platform::macos::ActivationPolicy::Accessory);
     }
+    // An open menu swallows the paint message tao starts its next wait from on Windows: without a
+    // push the tray stands still from then on, clicks included.
+    #[cfg(windows)]
+    {
+        let proxy = event_loop.create_proxy();
+        std::thread::spawn(move || {
+            while proxy.send_event(()).is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+    }
+    // tao waits for the next GTK event on Linux and not for the time in `WaitUntil`, so without one
+    // the count and the menu stay as they were until the menu is opened.
+    #[cfg(target_os = "linux")]
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(250), || {
+        gtk::glib::ControlFlow::Continue
+    });
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::WaitUntil(
             std::time::Instant::now() + std::time::Duration::from_millis(100),
@@ -204,9 +243,51 @@ fn make_tray() -> hbb_common::ResultType<()> {
         }
 
         #[cfg(target_os = "macos")]
-        vd_tray.tick(&tray_menu);
+        vd_tray.tick(&tray_menu, &open_i);
+        #[cfg(feature = "flutter")]
+        {
+            let changed = cm_menu.tick(&tray_menu);
+            if let Some(tray) = _tray_icon.lock().unwrap().as_ref() {
+                cm_menu.set_icon_visible(icon_visible(tray));
+                if changed {
+                    let n = cm_menu.count();
+                    let picture = if n > 0 { &connected_icon } else { &icon };
+                    tray.set_icon_with_as_template(
+                        Some(picture.clone()),
+                        cfg!(target_os = "macos"),
+                    )
+                    .ok();
+                    // Windows has no text beside the icon.
+                    tray.set_title(Some(if n > 0 { n.to_string() } else { String::new() }));
+                    #[cfg(windows)]
+                    tray.set_show_menu_on_left_click(n > 0);
+                }
+            }
+        }
+        #[cfg(feature = "flutter")]
+        if agent_looked.map_or(true, |t| t.elapsed().as_secs() >= 3) {
+            agent_looked = Some(std::time::Instant::now());
+            let on = crate::qrd_mcp::hub::enabled_on_disk();
+            if on != agent_shown {
+                agent_shown = on;
+                if on {
+                    tray_menu.append(&agent_stop_i).ok();
+                } else {
+                    tray_menu.remove(&agent_stop_i).ok();
+                }
+            }
+        }
 
         if let Ok(event) = menu_channel.try_recv() {
+            #[cfg(feature = "flutter")]
+            if cm_menu.handle(&event.id) {
+                return;
+            }
+            #[cfg(feature = "flutter")]
+            if event.id == agent_stop_i.id() {
+                crate::qrd_mcp::hub::ask_to_stop_all();
+                return;
+            }
             #[cfg(windows)]
             if event.id == exit_gui_i.id() {
                 match crate::platform::windows::quit_main_gui_in_session() {
@@ -271,6 +352,11 @@ fn make_tray() -> hbb_common::ResultType<()> {
                     if button == tray_icon::MouseButton::Left
                         && button_state == tray_icon::MouseButtonState::Up
                     {
+                        // The click has opened the menu with the connections.
+                        #[cfg(feature = "flutter")]
+                        if cm_menu.count() > 0 {
+                            return;
+                        }
                         if last_click.elapsed() < std::time::Duration::from_secs(1) {
                             return;
                         }
@@ -334,6 +420,36 @@ async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
     }
 }
 
+/// Whether the icon is on the screen. The other platforms are asked in `qrd_cm_tray`.
+#[cfg(all(feature = "flutter", not(target_os = "macos")))]
+fn icon_visible(_tray: &tray_icon::TrayIcon) -> bool {
+    true
+}
+
+/// macOS leaves items out when the menu bar is full (behind the notch, say).
+#[cfg(all(feature = "flutter", target_os = "macos"))]
+fn icon_visible(tray: &tray_icon::TrayIcon) -> bool {
+    use objc::{msg_send, sel, sel_impl};
+    const VISIBLE: u64 = 1 << 1; // NSWindowOcclusionStateVisible
+    let Some(item) = tray.ns_status_item() else {
+        return false;
+    };
+    let item = &*item as *const _ as *mut objc::runtime::Object;
+    // On the main thread: the tray's event loop.
+    unsafe {
+        let button: *mut objc::runtime::Object = msg_send![item, button];
+        if button.is_null() {
+            return false;
+        }
+        let window: *mut objc::runtime::Object = msg_send![button, window];
+        if window.is_null() {
+            return false;
+        }
+        let state: u64 = msg_send![window, occlusionState];
+        state & VISIBLE != 0
+    }
+}
+
 fn load_icon_from_asset() -> Option<image::DynamicImage> {
     let Some(path) = std::env::current_exe().map_or(None, |x| x.parent().map(|x| x.to_path_buf()))
     else {
@@ -394,7 +510,7 @@ mod vd_tray {
         }
 
         /// Called every loop turn (~100 ms); refreshes about every 2 s.
-        pub fn tick(&mut self, menu: &Menu) {
+        pub fn tick(&mut self, menu: &Menu, open: &MenuItem) {
             self.ticks += 1;
             if self.ticks % 20 != 1 {
                 return;
@@ -414,8 +530,9 @@ mod vd_tray {
             self.sig = sig;
             self.rebuild(&slots);
             if !self.inserted {
-                // after "Open"
-                if menu.insert(&self.submenu, 1).is_ok() {
+                // after "Open", which moves down while somebody is connected
+                let at = menu.items().iter().position(|i| i.id() == open.id());
+                if menu.insert(&self.submenu, at.map_or(1, |i| i + 1)).is_ok() {
                     self.inserted = true;
                 }
             }

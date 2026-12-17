@@ -109,6 +109,7 @@ class _PortForwardPageState extends State<PortForwardPage>
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 buildPrompt(context),
+                _encryptionNote(context),
                 Flexible(
                   child: Container(
                     decoration: BoxDecoration(
@@ -126,6 +127,16 @@ class _PortForwardPageState extends State<PortForwardPage>
       }),
     );
   }
+
+  /// Doc 44 §4.4: known once the first connection went through.
+  Widget _encryptionNote(BuildContext context) =>
+      Obx(() => _ffi.ffiModel.qrdEncryption.value == 'none'
+          ? Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(translate('qrd_tunnel_plain'),
+                  style: TextStyle(color: Theme.of(context).colorScheme.error)),
+            )
+          : const SizedBox.shrink());
 
   buildPrompt(BuildContext context) {
     return Obx(() => Offstage(

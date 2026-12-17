@@ -50,6 +50,11 @@ use hbb_common::{
 };
 #[cfg(target_os = "macos")]
 use ipc_auth::authorize_user_server_process;
+#[cfg(all(
+    feature = "flutter",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub(crate) use ipc_auth::{authorize_mcp, authorize_mcp_server, authorize_same_app};
 #[cfg(windows)]
 pub(crate) use ipc_auth::authorize_windows_portable_service_ipc_connection;
 #[cfg(windows)]
@@ -365,6 +370,8 @@ pub enum Data {
         id: i32,
         kinds: u8,
     },
+    /// Tray <-> CM (doc 45): `qrd_cm_tray::ToCm`, answered with `qrd_cm_tray::State`; JSON.
+    QrdCmTray(String),
     ChatMessage {
         text: String,
     },
@@ -411,6 +418,12 @@ pub enum Data {
     /// Restart (Linux, doc 36 §5.2): user `--server` -> root service, `systemctl reboot`
     /// (qrd_reboot_linux::linux_reboot_as_root). Only accepted on `_service`.
     QrdReboot,
+    /// `--mcp` <-> main window (doc 38 B). Only on `_mcp`; JSON, kept out of `{:?}` because
+    /// it carries typed text and pictures.
+    QrdMcp {
+        id: u64,
+        body: Secret,
+    },
     /// Linux (doc 36 A.14): user `--server` -> root service, hold a logind sleep block
     /// while this connection stays open (qrd_reboot_linux::SleepBlock). Answered with
     /// QrdRebootResult. Only accepted on `_service`.
@@ -919,7 +932,7 @@ pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
     let security_attrs = {
         #[cfg(windows)]
         {
-            if postfix == "_portable_service" {
+            if postfix == "_portable_service" || postfix == crate::qrd_mcp::IPC_POSTFIX {
                 portable_service_listener_security_attributes()
             } else if should_allow_everyone_create_on_windows(postfix) {
                 SecurityAttributes::allow_everyone_create()
@@ -937,8 +950,8 @@ pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
         Err(err) => {
             log::error!("Failed to set ipc{} security: {}", postfix, err);
             #[cfg(windows)]
-            if postfix == "_portable_service" {
-                // Fail closed for `_portable_service` when SDDL construction fails.
+            if postfix == "_portable_service" || postfix == crate::qrd_mcp::IPC_POSTFIX {
+                // Fail closed for `_portable_service` (and `_mcp`) when SDDL construction fails.
                 // This endpoint is security-critical and must not start with default ACLs.
                 return Err(err.into());
             }
@@ -988,6 +1001,15 @@ pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
             );
             Err(err.into())
         }
+    }
+}
+
+/// Unix: the files of a listener that has ended.
+pub fn qrd_remove_listener(_postfix: &str) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        std::fs::remove_file(Config::ipc_path(_postfix)).ok();
+        std::fs::remove_file(ipc_fs::get_pid_file(_postfix)).ok();
     }
 }
 
@@ -1147,6 +1169,8 @@ async fn handle(data: Data, stream: &mut Connection) {
                     // below part is for main windows can be reopen during rustdesk installation and installing service from UI
                     // this make new ipc server (domain socket) can be created.
                     std::fs::remove_file(&Config::ipc_path("")).ok();
+                    // The new window would otherwise find this one's listener alive.
+                    qrd_remove_listener(crate::qrd_mcp::IPC_POSTFIX);
                     #[cfg(target_os = "linux")]
                     {
                         hbb_common::sleep((crate::platform::SERVICE_INTERVAL * 2) as f32 / 1000.0)
@@ -1891,6 +1915,11 @@ where
         Self {
             inner: Framed::new(conn, BytesCodec::new()),
         }
+    }
+
+    /// Refuses larger messages from the other side.
+    pub fn qrd_limit_frames(&mut self, n: usize) {
+        self.inner.codec_mut().set_max_packet_length(n);
     }
 
     pub async fn send(&mut self, data: &Data) -> ResultType<()> {

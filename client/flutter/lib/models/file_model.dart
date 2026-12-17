@@ -590,6 +590,19 @@ class FileController {
     final showHidden = otherSideData.options.showHidden;
     final transferJobs = <(Entry, int)>[];
     final transferJobIds = <int>[];
+    // The names come from the other side's listing and choose the local path.
+    final refused = items.items
+        .where((e) => !PathUtil.isSingleName(e.name, isWindows))
+        .map((e) => e.name)
+        .toList();
+    if (refused.isNotEmpty) {
+      final dm = dialogManager;
+      if (dm != null) {
+        msgBox(sessionId, 'custom-error-nook-nocancel-hasclose',
+            translate('Invalid file name'), refused.join('\n'), '', dm);
+      }
+      return;
+    }
     for (var from in items.items) {
       final jobID = jobController.addTransferJob(from, isRemoteToLocal);
       transferJobs.add((from, jobID));
@@ -637,15 +650,16 @@ class FileController {
         }
       }
 
-      final dirs = paths.map((path) {
+      for (var path in paths) {
         // destPath, not otherSideData's directory: empty subdirectories have to
         // be recreated under the same destination the files went to, or a drop
         // onto a folder row would scatter them into the pane's open directory.
-        return PathUtil.getOtherSidePath(directory.value.path, path,
+        final dir = PathUtil.getOtherSidePath(directory.value.path, path,
             options.value.isWindows, destPath, isWindows);
-      });
-
-      for (var dir in dirs) {
+        if (dir == null) {
+          debugPrint('empty directory outside the selected one, ignored');
+          continue;
+        }
         createDirWithRemote(dir, isRemote);
       }
     });
@@ -1761,9 +1775,12 @@ class PathUtil {
   static final windowsContext = path.Context(style: path.Style.windows);
   static final posixContext = path.Context(style: path.Style.posix);
 
-  static String getOtherSidePath(String mainRootPath, String mainPath,
+  /// [mainPath] below [mainRootPath], moved below [otherRootPath]; null when it
+  /// is not below it (the path may come from the other side).
+  static String? getOtherSidePath(String mainRootPath, String mainPath,
       bool isMainWindows, String otherRootPath, bool isOtherWindows) {
     final mainPathUtil = isMainWindows ? windowsContext : posixContext;
+    if (!mainPathUtil.isWithin(mainRootPath, mainPath)) return null;
     final relativePath = mainPathUtil.relative(mainPath, from: mainRootPath);
 
     final names = mainPathUtil.split(relativePath);
@@ -1773,6 +1790,7 @@ class PathUtil {
     String path = otherRootPath;
 
     for (var name in names) {
+      if (!isSingleName(name, isOtherWindows)) return null;
       path = otherPathUtil.join(path, name);
     }
 
@@ -1798,6 +1816,13 @@ class PathUtil {
   static String dirname(String path, bool isWindows) {
     final pathUtil = isWindows ? windowsContext : posixContext;
     return pathUtil.dirname(path);
+  }
+
+  /// Whether [name] is one path component on the side that joins it, so that
+  /// joining it to a directory stays in that directory.
+  static bool isSingleName(String name, bool isWindows) {
+    if (name.isEmpty || name == '.' || name == '..') return false;
+    return !name.contains(RegExp(isWindows ? r'[/\\:\x00]' : r'[/\x00]'));
   }
 
   static bool validName(String name, bool isWindows) {

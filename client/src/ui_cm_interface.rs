@@ -152,6 +152,8 @@ pub struct Client {
     /// 对方设备名称，旧控制端为空。
     pub peer_device_name: String,
     #[serde(skip)]
+    pub authorized_at: Option<std::time::Instant>,
+    #[serde(skip)]
     #[cfg(not(any(target_os = "ios")))]
     tx: UnboundedSender<Data>,
 }
@@ -203,6 +205,12 @@ pub trait InvokeUiCM: Send + Clone + 'static + Sized {
 
     /// 某连接“正在使用”的位集（`qrd_cm::ACT_*`），每连接每秒最多一次。
     fn qrd_input_activity(&self, _id: i32, _kinds: u8) {}
+
+    /// Permissions were changed from the tray menu (doc 45).
+    fn qrd_permissions(&self, _client: &Client) {}
+
+    /// Show the window on this connection (0: as it is), from the tray menu.
+    fn qrd_show(&self, _id: i32, _chat: bool, _refused: bool) {}
 }
 
 impl<T: InvokeUiCM> Deref for ConnectionManager<T> {
@@ -270,6 +278,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             incoming_voice_call: false,
             auth_kind,
             peer_device_name,
+            authorized_at: authorized.then(std::time::Instant::now),
         };
         CLIENTS
             .write()
@@ -322,7 +331,42 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             }
         }
 
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        crate::qrd_cm_tray::forget_activity(id);
         self.ui_handler.remove_connection(id, close);
+    }
+
+    /// One message of the tray (doc 45) and what it gets back.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn tray_message(&self, msg: &str) -> String {
+        use crate::qrd_cm_tray::{self as tray, Cmd};
+        let msg: tray::ToCm = serde_json::from_str(msg).unwrap_or_default();
+        tray::note_tray(msg.visible);
+        match msg.cmd {
+            None => {}
+            Some(Cmd::Close { id }) => close(id),
+            Some(Cmd::CloseAll) => {
+                let ids: Vec<i32> = CLIENTS.read().unwrap().keys().copied().collect();
+                ids.into_iter().for_each(close);
+            }
+            Some(Cmd::Show) => self.ui_handler.qrd_show(0, false, false),
+            Some(Cmd::Chat { id }) => self.ui_handler.qrd_show(id, true, false),
+            Some(Cmd::Permission { id, name, enabled }) => {
+                // The window shields its switches from the controller's pointer; the menu is
+                // drawn by the system, so granting waits until the controller is quiet.
+                // Taking away is always possible.
+                if enabled && !remote_may_change() && tray::remote_input_now() {
+                    log::info!("tray: not granting {name} while the controller gives input");
+                    self.ui_handler.qrd_show(id, false, true);
+                } else if tray_permissions().contains(&name.as_str()) {
+                    switch_permission(id, name, enabled);
+                    if let Some(c) = CLIENTS.read().unwrap().get(&id) {
+                        self.ui_handler.qrd_permissions(c);
+                    }
+                }
+            }
+        }
+        serde_json::to_string(&tray_state()).unwrap_or_default()
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -376,6 +420,7 @@ pub fn get_click_time() -> i64 {
 pub fn authorize(id: i32) {
     if let Some(client) = CLIENTS.write().unwrap().get_mut(&id) {
         client.authorized = true;
+        client.authorized_at = Some(std::time::Instant::now());
         client.auth_kind = "approve".to_owned();
         allow_err!(client.tx.send(Data::Authorize));
     };
@@ -404,6 +449,107 @@ pub fn send_chat(id: i32, text: String) {
     }
 }
 
+/// The local option that lets the controller click in the connection window.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn remote_may_change() -> bool {
+    use hbb_common::config::{keys::OPTION_ALLOW_REMOTE_CM_MODIFICATION as KEY, LocalConfig};
+    option2bool(KEY, &LocalConfig::get_option(KEY))
+}
+
+/// The permissions of a remote control session, as in the connection window.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn tray_permissions() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut v = vec![
+            "keyboard",
+            "clipboard",
+            "audio",
+            "file",
+            "restart",
+            "recording",
+        ];
+        if cfg!(windows) {
+            v.push("block_input");
+        }
+        if !crate::privacy_mode::get_supported_privacy_mode_impl().is_empty() {
+            v.push("privacy_mode");
+        }
+        v
+    })
+}
+
+impl Client {
+    /// The switch behind a permission name of the tray menu.
+    fn permission(&mut self, name: &str) -> Option<&mut bool> {
+        Some(match name {
+            "keyboard" => &mut self.keyboard,
+            "clipboard" => &mut self.clipboard,
+            "audio" => &mut self.audio,
+            "file" => &mut self.file,
+            "restart" => &mut self.restart,
+            "recording" => &mut self.recording,
+            "block_input" => &mut self.block_input,
+            "privacy_mode" => &mut self.privacy_mode,
+            _ => return None,
+        })
+    }
+}
+
+/// The connections as the tray menu shows them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn tray_state() -> crate::qrd_cm_tray::State {
+    use crate::qrd_cm_tray::{activity, Item, State};
+    let mut items: Vec<Item> = CLIENTS
+        .read()
+        .unwrap()
+        .values()
+        .filter(|c| !c.disconnected)
+        .map(|c| {
+            let kind = if c.is_file_transfer {
+                "file"
+            } else if c.is_view_camera {
+                "camera"
+            } else if c.is_terminal {
+                "terminal"
+            } else if !c.port_forward.is_empty() {
+                "tunnel"
+            } else {
+                "remote"
+            };
+            let names: &[&str] = match kind {
+                _ if !c.authorized => &[],
+                "remote" => tray_permissions(),
+                "camera" => &["audio", "recording"],
+                _ => &[],
+            };
+            let mut values = c.clone();
+            Item {
+                id: c.id,
+                name: c.name.clone(),
+                device: c.peer_device_name.clone(),
+                kind: kind.to_owned(),
+                authorized: c.authorized,
+                secs: c.authorized_at.map_or(0, |t| t.elapsed().as_secs()),
+                auth_kind: c.auth_kind.clone(),
+                activity: activity(c.id),
+                permissions: names
+                    .iter()
+                    .filter_map(|n| Some((n.to_string(), *values.permission(n)?)))
+                    .collect(),
+            }
+        })
+        .collect();
+    items.sort_by_key(|i| i.id);
+    State {
+        items,
+        can_change: option2bool(
+            OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW,
+            &crate::get_builtin_option(OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW),
+        ),
+    }
+}
+
 #[inline]
 #[cfg(not(any(target_os = "ios")))]
 pub fn switch_permission(id: i32, name: String, enabled: bool) {
@@ -426,7 +572,10 @@ pub fn switch_permission(id: i32, name: String, enabled: bool) {
         );
         return;
     }
-    if let Some(client) = CLIENTS.read().unwrap().get(&id) {
+    if let Some(client) = CLIENTS.write().unwrap().get_mut(&id) {
+        if let Some(p) = client.permission(&name) {
+            *p = enabled;
+        }
         allow_err!(client.tx.send(Data::SwitchPermission { name, enabled }));
     };
 }
@@ -585,7 +734,20 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     CLICK_TIME.store(ms, Ordering::SeqCst);
                                 }
                                 Data::QrdInputActivity { id, kinds } => {
+                                    crate::qrd_cm_tray::note_activity(id, kinds);
                                     self.cm.ui_handler.qrd_input_activity(id, kinds);
+                                }
+                                Data::QrdCmTray(msg) => {
+                                    // The tray of this user, never a controller's connection.
+                                    if self.conn_id > 0
+                                        || ipc::authorize_same_app(&self.stream, "_cm").is_err()
+                                    {
+                                        break;
+                                    }
+                                    let answer = self.cm.tray_message(&msg);
+                                    if self.stream.send(&Data::QrdCmTray(answer)).await.is_err() {
+                                        break;
+                                    }
                                 }
                                 Data::ChatMessage { text } => {
                                     self.cm.new_message(self.conn_id, text);

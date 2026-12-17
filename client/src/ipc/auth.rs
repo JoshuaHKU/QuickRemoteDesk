@@ -68,7 +68,10 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 #[cfg(windows)]
-use windows::Win32::{Foundation::HANDLE, System::Pipes::GetNamedPipeClientProcessId};
+use windows::Win32::{
+    Foundation::HANDLE,
+    System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
+};
 
 #[cfg(windows)]
 #[inline]
@@ -765,6 +768,75 @@ pub(crate) fn authorize_windows_main_ipc_connection(stream: &Connection, postfix
         return false;
     }
     true
+}
+
+/// `_mcp` (doc 38 B.2): only this program, run by this user in this login session. The pid,
+/// or whether it is another build of it: Linux, after the package was upgraded.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn authorize_mcp(stream: &Connection) -> Result<u32, bool> {
+    authorize_same_app(stream, crate::qrd_mcp::IPC_POSTFIX)
+}
+
+/// This program, run by this user in this login session; see `authorize_mcp`.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn authorize_same_app(stream: &Connection, postfix: &str) -> Result<u32, bool> {
+    let pid = stream.peer_pid();
+    #[cfg(windows)]
+    if !authorize_windows_main_ipc_connection(stream, postfix) {
+        return Err(false);
+    }
+    #[cfg(not(windows))]
+    {
+        let uid = stream.peer_uid();
+        if uid != Some(unsafe { libc::geteuid() }) {
+            log::warn!("ipc{postfix}: refused a connection of uid {uid:?}");
+            return Err(false);
+        }
+        if let Err(e) = ensure_peer_executable_matches_current_by_pid_opt(pid, postfix) {
+            log::warn!("ipc{postfix}: refused a connection: {e}");
+            #[cfg(target_os = "linux")]
+            {
+                let gone = |p: u32| {
+                    fs::read_link(format!("/proc/{p}/exe"))
+                        .is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)"))
+                };
+                return Err(pid.is_some_and(gone) || gone(std::process::id()));
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err(false);
+        }
+    }
+    pid.ok_or(false)
+}
+
+/// The other way round: that `--mcp` talks to this user's QRDesk, not to a program of another
+/// user that took the name first.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn authorize_mcp_server(
+    conn: &super::ConnectionTmpl<super::ConnClient>,
+) -> ResultType<()> {
+    #[cfg(not(windows))]
+    let pid = {
+        let uid = conn.peer_uid();
+        if uid != Some(unsafe { libc::geteuid() }) {
+            bail!("it runs as uid {uid:?}");
+        }
+        conn.peer_pid()
+    };
+    #[cfg(windows)]
+    let pid = {
+        let mut pid = 0u32;
+        let pipe = HANDLE(conn.inner.get_ref().as_raw_handle());
+        unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) }?;
+        let session = crate::platform::windows::get_session_id_of_process(pid);
+        if session.is_none()
+            || session != crate::platform::windows::get_current_process_session_id()
+        {
+            bail!("it runs in login session {session:?}");
+        }
+        Some(pid)
+    };
+    ensure_peer_executable_matches_current_by_pid_opt(pid, crate::qrd_mcp::IPC_POSTFIX)
 }
 
 #[cfg(windows)]

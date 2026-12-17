@@ -1,7 +1,7 @@
 part of '../remote_toolbar.dart';
 
 /// 画质: quality preset, custom bitrate / frame rate, codec,
-/// downscaling, chroma, the data bar and the degradation hints.
+/// downscaling, chroma and the degradation hints.
 class _QualityMenu extends StatefulWidget {
   final String id;
   final FFI ffi;
@@ -64,8 +64,8 @@ class _QualityMenuState extends State<_QualityMenu> {
         futureBuilder(
             future: toolbarDisplayToggle(context, id, ffi),
             hasData: (data) {
-              final v = _qrdToggleItems(data as List<TToggleMenu>,
-                  ['allow_downscale', 'i444', 'quality_monitor'], ffi);
+              final v = _qrdToggleItems(
+                  data as List<TToggleMenu>, ['allow_downscale', 'i444'], ffi);
               return Column(children: [if (v.isNotEmpty) Divider(), ...v]);
             }),
         CkbMenuButton(
@@ -84,52 +84,96 @@ class _QualityMenuState extends State<_QualityMenu> {
   }
 }
 
-/// "● 23 ms · 60 fps · 直连" (data bar); a click shows / hides the data
-/// bar (the `show-quality-monitor` option).
-class _QualityBadge extends StatelessWidget {
+/// "● 23 ms direct ▾", or only the dot while the toolbar is folded: opens and
+/// closes the connection panel (qrd_diag_panel.dart).
+class _LinkButton extends StatelessWidget {
   final FFI ffi;
-  const _QualityBadge({Key? key, required this.ffi}) : super(key: key);
+  final Widget Function(QualityMonitorModel m) builder;
+  const _LinkButton({Key? key, required this.ffi, required this.builder})
+      : super(key: key);
+
+  factory _LinkButton.full({Key? key, required FFI ffi, required bool flat}) =>
+      _LinkButton(
+          key: key,
+          ffi: ffi,
+          builder: (m) => flat ? _flatButton(m) : _uprightButton(m));
+
+  /// For the handle.
+  factory _LinkButton.dot({required FFI ffi}) => _LinkButton(
+      ffi: ffi,
+      builder: (m) => SizedBox.square(
+          dimension: 20, child: Center(child: QrdQualityDot(level: m.level))));
+
+  static const _style = TextStyle(
+      color: Colors.white,
+      fontSize: 12,
+      fontFeatures: [FontFeature.tabularFigures()]);
+
+  static Widget _box(
+          {double? width, EdgeInsets? padding, required Widget child}) =>
+      Container(
+        width: width,
+        height: _ToolbarTheme.buttonSize,
+        padding: padding,
+        decoration: BoxDecoration(
+          color: _ToolbarTheme.blueColor,
+          borderRadius: BorderRadius.circular(_ToolbarTheme.iconRadius),
+        ),
+        child: child,
+      );
+
+  static Widget _flatButton(QualityMonitorModel m) => _box(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          QrdQualityDot(level: m.level),
+          const SizedBox(width: 6),
+          // As wide as the widest usual value, so the buttons after it stay.
+          Stack(alignment: Alignment.centerRight, children: [
+            const Opacity(
+                opacity: 0,
+                child: ExcludeSemantics(child: Text('999 ms', style: _style))),
+            Text(qrdDelayText(m), style: _style),
+          ]),
+          if (m.path.isNotEmpty)
+            Text('  ${translate('qrd_path_${m.path}')}', style: _style),
+          const Icon(Icons.arrow_drop_down, color: Colors.white, size: 16),
+        ]),
+      );
+
+  static Widget _uprightButton(QualityMonitorModel m) => _box(
+        width: _ToolbarTheme.buttonSize,
+        padding: const EdgeInsets.all(2),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            QrdQualityDot(level: m.level),
+            const SizedBox(height: 2),
+            Text(qrdDelayText(m).replaceAll(' ms', ''), style: _style),
+          ]),
+        ),
+      );
 
   @override
   Widget build(BuildContext context) {
-    return ChangeNotifierProvider.value(
-      value: ffi.qualityMonitorModel,
-      child: Consumer<QualityMonitorModel>(builder: (context, m, _) {
-        final d = m.data;
-        final parts = <String>[
-          d.delay == null ? '- ms' : '${d.delay} ms',
-          '${qrdParseFps(d.fps) ?? '-'} fps',
-          if (m.path.isNotEmpty) translate('qrd_path_${m.path}'),
-        ];
-        return Tooltip(
-          message: translate('qrd_show_quality_details'),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(_ToolbarTheme.iconRadius),
-            onTap: () async {
-              await bind.sessionToggleOption(
-                  sessionId: ffi.sessionId, value: 'show-quality-monitor');
-              ffi.qualityMonitorModel.checkShowQualityMonitor(ffi.sessionId);
-            },
-            child: Container(
-              height: _ToolbarTheme.buttonSize,
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              margin: EdgeInsets.symmetric(
-                  horizontal: _ToolbarTheme.buttonHMargin,
-                  vertical: _ToolbarTheme.buttonVMargin),
-              decoration: BoxDecoration(
-                color: _ToolbarTheme.blueColor,
-                borderRadius: BorderRadius.circular(_ToolbarTheme.iconRadius),
-              ),
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                QrdQualityDot(level: m.level),
-                const SizedBox(width: 6),
-                Text(parts.join(' · '),
-                    style: const TextStyle(color: Colors.white, fontSize: 12)),
-              ]),
+    final m = ffi.qualityMonitorModel;
+    return TapRegion(
+      groupId: m,
+      child: ListenableBuilder(
+        listenable: m,
+        builder: (context, _) => Tooltip(
+          message: '${translate(m.link.title)} · ${qrdLinkSummary(m)}',
+          child: Semantics(
+            button: true,
+            label: translate('qrd_show_quality_details'),
+            child: InkWell(
+              canRequestFocus: false,
+              borderRadius: BorderRadius.circular(_ToolbarTheme.iconRadius),
+              onTap: m.togglePanel,
+              child: builder(m),
             ),
           ),
-        );
-      }),
+        ),
+      ),
     );
   }
 }

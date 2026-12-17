@@ -132,8 +132,9 @@ class HttpService {
       int statusCode = parsedJson['status_code'];
       return http.Response(body, statusCode, headers: headers);
     } catch (e) {
-      print('Failed to parse response\n$responseJson\nError:\n$e');
-      throw Exception('Failed to parse response.\n$responseJson');
+      // The body may hold a token.
+      debugPrint('Failed to parse response: ${e.runtimeType}');
+      throw Exception('Failed to parse response.');
     }
   }
 }

@@ -84,6 +84,10 @@ class _DesktopServerPageState extends State<DesktopServerPage>
     Future.wait([gFFI.serverModel.closeAll(), gFFI.close()]).then((_) {
       if (isMacOS) {
         RdPlatformChannel.instance.terminate();
+      } else if (isLinux && desktopType == DesktopType.cm) {
+        // Destroying the window can crash the engine, which may still have
+        // tasks queued for the view (doc 38 V2, A.4).
+        bind.mainSetCommon(key: 'qrd-quit-cm', value: '');
       } else {
         windowManager.setPreventClose(false);
         windowManager.close();
@@ -247,12 +251,7 @@ class ConnectionManagerState extends State<ConnectionManager>
                       Consumer<ChatModel>(
                           builder: (_, model, child) => SizedBox(
                                 width: realChatPageWidth,
-                                child: allowRemoteCMModification()
-                                    ? buildSidePage()
-                                    : buildRemoteBlock(
-                                        child: buildSidePage(),
-                                        block: _sidePageBlock,
-                                        mask: true),
+                                child: buildSidePage(),
                               )),
                     SizedBox(
                         width: realClosedWidth,
@@ -419,8 +418,14 @@ class ConnectionManagerState extends State<ConnectionManager>
     }
     final clientType = gFFI.serverModel.clients[selected].type_();
     if (clientType == ClientType.file) {
-      return _FileTransferLogPage();
+      final log = _FileTransferLogPage();
+      return allowRemoteCMModification()
+          ? log
+          : buildRemoteBlock(child: log, block: _sidePageBlock, mask: true);
     } else {
+      // QRDesk: the chat is open to the controller too. It can already use the
+      // whole desktop, and the block (decided only when the mouse enters) also
+      // locked out the local user. The permission page stays blocked.
       return ChatPage(type: ChatPageType.desktopCM);
     }
   }
@@ -712,15 +717,20 @@ class _CmHeaderState extends State<_CmHeader>
   @override
   void initState() {
     super.initState();
-    _timer = Timer.periodic(Duration(seconds: 1), (_) {
-      if (client.authorized && !client.disconnected) {
-        _time.value = _time.value + 1;
-      }
-    });
+    _updateTime();
+    _timer = Timer.periodic(Duration(seconds: 1), (_) => _updateTime());
     // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       gFFI.serverModel.tabController.onSelected?.call(client.id.toString());
     });
+  }
+
+  // 按授权时刻算：收成小条再展开时这个组件会重建，从 0 数就与菜单里的不一致。
+  void _updateTime() {
+    final since = client.connectedAt;
+    if (since != null && client.authorized && !client.disconnected) {
+      _time.value = DateTime.now().difference(since).inSeconds;
+    }
   }
 
   @override
@@ -851,6 +861,18 @@ class _CmHeaderState extends State<_CmHeader>
                       ),
                     ],
                   ).marginOnly(top: 6),
+                // 对方的 AI 助手正在操作（文档 38 B.7）；每秒重算。
+                Obx(() {
+                  _time.value;
+                  return client.activity.isActive(kQrdActAgent, DateTime.now())
+                      ? Text(translate('qrd_cm_act_agent'),
+                              style: const TextStyle(
+                                  color: Color(0xFFFFD27D),
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600))
+                          .marginOnly(top: 4)
+                      : const SizedBox.shrink();
+                }),
               ],
             ),
           ),

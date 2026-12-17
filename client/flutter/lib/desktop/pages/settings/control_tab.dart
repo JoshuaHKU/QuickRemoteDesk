@@ -24,6 +24,9 @@ class _ControlState extends State<_Control> {
       if (!isWeb) record(context),
       sessionWindow(),
       other(context),
+      // Doc 38 B.
+      if (!isWeb && !bind.isIncomingOnly())
+        _Card(title: 'qrd_agent_title', children: const [QrdAgentSettings()]),
       // Doc 30 (b50): pinned LAN devices.
       if (!isWeb && !bind.isIncomingOnly())
         _Card(title: 'qrd_lan_pins_title', children: const [QrdLanPinsList()]),

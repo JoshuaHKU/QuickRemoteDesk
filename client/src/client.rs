@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::{
     check_port,
     common::input::{MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_TYPE_DOWN, MOUSE_TYPE_UP},
-    create_symmetric_key_msg, decode_id_pk, get_rs_pk, is_keyboard_mode_supported,
+    decode_id_pk, get_rs_pk, is_keyboard_mode_supported,
     kcp_stream::KcpStream,
     secure_tcp,
     ui_interface::{get_builtin_option, resolve_avatar_url, use_texture_render},
@@ -1205,18 +1205,16 @@ impl Client {
                 let bytes = res?;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                     if let Some(message::Union::SignedId(si)) = msg_in.union {
-                        if let Ok((id, their_pk_b)) = decode_id_pk(&si.id, &sign_pk) {
+                        if let Ok((id, their_pk_b, offered)) =
+                            crate::common::decode_id_pk_enc(&si.id, &sign_pk)
+                        {
                             if id == peer_id {
-                                let (asymmetric_value, symmetric_value, key) =
-                                    create_symmetric_key_msg(their_pk_b);
+                                let (answer, enc) =
+                                    crate::common::qrd_session_key(&si.id, their_pk_b, offered)?;
                                 let mut msg_out = Message::new();
-                                msg_out.set_public_key(PublicKey {
-                                    asymmetric_value,
-                                    symmetric_value,
-                                    ..Default::default()
-                                });
+                                msg_out.set_public_key(answer);
                                 timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
-                                conn.set_key(key);
+                                conn.set_encrypt(enc);
                             } else {
                                 log::error!("Handshake failed: sign failure");
                                 conn.send(&Message::new()).await?;
@@ -2320,6 +2318,10 @@ pub struct LoginConfigHandler {
     /// "seq|kind|reason|value" (value: fps, WxH or kbps), and its counter.
     pub qrd_host_event: Option<String>,
     pub qrd_host_event_seq: u32,
+    /// Doc 38 A: the figures of the diagnostics panel.
+    pub qrd_diag: Arc<crate::qrd_diag::Diag>,
+    /// Doc 38 B: between this session and the hub for AI assistants.
+    pub qrd_agent: Arc<crate::qrd_mcp::link::Link>,
     /// QRDesk 1.0 b7: connect-to-first-picture timeline of this round.
     pub qrd_ttff: crate::qrd_ttff::Ttff,
     /// 1.9 b108: last `qrd_view_size` sent (0 = never).
@@ -2889,6 +2891,10 @@ impl LoginConfigHandler {
         }
         if view_only || self.get_toggle_option("disable-clipboard") {
             msg.disable_clipboard = BoolOption::Yes.into();
+        }
+        // So that a connection made anew is marked from its first moment.
+        if self.qrd_agent.is_on() {
+            msg.qrd_agent = BoolOption::Yes.into();
         }
         if self.get_toggle_option(QRD_KEEP_RESOLUTION) {
             msg.qrd_keep_resolution = BoolOption::Yes.into();
@@ -3545,7 +3551,8 @@ impl LoginConfigHandler {
 /// Media data.
 pub enum MediaData {
     VideoQueue,
-    VideoFrame(Box<VideoFrame>),
+    /// With the time it was received.
+    VideoFrame(Box<VideoFrame>, std::time::Instant),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
     Reset,
@@ -3563,7 +3570,7 @@ pub fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<RwLock<ArrayQueue<(VideoFrame, std::time::Instant)>>>,
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
@@ -3576,6 +3583,7 @@ pub fn start_video_thread<F, T>(
     let mut last_chroma = None;
     let mut last_frame_size: Option<(usize, usize)> = None;
     let is_view_camera = session.is_view_camera();
+    let diag = session.lc.read().unwrap().qrd_diag.clone();
 
     std::thread::spawn(move || {
         #[cfg(windows)]
@@ -3591,11 +3599,11 @@ pub fn start_video_thread<F, T>(
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
-                    MediaData::VideoFrame(_) | MediaData::VideoQueue => {
-                        let vf = match data {
-                            MediaData::VideoFrame(vf) => {
+                    MediaData::VideoFrame(..) | MediaData::VideoQueue => {
+                        let (vf, received) = match data {
+                            MediaData::VideoFrame(vf, received) => {
                                 *discard_queue.write().unwrap() = false;
-                                *vf
+                                (*vf, received)
                             }
                             MediaData::VideoQueue => {
                                 if let Some(vf) = video_queue.read().unwrap().pop() {
@@ -3614,6 +3622,7 @@ pub fn start_video_thread<F, T>(
                         };
                         let display = vf.display as usize;
                         let start = std::time::Instant::now();
+                        diag.decode_started(display, received);
                         let format = CodecFormat::from(&vf);
                         if video_handler.is_none() {
                             let mut handler = VideoHandler::new(format, display);
@@ -4236,10 +4245,16 @@ pub async fn handle_hash(
     {
         let uuid = lc.write().unwrap().switch_uuid.take();
         if let Some(uuid) = uuid {
-            if let Ok(uuid) = uuid::Uuid::from_str(&uuid) {
+            {
                 let id = lc.read().unwrap().id.clone();
-                if !consume_local_switch_sides_uuid(&id, &uuid).await {
-                    log::warn!("Ignored untrusted switch_uuid");
+                let uuid = uuid::Uuid::from_str(&uuid).unwrap_or_default();
+                if uuid.is_nil() || !consume_local_switch_sides_uuid(&id, &uuid).await {
+                    // Doc 43 FL-03: only a link made by somebody else (or one
+                    // that took over 10 s) carries such a code. Those are opened
+                    // without asking, so do not go on to log in.
+                    log::warn!("Refused an untrusted switch_uuid");
+                    interface.msgbox("error", "Connection Error", "Connection not allowed", "");
+                    return;
                 } else {
                     lc.write().unwrap().allow_switch_back_once();
                     send_switch_login_request(lc.clone(), peer, uuid).await;
@@ -4495,6 +4510,10 @@ pub trait Interface: Send + Clone + 'static + Sized {
         peer: &mut Stream,
     );
     async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream);
+
+    /// Doc 44: how the session (or tunnel) is encrypted, for the window:
+    /// "new", "old" (version 1) or "none".
+    fn qrd_encryption(&self, _state: &str) {}
 
     fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>>;
 

@@ -116,6 +116,7 @@ pub struct Remote<T: InvokeUiSession> {
     qrd_first_addr: Option<std::net::SocketAddr>,
     is_connected: bool,
     first_frame: bool,
+    qrd_diag: Arc<crate::qrd_diag::Diag>,
     // LOCAL FORK (fast.5): see LoginConfigHandler::video_ack_enabled.
     video_ack: Option<bool>,
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
@@ -191,6 +192,29 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    /// Doc 38 B: what `clipboard_get` gives the AI that operates this session.
+    #[cfg(all(
+        feature = "flutter",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    fn qrd_agent_clipboard(&self, clipboards: &[Clipboard]) {
+        let link = self.handler.lc.read().unwrap().qrd_agent.clone();
+        if !link.is_on() {
+            return;
+        }
+        let text = clipboards
+            .iter()
+            .find(|c| c.format.enum_value() == Ok(ClipboardFormat::Text));
+        if let Some(c) = text {
+            let content = if c.compress {
+                hbb_common::compress::decompress(&c.content)
+            } else {
+                c.content.to_vec()
+            };
+            link.peer_clipboard(String::from_utf8_lossy(&content).into_owned());
+        }
+    }
+
     /// Logs (no content) why this session's clipboard was not forwarded, once
     /// per reason, and for a target once per target.
     #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
@@ -218,8 +242,11 @@ impl<T: InvokeUiSession> Remote<T> {
         receiver: mpsc::UnboundedReceiver<Data>,
         sender: mpsc::UnboundedSender<Data>,
     ) -> Self {
+        let qrd_diag = handler.lc.read().unwrap().qrd_diag.clone();
+        qrd_diag.new_round();
         Self {
             handler,
+            qrd_diag,
             audio_sender: crate::client::start_audio_thread(),
             receiver,
             sender,
@@ -293,7 +320,12 @@ impl<T: InvokeUiSession> Remote<T> {
             } else {
                 None
             };
-            self.handler.lc.write().unwrap().qrd_ttff.begin(click);
+            let mut lc = self.handler.lc.write().unwrap();
+            lc.qrd_ttff.begin(click);
+            // Of the last round; sent to the panel every second.
+            lc.qrd_frame_size.clear();
+            lc.qrd_decode_us.clear();
+            lc.qrd_encode_us.clear();
         }
         match Client::start(
             &self.handler.get_id(),
@@ -324,6 +356,11 @@ impl<T: InvokeUiSession> Remote<T> {
                 let is_secured = peer.is_secured();
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
+                self.handler.qrd_encryption(match peer.enc_version() {
+                    0 => "none",
+                    1 => "old",
+                    _ => "new",
+                });
 
                 // QRD (doc 29c C-1): a direct IP connection is plaintext too;
                 // upstream skipped the prompt for it.
@@ -351,8 +388,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 self.handler.update_direct(Some(direct));
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
-                    self.handler
-                        .set_fingerprint(crate::common::pk_to_fingerprint(pk.unwrap_or_default()));
+                    let fingerprint = crate::common::pk_to_fingerprint(pk.unwrap_or_default());
+                    (self.handler.lc.read().unwrap().qrd_agent).set_device(&fingerprint);
+                    self.handler.set_fingerprint(fingerprint);
                 }
 
                 // just build for now
@@ -810,8 +848,9 @@ impl<T: InvokeUiSession> Remote<T> {
             Data::ToggleClipboardFile => {
                 self.check_clipboard_file_context();
             }
-            Data::Message(msg) => {
-                match &msg.union {
+            Data::Message(mut msg) => {
+                match &mut msg.union {
+                    Some(message::Union::MouseEvent(me)) => self.qrd_diag.tag_mouse(me),
                     Some(message::Union::Misc(misc)) => match misc.union {
                         Some(misc::Union::RefreshVideo(_)) => {
                             self.video_threads.iter().for_each(|(_, v)| {
@@ -1513,40 +1552,22 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    fn check_view_camera_support(&self, peer_version: &str, peer_platform: &str) -> bool {
+    /// QRDesk: no "upgrade to 1.x" hint here or for the terminal. Those are upstream's version
+    /// numbers; a QRDesk device reports 1.0.0 and lacks the feature for another reason.
+    fn check_view_camera_support(&self) -> bool {
         if self.peer_info.support_view_camera {
             return true;
         }
-        if hbb_common::get_version_number(&peer_version) < hbb_common::get_version_number("1.3.9")
-            && (peer_platform == "Windows" || peer_platform == "Linux")
-        {
-            self.handler.msgbox(
-                "error",
-                "Download new version",
-                "upgrade_remote_rustdesk_client_to_{1.3.9}_tip",
-                "",
-            );
-        } else {
-            self.handler.on_error("view_camera_unsupported_tip");
-        }
+        self.handler.on_error("view_camera_unsupported_tip");
         return false;
     }
 
-    fn check_terminal_support(&self, peer_version: &str) -> bool {
+    fn check_terminal_support(&self) -> bool {
         if self.peer_info.support_terminal {
             return true;
         }
-        if hbb_common::get_version_number(&peer_version) < hbb_common::get_version_number("1.4.1") {
-            self.handler.msgbox(
-                "error",
-                "Remote terminal not supported",
-                "Remote terminal is not supported by the remote side. Please upgrade to version 1.4.1 or higher.",
-                "",
-            );
-        } else {
-            self.handler
-                .on_error("Remote terminal is not supported by the remote side");
-        }
+        self.handler
+            .on_error("Remote terminal is not supported by the remote side");
         return false;
     }
 
@@ -1568,6 +1589,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         self.send_toggle_privacy_mode_msg(peer).await;
                     }
                     self.video_format = CodecFormat::from(&vf);
+                    self.qrd_diag.video_received();
 
                     // LOCAL FORK (fast.5): acknowledge on arrival, before the
                     // frame is queued for decoding. What the host must not
@@ -1593,11 +1615,17 @@ impl<T: InvokeUiSession> Remote<T> {
                     if Self::contains_key_frame(&vf) {
                         thread
                             .video_sender
-                            .send(MediaData::VideoFrame(Box::new(vf)))
+                            .send(MediaData::VideoFrame(
+                                Box::new(vf),
+                                std::time::Instant::now(),
+                            ))
                             .ok();
                     } else {
                         let video_queue = thread.video_queue.read().unwrap();
-                        if video_queue.force_push(vf).is_some() {
+                        if video_queue
+                            .force_push((vf, std::time::Instant::now()))
+                            .is_some()
+                        {
                             drop(video_queue);
                             self.handler.refresh_video(display as _);
                         } else {
@@ -1653,6 +1681,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                         Some(Box::new(move |kind, path| {
                                             ui.qrd_path_changed(kind, path)
                                         })),
+                                        self.qrd_diag.clone(),
                                     );
                                 }
                             }
@@ -1660,13 +1689,13 @@ impl<T: InvokeUiSession> Remote<T> {
                             let peer_platform = pi.platform.clone();
                             self.set_peer_info(&pi);
                             if self.handler.is_view_camera() {
-                                if !self.check_view_camera_support(&peer_version, &peer_platform) {
+                                if !self.check_view_camera_support() {
                                     self.handler.lc.write().unwrap().handle_peer_info(&pi);
                                     return false;
                                 }
                             }
                             if self.handler.is_terminal() {
-                                if !self.check_terminal_support(&peer_version) {
+                                if !self.check_terminal_support() {
                                     self.handler.lc.write().unwrap().handle_peer_info(&pi);
                                     return false;
                                 }
@@ -1760,6 +1789,11 @@ impl<T: InvokeUiSession> Remote<T> {
                     if clipboard_allowed {
                         #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
                         self.qrd_relay_clipboard(message::Union::Clipboard(cb.clone()));
+                        #[cfg(all(
+                            feature = "flutter",
+                            not(any(target_os = "android", target_os = "ios"))
+                        ))]
+                        self.qrd_agent_clipboard(std::slice::from_ref(&cb));
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         update_clipboard(vec![cb], ClipboardSide::Client);
                         #[cfg(target_os = "ios")]
@@ -1785,6 +1819,11 @@ impl<T: InvokeUiSession> Remote<T> {
                     if clipboard_allowed {
                         #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
                         self.qrd_relay_clipboard(message::Union::MultiClipboards(_mcb.clone()));
+                        #[cfg(all(
+                            feature = "flutter",
+                            not(any(target_os = "android", target_os = "ios"))
+                        ))]
+                        self.qrd_agent_clipboard(&_mcb.clipboards);
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         update_clipboard(_mcb.clipboards, ClipboardSide::Client);
                         #[cfg(target_os = "ios")]
@@ -1818,9 +1857,6 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handler.update_empty_dirs(res);
                         }
                         Some(file_response::Union::Dir(fd)) => {
-                            #[cfg(windows)]
-                            let entries = fd.entries.to_vec();
-                            #[cfg(not(windows))]
                             let mut entries = fd.entries.to_vec();
                             #[cfg(not(windows))]
                             {
@@ -1854,6 +1890,15 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler
                                     .update_folder_files(fd.id, &job.files, fd.path, false, false);
                             } else {
+                                // A plain listing: its names are later joined to a local
+                                // directory (doc 43, FL-01).
+                                let dropped = fs::retain_listable_entries(&mut entries);
+                                if dropped > 0 {
+                                    log::warn!(
+                                        "Dropped {} entries with a path for a name from the remote listing",
+                                        dropped
+                                    );
+                                }
                                 self.handler
                                     .update_folder_files(fd.id, &entries, fd.path, false, false);
                             }
@@ -2100,7 +2145,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             .unwrap()
                             .qrd_encode_us
                             .insert(e.display as usize, e.avg_us);
+                        self.qrd_diag.host_report(e);
                     }
+                    Some(misc::Union::QrdInputEcho(e)) => self.qrd_diag.input_echo(e),
                     Some(misc::Union::AudioFormat(f)) => {
                         self.audio_sender.send(MediaData::AudioFormat(f)).ok();
                     }
@@ -2456,9 +2503,21 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 Some(message::Union::PeerInfo(pi)) => {
                     self.handler.set_displays(&pi.displays);
+                    (self.handler.lc.read().unwrap().qrd_agent).update_host(&pi.platform_additions);
                     self.handler.set_platform_additions(&pi.platform_additions);
                 }
                 Some(message::Union::ScreenshotResponse(response)) => {
+                    #[cfg(all(
+                        feature = "flutter",
+                        not(any(target_os = "android", target_os = "ios"))
+                    ))]
+                    if crate::flutter::qrd_agent_screenshot(
+                        &self.handler.get_id(),
+                        &response.sid,
+                        &response.data,
+                    ) {
+                        return true;
+                    }
                     crate::client::screenshot::set_screenshot(response.data);
                     self.handler
                         .handle_screenshot_resp(response.sid, response.msg);
@@ -2882,7 +2941,7 @@ struct FpsControl {
 }
 
 struct VideoThread {
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<RwLock<ArrayQueue<(VideoFrame, std::time::Instant)>>>,
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
     frame_count: Arc<RwLock<usize>>,

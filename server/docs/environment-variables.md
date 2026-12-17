@@ -98,13 +98,14 @@ These may also be placed in `.env` using the uppercase spellings shown above
   anything after the first space on a line is ignored).
 * **`blocklist.txt`** — IPs that are **refused** outright.
 
-Both can also be edited live through the `QRDeskRelay` loopback console (`ba`/`br`,
+With `QRD_RUNTIME_CONSOLE=Y` both can also be edited live through the `QRDeskRelay` loopback console (`ba`/`br`,
 `Ba`/`Br`). Both files, when present in the data directory, are included in
 `QRDesk-utils backup`.
 
 ### Runtime console
 
-The runtime consoles are TCP command transports built into the services; they
+The runtime consoles are off by default; set `QRD_RUNTIME_CONSOLE=Y` to use them.
+They are TCP command transports built into the services; they
 are not `QRDesk-utils` commands or interactive standard-input consoles. A
 connection from a loopback address is treated as a single console command:
 
@@ -266,7 +267,7 @@ Write `Y` or `N` for these; a wrong value is not warned about.
 The certificate is reloaded on `SIGHUP` (`systemctl reload QRDeskServer`) and
 when its files change (checked every 10 minutes). A failed reload keeps the old
 certificate and retries every 30 seconds. Once a day the server checks the
-expiry date; with fewer than 20 days left it writes alarm `2001`
+expiry date; at 30, 14, 7, 3, 1 and 0 days left it writes alarm `2001`
 (`tls_expiring`, device `""`, info `{"days_left": n}`) and pushes it to every
 enabled admin's notification channels. Both listeners close connections whose
 request headers (or TLS handshake) take longer than 10 seconds.
@@ -318,7 +319,8 @@ Changes go through `POST /admin/api/action` (`user_create`,
 `device_channel`, `release_promote`, `release_withdraw`, `alarm_handle`). Each
 call needs the `X-QRD-CSRF` header (derived from the session; login and `/me`
 return it) and the admin's password in the body, checked with the login rate
-limits and lockout. A change refreshes the caches at once (as `SIGUSR1` does)
+limits and lockout; after that routine actions need no password for 10 minutes and
+ordinary changes for 5, while actions that are hard to undo always need it. A change refreshes the caches at once (as `SIGUSR1` does)
 and is recorded as alarm `2004`, pushed to admins; `alarm_handle` (schema v2:
 `audit_alarm.handled_at` / `handled_by`) is recorded only. `POST
 /admin/api/logout` needs the `X-QRD-CSRF` header too. No new variables.
@@ -466,6 +468,22 @@ it logs a warning at startup -- set `-r`.
 | `QRD_RELAY_UDP` | `Y` | `QRDeskRelay` also accepts KCP over UDP on the same port number as its TCP relay port (e.g. 21117/udp). `N`: TCP only; clients fall back to TCP relay. |
 | `QRD_RELAY_UDP_FEC` | `Y` | Accept UDP relay sessions that ask for XOR forward error correction (the client decides; the relay mirrors it). |
 
+### Connection limits, backup ID server, other
+
+| Variable | Default | Description |
+|---|---|---|
+| `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN` / `QRD_SIGNAL_MAX_PER_SOURCE` | `8192` / `240` / `256` | QRDeskServer signalling: connections in total, new ones per source per minute, held by one source at a time. IPv6 counts per /64; loopback is exempt. |
+| `QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN` / `QRD_RELAY_MAX_PER_SOURCE` | `4096` / `120` / `256` | The same for QRDeskRelay. |
+| `QRD_RELAY_WS_MAX_CONN` | `32` | WebSocket relay connections in total, including those through a reverse proxy on this host. |
+| `QRD_ROLE` | `primary` | `primary` or `backup`. |
+| `QRD_CLUSTER_PEER` | *(empty)* | The other server, `https://host:port` (its PORT+4, no path). Required for `backup`. |
+| `QRD_CLUSTER_CA` | *(empty)* | PEM of the CA that signed the peer's certificate. Empty: the CA at the end of this server's own chain. |
+| `QRD_CLUSTER_ALLOW` | *(empty)* | Extra source networks for cluster requests (comma or space separated). |
+| `QRD_CLUSTER_PUBLIC_CA` | `N` | `Y`: also accept a peer certificate from a public CA. |
+| `QRD_RUNTIME_CONSOLE` | `N` | `Y`: accept runtime console commands from loopback. |
+| `QRD_TLS_DIR` | `<data>/tls` | Directory of the certificates managed by the web console. |
+| `QRD_SECRET_KEY` | `secret.key` | Path of the key that encrypts stored DDNS secrets. |
+
 ### Relay registration (relay)
 
 A `QRDeskRelay` on another host can report to its main server (token from the
@@ -473,7 +491,7 @@ web console's relay page).
 
 | Variable | Default | Description |
 |---|---|---|
-| `QRD_RELAY_REGISTER` | *(empty)* | `https://<main server>:<PORT+4>` (no path). Empty: the relay does not report. |
+| `QRD_RELAY_REGISTER` | *(empty)* | `https://<main server>:<PORT+4>` (no path). Several servers may be listed, separated by commas. Empty: the relay does not report. |
 | `QRD_RELAY_TOKEN` | *(empty)* | Relay token from the console; required with `QRD_RELAY_REGISTER`. |
 | `QRD_RELAY_CA` | *(empty)* | Path of a private CA certificate (PEM) trusted in addition to the system roots. |
 | `QRD_RELAY_SERVER_KEY` | *(empty)* | The main server's public key (base64, the same value as the clients' Key). With it the relay also accepts the main server's key-bound certificate, so `QRD_RELAY_REGISTER` may name an IP address, e.g. `https://192.168.1.10:21120`. Linux only. The console's relay-token dialog prints this line; opened by IP, it omits `QRD_RELAY_CA`. |
@@ -504,5 +522,6 @@ P = 21116; UDP is not checked).
   releases, using the PID in `QRDeskServer.pid` (written to the working
   directory at start-up and checked to be a QRDeskServer process).
 * `systemd/qrdeskserver.logrotate`: install as `/etc/logrotate.d/qrdeskserver`
-  (daily, 14 kept, `copytruncate`).
+  (daily, 14 kept, `copytruncate`). It runs as root, so `logs/` must be
+  `root:qrdesk 0750` (as `install.sh` leaves it), not the service account's.
 

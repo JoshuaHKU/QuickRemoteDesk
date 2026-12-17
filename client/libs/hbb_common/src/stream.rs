@@ -27,6 +27,14 @@ impl Stream {
         }
     }
 
+    /// Waits (at most `ms`) until everything sent is written, for the last message before the
+    /// stream is dropped. Only a migrating stream queues; the others write in `send`.
+    pub async fn flush(&mut self, ms: u64) {
+        if let Stream::Mig(s) = self {
+            s.flush(ms).await;
+        }
+    }
+
     #[inline]
     pub fn set_raw(&mut self) {
         match self {
@@ -87,6 +95,52 @@ impl Stream {
             Stream::Tcp(s) => s.set_key(key),
             Stream::Mig(_) => crate::log::warn!("set_key on a migrating stream ignored"),
         }
+    }
+
+    /// Doc 44: [`Self::set_key`] with the version the handshake agreed on.
+    #[inline]
+    pub fn set_encrypt(&mut self, enc: tcp::Encrypt) {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Stream::WebRTC(s) => s.set_encrypt(enc),
+            Stream::WebSocket(s) => s.set_encrypt(enc),
+            Stream::Tcp(s) => s.set_encrypt(enc),
+            Stream::Mig(_) => crate::log::warn!("set_encrypt on a migrating stream ignored"),
+        }
+    }
+
+    /// The session encryption version in use; 0 = not encrypted.
+    #[inline]
+    pub fn enc_version(&self) -> u32 {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Stream::WebRTC(s) => s.is_secured() as u32,
+            Stream::WebSocket(s) => s.enc_version(),
+            Stream::Tcp(s) => s.enc_version(),
+            Stream::Mig(s) => s.enc_version(),
+        }
+    }
+
+    /// Doc 44 §4.4: from here on the stream carries a TCP tunnel's bytes. With
+    /// version 2 they stay encrypted; older peers expect them bare. Returns
+    /// whether they are encrypted.
+    pub fn start_tunnel(&mut self) -> bool {
+        let encrypted = self.enc_version() >= 2;
+        if !encrypted {
+            self.set_raw();
+        }
+        encrypted
+    }
+
+    /// Sends tunnel bytes, after [`Self::start_tunnel`].
+    pub async fn send_tunnel(&mut self, bytes: bytes::Bytes) -> ResultType<()> {
+        if !self.is_secured() {
+            return self.send_bytes(bytes).await;
+        }
+        for c in tcp::tunnel_chunks(bytes) {
+            self.send_raw(c.to_vec()).await?;
+        }
+        Ok(())
     }
 
     #[inline]

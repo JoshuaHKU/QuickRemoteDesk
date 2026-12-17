@@ -1189,6 +1189,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     // The zero-copy encoder wants the surface itself; everything
                     // else wants YUV. Asking the encoder keeps the decision in one
                     // place instead of duplicating the platform checks here.
+                    let conv_start = Instant::now();
                     #[cfg(target_os = "macos")]
                     let frame = if encoder.input_surface() {
                         frame.to_surface()?
@@ -1197,6 +1198,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     };
                     #[cfg(not(target_os = "macos"))]
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    let conv = conv_start.elapsed();
                     let send_conn_ids = handle_one_frame(
                         display_idx,
                         &sp,
@@ -1211,6 +1213,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                     )?;
                     frame_controller.set_send(now, send_conn_ids.0, send_conn_ids.1);
                     send_counter += 1;
+                    qrd_encode_time::record_capture(
+                        display_idx,
+                        c.last_frame_at()
+                            .map(|t| conv_start.saturating_duration_since(t)),
+                        conv,
+                        c.backend(),
+                    );
                 }
                 #[cfg(windows)]
                 {
@@ -1246,15 +1255,25 @@ fn run(vs: VideoService) -> ResultType<()> {
                     // Mutter ends the session when the screen is locked or a recorded monitor
                     // goes away, and no error comes from the stream. Mutter refuses a new
                     // session while locked: wait until somebody unlocks (a login does).
+                    // The desktop's "stop sharing" button ends it the same way.
                     if !is_x11()
                         && vs.source.is_monitor()
                         && mutter_checked.elapsed() > Duration::from_secs(2)
                     {
                         mutter_checked = Instant::now();
-                        if scrap::wayland::pipewire::mutter_session_ended()
-                            && scrap::wayland::mutter::can_create_session()
-                        {
-                            scrap::wayland::mutter::restart_ended_session();
+                        use scrap::wayland::mutter::SessionState;
+                        match scrap::wayland::pipewire::mutter_session_state() {
+                            SessionState::Alive | SessionState::Locked => {}
+                            SessionState::Ended => {
+                                scrap::wayland::mutter::restart_ended_session();
+                            }
+                            // Doc 45, section 6: the local user wants nobody to see the screen.
+                            SessionState::StoppedByUser => {
+                                let n = crate::server::qrd_close_stopped_locally();
+                                log::info!(
+                                    "the desktop's stop button was pressed, closing {n} connection(s)"
+                                );
+                            }
                         }
                     }
                     if !is_x11() {
@@ -1609,7 +1628,24 @@ mod qrd_encode_time {
         total_us: u64,
         max_us: u32,
         frames: u32,
+        enc_us: u64,
+        queue_us: u64,
+        new_frames: u32,
+        conv_us: u64,
+        waits: u32,
+        wait_us: u64,
+        wait_max_us: u32,
+        capture: QrdCapture,
+        pub(super) hardware: bool,
         since: Option<Instant>,
+    }
+
+    fn us(d: Duration) -> u32 {
+        d.as_micros().min(u32::MAX as u128) as u32
+    }
+
+    fn avg(total: u64, n: u32) -> u32 {
+        total.checked_div(n as u64).unwrap_or(0) as u32
     }
 
     lazy_static::lazy_static! {
@@ -1617,36 +1653,104 @@ mod qrd_encode_time {
     }
 
     impl Acc {
-        /// Adds one frame; returns the report when a second has passed.
-        pub(super) fn add(&mut self, us: u32, now: Instant) -> Option<QrdEncodeMs> {
+        /// A frame that came from the capture (doc 38 A.2); repeats of the last one are not
+        /// counted here, they would pull the averages to zero.
+        pub(super) fn add_capture(
+            &mut self,
+            wait: Option<Duration>,
+            conv: Duration,
+            capture: QrdCapture,
+        ) {
+            self.new_frames += 1;
+            self.conv_us += us(conv) as u64;
+            self.capture = capture;
+            if let Some(w) = wait {
+                self.waits += 1;
+                self.wait_us += us(w) as u64;
+                self.wait_max_us = self.wait_max_us.max(us(w));
+            }
+        }
+
+        /// Adds one sent frame; returns the report when a second has passed.
+        pub(super) fn add(
+            &mut self,
+            enc: Duration,
+            queue: Duration,
+            now: Instant,
+        ) -> Option<QrdEncodeMs> {
             let since = *self.since.get_or_insert(now);
-            self.total_us += us as u64;
-            self.max_us = self.max_us.max(us);
+            let total = us(enc + queue);
+            self.total_us += total as u64;
+            self.max_us = self.max_us.max(total);
+            self.enc_us += us(enc) as u64;
+            self.queue_us += us(queue) as u64;
             self.frames += 1;
             if now.duration_since(since) < Duration::from_secs(1) {
                 return None;
             }
             let r = QrdEncodeMs {
-                avg_us: (self.total_us / self.frames as u64) as u32,
+                avg_us: avg(self.total_us, self.frames),
                 max_us: self.max_us,
                 frames: self.frames,
+                cap_wait_us: avg(self.wait_us, self.waits),
+                conv_us: avg(self.conv_us, self.new_frames),
+                // 0 means "an older host" to the controller.
+                enc_us: avg(self.enc_us, self.frames).max(1),
+                queue_us: avg(self.queue_us, self.frames),
+                cap_wait_max_us: self.wait_max_us,
+                new_frames: self.new_frames,
+                capture: self.capture.into(),
+                encoder: 1 + self.hardware as u32,
                 ..Default::default()
             };
             *self = Acc {
                 since: Some(now),
+                capture: self.capture,
                 ..Default::default()
             };
             Some(r)
         }
     }
 
-    pub(super) fn record(display: usize, sp: &GenericService, us: u32) {
-        let report = ACC
-            .lock()
+    /// One captured frame; `wait` is `None` where the backend gives no time of arrival.
+    pub(super) fn record_capture(
+        display: usize,
+        wait: Option<Duration>,
+        conv: Duration,
+        backend: scrap::CaptureBackend,
+    ) {
+        use scrap::CaptureBackend::*;
+        let capture = match backend {
+            Unknown => QrdCapture::QRD_CAP_UNKNOWN,
+            Sck => QrdCapture::QRD_CAP_SCK,
+            Dxgi => QrdCapture::QRD_CAP_DXGI,
+            Gdi => QrdCapture::QRD_CAP_GDI,
+            Mutter => QrdCapture::QRD_CAP_MUTTER,
+            Portal => QrdCapture::QRD_CAP_PORTAL,
+            X11 => QrdCapture::QRD_CAP_X11,
+            Drm => QrdCapture::QRD_CAP_DRM,
+        };
+        ACC.lock()
             .unwrap()
             .entry(display)
             .or_default()
-            .add(us, Instant::now());
+            .add_capture(wait, conv, capture);
+    }
+
+    /// One encoded frame; sends the averages to the viewers once a second.
+    pub(super) fn record(
+        display: usize,
+        sp: &GenericService,
+        enc: Duration,
+        queue: Duration,
+        hardware: bool,
+    ) {
+        let report = {
+            let mut accs = ACC.lock().unwrap();
+            let acc = accs.entry(display).or_default();
+            acc.hardware = hardware;
+            acc.add(enc, queue, Instant::now())
+        };
         if let Some(mut r) = report {
             r.display = display as _;
             let mut misc = Misc::new();
@@ -1662,17 +1766,46 @@ mod qrd_encode_time {
         use super::*;
 
         #[test]
-        fn reports_average_and_max_once_a_second() {
+        fn qrd_reports_average_and_max_once_a_second() {
             let t0 = Instant::now();
             let mut a = Acc::default();
-            assert!(a.add(2000, t0).is_none());
-            assert!(a.add(4000, t0 + Duration::from_millis(500)).is_none());
-            let r = a.add(6000, t0 + Duration::from_millis(1000)).unwrap();
+            let mut add = |us: u64, at: Instant| {
+                a.add(
+                    Duration::from_micros(us - 500),
+                    Duration::from_micros(500),
+                    at,
+                )
+            };
+            assert!(add(2000, t0).is_none());
+            assert!(add(4000, t0 + Duration::from_millis(500)).is_none());
+            let r = add(6000, t0 + Duration::from_millis(1000)).unwrap();
             assert_eq!((r.avg_us, r.max_us, r.frames), (4000, 6000, 3));
             // A new window starts at the report.
-            assert!(a.add(1000, t0 + Duration::from_millis(1500)).is_none());
-            let r = a.add(3000, t0 + Duration::from_millis(2000)).unwrap();
+            assert!(add(1000, t0 + Duration::from_millis(1500)).is_none());
+            let r = add(3000, t0 + Duration::from_millis(2000)).unwrap();
             assert_eq!((r.avg_us, r.max_us, r.frames), (2000, 3000, 2));
+            assert_eq!((r.enc_us, r.queue_us), (1500, 500));
+        }
+
+        #[test]
+        fn qrd_repeated_frames_do_not_count_as_captured() {
+            let ms = Duration::from_millis;
+            let t0 = Instant::now();
+            let mut a = Acc::default();
+            a.add_capture(Some(ms(10)), ms(2), QrdCapture::QRD_CAP_MUTTER);
+            a.add_capture(Some(ms(30)), ms(4), QrdCapture::QRD_CAP_MUTTER);
+            a.add_capture(None, ms(6), QrdCapture::QRD_CAP_MUTTER);
+            for _ in 0..8 {
+                assert!(a.add(ms(1), ms(0), t0).is_none());
+            }
+            let r = a.add(ms(1), ms(0), t0 + ms(1000)).unwrap();
+            assert_eq!((r.frames, r.new_frames), (9, 3));
+            assert_eq!((r.cap_wait_us, r.cap_wait_max_us), (20_000, 30_000));
+            assert_eq!(r.conv_us, 4000);
+            // A still screen: only repeats, and the capture is still known.
+            let r = a.add(ms(1), ms(0), t0 + ms(2000)).unwrap();
+            assert_eq!((r.new_frames, r.cap_wait_us, r.conv_us), (0, 0, 0));
+            assert_eq!(r.capture, QrdCapture::QRD_CAP_MUTTER.into());
         }
     }
 }
@@ -1706,6 +1839,7 @@ fn handle_one_frame(
     let encode_start = time::Instant::now();
     match encoder.encode_to_message(frame, ms) {
         Ok(mut vf) => {
+            let encoded = encode_start.elapsed();
             *encode_fail_counter = 0;
             vf.display = display as _;
             let mut msg = Message::new();
@@ -1717,7 +1851,13 @@ fn handle_one_frame(
                 .map(|r| r.write_message(&msg, width, height));
             bytes = msg.compute_size() as usize;
             send_conn_ids = sp.send_video_frame(msg);
-            qrd_encode_time::record(display, sp, encode_start.elapsed().as_micros() as u32);
+            qrd_encode_time::record(
+                display,
+                sp,
+                encoded,
+                encode_start.elapsed().saturating_sub(encoded),
+                encoder.is_hardware(),
+            );
             if first {
                 // The first frame of every (re)started video service -- its
                 // size is what the viewer waits for before a picture.

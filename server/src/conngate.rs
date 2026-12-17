@@ -8,7 +8,8 @@
 //!
 //! - [`ConnGate`]: a cap on concurrent connections (a semaphore; the permit
 //!   travels with the connection task and is returned when it ends) and on new
-//!   connections per source per minute (IPv6 counted by /64);
+//!   connections per source per minute (IPv6 counted by /64), and (doc 43
+//!   SC-02) on the connections one source holds at a time;
 //! - the frame and WebSocket message limits used before a peer has proven
 //!   anything.
 //!
@@ -53,12 +54,13 @@ pub fn ws_config_relay() -> tungstenite::protocol::WebSocketConfig {
 
 /// WebSocket limits with both message and frame size capped at `max`.
 fn ws_config(max: usize) -> tungstenite::protocol::WebSocketConfig {
-    tungstenite::protocol::WebSocketConfig {
-        max_message_size: Some(max),
-        max_frame_size: Some(max),
-        ..Default::default()
-    }
+    tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(max))
+        .max_frame_size(Some(max))
 }
+
+/// Time a client has to finish the WebSocket handshake (doc 43 SC-01).
+pub const WS_HANDSHAKE_MS: u64 = 10_000;
 
 /// The source of a connection for per-source limits: an IPv4 address (also
 /// written `::ffff:a.b.c.d`) as itself, an IPv6 address by its /64. Same
@@ -132,6 +134,30 @@ pub enum Refused {
     Rate,
     /// The process holds its maximum of connections.
     Full,
+    /// The source holds its maximum of connections.
+    SourceFull,
+}
+
+type Held = Arc<Mutex<HashMap<String, usize>>>;
+
+/// A connection's place in a [`ConnGate`], given back when dropped.
+#[derive(Debug)]
+pub struct Permit {
+    _total: OwnedSemaphorePermit,
+    source: String,
+    held: Held,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut m = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.source) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.source);
+            }
+        }
+    }
 }
 
 /// A cap on concurrent connections and on the rate of new ones per source.
@@ -140,34 +166,49 @@ pub struct ConnGate {
     sem: Arc<Semaphore>,
     max: usize,
     per_min: u32,
+    per_source: usize,
+    held: Held,
     rate: PerMinute,
     calls: AtomicU64,
     last_log: AtomicU64,
+    /// Loopback counts towards `max` (but has no limit of its own).
+    count_loopback: bool,
 }
 
 impl ConnGate {
     /// At most `max` connections at once, and `per_min` new ones per source
-    /// per minute.
-    pub fn new(name: &'static str, max: usize, per_min: u32) -> Self {
+    /// per minute, of which it may hold `per_source`.
+    pub fn new(name: &'static str, max: usize, per_min: u32, per_source: usize) -> Self {
         Self {
             name,
             sem: Arc::new(Semaphore::new(max.max(1))),
             max: max.max(1),
             per_min: per_min.max(1),
+            per_source: per_source.max(1),
+            held: Default::default(),
             rate: PerMinute::new(per_min),
             calls: AtomicU64::new(0),
             last_log: AtomicU64::new(0),
+            count_loopback: false,
         }
     }
 
-    /// Reads the limits from `max_var` / `rate_var` (see `common::get_arg_or`),
-    /// falling back to the defaults given.
+    /// For connections that come through a reverse proxy on this host.
+    pub fn counting_loopback(mut self) -> Self {
+        self.count_loopback = true;
+        self
+    }
+
+    /// Reads the limits from `max_var` / `rate_var` / `source_var` (see
+    /// `common::get_arg_or`), falling back to the defaults given.
     pub fn from_env(
         name: &'static str,
         max_var: &str,
         max_default: usize,
         rate_var: &str,
         rate_default: u32,
+        source_var: &str,
+        source_default: usize,
     ) -> Self {
         let num = |var: &str, d: u64| {
             let v = crate::common::get_arg_or(var, d.to_string());
@@ -183,37 +224,59 @@ impl ConnGate {
             name,
             num(max_var, max_default as u64) as usize,
             num(rate_var, rate_default as u64).min(u32::MAX as u64) as u32,
+            num(source_var, source_default as u64) as usize,
         );
         log::info!(
-            "{name}: at most {} connections, {} new per source per minute",
+            "{name}: at most {} connections, per source {} and {} new per minute",
             g.max,
+            g.per_source,
             g.per_min
         );
         g
     }
 
     /// Admits a connection from `ip`: `Ok(Some(permit))` to hold for the
-    /// connection's life, `Ok(None)` for loopback (not counted), `Err` when it
-    /// must be closed at once.
-    pub fn try_admit(&self, ip: IpAddr) -> Result<Option<OwnedSemaphorePermit>, Refused> {
+    /// connection's life, `Ok(None)` for loopback (not counted, unless
+    /// `counting_loopback`), `Err` when it must be closed at once.
+    pub fn try_admit(&self, ip: IpAddr) -> Result<Option<Permit>, Refused> {
         let ip = canonical(ip);
-        if ip.is_loopback() {
+        let local = ip.is_loopback();
+        if local && !self.count_loopback {
             return Ok(None);
         }
         if self.calls.fetch_add(1, Ordering::Relaxed) % 4096 == 4095 {
             self.rate.prune();
         }
-        if !self.rate.allow(&source_key(ip)) {
+        let source = source_key(ip);
+        if !local && !self.rate.allow(&source) {
             self.note(ip, Refused::Rate);
             return Err(Refused::Rate);
         }
-        match self.sem.clone().try_acquire_owned() {
-            Ok(p) => Ok(Some(p)),
-            Err(_) => {
-                self.note(ip, Refused::Full);
-                Err(Refused::Full)
+        let Ok(total) = self.sem.clone().try_acquire_owned() else {
+            self.note(ip, Refused::Full);
+            return Err(Refused::Full);
+        };
+        // A reverse proxy carries everybody's WebSocket connections.
+        let shared = || {
+            crate::common::trusted_proxies()
+                .iter()
+                .any(|n| n.contains(ip))
+        };
+        {
+            let mut m = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let n = m.entry(source.clone()).or_insert(0);
+            if local || *n < self.per_source || shared() {
+                *n += 1;
+                drop(m);
+                return Ok(Some(Permit {
+                    _total: total,
+                    source,
+                    held: self.held.clone(),
+                }));
             }
         }
+        self.note(ip, Refused::SourceFull);
+        Err(Refused::SourceFull)
     }
 
     /// Connections currently held.
@@ -236,6 +299,12 @@ impl ConnGate {
                     "{}: connections from {} refused, over the per-source rate (logged once a minute)",
                     self.name,
                     source_key(ip)
+                ),
+                Refused::SourceFull => log::warn!(
+                    "{}: connection from {} refused, it holds {} already (logged once a minute)",
+                    self.name,
+                    source_key(ip),
+                    self.per_source
                 ),
                 Refused::Full => log::warn!(
                     "{}: connection from {} refused, {} connections held (logged once a minute)",
@@ -295,7 +364,7 @@ mod tests {
 
     #[test]
     fn caps_concurrent_connections_and_returns_permits() {
-        let g = ConnGate::new("test", 2, 1000);
+        let g = ConnGate::new("test", 2, 1000, 10);
         let a = g.try_admit(ip("198.51.100.1")).unwrap();
         let b = g.try_admit(ip("198.51.100.2")).unwrap();
         assert!(a.is_some() && b.is_some());
@@ -307,8 +376,29 @@ mod tests {
     }
 
     #[test]
+    fn caps_what_one_source_holds() {
+        let g = ConnGate::new("test", 100, 1000, 2);
+        let a = g.try_admit(ip("2001:db8:1:2::1")).unwrap();
+        let _b = g.try_admit(ip("2001:db8:1:2::2")).unwrap();
+        assert_eq!(
+            g.try_admit(ip("2001:db8:1:2::3")).unwrap_err(),
+            Refused::SourceFull
+        );
+        // A refusal takes no place, neither in total nor for the source.
+        assert_eq!(g.in_use(), 2);
+        assert!(g.try_admit(ip("198.51.100.1")).is_ok());
+        drop(a);
+        assert!(g.try_admit(ip("2001:db8:1:2::3")).is_ok());
+        assert_eq!(
+            g.held.lock().unwrap().len(),
+            1,
+            "empty sources are forgotten"
+        );
+    }
+
+    #[test]
     fn rate_per_source_counts_ipv6_by_64() {
-        let g = ConnGate::new("test", 100, 3);
+        let g = ConnGate::new("test", 100, 3, 100);
         let mut held = vec![];
         for i in 1..=3 {
             held.push(g.try_admit(ip(&format!("2001:db8:1:2::{i}"))).unwrap());
@@ -321,7 +411,7 @@ mod tests {
         // Another /64 is not.
         assert!(g.try_admit(ip("2001:db8:1:3::1")).is_ok());
         // IPv4 and its mapped form are one source.
-        let g = ConnGate::new("test", 100, 1);
+        let g = ConnGate::new("test", 100, 1, 100);
         assert!(g.try_admit(ip("203.0.113.5")).is_ok());
         assert_eq!(
             g.try_admit(ip("::ffff:203.0.113.5")).unwrap_err(),
@@ -343,11 +433,23 @@ mod tests {
 
     #[test]
     fn loopback_is_not_gated() {
-        let g = ConnGate::new("test", 1, 1);
+        let g = ConnGate::new("test", 1, 1, 1);
         let _a = g.try_admit(ip("198.51.100.1")).unwrap();
         for _ in 0..10 {
             assert!(g.try_admit(ip("127.0.0.1")).unwrap().is_none());
             assert!(g.try_admit(ip("::1")).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn loopback_can_count_towards_the_total() {
+        let g = ConnGate::new("test", 3, 1, 1).counting_loopback();
+        let held: Vec<_> = (0..3)
+            .map(|_| g.try_admit(ip("127.0.0.1")).unwrap().unwrap())
+            .collect();
+        assert_eq!(g.try_admit(ip("127.0.0.1")).unwrap_err(), Refused::Full);
+        assert_eq!(g.try_admit(ip("198.51.100.1")).unwrap_err(), Refused::Full);
+        drop(held);
+        assert!(g.try_admit(ip("127.0.0.1")).unwrap().is_some());
     }
 }

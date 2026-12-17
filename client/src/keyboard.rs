@@ -330,7 +330,21 @@ pub mod client {
         }
     }
 
+    /// Doc 38 B: holding Esc stops the AI that operates the session.
+    fn qrd_note_escape<T: InvokeUiSession>(event: &Event, session: &Session<T>) {
+        let down = match event.event_type {
+            EventType::KeyPress(Key::Escape) => true,
+            EventType::KeyRelease(Key::Escape) => false,
+            _ => return,
+        };
+        session.lc.read().unwrap().qrd_agent.escape(down);
+    }
+
     pub fn process_event(keyboard_mode: &str, event: &Event, lock_modes: Option<i32>) {
+        #[cfg(feature = "flutter")]
+        if let Some(s) = flutter::get_cur_session() {
+            qrd_note_escape(event, &s);
+        }
         let keyboard_mode = get_keyboard_mode_enum(keyboard_mode);
         if is_long_press(&event) {
             return;
@@ -347,6 +361,7 @@ pub mod client {
         lock_modes: Option<i32>,
         session: &Session<T>,
     ) {
+        qrd_note_escape(event, session);
         let keyboard_mode = get_keyboard_mode_enum(keyboard_mode);
         if is_long_press(&event) {
             return;

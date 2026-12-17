@@ -413,6 +413,11 @@ impl WebRTCStream {
     }
 
     #[inline]
+    pub fn set_encrypt(&mut self, _enc: crate::tcp::Encrypt) {
+        // As `set_key`: DTLS encrypts.
+    }
+
+    #[inline]
     pub fn set_key(&mut self, _key: Key) {
         // not-supported
         // WebRTC uses built-in DTLS encryption for secure communication.

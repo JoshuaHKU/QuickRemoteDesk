@@ -1921,6 +1921,7 @@ pub fn alarm_name(typ: i64) -> &'static str {
         1004 => "安全重启认证失败或已锁定",
         ALARM_PERM_CHANGE => "权限变更",
         ALARM_REMOTE_LOGOUT => "远程退出登录",
+        ALARM_AGENT => "AI 自动化操作",
         2001 => "服务器 TLS 证书即将到期",
         2002 => "网页管理台登录成功",
         2003 => "网页管理台登录失败",
@@ -1939,6 +1940,12 @@ pub fn alarm_name(typ: i64) -> &'static str {
 
 /// An account's notification channels (JSON), or an empty object.
 pub(crate) async fn load_notify(db: &Database, guid: &[u8]) -> Value {
+    try_load_notify(db, guid).await.unwrap_or(json!({}))
+}
+
+/// The user's notification settings; a database error is kept apart from "none saved", so
+/// that saving never overwrites settings that could not be read.
+async fn try_load_notify(db: &Database, guid: &[u8]) -> hbb_common::ResultType<Value> {
     let raw = db
         .with_conn(|mut c| async move {
             Ok(sqlx::query("select notify from user where guid=?")
@@ -1947,13 +1954,10 @@ pub(crate) async fn load_notify(db: &Database, guid: &[u8]) -> Value {
                 .await?
                 .and_then(|r| r.try_get::<Option<String>, _>("notify").ok().flatten()))
         })
-        .await;
-    match raw {
-        Err(_) => json!({}),
-        Ok(raw) => raw
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(json!({})),
-    }
+        .await?;
+    Ok(raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(json!({})))
 }
 
 /// Whether notification setting `key` is on; unset keys take the defaults
@@ -2022,8 +2026,47 @@ async fn send_channel(
         "bark" => json!({"title": "QRDesk", "body": text, "group": "QRDesk"}),
         _ => json!({"source": "QRDesk", "event": event, "text": text, "data": extra}),
     };
+    let secret = ch["secret"].as_str().filter(|_| kind == "webhook");
+    post_notification(&client, checked.url.as_str(), kind, secret, &body).await
+}
+
+/// Up to three tries. A signed message keeps its id over them, so the receiver can drop
+/// repeats; the signature covers the exact bytes sent.
+async fn post_notification(
+    client: &reqwest::Client,
+    url: &str,
+    kind: &str,
+    secret: Option<&str>,
+    body: &Value,
+) -> bool {
+    let bytes = match serde_json::to_vec(body) {
+        Ok(b) => b,
+        Err(e) => {
+            log::error!("qrd: notify via {kind}: {e}");
+            return false;
+        }
+    };
+    let id = crate::webhook::new_message_id();
     for attempt in 0..3 {
-        match client.post(checked.url.clone()).json(&body).send().await {
+        let mut req = client
+            .post(url)
+            .header("content-type", "application/json")
+            .header(
+                "user-agent",
+                format!("QRDeskServer/{}", crate::version::VERSION),
+            );
+        if let Some(secret) = secret {
+            let ts = chrono::Utc::now().timestamp();
+            let Some(sig) = crate::webhook::sign(secret, &id, ts, &bytes) else {
+                log::error!("qrd: notify via {kind}: the stored secret is unusable");
+                return false;
+            };
+            req = req
+                .header("webhook-id", &id)
+                .header("webhook-timestamp", ts.to_string())
+                .header("webhook-signature", sig);
+        }
+        match req.body(bytes.clone()).send().await {
             Ok(r) if r.status().is_success() => return true,
             Ok(r) => log::warn!(
                 "qrd: notify via {kind} got HTTP {} (attempt {})",
@@ -2123,6 +2166,9 @@ pub(crate) const ALARM_PERM_CHANGE: i64 = 1005;
 /// login was signed out remotely; info carries `by` and `ip`, like 1001.
 /// Pushed like the other security alarms.
 pub(crate) const ALARM_REMOTE_LOGOUT: i64 = 1006;
+/// Client alarm 1007 (doc 38 B.7): the controller's AI assistant started or
+/// stopped operating the device. Recorded only, like 1005.
+pub(crate) const ALARM_AGENT: i64 = 1007;
 
 /// Server alarm 2005: a device's public key was replaced (same uuid and
 /// source IP), so its account binding was removed. Recorded under the device
@@ -2207,9 +2253,9 @@ pub(crate) async fn device_key_changed(
 }
 
 /// Whether a client alarm of type `typ` is sent to notification channels
-/// (permission changes are recorded only).
+/// (permission changes and AI sessions are recorded only).
 fn alarm_is_pushed(typ: i64) -> bool {
-    typ != ALARM_PERM_CHANGE
+    !matches!(typ, ALARM_PERM_CHANGE | ALARM_AGENT)
 }
 
 /// Notification for a client alarm, if that alarm type is pushed and the owner wants alarms.
@@ -2895,7 +2941,20 @@ fn sanitize_notify(v: &Value) -> Value {
                         && (u.starts_with("https://") || u.starts_with("http://"))
                 })
                 .take(8)
-                .map(|c| json!({"kind": c["kind"], "url": c["url"]}))
+                .map(|c| {
+                    let mut o = json!({"kind": c["kind"], "url": c["url"]});
+                    if c["kind"] == "webhook" {
+                        let s = c["secret"].as_str();
+                        if let Some(s) = s.filter(|s| crate::webhook::valid_secret(s)) {
+                            o["secret"] = json!(s);
+                        }
+                        // Only in a request; `webhook::assign_secrets` consumes it.
+                        if c["rotate"] == true {
+                            o["rotate"] = json!(true);
+                        }
+                    }
+                    o
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -2937,7 +2996,7 @@ pub async fn notify_set(
         Ok(u) => u,
         Err(r) => return r,
     };
-    let v = sanitize_notify(&body);
+    let mut v = sanitize_notify(&body);
     // legacy 1.8 (SSRF guard): refuse the whole save if any channel points somewhere private.
     for (i, ch) in v["channels"]
         .as_array()
@@ -2953,6 +3012,14 @@ pub async fn notify_set(
                 Json(json!({"error": r.code(), "detail": r.reason(), "index": i})),
             )
                 .into_response();
+        }
+    }
+    // Without the stored secrets every webhook would silently get a new one.
+    match try_load_notify(&state.db, &user.guid).await {
+        Ok(old) => crate::webhook::assign_secrets(&mut v, &old),
+        Err(e) => {
+            log::error!("qrd: load notify failed: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "db");
         }
     }
     match set_user_json(&state.db, &user.guid, "notify", &v).await {
@@ -3508,6 +3575,8 @@ mod tests {
         assert_eq!(ALARM_REMOTE_LOGOUT, 1006);
         assert_eq!(alarm_name(1006), "远程退出登录");
         assert!(alarm_is_pushed(ALARM_REMOTE_LOGOUT));
+        assert_eq!(ALARM_AGENT, 1007);
+        assert!(!alarm_is_pushed(ALARM_AGENT));
         assert!(notify_on(&v, "skip_same_account"));
         assert!(!notify_on(&v, "on_close"));
         assert!(!notify_on(&v, "on_file"));
@@ -3516,5 +3585,71 @@ mod tests {
         );
         assert_eq!(s["channels"].as_array().unwrap().len(), 1);
         assert_eq!(s["on_close"], true);
+    }
+
+    /// Answers each request with the next status and returns the raw requests.
+    async fn hook_server(
+        statuses: Vec<&'static str>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", l.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let mut got = Vec::new();
+            for st in statuses {
+                let (mut s, _) = l.accept().await.unwrap();
+                let (mut req, mut buf) = (String::new(), [0u8; 4096]);
+                while !req.contains("}}") {
+                    let n = s.read(&mut buf).await.unwrap();
+                    req.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+                }
+                got.push(req);
+                let r = format!("HTTP/1.1 {st}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                s.write_all(r.as_bytes()).await.unwrap();
+            }
+            got
+        });
+        (url, h)
+    }
+
+    fn header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+        req.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
+    }
+
+    #[tokio::test]
+    async fn signed_webhook_retries() {
+        let (url, h) = hook_server(vec!["500 x", "500 x", "200 OK"]).await;
+        let secret = crate::webhook::new_secret();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = json!({"text": "\u{4f60}\u{597d}", "data": {"a": {"b": 1}}});
+        assert!(post_notification(&client, &url, "webhook", Some(&secret), &body).await);
+        let got = h.await.unwrap();
+        let ids: Vec<_> = got
+            .iter()
+            .map(|r| header(r, "webhook-id").unwrap())
+            .collect();
+        assert!(ids[0].starts_with("msg_") && ids[0] == ids[1] && ids[1] == ids[2]);
+        let ts: Vec<i64> = got
+            .iter()
+            .map(|r| header(r, "webhook-timestamp").unwrap().parse().unwrap())
+            .collect();
+        assert!(ts[0] < ts[1] && ts[1] < ts[2]);
+        for (r, ts) in got.iter().zip(&ts) {
+            let sent = r.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(serde_json::from_str::<Value>(sent).unwrap(), body);
+            let want = crate::webhook::sign(&secret, ids[0], *ts, sent.as_bytes()).unwrap();
+            assert_eq!(header(r, "webhook-signature").unwrap(), want);
+            assert_eq!(header(r, "content-type").unwrap(), "application/json");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_channels_are_not_signed() {
+        let (url, h) = hook_server(vec!["200 OK"]).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = json!({"a": {"b": 1}});
+        assert!(post_notification(&client, &url, "bark", None, &body).await);
+        assert!(header(&h.await.unwrap()[0], "webhook-id").is_none());
     }
 }

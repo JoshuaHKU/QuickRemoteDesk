@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
     Arc, Mutex,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, trace, warn};
 
 use dbus::{
@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use hbb_common::{bail, config, platform::linux::CMD_SH, serde_json, tokio, ResultType};
 
 use super::capturable::PixelProvider;
+use crate::frame_time::ArrivalRing;
 use super::capturable::{Capturable, Recorder};
 use super::display::{clear_wayland_displays_cache, get_displays, Displays};
 use super::remote_desktop_portal::OrgFreedesktopPortalRemoteDesktop as remote_desktop_portal;
@@ -81,16 +82,16 @@ pub fn is_rdp_session_hold() -> bool {
     RDP_SESSION_INFO.lock().unwrap().is_some()
 }
 
-/// QRDesk: the current session is one of Mutter's and Mutter has ended it.
-pub fn mutter_session_ended() -> bool {
+/// QRDesk: how the current session stands, when it is one of Mutter's.
+pub fn mutter_session_state() -> super::mutter::SessionState {
     let (conn, nodes) = match &*RDP_SESSION_INFO.lock().unwrap() {
         Some(i) if super::mutter::is_mutter_session(&i.session) => (
             i.conn.clone(),
             i.streams.iter().map(|s| s.path as u32).collect::<Vec<_>>(),
         ),
-        _ => return false,
+        _ => return super::mutter::SessionState::Alive,
     };
-    super::mutter::streams_gone(&conn, &nodes)
+    super::mutter::session_state(&conn, &nodes)
 }
 
 pub fn try_close_session() {
@@ -236,6 +237,10 @@ impl PipeWireCapturable {
         }
     }
 
+    pub fn is_mutter(&self) -> bool {
+        self.mutter.is_some()
+    }
+
     /// Connector of the monitor, when Mutter records it.
     pub fn connector(&self) -> Option<String> {
         self.mutter?;
@@ -312,6 +317,8 @@ pub struct PipeWireRecorder {
     width: usize,
     height: usize,
     saved_raw_data: Vec<u8>, // for faster compare and copy
+    arrivals: Arc<Mutex<ArrivalRing>>,
+    last_frame_at: Option<Instant>,
 }
 
 impl PipeWireRecorder {
@@ -360,6 +367,18 @@ impl PipeWireRecorder {
         let sink = gst::ElementFactory::make("appsink", None)?;
         sink.set_property("drop", &true)?;
         sink.set_property("max-buffers", &1u32)?;
+
+        // Doc 38 A.3.2: when each frame came in, before videoconvert and the appsink's wait.
+        let arrivals = Arc::new(Mutex::new(ArrivalRing::default()));
+        if let Some(pad) = src.get_static_pad("src") {
+            let arrivals = arrivals.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(gst::PadProbeData::Buffer(ref b)) = info.data {
+                    arrivals.lock().unwrap().push(b.get_pts().0, Instant::now());
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
 
         pipeline.add_many(&[&src, &convert, &sink])?;
         src.link(&convert)?;
@@ -437,6 +456,8 @@ impl PipeWireRecorder {
             buffer_cropped: vec![],
             is_cropped: false,
             saved_raw_data: Vec::new(),
+            arrivals,
+            last_frame_at: None,
         })
     }
 }
@@ -464,6 +485,7 @@ impl Recorder for PipeWireRecorder {
             let buf = sample
                 .get_buffer_owned()
                 .ok_or_else(|| GStreamerError("Failed to get owned buffer.".into()))?;
+            self.last_frame_at = self.arrivals.lock().unwrap().find(buf.get_pts().0);
             let mut crop = buf
                 .get_meta::<gstreamer_video::VideoCropMeta>()
                 .map(|m| m.get_rect());
@@ -537,6 +559,10 @@ impl Recorder for PipeWireRecorder {
                 &self.pix_fmt
             )))),
         }
+    }
+
+    fn last_frame_at(&self) -> Option<Instant> {
+        self.last_frame_at
     }
 }
 

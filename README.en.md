@@ -64,7 +64,7 @@ QRDesk has **no built-in public server**: deploy your own before using it. The s
   - the remote pointer shape is shown; remote log-out and restart work.
 - **Controlled-side prompt window:**
   - cannot be closed while a connection is open, and is shown for same-account connections too, so the person at the computer always knows who is using it;
-  - can be collapsed into a small edge strip, and gets out of the way after authorization;
+  - after authorization it hides into the tray icon, whose menu lets you change permissions, send a message or disconnect;
   - shows the remote account, the device name, the authentication method and the input types in use (keyboard, mouse, clipboard, files).
 
 ## 2. macOS host: CPU cut to one fifth of upstream
@@ -112,7 +112,7 @@ QRDesk addresses this in five ways.
 - **Resolution last:** only if the lowest rung is still too much does the capture shrink to 2/3, then 1/2. Stepping back up needs measured bandwidth as evidence, so it does not flap.
 - **Keep resolution (optional):** lower only the frame rate and never the capture resolution. Good for reading documents and code.
 - **Encode at the viewer's window size:** when the viewer's window shows the remote screen scaled down, the host encodes at the window's actual pixel size instead of sending resolution nobody sees.
-- **Say why:** every time it steps down, the host tells the controlling side why (bandwidth, frame rate or resolution). The session stats bar shows the actual reason, not a vague "poor network".
+- **Say why:** every time it steps down, the host tells the controlling side why (bandwidth, frame rate or resolution). The hint in the session gives the actual reason, not a vague "poor network".
 
 ### 4. Better transport paths
 
@@ -127,12 +127,13 @@ QRDesk addresses this in five ways.
 
 ### 5. Visible
 
-The session stats bar shows:
+Click the connection status button in the toolbar to open the connection panel:
 
 - latency, frame rate, bitrate and codec;
 - the resolution actually transmitted;
 - the current path (direct / VPN / IPv6 / TCP relay / UDP relay);
-- encode and decode time.
+- the time spent on capture, encoding, transport and decoding, and the input round trip;
+- a record of the path changes in this session.
 
 ## 4. Self-hosted server and passwordless access on one account
 
@@ -149,13 +150,14 @@ You deploy the whole server side (QRDeskServer + QRDeskRelay) yourself; no data 
   - open sessions to several devices at once and share the clipboard between those devices of your account;
   - Wake-on-LAN: sent directly when you are on the same subnet, otherwise the server picks an online device on that subnet to send it.
 - **Team operations:**
-  - access records and alert notifications;
+  - access records and alert notifications, with signed generic webhooks (Standard Webhooks);
   - signed release distribution with staged channels: clients update themselves, test channel first, then stable;
   - encrypted backups;
   - web admin console: view, plus common account, device, release and alert actions;
   - one-shot install script.
 - **Multiple relays:** register several relays, and clients pick the best by measurement.
 - **Local protection:** an optional "app password" must be entered before QRDesk opens.
+- **Session encryption:** end-to-end, with a separate key for each direction; the content of TCP tunnels and RDP is encrypted too (when both sides run a current version).
 
 ## 5. macOS virtual display and privacy screen
 
@@ -203,9 +205,18 @@ Many home broadband lines have public IPv6, while IPv4 often sits behind the car
 
 - Paid-feature entry points that don't work in upstream's open-source build are removed.
 - Left-hand navigation: Home / My devices / Recent / Favorites / LAN; devices shown as cards or a list.
-- Settings grouped by purpose: General, This device, Remote control, Network, Account & security, Updates, About.
+- Settings grouped by purpose: General, Incoming access, Remote control, Network, Account & security, Updates, About.
 - First-run wizard.
-- The session toolbar is reduced to four menus: Display, Quality, Input, Session.
+- The session toolbar is reduced to four menus: Display, Quality, Input, Session; a connection status button opens the connection panel.
+
+## 8. AI assistants (MCP)
+
+An AI program that supports MCP can see and operate remote sessions you have already opened: screenshots, mouse, keyboard and clipboard text.
+
+- Off by default; it communicates only on this computer and opens no network port.
+- You approve the program and each session separately, and can stop it at any time.
+- The AI yields while you use the mouse or keyboard yourself.
+- The controlled side shows a mark, and can refuse AI operation.
 
 ## Supported platforms
 

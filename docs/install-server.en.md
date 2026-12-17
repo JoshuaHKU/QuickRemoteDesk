@@ -51,7 +51,8 @@ The manual installation steps follow.
 sudo useradd --system --home /home/QRDServer --shell /usr/sbin/nologin qrdesk
 sudo mkdir -p /home/QRDServer/{bin,data,tls,logs,backup}
 sudo cp target/release/{QRDeskServer,QRDeskRelay,QRDesk-utils} /home/QRDServer/bin/
-sudo chown -R qrdesk:qrdesk /home/QRDServer/data /home/QRDServer/logs /home/QRDServer/backup
+sudo chown -R qrdesk:qrdesk /home/QRDServer/data /home/QRDServer/backup
+sudo chown root:qrdesk /home/QRDServer/logs && sudo chmod 750 /home/QRDServer/logs
 sudo chmod 750 /home/QRDServer/data /home/QRDServer/backup
 sudo chown root:qrdesk /home/QRDServer/tls && sudo chmod 750 /home/QRDServer/tls
 ```
@@ -77,7 +78,7 @@ The two key-bound certificate files need no backup (the encrypted backup does no
 
 To use a CA certificate, put the certificate chain (leaf certificate first) at `/home/QRDServer/tls/fullchain.pem` and the private key at `key.pem`. PKCS#8, RSA (PKCS#1) and SEC1 EC private keys are supported.
 
-When renewing with acme.sh, set reloadcmd to `systemctl reload QRDeskServer`: on SIGHUP the service reloads the certificate without dropping existing connections. Leaving it unset also works: the service checks every 10 minutes whether the certificate files have changed. When the certificate expires within 20 days, the server sends an alert to the administrators.
+When renewing with acme.sh, set reloadcmd to `systemctl reload QRDeskServer`: on SIGHUP the service reloads the certificate without dropping existing connections. Leaving it unset also works: the service checks every 10 minutes whether the certificate files have changed. When the certificate is about to expire (30, 14, 7, 3, 1 and 0 days left), the server sends an alert to the administrators.
 
 ## 5. systemd
 
@@ -95,7 +96,7 @@ sudo systemctl enable --now QRDeskServer QRDeskRelay
 - Other settings go in `/home/QRDServer/data/.env` or a systemd drop-in (`Environment=` in `/etc/systemd/system/QRDeskServer.service.d/*.conf`); for all options see [environment-variables.md](../server/docs/environment-variables.md). Newer ones that operators commonly need:
   - `QRD_ROLE` (`primary` / `backup`, default primary), `QRD_CLUSTER_PEER` (the other server's `https://host:port`, i.e. its base port + 4; required for `backup`), `QRD_CLUSTER_CA` (CA of the peer's certificate, a PEM file; default: the CA at the end of this server's `QRD_TLS_CERT` chain), `QRD_CLUSTER_ALLOW` (extra allowed cluster source ranges; the same IPv6 /64 as the peer's address is allowed automatically), `QRD_CLUSTER_PUBLIC_CA` (default N; Y also accepts a peer certificate from a public CA): primary and backup ID servers, see section 8.4 of [operations.en.md](operations.en.md).
   - `QRD_RELAY_REQUIRE_KEY` (default N): Y refuses relay requests without the Key, see section 7.1 of [operations.en.md](operations.en.md).
-  - `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN` (8192 / 240), `QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN` (4096 / 120): total connections and new connections per source per minute for signalling and relays (IPv6 per /64, loopback exempt).
+  - `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN` (8192 / 240), `QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN` (4096 / 120): total connections and new connections per source per minute for signalling and relays (IPv6 per /64, loopback exempt). `QRD_SIGNAL_MAX_PER_SOURCE`, `QRD_RELAY_MAX_PER_SOURCE` (256 each): connections one source may hold at a time; `QRD_RELAY_WS_MAX_CONN` (32): WebSocket relay connections in total, including those through a reverse proxy on this host.
   - `QRD_RUNTIME_CONSOLE` (default N): the text runtime console on loopback.
   - `QRD_BACKUP_FILE_MODE` (default 0640; 0600 / 0640 / 0644): set in a drop-in for `qrdesk-backup.service`.
   - The relay's `QRD_RELAY_REGISTER` may list several main servers, comma-separated (with a backup ID server it reports to both).
@@ -158,4 +159,4 @@ A second host that only runs a relay needs only the relay port open: TCP and UDP
 
 A backup ID server (section 8.4 of [operations.en.md](operations.en.md)) opens the same ports as the primary (at least 21116 TCP/UDP and 21120 TCP, plus 21117 TCP/UDP if it runs a relay); 21120 must be reachable between the two servers.
 
-Ports on client devices are a separate matter: a client with "Enable direct IP access" listens on 21118 (plaintext) and one accepting encrypted LAN connections on 21121, see section 4.3 of [install-client.en.md](install-client.en.md). The server's WebSocket port happens to be 21118 too; the two are unrelated.
+Ports on client devices are a separate matter: a client with "Enable direct IP access" listens on 21118 (plaintext) and one accepting encrypted LAN connections on 21121, see section 5.3 of [install-client.en.md](install-client.en.md). The server's WebSocket port happens to be 21118 too; the two are unrelated.

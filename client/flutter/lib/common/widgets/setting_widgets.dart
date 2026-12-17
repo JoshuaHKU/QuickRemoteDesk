@@ -204,7 +204,6 @@ List<Widget> ServerConfigImportExportWidgets(
             key: controllers[3].text.trim(),
             ids: ids)
         .encode();
-    debugPrint("ServerConfig export: $text");
     Clipboard.setData(ClipboardData(text: text));
     showToast(translate('Export server configuration successfully'));
   }
@@ -233,7 +232,8 @@ List<(String, String)> otherDefaultSettings() {
     ('Follow remote cursor', kOptionFollowRemoteCursor),
     ('Follow remote window focus', kOptionFollowRemoteWindow),
     if ((isDesktop || isWebDesktop)) ('Zoom cursor', kOptionZoomCursor),
-    ('Show quality monitor', kOptionShowQualityMonitor),
+    if (!(isDesktop || isWebDesktop))
+      ('Show quality monitor', kOptionShowQualityMonitor),
     ('Mute', kOptionDisableAudio),
     if (isDesktop) ('Enable file copy and paste', kOptionEnableFileCopyPaste),
     ('Disable clipboard', kOptionDisableClipboard),

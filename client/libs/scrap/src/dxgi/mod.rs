@@ -41,6 +41,19 @@ impl<T> Drop for ComPtr<T> {
     }
 }
 
+/// `LastPresentTime` (a QueryPerformanceCounter value) as an `Instant`.
+fn present_instant(qpc: i64) -> Option<std::time::Instant> {
+    use winapi::um::profileapi::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let now = unsafe {
+        let mut now = mem::zeroed();
+        let mut freq = mem::zeroed();
+        QueryPerformanceCounter(&mut now);
+        QueryPerformanceFrequency(&mut freq);
+        crate::frame_time::qpc_age(qpc, *now.QuadPart(), *freq.QuadPart())
+    }?;
+    std::time::Instant::now().checked_sub(now)
+}
+
 pub struct Capturer {
     device: ComPtr<ID3D11Device>,
     display: Display,
@@ -56,6 +69,7 @@ pub struct Capturer {
     gdi_buffer: Vec<u8>,
     saved_raw_data: Vec<u8>, // for faster compare and copy
     output_texture: bool,
+    last_frame_at: Option<std::time::Instant>,
     adapter_desc1: DXGI_ADAPTER_DESC1,
     rotate: Rotate,
 }
@@ -172,6 +186,7 @@ impl Capturer {
             gdi_buffer: Vec::new(),
             saved_raw_data: Vec::new(),
             output_texture: false,
+            last_frame_at: None,
             adapter_desc1,
             rotate,
         })
@@ -310,6 +325,11 @@ impl Capturer {
         }
     }
 
+    /// When the frame returned last was presented (doc 38 A.3.2); unknown with GDI.
+    pub fn last_frame_at(&self) -> Option<std::time::Instant> {
+        self.last_frame_at.filter(|_| !self.is_gdi())
+    }
+
     pub fn is_gdi(&self) -> bool {
         self.gdi_capturer.is_some()
     }
@@ -340,6 +360,7 @@ impl Capturer {
         if *info.LastPresentTime.QuadPart() == 0 {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
+        self.last_frame_at = present_instant(*info.LastPresentTime.QuadPart());
 
         #[allow(invalid_value)]
         let mut rect = mem::MaybeUninit::uninit().assume_init();
@@ -483,6 +504,7 @@ impl Capturer {
             if info.AccumulatedFrames == 0 || *info.LastPresentTime.QuadPart() == 0 {
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
+            self.last_frame_at = present_instant(*info.LastPresentTime.QuadPart());
 
             let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
             (*frame.0).QueryInterface(

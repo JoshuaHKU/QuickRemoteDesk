@@ -213,9 +213,13 @@ async fn connect_and_login(
             },
         }
     }
-    stream.set_raw();
+    let encrypted = stream.start_tunnel();
+    interface.qrd_encryption(if encrypted { "new" } else { "none" });
+    if !encrypted {
+        log::warn!("the tunnel to {id} is not encrypted");
+    }
     if !buffer.is_empty() {
-        allow_err!(stream.send_bytes(buffer.into()).await);
+        allow_err!(stream.send_tunnel(buffer.into()).await);
     }
     Ok(Some(stream))
 }
@@ -228,7 +232,7 @@ async fn run_forward(forward: Framed<TcpStream, BytesCodec>, stream: Stream) -> 
         tokio::select! {
             res = forward.next() => {
                 if let Some(Ok(bytes)) = res {
-                    allow_err!(stream.send_bytes(bytes.into()).await);
+                    allow_err!(stream.send_tunnel(bytes.into()).await);
                 } else {
                     break;
                 }
@@ -243,4 +247,106 @@ async fn run_forward(forward: Framed<TcpStream, BytesCodec>, stream: Stream) -> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod qrd_tunnel_tests {
+    use super::*;
+    use hbb_common::{
+        sodiumoxide::crypto::secretbox,
+        tcp::Encrypt,
+        tokio::io::{AsyncReadExt, AsyncWriteExt},
+    };
+    use std::sync::Mutex;
+
+    const MARK: &[u8] = b"PLAINTEXT-MARKER";
+
+    /// client <-> run_forward <-> a wire that keeps a copy <-> the controlled
+    /// side's loop, which echoes. Returns what went over the wire.
+    async fn run(v2: bool, data: Vec<u8>) -> Vec<u8> {
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let far = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let far_addr = far.local_addr().unwrap();
+        let tap = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tap_addr = tap.local_addr().unwrap();
+        let w = wire.clone();
+        tokio::spawn(async move {
+            let (a, _) = tap.accept().await.unwrap();
+            let b = TcpStream::connect(far_addr).await.unwrap();
+            let (ar, aw) = a.into_split();
+            let (br, bw) = b.into_split();
+            for (mut r, mut out) in [(ar, bw), (br, aw)] {
+                let w = w.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    while let Ok(n @ 1..) = r.read(&mut buf).await {
+                        w.lock().unwrap().extend_from_slice(&buf[..n]);
+                        out.write_all(&buf[..n]).await.unwrap();
+                    }
+                });
+            }
+        });
+        let key = secretbox::gen_key();
+        let enc = |controller| {
+            if v2 {
+                Encrypt::new_v2(key.clone(), &[b"t"], controller).unwrap()
+            } else {
+                Encrypt::new(key.clone())
+            }
+        };
+        let (near_enc, far_enc) = (enc(true), enc(false));
+        tokio::spawn(async move {
+            let (s, a) = far.accept().await.unwrap();
+            let mut s = Stream::from(s, a);
+            s.set_encrypt(far_enc);
+            assert_eq!(s.start_tunnel(), v2);
+            while let Some(Ok(b)) = s.next().await {
+                s.send_tunnel(b.into()).await.unwrap();
+            }
+        });
+        let s = TcpStream::connect(tap_addr).await.unwrap();
+        let mut s = Stream::from(s, tap_addr);
+        s.set_encrypt(near_enc);
+        assert_eq!(s.start_tunnel(), v2);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let user = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (fwd, _) = l.accept().await.unwrap();
+        let done = tokio::spawn(run_forward(Framed::new(fwd, BytesCodec::new()), s));
+        let (mut ur, mut uw) = user.into_split();
+        let sent = data.clone();
+        let writer = tokio::spawn(async move {
+            uw.write_all(&sent).await.unwrap();
+            uw
+        });
+        let mut back = vec![0u8; data.len()];
+        ur.read_exact(&mut back).await.unwrap();
+        assert!(back == data, "the same bytes came back");
+        // The user's program closes: the tunnel ends.
+        drop(writer.await.unwrap());
+        drop(ur);
+        timeout(5_000, done).await.unwrap().unwrap().unwrap();
+        let w = wire.lock().unwrap().clone();
+        w
+    }
+
+    fn data() -> Vec<u8> {
+        let mut d: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        d[1000..1000 + MARK.len()].copy_from_slice(MARK);
+        d
+    }
+
+    fn seen(wire: &[u8]) -> bool {
+        wire.windows(MARK.len()).any(|w| w == MARK)
+    }
+
+    #[tokio::test]
+    async fn qrd_tunnel_v2_is_encrypted() {
+        assert!(!seen(&run(true, data()).await));
+    }
+
+    /// Old peers: bare, as before (and the check above can see it).
+    #[tokio::test]
+    async fn qrd_tunnel_v1_is_bare() {
+        assert!(seen(&run(false, data()).await));
+    }
 }

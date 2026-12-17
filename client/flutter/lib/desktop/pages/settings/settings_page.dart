@@ -14,6 +14,7 @@ import 'package:flutter_hbb/common/qrd/qrd_app_lock.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/common/widgets/qrd_features.dart';
+import 'package:flutter_hbb/common/widgets/qrd_agent.dart';
 import 'package:flutter_hbb/common/widgets/qrd_lan.dart';
 import 'package:flutter_hbb/common/widgets/qrd_server_setup.dart';
 import 'package:flutter_hbb/consts.dart';

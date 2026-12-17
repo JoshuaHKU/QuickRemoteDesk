@@ -29,6 +29,12 @@ macro_rules! my_println{
 /// If it returns [`Some`], then the process will continue, and flutter gui will be started.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn core_main() -> Option<Vec<String>> {
+    // Before anything that could write to stdout (doc 38 B.3).
+    #[cfg(feature = "flutter")]
+    if std::env::args().nth(1).as_deref() == Some("--mcp") {
+        hbb_common::init_log(false, "mcp");
+        crate::qrd_mcp::stdio::run();
+    }
     if !crate::common::global_init() {
         return None;
     }
@@ -236,14 +242,14 @@ pub fn core_main() -> Option<Vec<String>> {
                 let text = match crate::platform::prepare_custom_client_update() {
                     Err(e) => {
                         log::error!("Error preparing custom client update: {}", e);
-                        "Update failed!".to_string()
+                        "qrd_update_failed".to_string()
                     }
-                    Ok(false) => "Update failed!".to_string(),
+                    Ok(false) => "qrd_update_failed".to_string(),
                     Ok(true) => match platform::update_me(false) {
                         Ok(_) => "Updated successfully!".to_string(),
                         Err(err) => {
                             log::error!("Failed with error: {err}");
-                            "Update failed!".to_string()
+                            "qrd_update_failed".to_string()
                         }
                     },
                 };
@@ -823,8 +829,21 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
             if id.ends_with(&ext) {
                 id = id.replace(&ext, "");
             }
+            // Doc 43 FL-03: tells the main window that this came from a command
+            // line, not from a link in a web page.
+            let code = crate::common::qrd_link_code(false);
+            if !code.is_empty() {
+                param_array.push(format!("qrd_local={code}"));
+            }
             let params = param_array.join("&");
-            let params_flag = if params.is_empty() { "" } else { "?" };
+            let params_flag = if params.is_empty() {
+                ""
+            } else if id.contains('?') {
+                // `id@server?key=...`: the parameters go on after the key.
+                "&"
+            } else {
+                "?"
+            };
             uni_links = format!(
                 "{}{}/{}{}{}",
                 crate::get_uri_prefix(),

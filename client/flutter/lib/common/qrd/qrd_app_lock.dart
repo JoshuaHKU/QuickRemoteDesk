@@ -19,6 +19,7 @@ const kQrdAppLockMinLen = 4;
 /// show the unlock page, and the deep link held back until it is unlocked.
 class QrdAppLock {
   static List<String>? _pendingLink;
+  static bool _pendingFromLink = false;
 
   /// Only the desktop main window is gated; CM and session windows are not.
   static bool get applies => isDesktop && desktopType == DesktopType.main;
@@ -29,9 +30,10 @@ class QrdAppLock {
 
   /// Called by [handleUriLink] before it opens a session window. Keeps the
   /// latest link until the main window is unlocked.
-  static bool holdLink(List<String> args) {
+  static bool holdLink(List<String> args, {bool fromLink = false}) {
     if (!needsUnlock()) return false;
     _pendingLink = List.from(args);
+    _pendingFromLink = fromLink;
     Future.delayed(Duration.zero, () => windowOnTop(null));
     return true;
   }
@@ -41,7 +43,9 @@ class QrdAppLock {
   static void replayPendingLink() {
     final args = _pendingLink;
     _pendingLink = null;
-    if (args != null) handleUriLink(cmdArgs: args);
+    if (args != null) {
+      handleUriLink(cmdArgs: args, fromLink: _pendingFromLink);
+    }
   }
 }
 

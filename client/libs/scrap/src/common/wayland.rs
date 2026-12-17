@@ -58,6 +58,18 @@ impl TraitCapturer for Capturer {
             _ => Err(map_err("Invalid data")),
         }
     }
+
+    fn last_frame_at(&self) -> Option<std::time::Instant> {
+        self.1.last_frame_at()
+    }
+
+    fn backend(&self) -> crate::CaptureBackend {
+        if self.0 .0.is_mutter() {
+            crate::CaptureBackend::Mutter
+        } else {
+            crate::CaptureBackend::Portal
+        }
+    }
 }
 
 pub struct Display(pub(crate) pipewire::PipeWireCapturable);

@@ -122,7 +122,7 @@ class UserModel {
     try {
       return json.decode(userInfo);
     } catch (e) {
-      debugPrint('Failed to get local user info "$userInfo": $e');
+      debugPrint('Failed to get local user info: ${e.runtimeType}');
     }
     return null;
   }

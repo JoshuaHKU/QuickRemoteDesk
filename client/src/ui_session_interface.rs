@@ -130,6 +130,10 @@ impl ConnectionRoundState {
     pub fn is_connected(&self) -> bool {
         matches!(self.state, ConnectionState::Connected)
     }
+
+    pub fn round(&self) -> u32 {
+        self.round
+    }
 }
 
 impl Default for ConnectionRoundState {
@@ -799,6 +803,11 @@ impl<T: InvokeUiSession> Session<T> {
     pub fn send_key_event(&self, evt: &KeyEvent) {
         // mode: legacy(0), map(1), translate(2), auto(3)
 
+        let agent = self.lc.read().unwrap().qrd_agent.clone();
+        if agent.asking() && (evt.down || evt.press) {
+            return;
+        }
+        agent.user_key();
         let mut msg = evt.clone();
         self.swap_modifier_key(&mut msg);
         let mut msg_out = Message::new();
@@ -1263,6 +1272,11 @@ impl<T: InvokeUiSession> Session<T> {
 
         // Compute event type once using MOUSE_TYPE_MASK for reuse
         let event_type = mask & MOUSE_TYPE_MASK;
+        (self.lc.read().unwrap().qrd_agent).user_mouse(
+            event_type == crate::input::MOUSE_TYPE_MOVE,
+            x,
+            y,
+        );
         let (x, y) = if event_type == MOUSE_TYPE_WHEEL || event_type == MOUSE_TYPE_TRACKPAD {
             self.get_scroll_xy((x, y))
         } else {
@@ -1722,6 +1736,8 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     /// QRDesk (13 P1): the session moved to another path; see
     /// `qrd_pathfinder::PathNotify`. Only the Flutter UI shows it.
     fn qrd_path_changed(&self, _kind: &str, _path: &str) {}
+    /// Doc 44: see [`Interface::qrd_encryption`].
+    fn qrd_encryption(&self, _state: &str) {}
     fn set_fingerprint(&self, fingerprint: String);
     fn job_error(&self, id: i32, err: String, file_num: i32);
     fn job_done(&self, id: i32, file_num: i32);
@@ -1793,6 +1809,10 @@ impl<T: InvokeUiSession> FileManager for Session<T> {}
 
 #[async_trait]
 impl<T: InvokeUiSession> Interface for Session<T> {
+    fn qrd_encryption(&self, state: &str) {
+        self.ui_handler.qrd_encryption(state);
+    }
+
     fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
         return self.lc.clone();
     }
@@ -1821,7 +1841,11 @@ impl<T: InvokeUiSession> Interface for Session<T> {
 
     fn handle_peer_info(&self, mut pi: PeerInfo) {
         log::debug!("handle_peer_info :{:?}", pi);
-        self.lc.write().unwrap().peer_info = Some(pi.clone());
+        {
+            let mut lc = self.lc.write().unwrap();
+            lc.qrd_agent.set_host(&pi.platform_additions);
+            lc.peer_info = Some(pi.clone());
+        }
         if pi.current_display as usize >= pi.displays.len() {
             pi.current_display = 0;
         }

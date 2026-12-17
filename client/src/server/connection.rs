@@ -18,6 +18,8 @@ use crate::platform::linux_desktop_manager;
 use crate::platform::WallPaperRemover;
 #[cfg(windows)]
 use crate::portable_service::client as portable_client;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::input::{MOUSE_TYPE_DOWN, MOUSE_TYPE_MASK, MOUSE_TYPE_UP};
 use crate::{
     client::{
         new_voice_call_request, new_voice_call_response, start_audio_thread, MediaData, MediaSender,
@@ -140,6 +142,13 @@ fn should_record_linux_headless_os_auth_failure(
         && err_msg == crate::client::LOGIN_MSG_PASSWORD_WRONG
 }
 
+/// Terminal and file transfer run with this process's own rights on Linux and
+/// macOS: refused when that is root (doc 43, CP-01).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn qrd_refuse_as_root(terminal: bool, file_transfer: bool, root: bool) -> bool {
+    root && (terminal || file_transfer)
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn should_use_terminal_os_login_scope(is_terminal: bool, os_login_username: &str) -> bool {
     cfg!(target_os = "windows") && is_terminal && !os_login_username.trim().is_empty()
@@ -150,6 +159,19 @@ lazy_static::lazy_static! {
     static ref WALLPAPER_REMOVER: Arc<Mutex<Option<WallPaperRemover>>> = Default::default();
 }
 pub static CLICK_TIME: AtomicI64 = AtomicI64::new(0);
+
+lazy_static::lazy_static! {
+    /// Doc 45: ends every connection, see `qrd_close_stopped_locally`.
+    static ref QRD_STOPPED_LOCALLY: tokio::sync::broadcast::Sender<()> =
+        tokio::sync::broadcast::channel(4).0;
+}
+
+/// The local user pressed the desktop's "stop sharing" button: end every connection and tell
+/// the controllers, which do not retry (a tunnel just ends). Returns how many there were.
+#[cfg(target_os = "linux")]
+pub fn qrd_close_stopped_locally() -> usize {
+    QRD_STOPPED_LOCALLY.send(()).unwrap_or(0)
+}
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub static MOUSE_MOVE_TIME: AtomicI64 = AtomicI64::new(0);
 
@@ -204,6 +226,7 @@ struct InputMouse {
     argb: u32,
     simulate: bool,
     show_cursor: bool,
+    received: Instant,
 }
 
 enum MessageInput {
@@ -384,6 +407,8 @@ pub struct Connection {
     #[cfg(windows)]
     portable: PortableState,
     from_switch: bool,
+    /// The session kind the "Accept" prompt on this machine shows (doc 43, CC-03).
+    qrd_prompted_kind: Option<String>,
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
@@ -412,6 +437,13 @@ pub struct Connection {
     tx_post_seq: mpsc::UnboundedSender<(String, Value)>,
     conn_audit_primary_auth: ConnAuditPrimaryAuth,
     conn_audit_two_factor: ConnAuditTwoFactor,
+    /// Doc 38 B.7: an AI assistant of the controller operates this connection.
+    qrd_agent: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    qrd_buttons: i32,
+    /// What the controller was told last.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    qrd_agent_host: Option<crate::qrd_mcp::host::Host>,
     /// 合并“正在使用”活动，每秒最多给 CM 发一次。
     qrd_activity: crate::qrd_cm::ActivityThrottle,
     // Tracks read job IDs delegated to CM process.
@@ -521,6 +553,9 @@ impl Connection {
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
         let control_permissions = None;
+        // Asks for the version now, so that it is there after the login.
+        #[cfg(target_os = "linux")]
+        scrap::wayland::mutter_cursor::desktop_version();
         let _raii_id = raii::ConnectionID::new(id);
         let _raii_control_permissions_id =
             raii::ControlPermissionsID::new(id, &control_permissions);
@@ -541,6 +576,7 @@ impl Connection {
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
         let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
+        let mut stopped_rx = QRD_STOPPED_LOCALLY.subscribe();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let (tx_cm_stream_ready, _rx_cm_stream_ready) = mpsc::channel(1);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -621,6 +657,7 @@ impl Connection {
             #[cfg(windows)]
             portable: Default::default(),
             from_switch: false,
+            qrd_prompted_kind: None,
             audio_sender: None,
             voice_call_request_timestamp: None,
             voice_calling: false,
@@ -657,6 +694,11 @@ impl Connection {
             terminal_generic_service: None,
             conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
             conn_audit_two_factor: ConnAuditTwoFactor::None,
+            qrd_agent: false,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            qrd_buttons: 0,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            qrd_agent_host: None,
             qrd_activity: Default::default(),
         };
         let addr = hbb_common::try_into_v4(addr);
@@ -1059,6 +1101,11 @@ impl Connection {
                         conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
                     }
                 }
+                Ok(_) = stopped_rx.recv() => {
+                    conn.send_close_reason_no_retry(crate::common::QRD_CLOSE_STOPPED_LOCALLY).await;
+                    conn.on_close("sharing stopped on this computer", true).await;
+                    break;
+                }
                 Ok(conns) = hbbs_rx.recv() => {
                     if conns.contains(&id) {
                         // legacy 1.6.0: also the "断开" button in the access
@@ -1166,6 +1213,17 @@ impl Connection {
                         }
                     }
                     conn.file_remove_log_control.on_timer().drain(..).map(|x| conn.send_to_cm(x)).count();
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    conn.qrd_agent_tick().await;
+                    #[cfg(target_os = "macos")]
+                    if let Some(impl_key) = privacy_mode::qrd_take_lost(conn.inner.id()) {
+                        log::warn!("privacy mode ended: a display cannot be blacked out");
+                        conn.send(crate::common::make_privacy_mode_msg(
+                            back_notification::PrivacyModeState::PrvOffUnknown,
+                            impl_key,
+                        ))
+                        .await;
+                    }
                     if let Some(kinds) = conn.qrd_activity.flush(std::time::Instant::now()) {
                         let id = conn.inner.id();
                         conn.send_to_cm(ipc::Data::QrdInputActivity { id, kinds });
@@ -1267,6 +1325,11 @@ impl Connection {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
                     MessageInput::Mouse(mouse_input) => {
+                        let echo = (mouse_input.msg.qrd_seq != 0).then(|| QrdEcho {
+                            seq: mouse_input.msg.qrd_seq,
+                            received: mouse_input.received.into(),
+                            tx: tx.clone(),
+                        });
                         handle_mouse(
                             &mouse_input.msg,
                             mouse_input.conn_id,
@@ -1274,6 +1337,7 @@ impl Connection {
                             mouse_input.argb,
                             mouse_input.simulate,
                             mouse_input.show_cursor,
+                            echo,
                         );
                     }
                     MessageInput::Key((mut msg, press)) => {
@@ -1372,10 +1436,14 @@ impl Connection {
         let mut last_recv_time = Instant::now();
         if let Some(mut forward) = self.port_forward_socket.take() {
             log::info!("Running port forwarding loop");
-            self.stream.set_raw();
+            self.stream.start_tunnel();
             let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
+            let mut stopped_rx = QRD_STOPPED_LOCALLY.subscribe();
             loop {
                 tokio::select! {
+                    Ok(_) = stopped_rx.recv() => {
+                        bail!("sharing stopped on this computer");
+                    }
                     Some(data) = rx_from_cm.recv() => {
                         match data {
                             ipc::Data::Close => {
@@ -1391,7 +1459,7 @@ impl Connection {
                     res = forward.next() => {
                         if let Some(res) = res {
                             last_recv_time = Instant::now();
-                            self.stream.send_bytes(res?.into()).await?;
+                            self.stream.send_tunnel(res?.into()).await?;
                         } else {
                             bail!("Forward reset by the peer");
                         }
@@ -2256,6 +2324,10 @@ impl Connection {
                 platform_additions.insert("qrd_fv".into(), json!(1));
                 platform_additions.insert("qrd_authrestart".into(), json!(0));
             }
+            // Shown in the viewer's diagnostics only (doc 38 A.3.4).
+            if let Some(v) = scrap::wayland::mutter_cursor::desktop_version() {
+                platform_additions.insert("qrd_desktop".into(), json!(v));
+            }
         }
         #[cfg(target_os = "macos")]
         if crate::platform::is_installed() {
@@ -2296,6 +2368,14 @@ impl Connection {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             platform_additions.insert("support_view_camera".into(), json!(true));
+        }
+
+        // Doc 38 B.7.
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        if self.is_remote() {
+            let h = crate::qrd_mcp::host::now();
+            platform_additions.extend(crate::qrd_mcp::host::additions(h));
+            self.qrd_agent_host = Some(h);
         }
 
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -2651,7 +2731,25 @@ impl Connection {
             && crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) != "Y"
     }
 
+    /// What this login asks for, as the prompt shows it.
+    fn qrd_session_kind(&self) -> String {
+        if self.terminal {
+            "terminal".to_owned()
+        } else if self.file_transfer.is_some() {
+            "file transfer".to_owned()
+        } else if self.view_camera {
+            "camera".to_owned()
+        } else if !self.port_forward_address.is_empty() {
+            format!("tunnel {}", self.port_forward_address)
+        } else {
+            "desktop".to_owned()
+        }
+    }
+
     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
+        if !authorized {
+            self.qrd_prompted_kind = Some(self.qrd_session_kind());
+        }
         self.send_to_cm(ipc::Data::Login {
             id: self.inner.id(),
             is_file_transfer: self.file_transfer.is_some(),
@@ -2660,7 +2758,11 @@ impl Connection {
             port_forward: self.port_forward_address.clone(),
             peer_id,
             name,
-            avatar: self.lr.avatar.clone(),
+            avatar: crate::qrd_cm::peer_avatar(
+                &self.lr.avatar,
+                authorized,
+                &crate::ui_interface::get_api_server(),
+            ),
             authorized,
             keyboard: self.keyboard,
             clipboard: self.clipboard,
@@ -2689,6 +2791,136 @@ impl Connection {
             let id = self.inner.id();
             self.send_to_cm(ipc::Data::QrdInputActivity { id, kinds });
         }
+    }
+
+    /// Doc 38 B.7: shown in the CM and recorded; not a security boundary.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_set_agent(&mut self, on: bool, why: &'static str) {
+        if on == self.qrd_agent {
+            return;
+        }
+        self.qrd_agent = on;
+        let why = if on { "approved" } else { why };
+        log::info!("#{} AI assistant: {on} ({why})", self.inner.id());
+        if on {
+            self.qrd_note_activity(crate::qrd_cm::ACT_AGENT);
+            if crate::qrd_mcp::host::started(&self.lr.my_id) {
+                Self::qrd_post_agent(self.inner.id(), &self.lr, &self.ip, true, why);
+            }
+        } else {
+            self.qrd_release_buttons();
+            // An approval outlives a short break in the connection.
+            let wait = match why {
+                "closed" => crate::qrd_mcp::host::AWAY,
+                _ => crate::qrd_mcp::host::STOPPED,
+            };
+            let (id, lr, ip) = (self.inner.id(), self.lr.clone(), self.ip.clone());
+            let since = crate::qrd_mcp::host::away(&lr.my_id);
+            tokio::spawn(async move {
+                time::sleep(wait).await;
+                if crate::qrd_mcp::host::ended(&lr.my_id, since) {
+                    Self::qrd_post_agent(id, &lr, &ip, false, why);
+                }
+            });
+        }
+    }
+
+    /// Notes which mouse buttons are down while an AI operates the connection.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_note_buttons(&mut self, me: &MouseEvent) {
+        let button = me.mask >> 3;
+        match me.mask & MOUSE_TYPE_MASK {
+            MOUSE_TYPE_DOWN if self.qrd_agent => self.qrd_buttons |= button,
+            MOUSE_TYPE_UP => self.qrd_buttons &= !button,
+            _ => {}
+        }
+    }
+
+    /// The release may never come: the connection broke in the middle of a drag.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_release_buttons(&mut self) {
+        let down = std::mem::take(&mut self.qrd_buttons);
+        for n in 0..5 {
+            if down & (1 << n) != 0 {
+                let me = MouseEvent {
+                    mask: (1 << n) << 3 | MOUSE_TYPE_UP,
+                    ..Default::default()
+                };
+                let (id, name) = (self.inner.id(), self.lr.my_name.clone());
+                self.input_mouse(me, id, name, self.peer_argb, true, false);
+            }
+        }
+    }
+
+    /// Access record for an AI that took or gave up control.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_post_agent(id: i32, lr: &LoginRequest, ip: &str, on: bool, why: &str) {
+        Self::post_alarm_raw(
+            id,
+            crate::qrd_cm::QRD_ALARM_AGENT,
+            json!({
+                "kind": "agent", "id": lr.my_id, "name": lr.my_name, "ip": ip,
+                "on": on, "why": why,
+            }),
+        );
+    }
+
+    /// Once a second: tells the other side when this computer starts or stops allowing AIs,
+    /// or leaves the login screen.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn qrd_agent_tick(&mut self) {
+        let Some(told) = self.qrd_agent_host.filter(|_| self.authorized) else {
+            return;
+        };
+        if self.qrd_agent {
+            self.qrd_note_activity(crate::qrd_cm::ACT_AGENT);
+        }
+        let mut now = crate::qrd_mcp::host::Host {
+            allows: crate::qrd_mcp::host::allowed(),
+            ..told
+        };
+        // Elsewhere logging in ends the connection. On Windows it may go on.
+        if cfg!(windows) && told.login_screen {
+            now = crate::qrd_mcp::host::now();
+        }
+        if now != told {
+            if let Some(msg) = display_service::qrd_agent_msg(now) {
+                self.qrd_agent_host = Some(now);
+                self.send(msg).await;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn qrd_agent_text(&self, cb: &Clipboard) -> Option<String> {
+        let text = cb.format.enum_value() == Ok(ClipboardFormat::Text);
+        if !self.qrd_agent || !text || cb.compress {
+            return None;
+        }
+        String::from_utf8(cb.content.to_vec()).ok()
+    }
+
+    /// Whether a message has to be dropped: an AI's input, and AIs are not allowed here.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_agent_refused(&self, msg: &Message) -> bool {
+        // What is down may always go up.
+        let up = match &msg.union {
+            Some(message::Union::MouseEvent(m)) => m.mask & MOUSE_TYPE_MASK == MOUSE_TYPE_UP,
+            Some(message::Union::KeyEvent(k)) => !k.down && !k.press,
+            _ => false,
+        };
+        self.qrd_agent
+            && !up
+            && matches!(
+                msg.union,
+                Some(message::Union::MouseEvent(_))
+                    | Some(message::Union::PointerDeviceEvent(_))
+                    | Some(message::Union::KeyEvent(_))
+                    | Some(message::Union::Clipboard(_))
+                    | Some(message::Union::MultiClipboards(_))
+                    | Some(message::Union::Cliprdr(_))
+            )
+            && !crate::qrd_mcp::host::allowed()
     }
 
     /// 被控端在提示窗里改了权限，写一条访问记录
@@ -2768,6 +3000,7 @@ impl Connection {
                 argb,
                 simulate,
                 show_cursor,
+                received: Instant::now(),
             }))
             .ok();
     }
@@ -3203,10 +3436,44 @@ impl Connection {
                 }
             }
 
+            // Doc 43 (CC-03): the user is answering a prompt for one kind of session;
+            // a later login request must not turn it into another.
+            if let Some(shown) = self.qrd_prompted_kind.as_ref() {
+                let now = self.qrd_session_kind();
+                if *shown != now {
+                    log::warn!(
+                        "#{} asked for {} while the prompt shows {}; closing",
+                        self.inner.id(),
+                        now,
+                        shown
+                    );
+                    self.send_login_error("Connection not allowed").await;
+                    sleep(1.).await;
+                    return false;
+                }
+            }
+
             if !crate::common::is_direct_ip_access(&lr.username) && lr.username != Config::get_id()
             {
                 self.send_login_error(crate::client::LOGIN_MSG_OFFLINE)
                     .await;
+                return false;
+            }
+
+            // Doc 43 (CP-01): at the macOS login window (and where Linux has no greeter
+            // account) this process is root. The device password stands for the rights
+            // of the logged-in user, so it must not open a root shell or root's files.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if qrd_refuse_as_root(
+                self.terminal,
+                self.file_transfer.is_some(),
+                unsafe { hbb_common::libc::geteuid() } == 0,
+            ) {
+                self.send_login_error(
+                    "No active console user logged on, please connect and logon first.",
+                )
+                .await;
+                sleep(1.).await;
                 return false;
             }
 
@@ -3493,6 +3760,10 @@ impl Connection {
             if self.port_forward_socket.is_some() {
                 return true;
             }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if self.qrd_agent_refused(&msg) {
+                return true;
+            }
             match msg.union {
                 #[allow(unused_mut)]
                 Some(message::Union::MouseEvent(mut me)) => {
@@ -3508,6 +3779,7 @@ impl Connection {
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if self.peer_keyboard_enabled() {
+                        self.qrd_note_buttons(&me);
                         if is_left_up(&me) {
                             CLICK_TIME.store(get_time(), Ordering::SeqCst);
                         } else {
@@ -3701,7 +3973,21 @@ impl Connection {
                 Some(message::Union::Clipboard(cb)) => {
                     if self.should_handle_text_clipboard_message() && self.clipboard_enabled() {
                         self.qrd_note_activity(crate::qrd_cm::ACT_CLIPBOARD);
-                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        // An AI pastes with Shift+Insert: terminals take the primary selection.
+                        #[cfg(target_os = "linux")]
+                        if let Some(text) = self.qrd_agent_text(&cb) {
+                            std::thread::spawn(move || {
+                                crate::clipboard::set_text_clipboard_with_owner_sync(
+                                    &text,
+                                    ClipboardSide::Host,
+                                )
+                                .map_err(|e| log::warn!("AI clipboard: {e}"))
+                                .ok();
+                            });
+                        } else {
+                            update_clipboard(vec![cb], ClipboardSide::Host);
+                        }
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
                         update_clipboard(vec![cb], ClipboardSide::Host);
                         // ios as the controlled side is actually not supported for now.
                         // The following code is only used to preserve the logic of handling text clipboard on mobile.
@@ -5360,6 +5646,12 @@ impl Connection {
                 .unwrap()
                 .user_view_size(self.inner.id(), o.qrd_view_size);
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Ok(q) = o.qrd_agent.enum_value() {
+            if q != BoolOption::NotSet {
+                self.qrd_set_agent(q == BoolOption::Yes, "stopped");
+            }
+        }
         // 1.9 b107: the viewer's "allow automatic resolution lowering" switch.
         if let Ok(q) = o.qrd_keep_resolution.enum_value() {
             if q != BoolOption::NotSet {
@@ -5730,6 +6022,8 @@ impl Connection {
             return;
         }
         self.closed = true;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.qrd_set_agent(false, "closed");
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.
         //
@@ -5768,6 +6062,9 @@ impl Connection {
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
         self.send(msg_out).await;
+        // The connection ends right after this. A controller that misses the reason takes it for
+        // a lost connection and comes back.
+        self.stream.flush(1000).await;
         raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
     }
 
@@ -6400,6 +6697,7 @@ impl Connection {
             && Self::is_bool_option_not_set(option.terminal_persistent)
             && Self::is_bool_option_not_set(option.show_my_cursor)
             && Self::is_bool_option_not_set(option.qrd_keep_resolution)
+            && Self::is_bool_option_not_set(option.qrd_agent)
             && option.qrd_view_size == 0
     }
 
@@ -6535,6 +6833,7 @@ impl Connection {
             && Self::is_bool_option_not_set(option.follow_remote_window)
             && Self::is_bool_option_not_set(option.disable_camera)
             && Self::is_bool_option_not_set(option.terminal_persistent)
+            && Self::is_bool_option_not_set(option.qrd_agent)
             && Self::is_bool_option_not_set(option.show_my_cursor))
     }
 
@@ -6554,6 +6853,7 @@ impl Connection {
             || !Self::is_bool_option_not_set(option.follow_remote_cursor)
             || !Self::is_bool_option_not_set(option.follow_remote_window)
             || !Self::is_bool_option_not_set(option.disable_camera)
+            || !Self::is_bool_option_not_set(option.qrd_agent)
             || !Self::is_bool_option_not_set(option.show_my_cursor)
     }
 
@@ -7757,6 +8057,21 @@ fn qrd_same_account_withdrawal(
         Some("device signature does not verify")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod qrd_root_tests {
+    use super::qrd_refuse_as_root as refuse;
+
+    #[test]
+    fn qrd_root_process_gives_no_shell_and_no_files() {
+        assert!(refuse(true, false, true));
+        assert!(refuse(false, true, true));
+        // Remote desktop at the login window stays possible.
+        assert!(!refuse(false, false, true));
+        assert!(!refuse(true, true, false));
     }
 }
 

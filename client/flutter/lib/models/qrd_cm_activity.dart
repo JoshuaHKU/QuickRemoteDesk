@@ -9,11 +9,15 @@ const int kQrdActMouse = 1;
 const int kQrdActKeyboard = 2;
 const int kQrdActClipboard = 4;
 const int kQrdActFile = 8;
+
+/// 对方的 AI 助手正在操作（文档 38 B.7）；操作期间每秒来一次。
+const int kQrdActAgent = 16;
 const List<int> kQrdActKinds = [
   kQrdActMouse,
   kQrdActKeyboard,
   kQrdActClipboard,
   kQrdActFile,
+  kQrdActAgent,
 ];
 
 /// 多久没有活动就熄灭指示。
@@ -33,7 +37,10 @@ class QrdCmActivity {
   /// [kind] 类活动是否在 [kQrdActivityExpiry] 之内出现过（指示是否亮着）。
   bool isActive(int kind, DateTime now) {
     final t = _last[kind];
-    return t != null && now.difference(t) < kQrdActivityExpiry;
+    // 每秒来一次的标记多留两秒，晚到一次不闪。
+    final expiry =
+        kind == kQrdActAgent ? const Duration(seconds: 4) : kQrdActivityExpiry;
+    return t != null && now.difference(t) < expiry;
   }
 
   /// 是否有任何一类活动亮着。

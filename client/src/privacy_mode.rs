@@ -414,6 +414,21 @@ pub fn turn_off_privacy(conn_id: i32, state: Option<PrivacyModeState>) -> Option
     )
 }
 
+/// Doc 43 CP-04 (macOS): `Some(implementation)` once when the privacy mode that
+/// `conn_id` turned on has ended by itself, with its state here cleared, so the
+/// controller can be told and can turn it on again. Other connections leave the
+/// event to its owner.
+#[cfg(target_os = "macos")]
+pub fn qrd_take_lost(conn_id: i32) -> Option<String> {
+    let mut lock = PRIVACY_MODE.lock().unwrap();
+    let mode = lock.as_mut()?;
+    if mode.pre_conn_id() != conn_id || !macos::take_lost() {
+        return None;
+    }
+    mode.clear();
+    Some(mode.get_impl_key().to_owned())
+}
+
 #[inline]
 pub fn check_on_conn_id(conn_id: i32) -> Option<ResultType<bool>> {
     Some(

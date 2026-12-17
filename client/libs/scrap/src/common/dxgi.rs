@@ -66,6 +66,18 @@ impl TraitCapturer for Capturer {
     fn set_output_texture(&mut self, texture: bool) {
         self.inner.set_output_texture(texture);
     }
+
+    fn last_frame_at(&self) -> Option<std::time::Instant> {
+        self.inner.last_frame_at()
+    }
+
+    fn backend(&self) -> crate::CaptureBackend {
+        if self.inner.is_gdi() {
+            crate::CaptureBackend::Gdi
+        } else {
+            crate::CaptureBackend::Dxgi
+        }
+    }
 }
 
 pub struct PixelBuffer<'a> {

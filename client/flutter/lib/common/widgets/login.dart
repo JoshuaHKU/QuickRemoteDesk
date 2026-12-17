@@ -917,7 +917,7 @@ Future<bool?> _openLoginDialog() async {
                           gFFI.userModel.getLoginResponseFromAuthBody(authBody);
                     } catch (e) {
                       debugPrint(
-                          'Failed to parse oidc login body: "$authBody"');
+                          'Failed to parse oidc login body: ${e.runtimeType}');
                     }
                     close(true);
 

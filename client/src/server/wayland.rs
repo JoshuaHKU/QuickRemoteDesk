@@ -118,6 +118,14 @@ impl TraitCapturer for CapturerPtr {
     fn frame<'a>(&'a mut self, timeout: std::time::Duration) -> std::io::Result<Frame<'a>> {
         unsafe { (*self.0).frame(timeout) }
     }
+
+    fn last_frame_at(&self) -> Option<std::time::Instant> {
+        unsafe { (*self.0).last_frame_at() }
+    }
+
+    fn backend(&self) -> scrap::CaptureBackend {
+        unsafe { (*self.0).backend() }
+    }
 }
 
 struct CapDisplayInfo {

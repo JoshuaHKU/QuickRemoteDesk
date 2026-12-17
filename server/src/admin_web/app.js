@@ -85,6 +85,10 @@
   }
 
   // Alarm type -> name in the page language; the server's (Chinese) name otherwise.
+  function channelText(c) {
+    return c.kind + (c.host ? ' (' + c.host + ')' : '') + (c.signed ? ' · ' + t('signed') : '');
+  }
+
   function alarmName(r) {
     const k = 'alarm_' + r.typ;
     return t(k) !== k ? t(k) : r.name;
@@ -1028,7 +1032,7 @@
           return ul;
         },
       },
-      { k: 'col_channels', v: r => r.channels.map(c => c.kind + (c.host ? ' (' + c.host + ')' : '')).join(', ') },
+      { k: 'col_channels', v: r => r.channels.map(channelText).join(', ') },
       {
         k: 'actions', v: r => rowButtons([
           smallBtn(t('act_user_passwd'), () => actionDialog('user_passwd', 'act_user_passwd', r.name,
@@ -1978,7 +1982,7 @@
       ['col_account', d.name],
       ['col_admin', d.is_admin ? t('yes') : t('no')],
       ['col_status', d.enabled ? tag(t('enabled'), 'ok') : tag(t('disabled'), 'off')],
-      ['col_channels', d.channels.map(x => x.kind + (x.host ? ' (' + x.host + ')' : '')).join(', ') || '—'],
+      ['col_channels', d.channels.map(channelText).join(', ') || '—'],
     ]));
     p.appendChild(rowButtons([
       smallBtn(t('act_user_passwd'), () => actionDialog('user_passwd', 'act_user_passwd', d.name,

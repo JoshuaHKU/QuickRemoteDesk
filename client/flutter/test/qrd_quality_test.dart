@@ -1,6 +1,8 @@
 import 'package:flutter_hbb/common/qrd_quality.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+QrdQualityLevel qrdQualityLevel(QrdQualitySample s) => qrdLink(s).level;
+
 void main() {
   const active = 500.0;
 
@@ -24,6 +26,71 @@ void main() {
         qrdQualityLevel(
             const QrdQualitySample(delayMs: 20, fps: 3, speedKBs: active)),
         QrdQualityLevel.bad);
+  });
+
+  test('the reason, the most important one first', () {
+    String why(QrdQualitySample s) => qrdLink(s).reason;
+    const s1 = Duration(seconds: 1), s5 = Duration(seconds: 5);
+    expect(qrdLink(const QrdQualitySample()), QrdLink.connecting);
+    expect(why(const QrdQualitySample(delayMs: 20)), '');
+    expect(
+        qrdLink(const QrdQualitySample(delayMs: 20, delayAge: s5, dataAge: s5)),
+        const QrdLink(
+            QrdQualityLevel.bad, 'qrd_link_lost', 'qrd_link_r_silent|5'));
+    final late =
+        qrdLink(const QrdQualitySample(delayMs: 20, delayAge: s5, dataAge: s1));
+    expect((late.level, late.reason),
+        (QrdQualityLevel.warn, 'qrd_link_r_no_delay'));
+    // The last one was bad already: it has not become better since.
+    expect(
+        qrdQualityLevel(
+            const QrdQualitySample(delayMs: 2000, delayAge: s5, dataAge: s1)),
+        QrdQualityLevel.bad);
+    // Silent before the first delay; still waiting when nothing came at all.
+    expect(qrdLink(const QrdQualitySample(dataAge: s5, heard: true)).title,
+        'qrd_link_lost');
+    expect(qrdLink(const QrdQualitySample(dataAge: s5)), QrdLink.connecting);
+    // A short dip, and a file being pasted while the picture is still.
+    for (final s in const [
+      QrdQualitySample(delayMs: 20, fps: 3, speedKBs: active, fpsHeld: false),
+      QrdQualitySample(delayMs: 20, fps: 0, speedKBs: 9000),
+    ]) {
+      expect(qrdQualityLevel(s), QrdQualityLevel.good);
+    }
+    expect(why(const QrdQualitySample(delayMs: 151, fps: 2, speedKBs: active)),
+        'qrd_link_r_delay');
+    expect(why(const QrdQualitySample(delayMs: 99, fps: 4, speedKBs: active)),
+        'qrd_link_r_fps_bad');
+    expect(
+        why(const QrdQualitySample(
+            delayMs: 99,
+            fps: 10,
+            speedKBs: active,
+            frame: (960, 540),
+            display: (1920, 1080))),
+        'qrd_hint_res_lowered');
+    expect(why(const QrdQualitySample(delayMs: 99, fps: 10, speedKBs: active)),
+        'qrd_link_r_fps');
+    expect(why(const QrdQualitySample(delayMs: 99)), 'qrd_link_r_delay');
+  });
+
+  test('a gap under 4 s is normal', () {
+    const s = QrdQualitySample(
+        delayMs: 20,
+        delayAge: Duration(milliseconds: 3900),
+        dataAge: Duration(milliseconds: 3900));
+    expect(qrdQualityLevel(s), QrdQualityLevel.good);
+    expect(s.delayStale, false);
+  });
+
+  test('both rates in Mbps', () {
+    expect(qrdMbps(2400), '20 Mbps');
+    expect(qrdMbps(500), '4.1 Mbps');
+    expect(qrdMbps(0), '0.0 Mbps');
+    expect(qrdTargetMbps('12000'), '12 Mbps');
+    expect(qrdTargetMbps('750'), '0.8 Mbps');
+    expect(qrdTargetMbps('0'), null);
+    expect(qrdTargetMbps(null), null);
   });
 
   test('a static screen is not a low frame rate', () {
