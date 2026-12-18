@@ -435,6 +435,7 @@ impl Entry {
                 State::Reconnecting { .. } => "reconnecting",
                 State::Login { .. } => "login",
             },
+            "client": g.client,
             "program": self.program.path,
             "pid": self.program.pid,
             "actions": g.actions,
@@ -639,11 +640,19 @@ pub fn window(session_id: &uuid::Uuid, cmd: &str) -> String {
         let Some(e) = h.entries.iter_mut().find(|e| Arc::ptr_eq(&s, &e.session)) else {
             return String::new();
         };
+        // "allow:<client>": the question that was on screen names its client, so
+        // a click meant for one AI never lets in another that asked a moment
+        // later (doc 46 FL-06). A bare "allow" says yes to nothing.
+        let (cmd, of) = match cmd.split_once(':') {
+            Some((c, n)) => (c, n.parse::<u64>().ok()),
+            None => (cmd, None),
+        };
         match cmd {
             "allow" => {
                 let seen = e.seen();
                 if e.grant
                     .as_mut()
+                    .filter(|g| Some(g.client) == of)
                     .is_some_and(|g| g.allow(&seen, Instant::now()))
                 {
                     e.begin();
@@ -685,7 +694,9 @@ pub fn main_window(cmd: &str) -> String {
             let asking = matches!(c.approval, Approval::Asking(_));
             let key = c.program.key.clone();
             match what {
-                "once" | "remember" if asking => {
+                // Not from behind the entry password (doc 46 FL-09): the main
+                // window holds the question back until it is unlocked.
+                "once" | "remember" if asking && crate::qrd_app_lock::is_unlocked() => {
                     c.approval = Approval::Allowed;
                     if let Some(k) = key.filter(|_| what == "remember") {
                         h.remembered.insert(k);
@@ -1112,7 +1123,7 @@ async fn look(
                 e.tap.want();
                 if tap.status(display).gpu {
                     // The host sends a PNG instead, and a new frame with it.
-                    e.send(act::screenshot(display));
+                    e.send(e.tap.ask(display));
                 } else {
                     e.session.refresh_video(display as i32);
                 }
@@ -1256,7 +1267,7 @@ async fn wait_change(
             let s = tap.status(display);
             if s.gpu && s.seq != asked.0 && asked.1.elapsed() >= Duration::from_secs(1) {
                 asked = (s.seq, Instant::now());
-                e.send(act::screenshot(display));
+                e.send(e.tap.ask(display));
             }
         }
         let changed = tap.changed.notified();

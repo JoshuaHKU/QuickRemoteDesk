@@ -75,7 +75,7 @@ pub fn is_proof(s: &str) -> bool {
 
 /// A device ID as a p2 proof may name it: 1-64 ASCII letters, digits, `-`
 /// or `_`.
-fn valid_device_id(s: &str) -> bool {
+pub(crate) fn valid_device_id(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')

@@ -2582,16 +2582,14 @@ pub enum SessionHook {
 }
 
 /// Doc 38 B: takes the answer to a screenshot that the AI tools asked for; false if it is
-/// another one.
+/// another one. One with our mark that we did not ask for is dropped (doc 46 MCP-02).
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn qrd_agent_screenshot(peer: &str, sid: &str, png: &bytes::Bytes) -> bool {
-    let Some(display) = crate::qrd_mcp::screenshot_display(sid) else {
+    if !crate::qrd_mcp::is_screenshot_sid(sid) {
         return false;
-    };
+    }
     if let Some(s) = sessions::get_session_by_peer_id(peer.to_owned(), ConnType::DEFAULT_CONN) {
-        let (tap, png) = (s.ui_handler.qrd_tap.clone(), png.clone());
-        // Not on the session's network thread.
-        hbb_common::tokio::task::spawn_blocking(move || tap.put_png(display, &png));
+        s.ui_handler.qrd_tap.take_png(sid, png.clone());
     }
     true
 }

@@ -878,7 +878,10 @@ pub fn server_release_pubkey() -> Result<sign::PublicKey, &'static str> {
     // Public builds (client/release/public/build-server.sh) compile in the
     // public release key, so a fresh public install can publish GitHub
     // releases (doc 34 §6) with nothing configured. Internal builds have none.
-    let v = match (v.trim().is_empty(), option_env!("QRD_PUBLIC_RELEASE_PUBKEY")) {
+    let v = match (
+        v.trim().is_empty(),
+        option_env!("QRD_PUBLIC_RELEASE_PUBKEY"),
+    ) {
         (true, Some(k)) if !cfg!(test) => k.to_owned(),
         _ => v,
     };
@@ -1520,6 +1523,63 @@ pub async fn device_builds(db: &Database) -> std::collections::HashMap<String, i
         }
     }
     out
+}
+
+/// Per device, milliseconds since it last checked for updates or made a
+/// signed API request (`seen_at` / `api_at`, the console's "last seen"
+/// fallback). For the roster's devices that are not in memory: never seen
+/// since start, or dropped by `evict_idle` after a day of silence.
+pub async fn device_seen_ms(db: &Database) -> std::collections::HashMap<String, i64> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(mut c) = db.conn().await else {
+        return out;
+    };
+    if let Ok(rows) = sqlx::query(
+        "select device_id, cast((julianday('now') - julianday(t)) * 86400000 as integer)
+         from (select device_id, max(coalesce(seen_at, ''), coalesce(api_at, '')) as t
+               from qrd_update_status)
+         where t != ''",
+    )
+    .fetch_all(c.deref_mut())
+    .await
+    {
+        for r in rows {
+            if let (Ok(id), Ok(ms)) = (r.try_get::<String, _>(0), r.try_get::<i64, _>(1)) {
+                out.insert(id, ms.max(0));
+            }
+        }
+    }
+    out
+}
+
+/// Doc 48 N-1: `seen_at` for devices that left memory, from when each last
+/// registered (`secs` ago). Only rows that exist are touched (a made-up ID has
+/// none) and only moved forward. One transaction.
+pub async fn note_last_seen(db: &Database, seen: Vec<(String, u64)>) -> hbb_common::ResultType<()> {
+    db.with_conn_detached(move |mut c| async move {
+        sqlx::query("begin immediate")
+            .execute(c.deref_mut())
+            .await?;
+        let r = async {
+            for (id, secs) in &seen {
+                let at = format!("-{secs} seconds");
+                sqlx::query(
+                    "update qrd_update_status set seen_at = datetime('now', ?1)
+                     where device_id = ?2 and (seen_at is null or seen_at < datetime('now', ?1))",
+                )
+                .bind(&at)
+                .bind(id)
+                .execute(c.deref_mut())
+                .await?;
+            }
+            Ok::<_, hbb_common::anyhow::Error>(())
+        }
+        .await;
+        let end = if r.is_ok() { "commit" } else { "rollback" };
+        sqlx::query(end).execute(c.deref_mut()).await?;
+        r
+    })
+    .await
 }
 
 /// `QRDesk-utils release status`: build and last update result per device.

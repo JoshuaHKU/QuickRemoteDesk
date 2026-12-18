@@ -309,17 +309,42 @@ pub fn gen_sk(wait: u64) -> (String, Option<sign::SecretKey>) {
         let pub_file = format!("{sk_file}.pub");
         if let Ok(mut f) = std::fs::File::create(&pub_file) {
             f.write_all(pk.as_bytes()).ok();
-            if let Ok(mut f) = std::fs::File::create(sk_file) {
-                let s = base64::encode(&sk);
-                if f.write_all(s.as_bytes()).is_ok() {
+            match write_secret_new(
+                std::path::Path::new(sk_file),
+                base64::encode(&sk).as_bytes(),
+            ) {
+                Ok(()) => {
                     log::info!("Private/public key written to {}/{}", sk_file, pub_file);
                     log::debug!("Public key: {}", pk);
                     return (pk, Some(sk));
                 }
+                Err(e) => log::error!("cannot write {sk_file}: {e}"),
             }
         }
     }
     ("".to_owned(), None)
+}
+
+/// Doc 46 S-B02: writes a new secret file: created by this call (never an
+/// existing file, nor through a symlink planted there), mode 0600 from the
+/// start on Unix (not chmod'ed afterwards, so it is never readable by others
+/// even for a moment, whatever the umask), and synced before it counts as
+/// written. A failed write removes the partial file.
+pub(crate) fn write_secret_new(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let mut f = o.open(path)?;
+    let r = f.write_all(data).and_then(|_| f.sync_all());
+    if r.is_err() {
+        drop(f);
+        std::fs::remove_file(path).ok();
+    }
+    r
 }
 
 /// Completes when the process receives SIGTERM, SIGINT or SIGQUIT.
@@ -425,6 +450,34 @@ mod tests {
     use super::*;
     use hbb_common::tokio;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// Doc 46 S-B02: the secret file is new, 0600 from the start, and an
+    /// existing file (or a link planted in its place) is never written.
+    #[test]
+    fn secret_file_is_created_private_and_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("id_ed25519");
+        write_secret_new(&p, b"secret").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Already there: refused, contents untouched.
+        assert!(write_secret_new(&p, b"other").is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"secret");
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target");
+            std::fs::write(&target, b"keep").unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(write_secret_new(&link, b"x").is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        }
+    }
 
     #[test]
     fn argument_names_ignore_case_and_separator() {

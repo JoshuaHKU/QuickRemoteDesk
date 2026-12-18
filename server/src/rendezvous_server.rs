@@ -131,6 +131,121 @@ lazy_static::lazy_static! {
     );
     static ref RELAY_REFUSAL_LOGGED: std::sync::Mutex<HashMap<String, (Instant, u32)>> =
         Default::default();
+    /// Doc 46 S-01: device IDs the server has never seen, registered per
+    /// minute in all. RegisterPk comes over UDP, whose source address can be
+    /// made up, so the per-source limits of `check_ip_blocker` cannot bound
+    /// how fast the device table grows; this does. One bucket (key "").
+    static ref NEW_IDS: crate::ratelimit::RateLimiter = crate::ratelimit::RateLimiter::new(
+        new_id_per_min(),
+        std::time::Duration::from_secs(60),
+    );
+}
+
+/// Doc 46 S-01: default of `QRD_NEW_ID_PER_MIN`. A fleet that reinstalls
+/// hundreds of machines at once is far below it.
+const NEW_ID_PER_MIN_DEFAULT: u32 = 600;
+/// Doc 46 S-01: the longest uuid a client sends is a machine id (36 bytes) or,
+/// failing that, its 32-byte public key; this leaves room.
+const RK_UUID_MAX: usize = 128;
+/// Doc 46 S-01: hostname / platform kept from RegisterPk, in characters.
+const RK_HOSTNAME_MAX: usize = 128;
+const RK_PLATFORM_MAX: usize = 64;
+/// Doc 46 S-01: in-memory device entries not registered for this long are
+/// dropped (`PeerMap::evict_idle`); `get` reloads them from the database.
+const PEER_IDLE_EVICT: Duration = Duration::from_secs(24 * 3600);
+/// How often the idle entries are looked for.
+const PEER_EVICT_EVERY: Duration = Duration::from_secs(600);
+/// When the new-ID cap was last logged (ms): one line a minute.
+static NEW_IDS_LOGGED: AtomicU64 = AtomicU64::new(0);
+/// Doc 48 H-1: default of `QRD_MAX_PEERS`, the most rows the device table may
+/// have before new IDs are refused: about 100 MB on disk and, since only
+/// devices registered within a day stay in memory, at most about 140 MB there.
+const PEER_ROWS_MAX_DEFAULT: u32 = 100_000;
+/// Doc 48 H-1: how often rows that look made up are deleted
+/// (`PeerMap::purge_unused`), and how old they must be.
+const PEER_PURGE_EVERY: Duration = Duration::from_secs(3600);
+const PEER_PURGE_AGE_HOURS: i64 = 72;
+
+/// `QRD_MAX_PEERS`, or its default when unset or not a positive number.
+fn peer_rows_max() -> u32 {
+    static V: Lazy<u32> = Lazy::new(|| {
+        let v = get_arg("QRD_MAX_PEERS");
+        match v.trim().parse::<u32>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                if !v.trim().is_empty() {
+                    log::warn!(
+                        "QRD_MAX_PEERS={v:?} is not a positive number, using {PEER_ROWS_MAX_DEFAULT}"
+                    );
+                }
+                PEER_ROWS_MAX_DEFAULT
+            }
+        }
+    });
+    *V
+}
+
+/// Doc 48 H-1: the device table is full. A warning a minute, a server alarm
+/// (pushed to the admins) an hour.
+fn note_peers_full(rows: i64) {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    static ALARMED: AtomicU64 = AtomicU64::new(0);
+    let now = hbb_common::get_time().max(0) as u64 / 1000;
+    let max = peer_rows_max();
+    if now >= LOGGED.load(Ordering::Relaxed) + 60 {
+        LOGGED.store(now, Ordering::Relaxed);
+        log::warn!(
+            "device table full ({rows} rows, QRD_MAX_PEERS={max}): new IDs are refused (logged once a minute)"
+        );
+    }
+    if now >= ALARMED.load(Ordering::Relaxed) + 3600 {
+        ALARMED.store(now, Ordering::Relaxed);
+        tokio::spawn(crate::qrd::peers_full_alarm(rows, max));
+    }
+}
+
+/// `QRD_NEW_ID_PER_MIN`, or its default when unset or not a positive number.
+fn new_id_per_min() -> u32 {
+    let v = get_arg("QRD_NEW_ID_PER_MIN");
+    match v.trim().parse::<u32>() {
+        Ok(n) if n > 0 => n,
+        _ => {
+            if !v.trim().is_empty() {
+                log::warn!(
+                    "QRD_NEW_ID_PER_MIN={v:?} is not a positive number, using {NEW_ID_PER_MIN_DEFAULT}"
+                );
+            }
+            NEW_ID_PER_MIN_DEFAULT
+        }
+    }
+}
+
+/// Doc 46 S-01 / doc 48 M-1: a device ID that may be registered: 6-64 bytes
+/// of `\w` or `-`, with `\w` read as the `regex` crate reads it (Unicode
+/// letters, combining marks, digits, connector punctuation, ZWJ/ZWNJ). That is
+/// the client's own custom-ID rule (`is_valid_custom_id`, `[\w-]`), so any ID
+/// a client could take passes: one refused here gets UUID_MISMATCH and
+/// silently takes a new random ID, losing its binding and name. Spaces,
+/// control characters and other format characters (bidi overrides, zero-width
+/// space) are not `\w`, so they stay out of the logs and the table.
+pub(crate) fn registrable_id(id: &str) -> bool {
+    static ID_RE: Lazy<regex::Regex> =
+        Lazy::new(|| regex::Regex::new(r"^[\w-]+$").expect("ID pattern"));
+    (6..=64).contains(&id.len()) && ID_RE.is_match(id)
+}
+
+/// `s` cut to at most `max` characters (on a character boundary).
+fn cut_chars(mut s: String, max: usize) -> String {
+    if let Some((i, _)) = s.char_indices().nth(max) {
+        s.truncate(i);
+    }
+    s
+}
+
+/// Whether a RegisterPk's uuid and key have shapes a client sends: a uuid of
+/// 1..=`RK_UUID_MAX` bytes and an Ed25519 public key of exactly 32 bytes.
+fn rk_fields_ok(uuid: &[u8], pk: &[u8]) -> bool {
+    !uuid.is_empty() && uuid.len() <= RK_UUID_MAX && pk.len() == 32
 }
 
 /// `host[:port]` as clients resolve it (`check_port(.., RELAY_PORT)`): host in
@@ -201,6 +316,141 @@ fn masked_ip(ip: IpAddr) -> String {
     }
 }
 
+static IP_BLOCKER_SWEPT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Doc 46 S-01: whether a full `IP_BLOCKER` sweep may run now (at most one a
+/// second); claims the slot when it returns `true`.
+fn ip_blocker_sweep_due() -> bool {
+    let now = hbb_common::get_time().max(0) as u64;
+    let last = IP_BLOCKER_SWEPT_MS.load(Ordering::Relaxed);
+    now >= last + 1000
+        && IP_BLOCKER_SWEPT_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Doc 46 S-01 follow-up: most sources `IP_BLOCKER` keeps. An entry stays
+/// a day once it registered an ID, so spoofed UDP sources could otherwise
+/// grow the map without end. Doc 48 H-2: with at most
+/// `IP_BLOCKER_IDS_PER_DAY` hashed IDs each (8 bytes, whatever the ID's
+/// length), a full map is about 120 MB at worst.
+const IP_BLOCKER_MAX: usize = 50_000;
+/// Doc 48 H-2: distinct IDs one source may register in a day (upstream: 300).
+/// A whole office behind one address registers far fewer new devices a day.
+const IP_BLOCKER_IDS_PER_DAY: usize = 100;
+
+/// Doc 48 H-2: what `IP_BLOCKER` keeps of an ID: a 64-bit hash, keyed per
+/// process, so an entry's size does not depend on the ID's length and the
+/// IDs cannot be read back from memory.
+fn ip_blocker_id_hash(id: &str) -> u64 {
+    use std::hash::BuildHasher;
+    static KEY: Lazy<std::collections::hash_map::RandomState> = Lazy::new(Default::default);
+    KEY.hash_one(id)
+}
+
+/// The body of `check_ip_blocker`, on a given map so the tests need not
+/// touch the shared one.
+///
+/// When the map is full even after a sweep, a source not in it is let
+/// through without being recorded. Refusing instead would let whoever fills
+/// the map with spoofed sources stop every new device from registering; the
+/// global cap on new IDs a minute (`QRD_NEW_ID_PER_MIN`) still applies.
+fn ip_blocker_admit(map: &mut IpBlockMap, ip: &str, id: &str, max: usize) -> bool {
+    let now = Instant::now();
+    // Doc 46 S-01: past 10 000 sources every new one used to sweep the
+    // whole map, in the UDP loop; spoofed sources made that a sweep per
+    // datagram. Once a second is enough to keep it bounded.
+    if map.len() > 10_000.min(max) && !map.contains_key(ip) && ip_blocker_sweep_due() {
+        map.retain(|_, (a, b)| ip_blocker_keep(a, b));
+    }
+    let h = ip_blocker_id_hash(id);
+    if let Some(old) = map.get_mut(ip) {
+        let counter = &mut old.0;
+        if counter.1.elapsed().as_secs() > IP_BLOCK_DUR {
+            counter.0 = 0;
+        } else if counter.0 > 30 {
+            return false;
+        }
+        counter.0 += 1;
+        counter.1 = now;
+
+        let counter = &mut old.1;
+        if counter.1.elapsed().as_secs() > DAY_SECONDS {
+            counter.0.clear();
+        }
+        if !counter.0.contains(&h) {
+            if counter.0.len() >= IP_BLOCKER_IDS_PER_DAY {
+                return false;
+            }
+            counter.0.insert(h);
+            // Doc 48 H-2: only a new ID restarts the day, so a source that
+            // keeps sending IDs it already has leaves after a minute.
+            counter.1 = now;
+        }
+    } else if map.len() >= max {
+        note_ip_blocker_full(max);
+    } else {
+        map.insert(
+            ip.to_owned(),
+            ((1, now), (std::collections::HashSet::from([h]), now)),
+        );
+    }
+    true
+}
+
+/// Whether an `IP_BLOCKER` entry is still needed: its per-minute counter is
+/// live, or it registered an ID within a day.
+fn ip_blocker_keep(a: &(u32, Instant), b: &(std::collections::HashSet<u64>, Instant)) -> bool {
+    a.1.elapsed().as_secs() <= IP_BLOCK_DUR
+        || (!b.0.is_empty() && b.1.elapsed().as_secs() <= DAY_SECONDS)
+}
+
+/// `IP_BLOCKER` is full: one warning a minute.
+fn note_ip_blocker_full(max: usize) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = hbb_common::get_time().max(0) as u64 / 1000;
+    let last = LAST.load(Ordering::Relaxed);
+    if now >= last + 60 {
+        LAST.store(now, Ordering::Relaxed);
+        log::warn!(
+            "IP_BLOCKER full ({max} sources): new sources are not tracked (logged once a minute)"
+        );
+    }
+}
+
+/// Doc 46 S-04 (interim): a RelayResponse without an ID is the target's
+/// plain "I am connecting to the relay" to a forwarded RequestRelay (b35-b58
+/// clients send no ID there), and `may_answer` cannot tell who sent it. The
+/// requester's `request_relay` reads nothing from it but `refuse_reason`, so
+/// whatever such an answer could steer is cleared: a refusal text shown as the
+/// connection error, a relay, private candidates, an IPv6 address.
+fn strip_anonymous_relay_answer(rr: &mut RelayResponse) {
+    rr.refuse_reason.clear();
+    rr.relay_server.clear();
+    rr.qrd_candidates.clear();
+    rr.qrd_candidate_secret = Default::default();
+    rr.socket_addr_v6 = Default::default();
+    // Doc 48 L-2: nor a key or ID the requester might one day trust. The
+    // uuid stays: it names the relay session both sides join.
+    rr.union = None;
+}
+
+/// Doc 46 S-01: one line a minute at most while new IDs are refused.
+fn note_new_ids_refused() {
+    let now = hbb_common::get_time() as u64 / 1000;
+    let last = NEW_IDS_LOGGED.load(Ordering::Relaxed);
+    if now >= last + 60
+        && NEW_IDS_LOGGED
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        log::warn!(
+            "new device IDs refused: over QRD_NEW_ID_PER_MIN ({}) (logged once a minute)",
+            new_id_per_min()
+        );
+    }
+}
+
 /// `Some(n)`: log this refusal now, mentioning `n` folded since the last
 /// line from the same source. `None`: stay quiet.
 fn relay_refusal_should_log(ip: IpAddr) -> Option<u32> {
@@ -256,8 +506,20 @@ fn forwardable_v6(bytes: &hbb_common::bytes::Bytes) -> hbb_common::bytes::Bytes 
 // spoofed source, so cap it.
 const UDP_NAT_TEST_BUDGET: u32 = 40;
 const UDP_NAT_TEST_WINDOW_SECS: u64 = 10;
-/// Sources kept at most: beyond it new ones are refused until old ones expire.
+/// Sources kept at most: beyond it new ones are not tracked, and are answered
+/// only within `UDP_NAT_TEST_OVERFLOW_PER_MIN`.
 const UDP_NAT_TEST_SOURCES: usize = 20_000;
+/// Doc 46 S-06: answers per minute, in all, to sources the full table cannot
+/// take. Refusing them outright let spoofed sources keep every real new
+/// client from its NAT test; one shared budget keeps those working, and the
+/// reflection still bounded, while the table is full.
+const UDP_NAT_TEST_OVERFLOW_PER_MIN: u32 = 6000;
+static UDP_NAT_TEST_OVERFLOW: Lazy<crate::ratelimit::RateLimiter> = Lazy::new(|| {
+    crate::ratelimit::RateLimiter::new(
+        UDP_NAT_TEST_OVERFLOW_PER_MIN,
+        std::time::Duration::from_secs(60),
+    )
+});
 /// When expired sources were last removed.
 static UDP_NAT_TEST_SWEPT: AtomicU64 = AtomicU64::new(0);
 static UDP_NAT_TEST_LIMIT: Lazy<TokioMutex<HashMap<String, (u32, Instant)>>> =
@@ -439,6 +701,42 @@ impl RendezvousServer {
             let api_pm = rs.pm.clone();
             tokio::spawn(async move {
                 crate::api::serve(db, api_pm, port, api_sk).await;
+            });
+        }
+        // Doc 46 S-01: the in-memory device map used to only grow.
+        {
+            let pm = rs.pm.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(PEER_EVICT_EVERY).await;
+                    let n = pm.evict_idle(PEER_IDLE_EVICT).await;
+                    if n > 0 {
+                        log::info!("dropped {n} idle device entries from memory");
+                    }
+                }
+            });
+        }
+        // Doc 48 H-1: rows made up through spoofed RegisterPk go after three
+        // days, so a full table (QRD_MAX_PEERS) heals once the flood stops.
+        // Not in a cluster: the peer table is mirrored, a delete would reach
+        // the other server, and a device registered only there has no trace
+        // of use here.
+        {
+            let pm = rs.pm.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(PEER_PURGE_EVERY).await;
+                    if crate::cluster::enabled() {
+                        continue;
+                    }
+                    match pm.purge_unused(PEER_PURGE_AGE_HOURS, Duration::from_millis(REG_TIMEOUT as u64)).await {
+                        Ok(0) => {}
+                        Ok(n) => log::warn!(
+                            "deleted {n} device rows never used (no account, no API call, older than {PEER_PURGE_AGE_HOURS} h, offline)"
+                        ),
+                        Err(e) => log::error!("purge of unused device rows failed: {e}"),
+                    }
+                }
             });
         }
         let test_addr = get_arg("TEST_HBBS");
@@ -673,8 +971,9 @@ impl RendezvousServer {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
-                    // B registered
-                    if !rp.id.is_empty() {
+                    // B registered. Doc 46 S-01: an ID that could never have
+                    // been registered is not stored (see the branches below).
+                    if registrable_id(&rp.id) {
                         log::trace!("New peer registered: {:?} {:?}", rp.id, addr);
                         self.update_addr(rp.id, addr, socket).await?;
                         if self.inner.serial > rp.serial {
@@ -686,13 +985,36 @@ impl RendezvousServer {
                             });
                             socket.send(&msg_out, addr).await?;
                         }
+                    } else if is_self_test(&rp.id) {
+                        // Our own start-up check (test_hbbs) exits the
+                        // process when nothing answers: answer it, store
+                        // nothing.
+                        let mut msg_out = RendezvousMessage::new();
+                        msg_out.set_register_peer_response(RegisterPeerResponse::default());
+                        socket.send(&msg_out, addr).await?;
+                    } else {
+                        // A device whose ID the client allowed but this
+                        // server does not (see `registrable_id`): ask for its
+                        // key, store nothing. Its RegisterPk then gets
+                        // UUID_MISMATCH and the client takes a new random
+                        // ID. Unanswered, it would just stay offline.
+                        let mut msg_out = RendezvousMessage::new();
+                        msg_out.set_register_peer_response(RegisterPeerResponse {
+                            request_pk: true,
+                            ..Default::default()
+                        });
+                        socket.send(&msg_out, addr).await?;
                     }
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
-                    if rk.uuid.is_empty() || rk.pk.is_empty() {
+                    // Doc 46 S-01: a uuid or key no client sends is dropped
+                    // without an answer, like an empty one.
+                    if !rk_fields_ok(&rk.uuid, &rk.pk) {
                         return Ok(());
                     }
                     let id = rk.id;
+                    let hostname = cut_chars(rk.hostname, RK_HOSTNAME_MAX);
+                    let platform = cut_chars(rk.platform, RK_PLATFORM_MAX);
                     // Echoed as is, but never more than a client sends.
                     let nonce = if rk.qrd_nonce.len() <= 32 {
                         rk.qrd_nonce.clone()
@@ -700,7 +1022,9 @@ impl RendezvousServer {
                         Bytes::new()
                     };
                     let ip = addr.ip().to_string();
-                    if id.len() < 6 {
+                    // Doc 46 S-01: checked before anything is stored or
+                    // logged, so the ID is safe to print from here on.
+                    if !registrable_id(&id) {
                         return send_rk_res(socket, addr, UUID_MISMATCH, nonce).await;
                     } else if !self
                         .check_ip_blocker(&crate::ratelimit::ip_key(addr.ip()), &id)
@@ -708,7 +1032,22 @@ impl RendezvousServer {
                     {
                         return send_rk_res(socket, addr, TOO_FREQUENT, nonce).await;
                     }
-                    let peer = self.pm.get_or(&id).await;
+                    let peer = match self.pm.get(&id).await {
+                        Some(p) => p,
+                        None => {
+                            // Doc 48 H-1: the device table has a ceiling, so
+                            // made-up IDs cannot fill memory or the disk.
+                            if self.pm.rows() >= peer_rows_max() as i64 {
+                                note_peers_full(self.pm.rows());
+                                return send_rk_res(socket, addr, TOO_FREQUENT, nonce).await;
+                            }
+                            if !NEW_IDS.allow("") {
+                                note_new_ids_refused();
+                                return send_rk_res(socket, addr, TOO_FREQUENT, nonce).await;
+                            }
+                            self.pm.get_or(&id).await
+                        }
+                    };
                     let (changed, ip_changed) = {
                         let peer = peer.read().await;
                         if peer.uuid.is_empty() {
@@ -744,9 +1083,9 @@ impl RendezvousServer {
                             // otherwise the device list stays a wall of nine-digit ids:
                             // update_pk is skipped entirely when `changed` is false, and
                             // pk almost never changes once a machine is registered.
-                            let label_changed = (!rk.hostname.is_empty()
-                                && peer.info.hostname != rk.hostname)
-                                || (!rk.platform.is_empty() && peer.info.platform != rk.platform);
+                            let label_changed = (!hostname.is_empty()
+                                && peer.info.hostname != hostname)
+                                || (!platform.is_empty() && peer.info.platform != platform);
                             (
                                 peer.uuid != rk.uuid
                                     || peer.pk != rk.pk
@@ -794,12 +1133,22 @@ impl RendezvousServer {
                     if changed {
                         let r = self
                             .pm
-                            .update_pk(id, peer, addr, rk.uuid, rk.pk, ip, rk.hostname, rk.platform)
+                            .update_pk(id, peer, addr, rk.uuid, rk.pk, ip, hostname, platform)
                             .await;
                         // A failed write (e.g. a key change whose unbinding
                         // could not be recorded) is refused, not acknowledged.
                         if r != register_pk_response::Result::OK {
                             return send_rk_res(socket, addr, r, nonce).await;
+                        }
+                    } else {
+                        // Doc 48 L-1: an entry reloaded from the database
+                        // (after eviction or a restart) is a placeholder with
+                        // no address; the device is online from now, not from
+                        // its next RegisterPeer.
+                        let mut w = peer.write().await;
+                        if w.socket_addr.port() == 0 {
+                            w.socket_addr = addr;
+                            w.last_reg_time = Instant::now();
                         }
                     }
                     // `RegisterPk.account_token` is ignored: it arrives over plain
@@ -973,6 +1322,8 @@ impl RendezvousServer {
                     if !id.is_empty() {
                         let pk = self.get_pk(&rr.version, id.to_owned()).await;
                         rr.set_pk(pk);
+                    } else {
+                        strip_anonymous_relay_answer(&mut rr);
                     }
                     let mut msg_out = RendezvousMessage::new();
                     if !rr.relay_server.is_empty() {
@@ -1060,7 +1411,12 @@ impl RendezvousServer {
             (true, None)
         };
         if let Some(old) = ip_change {
-            log::info!("IP change of {} from {} to {}", id, old, socket_addr);
+            log::info!(
+                "IP change of {} from {} to {}",
+                crate::qrd::log_safe(&id, 64),
+                old,
+                socket_addr
+            );
         }
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_register_peer_response(RegisterPeerResponse {
@@ -1669,11 +2025,16 @@ impl RendezvousServer {
 
         let mut msg_out = RendezvousMessage::new();
         if !key.is_empty() && lp.licence_key != key {
-            log::warn!(
-                "list_peers refused from {} for id {} - invalid key",
-                addr,
-                lp.id
-            );
+            // Doc 46 S-02: folded per source like the other key refusals,
+            // and the ID (the caller's text) made safe to print.
+            if let Some(folded) = relay_refusal_should_log(addr.ip()) {
+                log::warn!(
+                    "list_peers refused from {} for id {} - invalid key (+{} more)",
+                    addr,
+                    crate::qrd::log_safe(&lp.id, 32),
+                    folded
+                );
+            }
             msg_out.set_list_peers_response(ListPeersResponse {
                 error: "invalid key".to_owned(),
                 ..Default::default()
@@ -1910,42 +2271,12 @@ impl RendezvousServer {
 
     /// Throttle for key registrations (RegisterPk) from `ip`: `false` once it
     /// sent more than 30 within `IP_BLOCK_DUR`, or registers a new `id` after
-    /// more than 300 distinct IDs in a day.
+    /// `IP_BLOCKER_IDS_PER_DAY` distinct IDs in a day.
     /// `ip` is the source's rate-limit key (`ratelimit::ip_key`: an IPv6
     /// source counts by its /64, which one subscriber can rotate through).
     async fn check_ip_blocker(&self, ip: &str, id: &str) -> bool {
         let mut lock = IP_BLOCKER.lock().await;
-        let now = Instant::now();
-        if lock.len() > 10_000 && !lock.contains_key(ip) {
-            lock.retain(|_, (a, b)| {
-                a.1.elapsed().as_secs() <= IP_BLOCK_DUR || b.1.elapsed().as_secs() <= DAY_SECONDS
-            });
-        }
-        if let Some(old) = lock.get_mut(ip) {
-            let counter = &mut old.0;
-            if counter.1.elapsed().as_secs() > IP_BLOCK_DUR {
-                counter.0 = 0;
-            } else if counter.0 > 30 {
-                return false;
-            }
-            counter.0 += 1;
-            counter.1 = now;
-
-            let counter = &mut old.1;
-            let is_new = !counter.0.contains(id);
-            if counter.1.elapsed().as_secs() > DAY_SECONDS {
-                counter.0.clear();
-            } else if counter.0.len() > 300 {
-                return !is_new;
-            }
-            if is_new {
-                counter.0.insert(id.to_owned());
-            }
-            counter.1 = now;
-        } else {
-            lock.insert(ip.to_owned(), ((0, now), (Default::default(), now)));
-        }
-        true
+        ip_blocker_admit(&mut lock, ip, id, IP_BLOCKER_MAX)
     }
 
     /// Command-line relays (`-r`, the `rs` console command): handed to
@@ -2004,10 +2335,7 @@ impl RendezvousServer {
             }
             Some("ip-blocker" | "ib") => {
                 let mut lock = IP_BLOCKER.lock().await;
-                lock.retain(|&_, (a, b)| {
-                    a.1.elapsed().as_secs() <= IP_BLOCK_DUR
-                        || b.1.elapsed().as_secs() <= DAY_SECONDS
-                });
+                lock.retain(|_, (a, b)| ip_blocker_keep(a, b));
                 res = format!("{}\n", lock.len());
                 let ip = fds.next();
                 let mut start = ip.map(|x| x.parse::<i32>().unwrap_or(-1)).unwrap_or(-1);
@@ -2386,6 +2714,22 @@ impl RendezvousServer {
 }
 
 // temp solution to solve udp socket failure
+/// The ID test_hbbs registers with: not a registrable ID, so it is answered
+/// on its own. It carries a number drawn at start, so only this process
+/// knows it; the source address is not checked, because with `BIND` or
+/// `TEST_HBBS` the self-test comes from a non-loopback address.
+static SELF_TEST_ID: Lazy<String> = Lazy::new(|| {
+    let n: String = sodiumoxide::randombytes::randombytes(8)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("(:test_hbbs:{n})")
+});
+
+fn is_self_test(id: &str) -> bool {
+    id == SELF_TEST_ID.as_str()
+}
+
 async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
     let mut addr = addr;
     if addr.ip().is_unspecified() {
@@ -2399,7 +2743,7 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
     let mut socket = FramedSocket::new(config::Config::get_any_listen_addr(addr.is_ipv4())).await?;
     let mut msg_out = RendezvousMessage::new();
     msg_out.set_register_peer(RegisterPeer {
-        id: "(:test_hbbs:)".to_owned(),
+        id: SELF_TEST_ID.clone(),
         ..Default::default()
     });
     let mut last_time_recv = Instant::now();
@@ -2540,9 +2884,22 @@ async fn udp_nat_test_allowed(ip: IpAddr) -> bool {
         if UDP_NAT_TEST_SWEPT.swap(now, Ordering::Relaxed) != now {
             lock.retain(|_, (_, tm)| tm.elapsed().as_secs() <= UDP_NAT_TEST_WINDOW_SECS);
         }
-        if lock.len() >= UDP_NAT_TEST_SOURCES && !lock.contains_key(&key) {
-            return false;
-        }
+    }
+    nat_test_count(&mut lock, key, UDP_NAT_TEST_SOURCES, &UDP_NAT_TEST_OVERFLOW)
+}
+
+/// One NAT test from `key` against `table` (at most `max` sources): within
+/// its own budget when tracked, else (table full, doc 46 S-06) within the
+/// shared `overflow` bucket.
+fn nat_test_count(
+    table: &mut HashMap<String, (u32, Instant)>,
+    key: String,
+    max: usize,
+    overflow: &crate::ratelimit::RateLimiter,
+) -> bool {
+    let lock = table;
+    if lock.len() >= max && !lock.contains_key(&key) {
+        return overflow.allow("");
     }
     let e = lock.entry(key).or_insert((0, Instant::now()));
     if e.1.elapsed().as_secs() > UDP_NAT_TEST_WINDOW_SECS {
@@ -2624,6 +2981,55 @@ mod tests {
         // Without a proper secret nothing is passed on.
         phs.qrd_candidate_secret = vec![1u8; 8].into();
         assert!(private_candidates(&phs).0.is_empty());
+    }
+
+    #[test]
+    fn ip_blocker_bounded() {
+        let mut m = IpBlockMap::new();
+        for i in 0..3 {
+            assert!(ip_blocker_admit(&mut m, &format!("ip{i}"), "id", 3));
+        }
+        // Full: a new source passes but is not stored.
+        assert!(ip_blocker_admit(&mut m, "ip9", "id", 3));
+        assert_eq!(m.len(), 3);
+        assert!(!m.contains_key("ip9"));
+        // A known source is still counted and blocked past 30 a window
+        // (its first message counts as the first).
+        for _ in 0..30 {
+            assert!(ip_blocker_admit(&mut m, "ip0", "id", 3));
+        }
+        assert!(!ip_blocker_admit(&mut m, "ip0", "id", 3));
+    }
+
+    /// Doc 48 H-2: a source registers at most `IP_BLOCKER_IDS_PER_DAY`
+    /// distinct IDs a day; IDs it already has still pass; only hashes are
+    /// kept, so a long ID costs what a short one does.
+    #[test]
+    fn ip_blocker_ids_per_day() {
+        let mut m = IpBlockMap::new();
+        let long = "x".repeat(60);
+        for i in 0..IP_BLOCKER_IDS_PER_DAY {
+            // A fresh window each time, so the per-minute counter stays out
+            // of the way.
+            if let Some(e) = m.get_mut("src") {
+                e.0 .0 = 0;
+            }
+            assert!(
+                ip_blocker_admit(&mut m, "src", &format!("{long}{i}"), 10),
+                "{i}"
+            );
+        }
+        m.get_mut("src").unwrap().0 .0 = 0;
+        assert!(!ip_blocker_admit(&mut m, "src", "another1", 10));
+        assert!(ip_blocker_admit(&mut m, "src", &format!("{long}7"), 10));
+        assert_eq!(m["src"].1 .0.len(), IP_BLOCKER_IDS_PER_DAY);
+        // A source whose minute is over and that registered nothing new in a
+        // day is swept; one that registered an ID today is kept.
+        let old = Instant::now() - Duration::from_secs(IP_BLOCK_DUR + 5);
+        let e = m.get_mut("src").unwrap();
+        e.0 .1 = old;
+        assert!(ip_blocker_keep(&e.0, &e.1));
+        assert!(!ip_blocker_keep(&(0, old), &(Default::default(), old)));
     }
 
     #[test]
@@ -2762,6 +3168,150 @@ mod tests {
             .to_vec();
         let db = rs.pm.db.get_peer(id).await.unwrap().unwrap().pk;
         (mem, db)
+    }
+
+    /// Doc 46 S-01: IDs, uuids and keys of shapes no client sends are turned
+    /// away before anything is stored; long labels are cut.
+    #[hbb_common::tokio::test]
+    async fn register_pk_checks_shapes_first() {
+        use register_pk_response::Result::*;
+        let (_d, mut rs) = test_server().await;
+        let mut u = udp().await;
+        let pk = [4u8; 32];
+        for bad in [
+            "12345",
+            "3100\n00002",
+            "310 000002",
+            "ид 310000002",
+            "ид\u{200b}310000002",
+            "310000002/x",
+            &"9".repeat(65),
+        ] {
+            assert_eq!(
+                register(&mut rs, &mut u, bad, b"uuid-s01", &pk).await,
+                Some(UUID_MISMATCH),
+                "{bad:?}"
+            );
+            assert!(rs.pm.get_in_memory(bad).await.is_none(), "{bad:?}");
+            assert!(rs.pm.db.get_peer(bad).await.unwrap().is_none(), "{bad:?}");
+        }
+        // Wrong key length or an oversized uuid: no answer, nothing stored.
+        assert_eq!(
+            register(&mut rs, &mut u, "310000003", b"uuid-s01", &[4u8; 31]).await,
+            None
+        );
+        assert_eq!(
+            register(&mut rs, &mut u, "310000003", &[b'u'; 129], &pk).await,
+            None
+        );
+        assert!(rs.pm.get_in_memory("310000003").await.is_none());
+        // The longest valid ID is accepted (the helper echoes the uuid as the
+        // nonce, which stops at 32 bytes, so the uuid limit is checked below).
+        let long = "a-b_".repeat(16);
+        assert_eq!(
+            register(&mut rs, &mut u, &long, &[b'u'; 32], &pk).await,
+            Some(OK)
+        );
+        assert!(rk_fields_ok(&[b'u'; RK_UUID_MAX], &pk));
+        assert!(!rk_fields_ok(&[b'u'; RK_UUID_MAX + 1], &pk));
+        assert!(!rk_fields_ok(b"", &pk) && !rk_fields_ok(b"u", &[0u8; 33]));
+        assert!(registrable_id("310000004") && registrable_id("Ab-_09"));
+        // A custom ID the client accepts (regex \w is Unicode) stays registrable.
+        assert!(registrable_id("a中文1234"));
+        // test_hbbs: never registrable, recognised by this process's number.
+        assert!(!registrable_id(&SELF_TEST_ID));
+        assert!(is_self_test(&SELF_TEST_ID.clone()));
+        assert!(!is_self_test("(:test_hbbs:)") && !is_self_test("(:other:)"));
+        assert!(!registrable_id("a中\u{200b}文12") && !registrable_id("ab\u{202e}cdef"));
+        // Doc 48 M-1: what the client's `\w` allows and `is_alphanumeric`
+        // did not: a decomposed accent (macOS NFD), connector punctuation,
+        // ZWJ / ZWNJ.
+        for ok in [
+            "cafe\u{301}12",
+            "ab\u{203f}cdef",
+            "ab\u{200d}cdef",
+            "ab\u{200c}cdef",
+        ] {
+            assert!(registrable_id(ok), "{ok:?}");
+        }
+        for bad in [
+            "ab cdef", "abcde\n", "ab\tcdef", "abc.def", "abc/def", "abcde", "",
+        ] {
+            assert!(!registrable_id(bad), "{bad:?}");
+        }
+        assert!(registrable_id(&"a".repeat(64)) && !registrable_id(&"a".repeat(65)));
+        // Labels are cut to their limits, on character boundaries.
+        assert_eq!(
+            cut_chars("é".repeat(200), RK_HOSTNAME_MAX).chars().count(),
+            128
+        );
+        assert_eq!(cut_chars("short".into(), RK_PLATFORM_MAX), "short");
+    }
+
+    /// Doc 46 S-04 (interim): an answer without an ID keeps nothing it could
+    /// steer the requester with.
+    #[test]
+    fn anonymous_relay_answer_is_stripped() {
+        let mut rr = RelayResponse {
+            refuse_reason: "forged".into(),
+            relay_server: "evil.example:41117".into(),
+            qrd_candidates: vec![vec![1u8; 6].into()],
+            qrd_candidate_secret: vec![2u8; 16].into(),
+            socket_addr_v6: vec![3u8; 18].into(),
+            uuid: "u-1".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        };
+        strip_anonymous_relay_answer(&mut rr);
+        assert!(rr.refuse_reason.is_empty());
+        assert!(rr.relay_server.is_empty());
+        assert!(rr.qrd_candidates.is_empty());
+        assert!(rr.qrd_candidate_secret.is_empty());
+        assert!(rr.socket_addr_v6.is_empty());
+        // Doc 48 L-2: no key either.
+        let mut rr2 = RelayResponse::default();
+        rr2.set_pk(vec![9u8; 32].into());
+        strip_anonymous_relay_answer(&mut rr2);
+        assert!(rr2.union.is_none());
+        // What the requester's relay leg still needs stays.
+        assert_eq!(rr.uuid, "u-1");
+        assert_eq!(rr.version, "1.0.0");
+    }
+
+    /// Doc 48 H-1 / L-1: a full device table refuses new IDs but not known
+    /// ones, and a device reloaded from the database is online again as soon
+    /// as its RegisterPk is accepted.
+    #[hbb_common::tokio::test]
+    async fn device_cap_and_reloaded_entries() {
+        use register_pk_response::Result::*;
+        let (_d, mut rs) = test_server().await;
+        let mut u = udp().await;
+        let (id, uuid, pk) = ("310000201", b"uuid-cap".as_slice(), [5u8; 32]);
+        assert_eq!(register(&mut rs, &mut u, id, uuid, &pk).await, Some(OK));
+        assert_eq!(rs.pm.rows(), 1);
+        // Out of memory (eviction, a restart): reloaded as a placeholder.
+        assert_eq!(rs.pm.evict_idle(Duration::ZERO).await, 1);
+        reset_rate(&rs, id).await;
+        assert_eq!(register(&mut rs, &mut u, id, uuid, &pk).await, Some(OK));
+        let p = rs.pm.get_in_memory(id).await.unwrap();
+        assert_ne!(p.read().await.socket_addr.port(), 0);
+        assert!(p.read().await.last_reg_time.elapsed() < Duration::from_secs(5));
+        // Full: a new ID is refused, the known one is not.
+        rs.pm.set_rows_for_test(peer_rows_max() as i64);
+        assert_eq!(
+            register(&mut rs, &mut u, "310000202", uuid, &pk).await,
+            Some(TOO_FREQUENT)
+        );
+        assert!(rs.pm.db.get_peer("310000202").await.unwrap().is_none());
+        reset_rate(&rs, id).await;
+        assert_eq!(register(&mut rs, &mut u, id, uuid, &pk).await, Some(OK));
+        // A recount (as the hourly purge does) lifts it.
+        assert_eq!(rs.pm.recount().await.unwrap(), 1);
+        assert_eq!(
+            register(&mut rs, &mut u, "310000202", uuid, &pk).await,
+            Some(OK)
+        );
+        assert_eq!(rs.pm.rows(), 2);
     }
 
     #[hbb_common::tokio::test]
@@ -3395,6 +3945,24 @@ mod tests {
         }
         assert!(!udp_nat_test_allowed("2001:db8:77:1:9::".parse().unwrap()).await);
         assert!(udp_nat_test_allowed("2001:db8:77:2::1".parse().unwrap()).await);
+    }
+
+    /// Doc 46 S-06: a full table no longer turns every new source away; they
+    /// share one budget instead, and tracked sources keep their own.
+    #[test]
+    fn nat_test_full_table_shares_an_overflow_budget() {
+        let overflow = crate::ratelimit::RateLimiter::new(3, std::time::Duration::from_secs(60));
+        let mut t = HashMap::new();
+        assert!(nat_test_count(&mut t, "a".into(), 2, &overflow));
+        assert!(nat_test_count(&mut t, "b".into(), 2, &overflow));
+        // Full: new sources take from the shared bucket and are not tracked.
+        for i in 0..3 {
+            assert!(nat_test_count(&mut t, format!("new{i}"), 2, &overflow));
+        }
+        assert!(!nat_test_count(&mut t, "new9".into(), 2, &overflow));
+        assert_eq!(t.len(), 2);
+        // A tracked source still has its own budget.
+        assert!(nat_test_count(&mut t, "a".into(), 2, &overflow));
     }
 
     /// Doc 43 SC-01: a WebSocket client is served, one that never ends its

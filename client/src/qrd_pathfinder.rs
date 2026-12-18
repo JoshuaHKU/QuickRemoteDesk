@@ -902,7 +902,7 @@ impl Finder {
             MigEvent::Ctl(v) => {
                 if let Ok(j) = serde_json::from_slice::<Value>(&v) {
                     if j["t"] == "offer" {
-                        self.offers.push(j);
+                        push_offer(&mut self.offers, j);
                     }
                 }
             }
@@ -1680,8 +1680,33 @@ pub fn spawn_controlled(mut ctl: MigCtl) {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn spawn_controlled(_ctl: MigCtl) {}
 
+/// C-06 (doc 39): offers the peer sends between rounds are kept, but only the
+/// newest few (`new_spare` uses the last one); an authenticated peer sending
+/// offers in a loop must not grow this without bound.
+const MAX_OFFERS: usize = 4;
+
+/// Adds `j`, dropping the oldest offers beyond `MAX_OFFERS`.
+fn push_offer(offers: &mut Vec<Value>, j: Value) {
+    if offers.len() >= MAX_OFFERS {
+        offers.drain(..=offers.len() - MAX_OFFERS);
+    }
+    offers.push(j);
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_newest_offers_are_kept() {
+        let mut v = Vec::new();
+        for n in 0..1000 {
+            super::push_offer(&mut v, serde_json::json!({"t": "offer", "n": n}));
+            assert!(v.len() <= super::MAX_OFFERS);
+        }
+        assert_eq!(v.len(), super::MAX_OFFERS);
+        assert_eq!(v.last().unwrap()["n"], 999);
+        assert_eq!(v[0]["n"], 996);
+    }
+
     #[test]
     fn ui_names_match_the_quality_bar() {
         // `qrd_path_changed` -> Dart `qrdStreamTypeFor` / `qrdPathOf`.

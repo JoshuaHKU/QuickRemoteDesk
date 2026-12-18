@@ -8,9 +8,19 @@ use hbb_common::{
     ResultType,
 };
 use serde_derive::{Deserialize, Serialize};
-use std::{collections::HashMap, collections::HashSet, net::SocketAddr, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    collections::HashSet,
+    net::SocketAddr,
+    ops::DerefMut,
+    sync::atomic::{AtomicI64, Ordering},
+    sync::Arc,
+    time::Instant,
+};
 
-type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
+/// `IP_BLOCKER`'s table, by source key (see below).
+/// Doc 48 H-2: the IDs are kept as keyed 64-bit hashes (`ip_blocker_id_hash`).
+pub(crate) type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<u64>, Instant))>;
 type IpChangesMap = HashMap<String, (Instant, HashMap<String, i32>)>;
 lazy_static::lazy_static! {
     /// Per source IP: (key registrations in the current `IP_BLOCK_DUR` window,
@@ -152,6 +162,9 @@ pub(crate) fn db_open_mode(key_file_existed: bool) -> database::OpenMode {
 pub(crate) struct PeerMap {
     map: Arc<RwLock<HashMap<String, LockPeer>>>,
     pub(crate) db: database::Database,
+    /// Doc 48 H-1: rows in `peer`: counted at start-up and after each purge,
+    /// plus one per row `update_pk` inserts. Read against `QRD_MAX_PEERS`.
+    rows: Arc<AtomicI64>,
 }
 
 impl PeerMap {
@@ -161,6 +174,7 @@ impl PeerMap {
         Self {
             map: Default::default(),
             db,
+            rows: Default::default(),
         }
     }
 
@@ -172,8 +186,117 @@ impl PeerMap {
         let pm = Self {
             map: Default::default(),
             db: database::Database::open(&db, mode).await?,
+            rows: Default::default(),
         };
+        let n = pm.recount().await?;
+        log::info!("{n} devices in the database");
         Ok(pm)
+    }
+
+    /// Doc 48 H-1: rows in the device table, as last counted.
+    pub(crate) fn rows(&self) -> i64 {
+        self.rows.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_rows_for_test(&self, n: i64) {
+        self.rows.store(n, Ordering::Relaxed);
+    }
+
+    /// Doc 48 H-1: counts the device table again (rows can also come from a
+    /// cluster mirror or go with a purge).
+    pub(crate) async fn recount(&self) -> ResultType<i64> {
+        let mut c = self.db.conn().await?;
+        let n: i64 = sqlx::query_scalar("select count(*) from peer")
+            .fetch_one(c.deref_mut())
+            .await?;
+        self.rows.store(n, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    /// Doc 48 H-1: deletes device rows nobody ever used, older than
+    /// `min_age_hours`, and recounts. Such a row has no account, no note or
+    /// state set in the console, no group or pin, no trace of an API call or
+    /// update check (`qrd_update_status`, which every QRDesk client makes
+    /// soon after it starts), and is not online now. That is what a spoofed
+    /// RegisterPk leaves behind. A real device caught by it (one that never
+    /// reached the API, so nobody could have bound or named it) registers
+    /// again under the same ID next time it comes online.
+    pub(crate) async fn purge_unused(
+        &self,
+        min_age_hours: i64,
+        online_within: std::time::Duration,
+    ) -> ResultType<usize> {
+        let ids: Vec<String> = {
+            let mut c = self.db.conn().await?;
+            sqlx::query_scalar(
+                "select id from peer where user is null and status is null
+                 and coalesce(note, '') = '' and created_at < datetime('now', ?)
+                 and id not in (select device_id from qrd_update_status)
+                 and id not in (select device_id from qrd_device_group)
+                 and id not in (select device_id from qrd_device_pin)
+                 limit 20000",
+            )
+            .bind(format!("-{min_age_hours} hours"))
+            .fetch_all(c.deref_mut())
+            .await?
+        };
+        let ids: Vec<String> = {
+            let map = self.map.read().await;
+            ids.into_iter()
+                .filter(|id| match map.get(id) {
+                    None => true,
+                    Some(p) => p
+                        .try_read()
+                        .map(|r| r.last_reg_time.elapsed() >= online_within)
+                        .unwrap_or(false),
+                })
+                .collect()
+        };
+        let n = ids.len();
+        if n > 0 {
+            let del = ids.clone();
+            self.db
+                .with_conn_detached(move |mut c| async move {
+                    sqlx::query("begin immediate")
+                        .execute(c.deref_mut())
+                        .await?;
+                    let r = async {
+                        for id in &del {
+                            // The conditions again: one of them may have
+                            // changed since the select.
+                            sqlx::query(
+                                "delete from peer where id = ? and user is null and status is null
+                                 and coalesce(note, '') = ''
+                                 and id not in (select device_id from qrd_update_status)",
+                            )
+                            .bind(id)
+                            .execute(c.deref_mut())
+                            .await?;
+                        }
+                        Ok::<_, hbb_common::anyhow::Error>(())
+                    }
+                    .await;
+                    let end = if r.is_ok() { "commit" } else { "rollback" };
+                    sqlx::query(end).execute(c.deref_mut()).await?;
+                    r
+                })
+                .await?;
+            let mut map = self.map.write().await;
+            for id in &ids {
+                let idle = map.get(id).map_or(false, |p| {
+                    Arc::strong_count(p) == 1
+                        && p.try_read()
+                            .map(|r| r.last_reg_time.elapsed() >= online_within)
+                            .unwrap_or(false)
+                });
+                if idle {
+                    map.remove(id);
+                }
+            }
+        }
+        self.recount().await?;
+        Ok(n)
     }
 
     /// Records a (re)registration of device `id`: new address, uuid, public key
@@ -224,7 +347,10 @@ impl PeerMap {
                     log::error!("db.insert_peer failed: {}", err);
                     return register_pk_response::Result::SERVER_ERROR;
                 }
-                Ok(g) => new_guid = Some(g),
+                Ok(g) => {
+                    new_guid = Some(g);
+                    self.rows.fetch_add(1, Ordering::Relaxed);
+                }
             }
         } else {
             // A changed key on an existing row: the uuid is the only secret a
@@ -388,6 +514,47 @@ impl PeerMap {
         tmp
     }
 
+    /// Doc 46 S-01: drops in-memory entries that have not registered for
+    /// `idle` and that nothing else holds right now, returning how many. Their
+    /// rows stay in the database and `get` loads them again; what is lost is
+    /// only live state (address, last registration), which a device that has
+    /// been silent this long no longer has; the roster then shows the "last
+    /// seen" stored by the API (`qrd_update::device_seen_ms`). Entries made by `get_or` for IDs
+    /// that never got a row go for good, so made-up IDs do not pile up.
+    pub(crate) async fn evict_idle(&self, idle: std::time::Duration) -> usize {
+        // Doc 48 N-1: (ID, seconds since it last registered) of the evicted
+        // entries that really registered, written back below as their "last
+        // seen": the stored times only change when what a device reports does.
+        let mut seen: Vec<(String, u64)> = Vec::new();
+        let n = {
+            let mut map = self.map.write().await;
+            let before = map.len();
+            map.retain(|id, p| {
+                // Someone holds a clone (a registration in progress may write to
+                // it after this): keep it, so that write is not lost.
+                if Arc::strong_count(p) > 1 {
+                    return true;
+                }
+                match p.try_read() {
+                    Ok(r) if r.last_reg_time.elapsed() >= idle => {
+                        if r.socket_addr.port() != 0 {
+                            seen.push((id.clone(), r.last_reg_time.elapsed().as_secs()));
+                        }
+                        false
+                    }
+                    _ => true,
+                }
+            });
+            before - map.len()
+        };
+        if !seen.is_empty() {
+            if let Err(e) = crate::qrd_update::note_last_seen(&self.db, seen).await {
+                log::warn!("writing back last-seen times failed: {e}");
+            }
+        }
+        n
+    }
+
     /// Device `id` only if it is already in memory; never touches the database.
     #[inline]
     pub(crate) async fn get_in_memory(&self, id: &str) -> Option<LockPeer> {
@@ -454,6 +621,7 @@ impl PeerMap {
                 .collect()
         };
         let builds = crate::qrd_update::device_builds(&self.db).await;
+        let seen = crate::qrd_update::device_seen_ms(&self.db).await;
         // First pass: liveness, stored info and parsed NICs of every row
         // (each row's NICs are parsed once).
         let mut live = Vec::with_capacity(rows.len());
@@ -462,16 +630,30 @@ impl PeerMap {
             let (online, last_reg_ms, ip) = match mem.get(&row.id) {
                 Some(p) => {
                     let p = p.read().await;
-                    let elapsed = p.last_reg_time.elapsed().as_millis() as i64;
                     let ip = if p.info.ip.is_empty() {
                         stored.ip.clone()
                     } else {
                         p.info.ip.clone()
                     };
-                    (elapsed < reg_timeout_ms, elapsed, ip)
+                    if p.socket_addr.port() == 0 {
+                        // Loaded from the table (by a lookup, or again after
+                        // evict_idle) but not registered since: its stamp is a
+                        // placeholder, not a sighting (same rule as qrd::last_reg).
+                        (false, -1, ip)
+                    } else {
+                        let elapsed = p.last_reg_time.elapsed().as_millis() as i64;
+                        (elapsed < reg_timeout_ms, elapsed, ip)
+                    }
                 }
                 // Never seen since startup: known to exist, but not online.
                 None => (false, -1, stored.ip.clone()),
+            };
+            // Not registered since start (or since evict_idle dropped it):
+            // when it was last seen by the API, as the console shows it.
+            let last_reg_ms = if last_reg_ms < 0 {
+                seen.get(&row.id).copied().unwrap_or(-1)
+            } else {
+                last_reg_ms
             };
             let nics = crate::qrd::parse_nics(&serde_json::Value::Array(stored.nics.clone()));
             live.push((row, stored, nics, online, last_reg_ms, ip));
@@ -580,6 +762,136 @@ mod qrd_brief_tests {
 mod qrd_wakeable_tests {
     use super::*;
 
+    /// Doc 48 H-1: only rows nobody used, older than the limit and offline,
+    /// are purged; the count follows.
+    #[tokio::test]
+    async fn purge_unused_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = dir.path().join("db_v2.sqlite3");
+        let db = database::Database::open(url.to_str().unwrap(), database::OpenMode::Create)
+            .await
+            .unwrap();
+        crate::qrd::migrate(&db).await.unwrap();
+        for id in [
+            "junk01", "junk02", "used01", "bound1", "noted1", "group1", "fresh1", "online",
+        ] {
+            db.insert_peer(id, b"u", &[1u8; 32], "{}").await.unwrap();
+        }
+        let mut c = db.conn().await.unwrap();
+        for q in [
+            "update peer set created_at = datetime('now', '-80 hours') where id != 'fresh1'",
+            "insert into qrd_update_status(device_id, seen_at) values('used01', current_timestamp)",
+            "update peer set note = 'desk' where id = 'noted1'",
+            "insert into qrd_device_group(device_id, group_id, verdict, by_user) values('group1', 'g', 'auto', 'admin')",
+        ] {
+            sqlx::query(q).execute(c.deref_mut()).await.unwrap();
+        }
+        drop(c);
+        let g = db.insert_user("owner", "x", false).await.unwrap();
+        db.set_peer_user("bound1", Some(&g)).await.unwrap();
+        let pm = PeerMap::from_db(db);
+        pm.get_or("online").await.write().await.last_reg_time = Instant::now();
+        let secs = std::time::Duration::from_secs(30);
+        assert_eq!(pm.purge_unused(72, secs).await.unwrap(), 2);
+        assert_eq!(pm.rows(), 6);
+        for id in ["junk01", "junk02"] {
+            assert!(pm.db.get_peer(id).await.unwrap().is_none(), "{id}");
+        }
+        for id in ["used01", "bound1", "noted1", "group1", "fresh1", "online"] {
+            assert!(pm.db.get_peer(id).await.unwrap().is_some(), "{id}");
+        }
+        assert_eq!(pm.purge_unused(72, secs).await.unwrap(), 0);
+    }
+
+    /// Doc 48 N-1: an entry that leaves memory leaves its last registration
+    /// as the stored "last seen", only forward and only on an existing row.
+    #[tokio::test]
+    async fn evict_writes_back_last_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = dir.path().join("db_v2.sqlite3");
+        let db = database::Database::open(url.to_str().unwrap(), database::OpenMode::Create)
+            .await
+            .unwrap();
+        crate::qrd_update::migrate(&db).await.unwrap();
+        let mut c = db.conn().await.unwrap();
+        sqlx::query(
+            "insert into qrd_update_status(device_id, seen_at) values('dev001', datetime('now', '-20 days'))",
+        )
+        .execute(c.deref_mut())
+        .await
+        .unwrap();
+        drop(c);
+        let pm = PeerMap::from_db(db);
+        let ago = Instant::now() - std::time::Duration::from_secs(7200);
+        for id in ["dev001", "madeup"] {
+            let p = pm.get_or(id).await;
+            let mut w = p.write().await;
+            w.socket_addr = "192.0.2.1:5000".parse().unwrap();
+            w.last_reg_time = ago;
+        }
+        assert_eq!(pm.evict_idle(std::time::Duration::from_secs(3600)).await, 2);
+        let seen = crate::qrd_update::device_seen_ms(&pm.db).await;
+        let ms = seen["dev001"];
+        assert!((7_100_000..7_400_000).contains(&ms), "{ms}");
+        assert!(!seen.contains_key("madeup"));
+    }
+
+    /// Doc 46 S-01: idle entries leave memory (and come back from the
+    /// database); live or held ones stay.
+    #[tokio::test]
+    async fn evict_idle_drops_only_idle_unheld_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = dir.path().join("db_v2.sqlite3");
+        let db = database::Database::open(url.to_str().unwrap(), database::OpenMode::Create)
+            .await
+            .unwrap();
+        db.insert_peer("stored1", b"u", &[1u8; 32], "{}")
+            .await
+            .unwrap();
+        let pm = PeerMap::from_db(db);
+        let hour = std::time::Duration::from_secs(3600);
+        // Loaded from the row, never registered: idle.
+        assert!(pm.get("stored1").await.is_some());
+        // Made up, no row: idle too.
+        drop(pm.get_or("madeup1").await);
+        // Registered just now: live.
+        pm.get_or("live01").await.write().await.last_reg_time = Instant::now();
+        // Idle but held by someone (a registration in progress).
+        let held = pm.get_or("held01").await;
+        // Entries start an hour in the past (`get_expired_time`).
+        assert_eq!(pm.evict_idle(hour * 2).await, 0);
+        assert_eq!(pm.evict_idle(std::time::Duration::from_secs(60)).await, 2);
+        assert!(pm.get_in_memory("stored1").await.is_none());
+        assert!(pm.get_in_memory("madeup1").await.is_none());
+        assert!(pm.get_in_memory("live01").await.is_some());
+        assert!(pm.get_in_memory("held01").await.is_some());
+        drop(held);
+        // The stored device is still there for `get`; the made-up one is gone.
+        let p = pm.get("stored1").await.unwrap();
+        assert_eq!(p.read().await.pk.len(), 32);
+        assert!(pm.get("madeup1").await.is_none());
+        // Loaded again by a lookup, not registered: the device list shows no
+        // "last seen" for it, not the placeholder stamp of an hour ago.
+        let b = pm.list_briefs("", 10, 30_000).await;
+        let s = b.iter().find(|b| b.id == "stored1").unwrap();
+        assert!(!s.online);
+        assert_eq!(s.last_reg_ms, -1);
+        // Seen by the API two days ago: that is its "last seen".
+        crate::qrd_update::migrate(&pm.db).await.unwrap();
+        let mut c = pm.db.conn().await.unwrap();
+        sqlx::query(
+            "insert into qrd_update_status(device_id, seen_at) values('stored1', datetime('now', '-2 days'))",
+        )
+        .execute(std::ops::DerefMut::deref_mut(&mut c))
+        .await
+        .unwrap();
+        drop(c);
+        let b = pm.list_briefs("", 10, 30_000).await;
+        let s = b.iter().find(|b| b.id == "stored1").unwrap();
+        let day = 86_400_000;
+        assert!(!s.online && (2 * day - 60_000..2 * day + 60_000).contains(&s.last_reg_ms));
+    }
+
     /// 29b C8: wake-proxy candidates are worked out per account once; an
     /// offline device is wakeable only through an online wake_proxy device of
     /// its own account on its LAN, and the map is not cloned whole.
@@ -622,7 +934,10 @@ mod qrd_wakeable_tests {
         let pm = PeerMap::from_db(db);
         for id in ["pa", "pb"] {
             let p = pm.get_or(id).await;
-            p.write().await.last_reg_time = Instant::now();
+            let mut g = p.write().await;
+            g.last_reg_time = Instant::now();
+            // Registered: it has an address (a stamp alone is a placeholder).
+            g.socket_addr = "203.0.113.9:21116".parse().unwrap();
         }
         // pb is behind another public address, so only a shared subnet could
         // make it a proxy.

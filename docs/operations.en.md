@@ -17,7 +17,7 @@ U() { sudo -u qrdesk bash -c 'cd /home/QRDServer/data && exec /home/QRDServer/bi
 | Operation | Command |
 |---|---|
 | Status | `systemctl status QRDeskServer QRDeskRelay` |
-| Logs | `/home/QRDServer/logs/QRDeskServer.log`, `QRDeskRelay.log` (rotated daily by logrotate, kept for 14 days) |
+| Logs | `/home/QRDServer/logs/QRDeskServer.log`, `QRDeskRelay.log` (rotated daily by logrotate, or sooner once a file passes 200 MB (checked hourly); 14 kept) |
 | Reload certificate | `systemctl reload QRDeskServer` |
 | Restart | `systemctl restart QRDeskServer` (ongoing sessions are not affected: sessions go peer-to-peer or through the relay; restarting the relay `QRDeskRelay` drops all relayed sessions) |
 | Self-check | `U doctor --host rd.example.com` (`--host` takes a domain or an IP; the old `--domain` still works); to check ports from outside: `U doctor rd.example.com` |
@@ -155,12 +155,12 @@ The account must be able to read the backup files. Adding it to the `qrdesk` gro
 ### 6.3 Restoring
 
 1. Following [install-server.en.md](install-server.en.md), install a server of the same or a newer version, **but do not start it yet**.
-2. On the computer that holds the private key, decrypt: `age -d -i backup-identity.txt qrdesk-backup-<time>.tar.gz.age | tar xzf - -C <temp-dir>`, check the `BACKUP-INFO.txt` inside, and copy the directory to the server.
+2. On the computer that holds the private key, decrypt: `age -d -i backup-identity.txt qrdesk-backup-<time>.tar.gz.age | tar xzf - -C <temp-dir>`, check the `BACKUP-INFO.txt` inside, and copy the directory to a place on the server only root can enter, for example `/root/qrd-restore` (not under `/tmp` or another directory anyone can write to: someone could create a directory of that name first and swap the database and key being restored).
 3. On the server (as root):
 
 ```bash
 systemctl stop QRDeskServer
-D=/home/QRDServer/data; R=/tmp/restore
+D=/home/QRDServer/data; R=/root/qrd-restore
 install -o qrdesk -g qrdesk -m 0644 $R/db_v2.sqlite3 $D/db_v2.sqlite3
 rm -f $D/db_v2.sqlite3-wal $D/db_v2.sqlite3-shm
 install -o qrdesk -g qrdesk -m 0600 $R/id_ed25519 $D/
@@ -184,7 +184,7 @@ We recommend a restore drill once a quarter: restore on a temporary machine foll
 ## 7. Upgrading the server
 
 1. Build the new version ([build.en.md](build.en.md)) and run `cargo test` on a test machine first.
-2. Copy the new binaries to `/home/QRDServer/bin/` (back up the old ones first). When upgrading by hand from v1.0.3 or earlier, also change the log directory and install the new logrotate file: `chown root:qrdesk /home/QRDServer/logs && chmod 750 /home/QRDServer/logs`, then `cp server/systemd/qrdeskserver.logrotate /etc/logrotate.d/qrdeskserver`.
+2. Put the new binaries in `/home/QRDServer/bin/` (back up the old ones first, for example `cp -p QRDeskServer QRDeskServer.prev`): use `sudo install -o root -g root -m 0755 <new program> /home/QRDServer/bin/`, or `rm` the old file and then copy. A plain `cp` over a running program fails with `Text file busy`. When upgrading by hand from v1.0.3 or earlier, also change the log directory and install the new logrotate file: `chown root:qrdesk /home/QRDServer/logs && chmod 750 /home/QRDServer/logs`, then `cp server/systemd/qrdeskserver.logrotate /etc/logrotate.d/qrdeskserver`. When upgrading by hand from v1.0.4 or earlier, also run `chmod 600 /home/QRDServer/data/id_ed25519` (older versions wrote it 0644, following the umask) and install the drop-in that makes logrotate check hourly, as in section 5 of [install-server.en.md](install-server.en.md) (`install.sh` does both).
 3. `systemctl restart QRDeskServer`; if the relay has changed, `systemctl restart QRDeskRelay` after confirming there are no relayed sessions.
 4. Run `U doctor --host rd.example.com` and check the logs for `ERROR`.
 

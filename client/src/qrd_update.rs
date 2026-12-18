@@ -975,18 +975,168 @@ fn download_dir() -> ResultType<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        // $TMPDIR is per-user and private on macOS; as root it is /var/folders/...
-        // of root. Either way we tighten the directory we create.
-        let d = std::env::temp_dir().join("qrdesk-update");
-        std::fs::create_dir_all(&d)?;
-        let md = std::fs::symlink_metadata(&d)?;
-        if !md.file_type().is_dir() {
-            bail!("download dir is not a directory");
+        // CP-11 (doc 46): never a fixed name in a shared directory. Another
+        // local user could create `/tmp/qrdesk-update` first and keep it,
+        // blocking every update. Each candidate must end up owned by us with
+        // no group/other bits; one that is not is removed and recreated.
+        let uid = unsafe { hbb_common::libc::geteuid() };
+        let mut last = String::new();
+        for d in download_dir_candidates(uid) {
+            match private_dir_of(&d, uid) {
+                Ok(()) => return Ok(d),
+                Err(e) => {
+                    log::warn!("qrd_update: download dir {} not usable: {e}", d.display());
+                    last = e;
+                }
+            }
         }
-        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
-        Ok(d)
+        bail!("no usable download directory: {last}")
     }
+}
+
+/// Where downloads may go, best first. Linux: root (the service, or a
+/// `--server` at the login screen) uses `/var/lib/qrdesk/dl`; a user the XDG
+/// cache, then `~/.cache` of the passwd entry ($HOME may be root's when the
+/// process was started from the root service), then the runtime directory. macOS: `$TMPDIR` is per-user
+/// and private already (`/var/folders/...`), kept, but checked like the rest.
+#[cfg(not(windows))]
+fn download_dir_candidates(uid: u32) -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        if uid == 0 {
+            return vec![PathBuf::from(LINUX_DOWNLOAD_DIR)];
+        }
+        let xdg = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+        let home = hbb_common::platform::linux::get_home_dir_trusted();
+        let mut v = user_cache_candidates(xdg, home);
+        // Last resort when the cache cannot be used (e.g. ~/.cache made by
+        // an earlier sudo run): the per-user runtime directory, private and
+        // in memory; enough for one package.
+        let run = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+        if run.is_dir() {
+            v.push(run.join("qrdesk-update"));
+        }
+        v
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = uid;
+        vec![std::env::temp_dir().join("qrdesk-update")]
+    }
+}
+
+/// `<cache>/qrdesk/update` for `$XDG_CACHE_HOME` (only if absolute, as the
+/// spec says) and `<home>/.cache`, without duplicates.
+#[cfg(any(test, target_os = "linux"))]
+fn user_cache_candidates(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    let caches = xdg
+        .filter(|p| p.is_absolute())
+        .into_iter()
+        .chain(home.map(|h| h.join(".cache")));
+    for c in caches {
+        let d = c.join("qrdesk").join("update");
+        if !v.contains(&d) {
+            v.push(d);
+        }
+    }
+    v
+}
+
+/// Makes `dir` a real directory (not a symlink) owned by `uid` with no group or
+/// other permission bits; anything else at that path (a symlink, a file, a
+/// directory of someone else or with a wider mode) is removed first and the
+/// directory recreated with mode 0700. Missing parents are created.
+#[cfg(unix)]
+fn private_dir_of(dir: &Path, uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let trusted = |md: &std::fs::Metadata| {
+        md.file_type().is_dir() && md.uid() == uid && md.mode() & 0o077 == 0
+    };
+    match std::fs::symlink_metadata(dir) {
+        Ok(md) if trusted(&md) => return Ok(()),
+        Ok(md) => {
+            log::warn!("qrd_update: replacing untrusted {}", dir.display());
+            // `remove_dir_all` does not follow symlinks inside the tree.
+            if md.file_type().is_dir() {
+                std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+            } else {
+                std::fs::remove_file(dir).map_err(|e| e.to_string())?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // Created 0700 (less the umask) right away: no window with a wider mode.
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("create {}: {e}", dir.display()))?;
+    // An unusual umask could have taken the owner's bits too.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())?;
+    let md = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if !trusted(&md) {
+        return Err(format!("{} is not a private directory", dir.display()));
+    }
+    Ok(())
+}
+
+/// Opens a file in the download directory without following a symlink as its
+/// last component (CP-11), and without blocking on a FIFO. On Windows the
+/// directory is secured and the files' owner checked instead.
+fn open_dl_file(p: &Path, o: &mut std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(hbb_common::libc::O_NOFOLLOW | hbb_common::libc::O_NONBLOCK)
+            .mode(0o600);
+    }
+    let f = o.open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", p.display()),
+        ));
+    }
+    Ok(f)
+}
+
+/// The `.part.sha256` tag, or "" when it is missing or not a regular file.
+fn read_dl_tag(tag: &Path) -> String {
+    use std::io::Read;
+    let mut s = String::new();
+    if let Ok(f) = open_dl_file(tag, std::fs::OpenOptions::new().read(true)) {
+        // A tag is 64 hex digits; never read more than a little over that.
+        let _ = f.take(256).read_to_string(&mut s);
+    }
+    s.trim().to_owned()
+}
+
+/// Starts `p` afresh: whatever is at that path (a symlink included) is removed,
+/// and the file is created exclusively, which never follows a link.
+fn create_dl_file(p: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::remove_file(p) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    open_dl_file(p, std::fs::OpenOptions::new().write(true).create_new(true))
+}
+
+/// Size of the partial file, 0 when it is missing or not a regular file.
+fn dl_len(p: &Path) -> u64 {
+    std::fs::symlink_metadata(p)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.len())
+        .unwrap_or(0)
 }
 
 /// `%ProgramData%`, falling back to `C:\ProgramData`.
@@ -1155,15 +1305,18 @@ where
             std::fs::remove_file(f)?;
         }
     }
-    // A partial file from another release is useless.
-    if std::fs::read_to_string(&tag).unwrap_or_default().trim() != m.sha256 {
+    // A partial file from another release is useless (CP-11: tag and part
+    // are never opened through a symlink).
+    if read_dl_tag(&tag) != m.sha256 {
         let _ = std::fs::remove_file(&part);
-        std::fs::write(&tag, &m.sha256)?;
+        use std::io::Write;
+        let mut f = create_dl_file(&tag)?;
+        f.write_all(m.sha256.as_bytes())?;
     }
     let mut tries = 0;
     let started = Instant::now();
     loop {
-        let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let have = dl_len(&part);
         if have >= m.size {
             break;
         }
@@ -1177,7 +1330,7 @@ where
             Ok(resp) => download_range(m, &part, resp, have).await,
             Err(e) => Err(e),
         };
-        let after = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let after = dl_len(&part);
         tries = next_tries(tries, have, after);
         if tries == 0 {
             if let Err(e) = r {
@@ -1240,9 +1393,9 @@ async fn download_range(
         if !range_starts_at(range, from) {
             bail!("HTTP 206 with Content-Range '{range}', asked for {from}-");
         }
-        std::fs::OpenOptions::new().append(true).open(part)?
+        open_dl_file(part, std::fs::OpenOptions::new().append(true))?
     } else if status == 200 {
-        std::fs::File::create(part)?
+        create_dl_file(part)?
     } else {
         bail!("HTTP {status}");
     };
@@ -1403,6 +1556,9 @@ async fn run_blocking(mut t: Trigger) -> ResultType<()> {
         OPT_PENDING.to_owned(),
         format!("{}|{}|{}", rel.m.build, from, now()),
     );
+    // Linux writes no marker (nothing rolls a package back), and its path under
+    // the shared /tmp could lead through a directory symlink someone planted.
+    #[cfg(not(target_os = "linux"))]
     let _ = std::fs::remove_file(health_marker());
     let r = install(&rel, &file, t == Trigger::Manual).await;
     if let Err(e) = &r {
@@ -1669,6 +1825,10 @@ pub fn install_as_root(raw: &str, sig: &str, path: &str, interrupt: bool) -> Res
 /// Root-only directory the package is copied to before apt-get sees it (doc 36 §10.2).
 #[cfg(target_os = "linux")]
 const LINUX_UPDATE_DIR: &str = "/var/lib/qrdesk/update";
+/// Root's download directory on Linux (CP-11); the install copies from here
+/// into `LINUX_UPDATE_DIR`, which it empties, so the two must differ.
+#[cfg(target_os = "linux")]
+const LINUX_DOWNLOAD_DIR: &str = "/var/lib/qrdesk/dl";
 
 /// The Debian package a build ships in (doc 36 §10.1). An update never moves a
 /// device between the plain package and the DRM variant.
@@ -1734,33 +1894,7 @@ fn linux_install_command(deb: &str) -> Vec<String> {
 /// that path (a symlink, a file, a directory others can write) is removed first.
 #[cfg(target_os = "linux")]
 fn linux_private_dir(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let trusted =
-        |md: &std::fs::Metadata| md.file_type().is_dir() && md.uid() == 0 && md.mode() & 0o077 == 0;
-    match std::fs::symlink_metadata(dir) {
-        Ok(md) if trusted(&md) => return Ok(()),
-        Ok(md) => {
-            log::warn!("qrd_update: replacing untrusted {}", dir.display());
-            if md.file_type().is_dir() {
-                std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
-            } else {
-                std::fs::remove_file(dir).map_err(|e| e.to_string())?;
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.to_string()),
-    }
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::create_dir(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| e.to_string())?;
-    let md = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
-    if !trusted(&md) {
-        return Err(format!("{} is not a private directory", dir.display()));
-    }
-    Ok(())
+    private_dir_of(dir, 0)
 }
 
 /// Root side on Linux (doc 36 §10.2). Trusts nothing it was handed: re-verifies the
@@ -2678,6 +2812,129 @@ mod download_tests {
         assert!(!range_starts_at("bytes */10000", 6000));
         assert!(!range_starts_at("", 6000));
         assert!(!range_starts_at("items 6000-9999/10000", 6000));
+    }
+
+    // CP-11: a planted symlink as the partial file or its tag is replaced, and
+    // the file it points to is neither read as a tag nor written to.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_part_and_tag_are_not_followed() {
+        let d = data();
+        let dir = scratch("symlink");
+        let elsewhere = scratch("symlink-target");
+        let m = manifest_for(&d);
+        let victim_part = elsewhere.join("victim");
+        let victim_tag = elsewhere.join("tag");
+        std::fs::write(&victim_part, &d[..6000]).unwrap();
+        // A tag that matches: if it were followed, the download would resume
+        // (append) into the victim.
+        std::fs::write(&victim_tag, &m.sha256).unwrap();
+        std::os::unix::fs::symlink(&victim_part, dir.join("QRDesk-test.zip.part")).unwrap();
+        std::os::unix::fs::symlink(&victim_tag, dir.join("QRDesk-test.zip.part.sha256")).unwrap();
+        let srv = d.clone();
+        let mock = mock(Box::new(move |_, range| match range {
+            None => ok(&srv, srv.len()),
+            Some(from) => partial(&srv, from as usize, srv.len()),
+        }));
+        let out = run(&dir, &m, &mock.url).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), d);
+        assert_eq!(*mock.ranges.lock().unwrap(), vec![None]);
+        assert_eq!(std::fs::read(&victim_part).unwrap(), &d[..6000]);
+        assert_eq!(std::fs::read_to_string(&victim_tag).unwrap(), m.sha256);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_dl_file_refuses_symlinks_and_fifos() {
+        let dir = scratch("nofollow");
+        let target = dir.join("target");
+        std::fs::write(&target, b"x").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_dl_file(&link, std::fs::OpenOptions::new().read(true)).is_err());
+        assert!(open_dl_file(&link, std::fs::OpenOptions::new().append(true)).is_err());
+        assert_eq!(read_dl_tag(&link), "");
+        let fifo = dir.join("fifo");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { hbb_common::libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // Returns at once (O_NONBLOCK) and is refused as not a regular file.
+        assert_eq!(read_dl_tag(&fifo), "");
+        // create_dl_file replaces the link instead of writing through it.
+        drop(create_dl_file(&link).unwrap());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert_eq!(std::fs::read(&target).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_replaces_wrong_mode_symlink_and_foreign_owner() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = unsafe { hbb_common::libc::geteuid() };
+        let base = scratch("private");
+        let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().mode() & 0o777;
+        // Missing parents are created; the directory itself is 0700.
+        let d = base.join("a").join("qrdesk").join("update");
+        private_dir_of(&d, uid).unwrap();
+        assert_eq!(mode(&d), 0o700);
+        // A pre-existing directory with a wider mode (as another user could
+        // leave it) is emptied and recreated.
+        std::fs::write(d.join("planted"), b"x").unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).unwrap();
+        private_dir_of(&d, uid).unwrap();
+        assert_eq!(mode(&d), 0o700);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        // A trusted directory is kept as it is.
+        std::fs::write(d.join("keep"), b"x").unwrap();
+        private_dir_of(&d, uid).unwrap();
+        assert!(d.join("keep").exists());
+        // A symlink is replaced by a directory; its target is left alone.
+        let target = base.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("t"), b"x").unwrap();
+        let l = base.join("link");
+        std::os::unix::fs::symlink(&target, &l).unwrap();
+        private_dir_of(&l, uid).unwrap();
+        assert!(std::fs::symlink_metadata(&l).unwrap().file_type().is_dir());
+        assert!(target.join("t").exists());
+        // A plain file at that path is replaced too.
+        let f = base.join("file");
+        std::fs::write(&f, b"x").unwrap();
+        private_dir_of(&f, uid).unwrap();
+        assert!(std::fs::symlink_metadata(&f).unwrap().file_type().is_dir());
+        // Owned by someone else: we cannot make it theirs, so it is refused.
+        if uid != 0 {
+            assert!(private_dir_of(&base.join("other"), uid + 1).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Unix paths: on Windows "/x/cache" is not absolute and joins use `\`.
+    #[cfg(unix)]
+    #[test]
+    fn user_cache_candidates_order() {
+        let c = user_cache_candidates(
+            Some(PathBuf::from("/x/cache")),
+            Some(PathBuf::from("/home/u")),
+        );
+        assert_eq!(
+            c,
+            vec![
+                PathBuf::from("/x/cache/qrdesk/update"),
+                PathBuf::from("/home/u/.cache/qrdesk/update")
+            ]
+        );
+        // A relative XDG_CACHE_HOME is ignored (XDG spec), duplicates dropped.
+        let c = user_cache_candidates(Some(PathBuf::from("rel")), Some(PathBuf::from("/h")));
+        assert_eq!(c, vec![PathBuf::from("/h/.cache/qrdesk/update")]);
+        let c = user_cache_candidates(Some(PathBuf::from("/h/.cache")), Some(PathBuf::from("/h")));
+        assert_eq!(c, vec![PathBuf::from("/h/.cache/qrdesk/update")]);
+        assert!(user_cache_candidates(None, None).is_empty());
     }
 }
 

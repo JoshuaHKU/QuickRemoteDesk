@@ -258,7 +258,7 @@ fn doctor_ports(p: u16) -> Option<Vec<(u16, &'static str)>> {
         (p, "QRDeskServer"),
         (p + 1, "QRDeskRelay"),
         (p + 2, "WebSocket signaling, not normally exposed"),
-        (p + 3, "WebSocket relay, not normally exposed"),
+        (p + 3, "WebSocket relay, off by default (QRD_RELAY_WS)"),
         (p + 4, "HTTPS API and console"),
     ])
 }

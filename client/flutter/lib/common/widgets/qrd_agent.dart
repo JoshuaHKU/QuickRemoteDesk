@@ -8,6 +8,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/qrd/qrd_app_lock.dart';
 import 'package:flutter_hbb/common/qrd_quality.dart';
 import 'package:flutter_hbb/common/widgets/qrd_diag_panel.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -26,6 +27,9 @@ const _kOrange = Color(0xFFB54708);
 class QrdAgentState {
   /// "" none, asking, active, yielding, reconnecting, login.
   final String state;
+
+  /// The AI client this is about (hub.rs `Grant::client`); 0 when unknown.
+  final int client;
   final String program;
   final int pid;
   final int actions;
@@ -38,6 +42,7 @@ class QrdAgentState {
 
   const QrdAgentState(
       {this.state = '',
+      this.client = 0,
       this.program = '',
       this.pid = 0,
       this.actions = 0,
@@ -49,6 +54,7 @@ class QrdAgentState {
       final v = jsonDecode(s ?? '') as Map<String, dynamic>;
       return QrdAgentState(
         state: v['state'] ?? '',
+        client: v['client'] ?? 0,
         program: v['program'] ?? '',
         pid: v['pid'] ?? 0,
         actions: v['actions'] ?? 0,
@@ -192,6 +198,8 @@ class _QrdAgentLayerState extends State<QrdAgentLayer> {
     final pi = widget.ffi.ffiModel.pi;
     final name = pi.hostname.isEmpty ? widget.ffi.id : pi.hostname;
     return Material(
+      // Another client's question is a new question: its delay starts again.
+      key: ValueKey('qrd-agent-ask-${s.client}'),
       elevation: 8,
       borderRadius: BorderRadius.circular(10),
       color: Theme.of(context).colorScheme.background,
@@ -233,7 +241,10 @@ class _QrdAgentLayerState extends State<QrdAgentLayer> {
               const SizedBox(width: 8),
               QrdAgentDelay(
                   builder: (ready) => dialogButton('qrd_agent_allow',
-                      onPressed: ready ? () => _do('allow') : null)),
+                      // Doc 46 FL-06: the allow names this client, so a
+                      // click cannot grant a session to another one.
+                      onPressed:
+                          ready ? () => _do('allow:${s.client}') : null)),
             ]),
           ],
         ),
@@ -371,22 +382,47 @@ void qrdAgentInitMain() {
   platformFFI.registerEventHandler('qrd_agent_clients', 'main', (evt) async {
     final v = QrdAgentClients.parse(evt['v']);
     qrdAgentClients.value = v;
-    final asking = {
-      for (final c in v.clients)
-        if (c.asking) c.id: c
-    };
-    for (final id in _asked.difference(asking.keys.toSet())) {
-      gFFI.dialogManager.dismissByTag('qrd-agent-$id');
-    }
-    final fresh = asking.keys.toSet().difference(_asked);
-    _asked
-      ..clear()
-      ..addAll(asking.keys);
-    for (final id in fresh) {
-      _askClient(asking[id]!);
-    }
-    if (fresh.isNotEmpty) await windowOnTop(null);
+    await _askPending(v);
   });
+  // Asked while the entry password was still to be entered: ask now.
+  QrdAppLock.onUnlocked(() => _askPending(qrdAgentClients.value));
+}
+
+/// What [_askPending] does with [v]: questions to take away, and clients to
+/// ask now. Updates [asked]. Behind the entry password ([locked]) nothing
+/// changes, so every client that asks is asked after unlocking.
+@visibleForTesting
+(Set<int>, List<QrdAgentClient>) qrdAgentToAsk(
+    Set<int> asked, QrdAgentClients v,
+    {required bool locked}) {
+  if (locked) return (const {}, const []);
+  final asking = {
+    for (final c in v.clients)
+      if (c.asking) c.id: c
+  };
+  final gone = asked.difference(asking.keys.toSet());
+  final fresh = [
+    for (final id in asking.keys.toSet().difference(asked)) asking[id]!
+  ];
+  asked
+    ..clear()
+    ..addAll(asking.keys);
+  return (gone, fresh);
+}
+
+/// Shows a question for each client that asks and has none on screen yet.
+/// Behind the entry password nothing is shown and the window stays where it
+/// is (doc 46 FL-09); the client keeps waiting and is asked after unlocking.
+Future<void> _askPending(QrdAgentClients v) async {
+  final (gone, fresh) =
+      qrdAgentToAsk(_asked, v, locked: QrdAppLock.needsUnlock());
+  for (final id in gone) {
+    gFFI.dialogManager.dismissByTag('qrd-agent-$id');
+  }
+  for (final c in fresh) {
+    _askClient(c);
+  }
+  if (fresh.isNotEmpty) await windowOnTop(null);
 }
 
 void _askClient(QrdAgentClient c) {

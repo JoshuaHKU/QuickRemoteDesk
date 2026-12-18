@@ -58,6 +58,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch, Notify};
+use zeroize::Zeroizing;
 
 /// Migration protocol version this build speaks (`LoginRequest.qrd_path_v`,
 /// `PeerInfo.qrd_path_v`). 1: b32; 2: b39, authenticated control frames.
@@ -177,8 +178,8 @@ fn keyed_hash(out_len: usize, key: &[u8], parts: &[&[u8]]) -> Option<Vec<u8>> {
 /// The session's control-frame key and the nonces pinned by its paths.
 struct AuthState {
     /// None only if the derivation failed (it cannot with these sizes); then
-    /// authentication is never turned on.
-    key: Option<Vec<u8>>,
+    /// authentication is never turned on. Cleared on drop (doc 46 CC-11).
+    key: Option<Zeroizing<Vec<u8>>>,
     controller: bool,
     /// Version 2 negotiated: frames are sealed and must verify.
     on: AtomicBool,
@@ -190,7 +191,7 @@ impl AuthState {
     /// is negotiated.
     fn new(session_key: &[u8], controller: bool) -> Self {
         Self {
-            key: keyed_hash(32, session_key, &[b"qrd-mig-ctl v2"]),
+            key: keyed_hash(32, session_key, &[b"qrd-mig-ctl v2"]).map(Zeroizing::new),
             controller,
             on: AtomicBool::new(false),
             pinned: Mutex::new(Default::default()),

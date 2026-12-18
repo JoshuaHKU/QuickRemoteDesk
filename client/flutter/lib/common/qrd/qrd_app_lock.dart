@@ -21,6 +21,10 @@ class QrdAppLock {
   static List<String>? _pendingLink;
   static bool _pendingFromLink = false;
 
+  /// Called once each time the window is unlocked (doc 46 FL-09: AI
+  /// questions held back while locked are asked then).
+  static final _unlockListeners = <VoidCallback>[];
+
   /// Only the desktop main window is gated; CM and session windows are not.
   static bool get applies => isDesktop && desktopType == DesktopType.main;
 
@@ -38,9 +42,17 @@ class QrdAppLock {
     return true;
   }
 
-  /// Opens the link held by [holdLink], if any, and forgets it. Called once
-  /// right after the unlock page goes away.
+  /// [f] runs once the unlock page has gone away, for what was held back
+  /// meanwhile (the AI-access question, doc 46 FL-09).
+  static void onUnlocked(VoidCallback f) => _unlockListeners.add(f);
+
+  /// Opens the link held by [holdLink], if any, and forgets it, then tells
+  /// the [onUnlocked] listeners. Called once right after the unlock page goes
+  /// away.
   static void replayPendingLink() {
+    for (final f in List.of(_unlockListeners)) {
+      f();
+    }
     final args = _pendingLink;
     _pendingLink = null;
     if (args != null) {

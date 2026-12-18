@@ -2846,6 +2846,12 @@ impl Connection {
                     mask: (1 << n) << 3 | MOUSE_TYPE_UP,
                     ..Default::default()
                 };
+                // FL-05: a left-button up counts as a click, as on the normal
+                // path, so the connection window still ignores the remote
+                // "click" that this release could land on it.
+                if is_left_up(&me) {
+                    CLICK_TIME.store(get_time(), Ordering::SeqCst);
+                }
                 let (id, name) = (self.inner.id(), self.lr.my_name.clone());
                 self.input_mouse(me, id, name, self.peer_argb, true, false);
             }
@@ -4403,9 +4409,11 @@ impl Connection {
                         let set = displays.set.iter().map(|d| *d as usize).collect::<Vec<_>>();
                         self.capture_displays(&add, &sub, &set).await;
                     }
+                    // CP-13 (doc 46): like macOS, adding or removing a display
+                    // changes the host's desktop, so it needs keyboard/mouse control.
                     #[cfg(windows)]
                     Some(misc::Union::ToggleVirtualDisplay(t)) => {
-                        if !self.view_camera {
+                        if !self.view_camera && self.keyboard {
                             self.toggle_virtual_display(t).await;
                         }
                     }

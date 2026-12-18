@@ -130,22 +130,30 @@ pub fn mark(on: bool) -> Message {
     msg
 }
 
-pub fn screenshot(display: usize) -> Message {
+/// Made by [`super::frame::Tap::ask`], which remembers the sid.
+pub fn screenshot(display: usize, sid: String) -> Message {
     let mut msg = Message::new();
     msg.set_screenshot_request(ScreenshotRequest {
         display: display as i32,
-        sid: format!("{SCREENSHOT_SID}{display}"),
+        sid,
         ..Default::default()
     });
     msg
 }
 
-/// Marks the answers to our own screenshot requests; the display number follows.
+/// Marks the answers to our own screenshot requests; the display number and
+/// the request's number follow.
 const SCREENSHOT_SID: &str = "qrd-mcp:";
 
-/// The display, when a screenshot answer is one that `screenshot` asked for.
-pub fn screenshot_display(sid: &str) -> Option<usize> {
-    sid.strip_prefix(SCREENSHOT_SID)?.parse().ok()
+/// The session id of our `n`-th screenshot request for `display`; `Tap`
+/// accepts an answer only for an id it asked with (doc 46 MCP-02).
+pub fn screenshot_sid(display: usize, n: u64) -> String {
+    format!("{SCREENSHOT_SID}{display}:{n}")
+}
+
+/// A screenshot answer meant for the AI tools, and for nothing else in the session.
+pub fn is_screenshot_sid(sid: &str) -> bool {
+    sid.starts_with(SCREENSHOT_SID)
 }
 
 #[cfg(test)]
@@ -177,10 +185,9 @@ mod tests {
         assert_eq!((e.mask, e.x, e.y), (2 << 3 | 1, 3, -4));
         let m = wheel(0, 3);
         assert_eq!((m.mouse_event().mask, m.mouse_event().y), (3, -3));
-        assert_eq!(
-            screenshot_display(&screenshot(2).screenshot_request().sid),
-            Some(2)
-        );
-        assert_eq!(screenshot_display("a-session-id"), None);
+        let m = screenshot(2, screenshot_sid(2, 7));
+        assert_eq!(m.screenshot_request().display, 2);
+        assert!(is_screenshot_sid(&m.screenshot_request().sid));
+        assert!(!is_screenshot_sid("a-session-id"));
     }
 }

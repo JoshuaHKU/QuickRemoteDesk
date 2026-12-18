@@ -354,7 +354,10 @@ void showRemoteWakeDialog(String id, String name) async {
   var closed = false;
   await gFFI.dialogManager.show((setState, close, ctx) {
     timer ??= Timer.periodic(const Duration(seconds: 3), (t) async {
-      final r = parseQrdAnswer(await qrdUserApi('GET', '/api/qrd/wake/$task'));
+      // Doc 46 F-06: values from the server are encoded before they go
+      // back into a path or query.
+      final r = parseQrdAnswer(await qrdUserApi(
+          'GET', '/api/qrd/wake/${Uri.encodeComponent(task)}'));
       if (closed) return;
       final b = r.data;
       if (b is Map && b['status'] is String) {
@@ -427,7 +430,9 @@ void showAccessRecordsDialog({String? deviceId}) async {
     var path = '/api/qrd/audit?kind=$kind&limit=50';
     if (device.isNotEmpty)
       path += '&device=${Uri.encodeQueryComponent(device)}';
-    if (more && next != null) path += '&before=$next';
+    if (more && next != null) {
+      path += '&before=${Uri.encodeQueryComponent('$next')}';
+    }
     final b = await _call('GET', path);
     setState(() {
       loading = false;

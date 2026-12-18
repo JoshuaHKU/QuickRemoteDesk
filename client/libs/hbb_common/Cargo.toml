@@ -51,6 +51,8 @@ base64 = "0.22"
 url = "2.5"
 sha2 = "0.10"
 whoami = "1.5"
+# Doc 46 CC-11: clear session-key intermediates on drop (already in Cargo.lock).
+zeroize = "1.8"
 
 tokio-rustls = { version = "0.26", features = [
     "logging",

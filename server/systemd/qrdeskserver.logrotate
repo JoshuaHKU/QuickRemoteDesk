@@ -3,6 +3,10 @@
 # keeps its file descriptor: copytruncate instead of a rename + signal.
 /home/QRDServer/logs/*.log /home/QRDServer/logs/*.error {
     daily
+    # Doc 46 S-11: also rotated when a file passes 200 MB before the day is
+    # out, so a flood of log lines cannot fill the disk between two daily
+    # runs. install.sh makes logrotate check hourly for this to apply.
+    maxsize 200M
     rotate 14
     missingok
     notifempty

@@ -63,7 +63,7 @@ in the inherited process environment.
 |---|---|---|---|
 | `KEY` | `-k`, `--key` | *(empty)* | Without `-k` relay key validation is off. The shipped unit passes `-k _`, so the relay loads the same `id_ed25519` from the data directory as `QRDeskServer` and only admits clients holding the matching key. An empty key lets clients without a matching key use the relay; do not run an exposed relay that way. |
 | `BIND` | `-b`, `--bind` | all interfaces | Local IPv4 or IPv6 address on which the relay TCP, UDP and WebSocket listeners bind. Supported by `.env` and the inherited environment; `QRDeskRelay` does not support `--config`. |
-| `PORT` | `-p`, `--port` | `21117` | Relay listening port (P+1; TCP, and UDP for KCP unless `QRD_RELAY_UDP=N`). `QRDeskRelay` also binds `PORT+2` for WebSocket relay. **Note:** when set via the `PORT` env var (not `-p`), `QRDeskRelay` listens on `PORT + 1`, so a shared `PORT=21116` makes `QRDeskServer`=21116 and `QRDeskRelay`=21117. |
+| `PORT` | `-p`, `--port` | `21117` | Relay listening port (P+1; TCP, and UDP for KCP unless `QRD_RELAY_UDP=N`). `QRDeskRelay` also binds `PORT+2` for WebSocket relay, only when `QRD_RELAY_WS=Y` (off by default). **Note:** when set via the `PORT` env var (not `-p`), `QRDeskRelay` listens on `PORT + 1`, so a shared `PORT=21116` makes `QRDeskServer`=21116 and `QRDeskRelay`=21117. |
 | `TRUSTED_PROXIES` | *(none)* | *(empty)* | As for `QRDeskServer`: proxies whose `X-Forwarded-For` / `X-Real-IP` the WebSocket relay believes. |
 
 ### Relay bandwidth / QoS
@@ -231,12 +231,13 @@ All ports derive from the base port P (default 21116):
 | P (21116) | TCP + UDP | QRDeskServer | ID registration / rendezvous / hole punching |
 | P+1 (21117) | TCP + UDP | QRDeskRelay | Relay (`QRDeskRelay -p`); KCP over UDP |
 | P+2 (21118) | TCP | QRDeskServer | WebSocket rendezvous |
-| P+3 (21119) | TCP | QRDeskRelay | WebSocket relay (relay port + 2) |
+| P+3 (21119) | TCP | QRDeskRelay | WebSocket relay (relay port + 2); only with `QRD_RELAY_WS=Y`, off by default |
 | P+4 (21120) | TCP | QRDeskServer | Account / device API over TLS and web console (`QRD_TLS_PORT`) |
 
 Do not expose the WebSocket ports P+2 / P+3 to the internet: they are for a
 reverse proxy (WSS) on the same host or LAN, whose address must be listed in
-`TRUSTED_PROXIES`. `QRDesk-utils doctor <server-address> --port P` checks the
+`TRUSTED_PROXIES`. QRDesk clients do not use WebSocket; the WebSocket relay
+(P+3) is not even listening unless `QRD_RELAY_WS=Y`. `QRDesk-utils doctor <server-address> --port P` checks the
 TCP ports from another machine.
 
 ---
@@ -474,7 +475,10 @@ it logs a warning at startup -- set `-r`.
 |---|---|---|
 | `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN` / `QRD_SIGNAL_MAX_PER_SOURCE` | `8192` / `240` / `256` | QRDeskServer signalling: connections in total, new ones per source per minute, held by one source at a time. IPv6 counts per /64; loopback is exempt. |
 | `QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN` / `QRD_RELAY_MAX_PER_SOURCE` | `4096` / `120` / `256` | The same for QRDeskRelay. |
-| `QRD_RELAY_WS_MAX_CONN` | `32` | WebSocket relay connections in total, including those through a reverse proxy on this host. |
+| `QRD_RELAY_WS` | `N` | `Y`: QRDeskRelay listens for WebSocket relay legs on its port + 2 (P+3). Off by default: QRDesk clients do not use it, and an unpaired WebSocket leg can make the relay hold tens of MiB. |
+| `QRD_RELAY_WS_MAX_CONN` / `QRD_RELAY_WS_MAX_PER_SOURCE` | `8` / `2` | With `QRD_RELAY_WS=Y`: WebSocket relay connections in total (including those through a reverse proxy on this host) and held by one source at a time (a `TRUSTED_PROXIES` address is not limited per source). New ones per source per minute follow `QRD_RELAY_CONN_PER_MIN`. Before this version the total defaulted to 32 and also served as the per-source limit. |
+| `QRD_NEW_ID_PER_MIN` | `600` | QRDeskServer: device IDs it has never seen, registered per minute in all. Beyond it a new device is answered "too frequent" and registers on a later try. Registrations come over UDP, whose source can be forged, so this bounds how fast the device table can grow. Device IDs follow the client's custom-ID rule: 6-64 bytes (UTF-8) of `\w` or `-`, `\w` in the Unicode sense (letters, combining marks, digits, connector punctuation such as `_`, and the zero-width joiner / non-joiner); no spaces, control characters or other format characters (such as bidi overrides or the zero-width space). One source address (IPv6 per /64) may register at most 100 distinct device IDs a day; the per-source throttle keeps at most 50 000 sources and stores only hashes of the IDs. When it is full a new source is served without being tracked (one warning a minute), so the global cap above still applies. Devices silent for 24 hours leave the in-memory table (their last-seen time is written back to the database as they leave) and are loaded again from the database when needed. |
+| `QRD_MAX_PEERS` | `100000` | QRDeskServer: rows in the device table. When it is reached, devices whose ID the server has never seen are answered "too frequent" and cannot register; devices already registered are not affected. A warning is logged once a minute, and server alarm 2023 is recorded and sent to all administrators at most once an hour. Registrations come over UDP, whose source can be forged, so without this made-up IDs could fill memory and disk. Raise it for deployments with more than 100 000 devices. Every hour the server also deletes device rows that have no account binding, no note or state set in the console, no group or pin, have never made an API call or update check, were created more than 72 hours ago and are not online (the count is logged), so a full table recovers by itself about 3 days after a flood stops; a real device that matched never reached the API, so nothing is lost, and it registers again under the same ID the next time it is online. The cleanup is not done when a cluster (backup server) is configured. |
 | `QRD_ROLE` | `primary` | `primary` or `backup`. |
 | `QRD_CLUSTER_PEER` | *(empty)* | The other server, `https://host:port` (its PORT+4, no path). Required for `backup`. |
 | `QRD_CLUSTER_CA` | *(empty)* | PEM of the CA that signed the peer's certificate. Empty: the CA at the end of this server's own chain. |
@@ -522,6 +526,10 @@ P = 21116; UDP is not checked).
   releases, using the PID in `QRDeskServer.pid` (written to the working
   directory at start-up and checked to be a QRDeskServer process).
 * `systemd/qrdeskserver.logrotate`: install as `/etc/logrotate.d/qrdeskserver`
-  (daily, 14 kept, `copytruncate`). It runs as root, so `logs/` must be
+  (daily, 14 kept, `copytruncate`; also as soon as a file passes 200 MB,
+  `maxsize 200M`). `install.sh` adds
+  `/etc/systemd/system/logrotate.timer.d/qrdesk-hourly.conf` so logrotate
+  checks hourly (`systemd/logrotate-hourly.conf`; affects the timer for the
+  whole host, but only size-based rules act on the extra runs). It runs as root, so `logs/` must be
   `root:qrdesk 0750` (as `install.sh` leaves it), not the service account's.
 

@@ -23,6 +23,32 @@ void main() {
     expect((c.id, c.asking, c.allowed, c.canRemember), (5, true, false, true));
   });
 
+  test('qrd agent session question names its client', () {
+    expect(QrdAgentState.parse('{"state":"asking","client":9}').client, 9);
+    expect(QrdAgentState.parse('{"state":"asking"}').client, 0);
+  });
+
+  test('qrd agent questions wait for the entry password', () {
+    final asked = <int>{};
+    final v = QrdAgentClients.parse('{"active":0,"clients":['
+        '{"id":1,"asking":true},{"id":2,"asking":false}]}');
+    // Locked: nothing is shown, nothing is marked as asked.
+    var (gone, fresh) = qrdAgentToAsk(asked, v, locked: true);
+    expect([...gone, ...fresh, ...asked], isEmpty);
+    // Unlocked: asked now, and only once.
+    (gone, fresh) = qrdAgentToAsk(asked, v, locked: false);
+    expect(fresh.map((c) => c.id), [1]);
+    expect(asked, {1});
+    (gone, fresh) = qrdAgentToAsk(asked, v, locked: false);
+    expect([...gone, ...fresh], isEmpty);
+    // Answered or gone: its question goes away.
+    (gone, fresh) = qrdAgentToAsk(
+        asked, QrdAgentClients.parse('{"clients":[]}'),
+        locked: false);
+    expect(gone, {1});
+    expect([...fresh, ...asked], isEmpty);
+  });
+
   testWidgets('qrd agent buttons wait a moment', (t) async {
     await t.pumpWidget(QrdAgentDelay(
         builder: (r) => Text('$r', textDirection: TextDirection.ltr)));

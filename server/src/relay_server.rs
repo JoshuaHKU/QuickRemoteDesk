@@ -49,14 +49,20 @@ lazy_static::lazy_static! {
     /// message of up to `RELAY_PAIRED_MAX_FRAME`, so together they must stay well
     /// below the unit's MemoryMax. Counts loopback: a reverse proxy on this host
     /// brings everybody's connections from there.
+    ///
+    /// Doc 46 S-05/S-09: tungstenite allocates (and zeroes) a frame's announced
+    /// length as soon as the header arrives, about 32 MiB per leg in practice,
+    /// before the leg is paired. So 8 legs in all (~256 MiB, well under
+    /// MemoryMax=1G) and 2 per source, each with its own variable: they used
+    /// to share one, so a single address could hold every leg.
     static ref WS_GATE: crate::conngate::ConnGate = crate::conngate::ConnGate::from_env(
         "relay (WebSocket)",
         "QRD_RELAY_WS_MAX_CONN",
-        32,
+        WS_MAX_CONN_DEFAULT,
         "QRD_RELAY_CONN_PER_MIN",
         120,
-        "QRD_RELAY_WS_MAX_CONN",
-        32,
+        "QRD_RELAY_WS_MAX_PER_SOURCE",
+        WS_MAX_PER_SOURCE_DEFAULT,
     )
     .counting_loopback();
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
@@ -75,6 +81,9 @@ static PEERS_FULL_LOG: AtomicU64 = AtomicU64::new(0);
 const PEERS_MAX: usize = 2048;
 /// Doc 29 (29b A4): a write to a paired leg that takes longer ends the relay.
 const SEND_TIMEOUT_MS: u64 = 30_000;
+/// Doc 46 S-05/S-09: WebSocket legs at once, in all and per source.
+const WS_MAX_CONN_DEFAULT: usize = 8;
+const WS_MAX_PER_SOURCE_DEFAULT: usize = 2;
 const BLACKLIST_FILE: &str = "blacklist.txt";
 const BLOCKLIST_FILE: &str = "blocklist.txt";
 
@@ -134,13 +143,26 @@ pub async fn start_with_bind(bind_addr: Option<IpAddr>, port: &str, key: &str) -
         Err(e) => log::error!("relay registration: {e}"),
     }
     let port2 = port + 2;
-    log::info!("Listening on websocket :{}", port2);
+    let ws = ws_enabled();
+    if ws {
+        log::info!("Listening on websocket :{}", port2);
+    } else {
+        log::info!(
+            "WebSocket relay on :{} is off (QRDesk clients do not use it); set QRD_RELAY_WS=Y to turn it on",
+            port2
+        );
+    }
     let main_task = async move {
         loop {
             log::info!("Start");
+            let listener2 = if ws {
+                Some(crate::common::listen_tcp(bind_addr, port2).await?)
+            } else {
+                None
+            };
             io_loop(
                 crate::common::listen_tcp(bind_addr, port).await?,
-                crate::common::listen_tcp(bind_addr, port2).await?,
+                listener2,
                 crate::common::listen_console(bind_addr, port).await?,
                 udp_bind_addr(bind_addr, port),
                 &key,
@@ -152,6 +174,22 @@ pub async fn start_with_bind(bind_addr: Option<IpAddr>, port: &str, key: &str) -
     tokio::select!(
         res = main_task => res,
         res = listen_signal => res,
+    )
+}
+
+/// Doc 46 S-05: the WebSocket listener (port + 2) only with `QRD_RELAY_WS=Y`.
+/// QRDesk clients never use it ("allow-websocket" is off by default), and a
+/// leg there can hold tens of MiB before it is paired.
+fn ws_enabled() -> bool {
+    ws_switch(crate::common::get_arg_opt("QRD_RELAY_WS").as_deref())
+}
+
+/// `QRD_RELAY_WS`'s value: on only for Y (or yes / 1 / true / on), any case,
+/// as `QRD_RUNTIME_CONSOLE`.
+fn ws_switch(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("y" | "yes" | "1" | "true" | "on")
     )
 }
 
@@ -406,7 +444,7 @@ fn relay_stats() -> (u32, f64) {
 /// enabled). Returns when a listener fails for good; the caller rebinds.
 async fn io_loop(
     listener: TcpListener,
-    listener2: TcpListener,
+    listener2: Option<TcpListener>,
     listener_console: Option<TcpListener>,
     udp_addr: Option<SocketAddr>,
     key: &str,
@@ -477,7 +515,7 @@ async fn io_loop(
                     }
                 }
             }
-            res = listener2.accept() => {
+            res = crate::common::accept_or_pending(listener2.as_ref()) => {
                 match res {
                     Ok((stream, addr))  => {
                         stream.set_nodelay(true).ok();
@@ -1166,6 +1204,44 @@ mod ws_ip_tests {
         // Garbage or nothing: the peer.
         assert_eq!(ws_client_ip(lo, Some("not an ip"), None, &proxy), lo);
         assert_eq!(ws_client_ip(lo, None, None, &proxy), lo);
+    }
+
+    /// Doc 46 S-05: the WebSocket listener stays off unless asked for.
+    #[test]
+    fn websocket_listener_is_off_by_default() {
+        assert!(!ws_switch(None));
+        assert!(!ws_switch(Some("")));
+        assert!(!ws_switch(Some("N")));
+        assert!(!ws_switch(Some("no")));
+        assert!(ws_switch(Some("Y")));
+        assert!(ws_switch(Some(" y ")));
+        assert!(ws_switch(Some("yes")));
+        assert!(ws_switch(Some("1")));
+    }
+
+    /// Doc 46 S-09: one source cannot take every WebSocket leg.
+    #[test]
+    fn websocket_gate_limits_each_source() {
+        assert!(WS_MAX_PER_SOURCE_DEFAULT < WS_MAX_CONN_DEFAULT);
+        let g = crate::conngate::ConnGate::new(
+            "test ws",
+            WS_MAX_CONN_DEFAULT,
+            120,
+            WS_MAX_PER_SOURCE_DEFAULT,
+        )
+        .counting_loopback();
+        let a = "198.51.100.7".parse::<IpAddr>().unwrap();
+        let held: Vec<_> = (0..WS_MAX_PER_SOURCE_DEFAULT)
+            .map(|_| g.try_admit(a).unwrap())
+            .collect();
+        assert_eq!(
+            g.try_admit(a).unwrap_err(),
+            crate::conngate::Refused::SourceFull
+        );
+        // Another source still gets in.
+        let b = "198.51.100.8".parse::<IpAddr>().unwrap();
+        assert!(g.try_admit(b).is_ok());
+        drop(held);
     }
 }
 

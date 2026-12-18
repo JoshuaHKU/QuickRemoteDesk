@@ -71,6 +71,20 @@ Rect? qrdRectIn(GlobalKey key, RenderObject? area) {
 }
 
 /// Delay as shown: "—" when there is none, or only an old one.
+/// Text that the other device sent, as shown and copied here (doc 46 DG-01):
+/// no control or text-direction characters, at most [max] characters.
+String qrdPeerText(String s, {int max = 80}) {
+  bool shown(int c) =>
+      c >= 0x20 &&
+      !(c >= 0x7f && c <= 0x9f) &&
+      !(c >= 0x200b && c <= 0x200f) &&
+      !(c >= 0x2028 && c <= 0x202e) &&
+      !(c >= 0x2066 && c <= 0x2069) &&
+      c != 0xfeff;
+  final r = s.runes.where(shown).take(max);
+  return String.fromCharCodes(r).trim();
+}
+
 String qrdDelayText(QualityMonitorModel m) {
   final s = m.sample();
   return s.delayMs == null || s.delayStale ? '—' : '${s.delayMs} ms';
@@ -215,7 +229,8 @@ class _QrdPanelState extends State<_QrdPanel> {
         'qrd_diag_capture',
         [
           d.capture.isEmpty ? '—' : d.capture,
-          if (desktop is String) desktop,
+          if (desktop is String && qrdPeerText(desktop).isNotEmpty)
+            qrdPeerText(desktop),
         ].join(' · ')
       ),
       ('qrd_diag_last_frame', d.frameAgeMs == null ? '—' : _ago(d.frameAgeMs!)),

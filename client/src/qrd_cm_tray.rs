@@ -182,9 +182,12 @@ async fn poll(
     visible: Arc<Mutex<bool>>,
     mut rx: mpsc::UnboundedReceiver<Cmd>,
 ) {
+    // Answers that did not come in time, one after the other.
+    let mut late = 0;
     loop {
         let mut answered = false;
         let mut refused = false;
+        let mut keep = false;
         if let Ok(mut c) = ipc::connect(1000, "_cm").await {
             let mut cmd = None;
             loop {
@@ -212,17 +215,26 @@ async fn poll(
                 match answer {
                     Ok(Some(s)) => {
                         answered = true;
+                        late = 0;
                         *state.lock().unwrap() = serde_json::from_str(&s).unwrap_or_default();
                     }
                     Ok(None) => {
                         refused = !answered;
                         break;
                     }
-                    // Busy starting up.
-                    Err(_) => break,
+                    // Busy (starting up, say): the menu keeps what it showed, and a new
+                    // connection is not one answer behind (doc 46 CM-01). Only a
+                    // window that stays silent counts as gone.
+                    Err(_) => {
+                        late += 1;
+                        keep = late < 3;
+                        break;
+                    }
                 }
                 cmd = tokio::time::timeout(POLL, rx.recv()).await.ok().flatten();
             }
+        }
+        if !keep {
             *state.lock().unwrap() = State::default();
             // Clicked in a menu whose connections are gone.
             while rx.try_recv().is_ok() {}

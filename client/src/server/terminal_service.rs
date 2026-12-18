@@ -29,6 +29,9 @@ use super::terminal_helper::{
 
 const MAX_OUTPUT_BUFFER_SIZE: usize = 1024 * 1024; // 1MB per terminal
 const MAX_BUFFER_LINES: usize = 10000;
+/// CP-12 (doc 46): output that never sends '\n' keeps growing one line; only
+/// its most recent bytes are kept.
+const MAX_INCOMPLETE_LINE: usize = 256 * 1024;
 const MAX_SERVICES: usize = 100; // Maximum number of persistent terminal services
 const SERVICE_IDLE_TIMEOUT: Duration = Duration::from_secs(3600); // 1 hour idle timeout
 const CHANNEL_BUFFER_SIZE: usize = 500; // Channel buffer size. Max per-message size ~4KB (reader buffer), so worst case ~500*4KB ≈ 2MB/terminal. Increased from 100 to reduce data loss during disconnects.
@@ -460,10 +463,12 @@ impl OutputBuffer {
                     start = newline_pos + 1;
                     self.last_line_incomplete = false;
                 } else {
-                    // Still no newline, append all
+                    // Still no newline, append all. No early return: the
+                    // caps below must run on this path too (CP-12), or output
+                    // without newlines grows the buffer without bound.
                     last_line.extend_from_slice(data);
                     self.total_size += data.len();
-                    return;
+                    start = data.len();
                 }
             }
         }
@@ -489,6 +494,17 @@ impl OutputBuffer {
 
                 self.total_size += line_data.len();
                 self.lines.push_back(line_data);
+            }
+        }
+
+        // Keep only the tail of an unfinished line, cut at a character start.
+        if self.last_line_incomplete {
+            if let Some(last_line) = self.lines.back_mut() {
+                if last_line.len() > MAX_INCOMPLETE_LINE {
+                    let cut = utf8_char_start(last_line, last_line.len() - MAX_INCOMPLETE_LINE);
+                    last_line.drain(..cut);
+                    self.total_size = self.total_size.saturating_sub(cut);
+                }
             }
         }
 
@@ -539,17 +555,7 @@ impl OutputBuffer {
                     // clients (e.g. Dart) that decode the payload as UTF-8 text don't
                     // encounter split code points. The protobuf bytes field itself allows
                     // arbitrary bytes; this is a best-effort mitigation for client-side decoding.
-                    let mut offset = line.len() - max_bytes;
-                    // Skip at most 3 continuation bytes (UTF-8 max 4-byte sequence).
-                    // Prevents runaway skipping on non-UTF-8 binary data.
-                    let mut skipped = 0u8;
-                    while skipped < 3
-                        && offset < line.len()
-                        && (line[offset] & 0b1100_0000) == 0b1000_0000
-                    {
-                        offset += 1;
-                        skipped += 1;
-                    }
+                    let offset = utf8_char_start(line, line.len() - max_bytes);
                     // If we skipped past all remaining bytes (degenerate data), drop the
                     // chunk entirely rather than emitting a slice that decodes poorly on the client.
                     if offset < line.len() {
@@ -572,6 +578,18 @@ impl OutputBuffer {
 
         result
     }
+}
+
+/// `offset` moved forward past at most 3 UTF-8 continuation bytes (the longest
+/// sequence is 4 bytes), so a tail starting there does not begin inside a code
+/// point. Bounded, so binary data cannot make it skip far.
+fn utf8_char_start(buf: &[u8], mut offset: usize) -> usize {
+    let mut skipped = 0u8;
+    while skipped < 3 && offset < buf.len() && (buf[offset] & 0b1100_0000) == 0b1000_0000 {
+        offset += 1;
+        skipped += 1;
+    }
+    offset
 }
 
 /// Find the largest prefix of `buf` that does not end in the middle of a UTF-8
@@ -2079,7 +2097,10 @@ impl TerminalServiceProxy {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_utf8_split_point, OutputBuffer, Utf8ChunkAccumulator, MAX_BUFFER_LINES};
+    use super::{
+        find_utf8_split_point, OutputBuffer, Utf8ChunkAccumulator, MAX_BUFFER_LINES,
+        MAX_INCOMPLETE_LINE, MAX_OUTPUT_BUFFER_SIZE,
+    };
 
     #[test]
     fn utf8_split_point_returns_full_len_for_complete_input() {
@@ -2187,5 +2208,46 @@ mod tests {
 
         let actual_size: usize = buffer.lines.iter().map(|line| line.len()).sum();
         assert_eq!(buffer.total_size, actual_size);
+    }
+
+    // CP-12: output without any newline must stay within the caps.
+    #[test]
+    fn output_buffer_without_newlines_stays_bounded() {
+        let mut buffer = OutputBuffer::new();
+        buffer.append(b"line\n");
+        // 2 MB in 4 KB reads, as the PTY reader delivers it, all without '\n';
+        // a 3-byte character in each read so cuts land inside code points.
+        let mut chunk = "\u{4e2d}".as_bytes().to_vec();
+        chunk.resize(4096, b'a');
+        for _ in 0..512 {
+            buffer.append(&chunk);
+            assert!(buffer.total_size <= MAX_OUTPUT_BUFFER_SIZE);
+        }
+        let actual: usize = buffer.lines.iter().map(|l| l.len()).sum();
+        assert_eq!(buffer.total_size, actual);
+        let last = buffer.lines.back().unwrap();
+        assert!(last.len() <= MAX_INCOMPLETE_LINE);
+        // The kept tail starts on a character boundary.
+        assert_ne!(last[0] & 0b1100_0000, 0b1000_0000);
+        assert!(std::str::from_utf8(last).is_ok());
+        // The finished line before it is still there, and a newline completes
+        // the long line normally.
+        assert_eq!(buffer.lines.front().unwrap(), b"line\n");
+        buffer.append(b"\n");
+        assert!(!buffer.last_line_incomplete);
+        assert!(buffer.total_size <= MAX_OUTPUT_BUFFER_SIZE);
+    }
+
+    // One 2 MB read without a newline (first data, no earlier line).
+    #[test]
+    fn output_buffer_single_huge_read_without_newline() {
+        let mut buffer = OutputBuffer::new();
+        buffer.append(&vec![b'z'; 2 * 1024 * 1024]);
+        assert!(buffer.total_size <= MAX_OUTPUT_BUFFER_SIZE);
+        assert_eq!(buffer.lines.back().unwrap().len(), MAX_INCOMPLETE_LINE);
+        buffer.append(&vec![b'z'; 2 * 1024 * 1024]);
+        assert!(buffer.total_size <= MAX_OUTPUT_BUFFER_SIZE);
+        let actual: usize = buffer.lines.iter().map(|l| l.len()).sum();
+        assert_eq!(buffer.total_size, actual);
     }
 }

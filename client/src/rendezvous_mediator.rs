@@ -779,10 +779,16 @@ impl RendezvousMediator {
             socket_addr_v6,
             ..Default::default()
         };
+        // Doc 46 S-04: always name ourselves, also when answering a forwarded
+        // RequestRelay (`initiate == false`). The server only lets the device the
+        // requester asked for answer it; an answer without an ID cannot be matched
+        // and is accepted for now (b35-b58 send none), so servers can refuse it
+        // once all devices send one. Servers up to 91ccc36 forward it as before;
+        // the requester's `request_relay` reads only `refuse_reason` from it.
+        rr.set_id(Config::get_id());
         if initiate {
             rr.uuid = uuid.clone();
             rr.relay_server = relay_server.clone();
-            rr.set_id(Config::get_id());
         }
         // legacy 1.9: the relay is often forced by the server (one
         // side registered from its LAN, the other not) without any punching, yet

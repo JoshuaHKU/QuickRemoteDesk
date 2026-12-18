@@ -20,6 +20,7 @@ use tokio::{
 };
 use tokio_socks::IntoTargetAddr;
 use tokio_util::codec::Framed;
+use zeroize::Zeroizing;
 
 pub trait TcpStreamTrait: AsyncRead + AsyncWrite + Unpin {}
 pub struct DynTcpStream(pub Box<dyn TcpStreamTrait + Send + Sync>);
@@ -395,13 +396,14 @@ impl Encrypt {
     /// Version 2 (doc 44 §4.2). `transcript`: the handshake values both ends saw,
     /// in order (`SignedId.id`, the controller's public key, the sealed key).
     pub fn new_v2(key: Key, transcript: &[&[u8]], controller: bool) -> ResultType<Self> {
-        let hash = |key: Option<&[u8]>, parts: &[&[u8]]| -> ResultType<Vec<u8>> {
+        // Doc 46 CC-11: the derived bytes are key material; cleared when dropped.
+        let hash = |key: Option<&[u8]>, parts: &[&[u8]]| -> ResultType<Zeroizing<Vec<u8>>> {
             let e = |_| anyhow::anyhow!("Handshake failed: key derivation");
             let mut st = generichash::State::new(Some(secretbox::KEYBYTES), key).map_err(e)?;
             for p in parts {
                 st.update(p).map_err(e)?;
             }
-            Ok(st.finalize().map_err(e)?.as_ref().to_vec())
+            Ok(Zeroizing::new(st.finalize().map_err(e)?.as_ref().to_vec()))
         };
         let t = hash(None, transcript)?;
         let derive = |label: &[u8]| -> ResultType<Key> {
@@ -475,9 +477,12 @@ impl Encrypt {
         if symmetric_key.len() != secretbox::KEYBYTES {
             anyhow::bail!("Handshake failed: invalid secret key length from peer");
         }
-        let mut key = [0u8; secretbox::KEYBYTES];
+        // Doc 46 CC-11: the opened key and the copy made here are cleared when
+        // dropped; only the returned `Key` (zeroed on drop by sodiumoxide) stays.
+        let symmetric_key = Zeroizing::new(symmetric_key);
+        let mut key = Zeroizing::new([0u8; secretbox::KEYBYTES]);
         key[..].copy_from_slice(&symmetric_key);
-        Ok(Key(key))
+        Ok(Key(*key))
     }
 }
 

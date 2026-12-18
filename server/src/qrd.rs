@@ -519,6 +519,7 @@ pub(crate) async fn record_server_alarm(
         deliver(
             state,
             &a.guid,
+            None,
             format!("server|alarm{typ}|{merge}|{}", a.name),
             "on_alarm",
             text.clone(),
@@ -610,6 +611,7 @@ pub(crate) async fn record_cert_expiring(
         deliver(
             state,
             &a.guid,
+            None,
             format!("server|alarm{ALARM_TLS_EXPIRING}|{cert}|{}", a.name),
             "on_alarm",
             text.clone(),
@@ -1933,6 +1935,7 @@ pub fn alarm_name(typ: i64) -> &'static str {
         crate::cluster::ALARM_PEER_DOWN => "集群对端不可达或已恢复",
         crate::cluster::ALARM_REFUSED => "集群请求被拒绝",
         crate::cluster::ALARM_CONFLICT => "集群镜像：同一设备 ID 在两台服务器上是不同的安装",
+        ALARM_PEERS_FULL => "设备数达到上限，新设备无法注册",
         ALARM_KEY_CHANGED => "设备公钥被更换，已解除账号绑定（如是重装，请在该设备上重新登录）",
         _ => "安全告警",
     }
@@ -1967,10 +1970,12 @@ fn notify_on(cfg: &Value, key: &str) -> bool {
     cfg[key].as_bool().unwrap_or(default)
 }
 
-/// Pushes one notification to the account's channels, unless an identical one went out within the merge window.
+/// Pushes one notification to the account's channels, unless an identical one went out within the merge window
+/// or (doc 46 S-08) `device` used up its notifications for this minute.
 async fn deliver(
     state: &QrdState,
     guid: &[u8],
+    device: Option<&str>,
     merge_key: String,
     event: &str,
     text: String,
@@ -1989,6 +1994,16 @@ async fn deliver(
             return;
         }
         m.insert(merge_key, Instant::now());
+    }
+    // After the merge window, so merged repeats do not use up the budget.
+    if let Some(d) = device {
+        if !crate::ratelimit::NOTIFY_PER_DEVICE.allow(d) {
+            log::debug!(
+                "qrd: notification dropped, over the per-device rate: {}",
+                log_safe(d, 64)
+            );
+            return;
+        }
     }
     for ch in channels {
         send_channel(state, &ch, event, &text, &extra).await;
@@ -2138,7 +2153,7 @@ async fn notify_conn(state: QrdState, dev: Device, ev: ConnEvent) {
         dev.id,
         ev.peer_id.clone().unwrap_or_default()
     );
-    deliver(&state, &guid, merge, key, text, extra).await;
+    deliver(&state, &guid, Some(&dev.id), merge, key, text, extra).await;
 }
 
 /// Minutes since the connection's first audit event, if known.
@@ -2201,6 +2216,23 @@ pub(crate) async fn relay_failing_alarm(relay: String, count: usize, reporter: s
         format!("relay|{relay}"),
     )
     .await;
+}
+
+/// Doc 48 H-1: server alarm 2023, the device table reached `QRD_MAX_PEERS`
+/// and new IDs are refused (raised at most once an hour). Recorded and
+/// pushed to admins.
+pub(crate) const ALARM_PEERS_FULL: i64 = 2023;
+
+pub(crate) async fn peers_full_alarm(rows: i64, max: u32) {
+    let Some(state) = PUSH_STATE.get() else {
+        return;
+    };
+    let info = json!({"rows": rows, "max": max});
+    let text = format!(
+        "【QRDesk】{}：{rows} 台（上限 QRD_MAX_PEERS={max}），新设备暂时无法注册",
+        alarm_name(ALARM_PEERS_FULL)
+    );
+    record_server_alarm(state, ALARM_PEERS_FULL, info, text, "peers-full".to_owned()).await;
 }
 
 /// Records alarm 2005 for `id` and notifies `user`, the account it was bound to.
@@ -2282,6 +2314,7 @@ async fn notify_alarm(state: QrdState, dev: Device, typ: i64, info: String) {
     deliver(
         &state,
         &guid,
+        Some(&dev.id),
         format!("{}|alarm{typ}", dev.id),
         "on_alarm",
         text,
@@ -2308,6 +2341,7 @@ async fn notify_file(state: QrdState, dev: Device, peer: String, typ: i64, info:
     deliver(
         &state,
         &guid,
+        Some(&dev.id),
         format!("{}|file", dev.id),
         "on_file",
         text,

@@ -176,8 +176,11 @@ fn monitor() {
             *w = false;
         }
         if let Some(t) = last {
-            if t.elapsed() < MIN_CHECK_GAP {
-                std::thread::sleep(MIN_CHECK_GAP - t.elapsed());
+            // C-02 (doc 39): one reading of the clock; reading it twice could
+            // make the subtraction underflow (a panic that ends this thread).
+            let wait = MIN_CHECK_GAP.saturating_sub(t.elapsed());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
             }
         }
         last = Some(Instant::now());

@@ -1,4 +1,5 @@
 import 'package:flutter_hbb/common/qrd_quality.dart';
+import 'package:flutter_hbb/common/widgets/qrd_diag_panel.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -94,5 +95,12 @@ void main() {
     final full = qrdDiagText(d, [], tr, full: true);
     expect(full, contains('198.51.100.7:4000'));
     expect(full, contains('203.0.113.9:21117'));
+  });
+
+  test('qrd diag peer text is cut and cleaned', () {
+    expect(qrdPeerText('GNOME · Wayland'), 'GNOME · Wayland');
+    expect(qrdPeerText('a\nb\x1b[31mc\u202Ed\u0085'), 'ab[31mcd');
+    expect(qrdPeerText('x' * 500).length, 80);
+    expect(qrdPeerText('\u0000\t '), '');
   });
 }

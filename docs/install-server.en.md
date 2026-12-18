@@ -27,7 +27,7 @@ At compile time sqlx checks the SQL against `server/db_v2.sqlite3` in the reposi
 
 ## 2.1 One-step installation (optional)
 
-After building, you can use `server/install.sh` to perform all the steps of sections 3 and 5 (account, directories and permissions, programs, systemd units, logrotate, backup units); it rewrites the unit files for your address and base port:
+After building, you can use `server/install.sh` to perform all the steps of sections 3 and 5 (account, directories and permissions, programs, systemd units, logrotate and its hourly-check drop-in, backup units); it rewrites the unit files for your address and base port:
 
 ```bash
 cd server
@@ -40,7 +40,7 @@ sudo ./install.sh --host 192.168.1.10 --port 21116
 - `--port` is the base port (default 21116); the other ports are derived as in section 2 of [architecture.en.md](architecture.en.md). `--bin` is the directory holding the programs (default `target/release`). `--host` takes a domain, an IPv4 or an IPv6 address (an IPv6 address is written bracketed in the relay address `-r`, e.g. `[2001:db8::10]:21117`); the old name `--domain` still works. `--cert` / `--key` are optional and go together; without them and with no certificate in `tls/`, the script notes that the account API will use the key-bound certificate; to switch to a CA certificate later, put it into `tls/` yourself (section 4).
 - `--dry-run` only prints the commands that would be run; `--no-start` installs without starting.
 - The backup units are always installed; when `data/backup-recipients.txt` exists and `age` is installed the script also enables the timer, otherwise it ends with "not enabled" and the reason. Put `backup-recipients.txt` in place first (section 6 of [operations.en.md](operations.en.md)), then run `install.sh` again (or `systemctl enable --now qrdesk-backup.timer` by hand).
-- Running it again performs an upgrade: the data directory, certificates and drop-ins are not overwritten, and a `.prev` copy of the old programs is kept; a running relay is not restarted by default (that would drop relayed sessions); add `--restart-relay` when needed.
+- Running it again performs an upgrade: the data directory, certificates and drop-ins are not overwritten, and a `.prev` copy of the old programs is kept; an existing server private key `id_ed25519` is set back to 0600 (older versions wrote it 0644, following the umask); a running relay is not restarted by default (that would drop relayed sessions); add `--restart-relay` when needed.
 - After installation, follow section 6 to get the Key, change the admin password and run the self-check.
 
 The manual installation steps follow.
@@ -87,7 +87,11 @@ The repository's `server/systemd/` contains ready-made unit files written for th
 ```bash
 sudo cp server/systemd/QRDeskServer.service server/systemd/QRDeskRelay.service /etc/systemd/system/
 sudo cp server/systemd/qrdeskserver.logrotate /etc/logrotate.d/qrdeskserver
+# Let logrotate check hourly, so a log past 200 MB is rotated within the hour (affects every logrotate rule on the host, but only size-based rules rotate more often)
+sudo mkdir -p /etc/systemd/system/logrotate.timer.d
+sudo cp server/systemd/logrotate-hourly.conf /etc/systemd/system/logrotate.timer.d/qrdesk-hourly.conf
 sudo systemctl daemon-reload
+sudo systemctl restart logrotate.timer
 sudo systemctl enable --now QRDeskServer QRDeskRelay
 ```
 
@@ -96,7 +100,7 @@ sudo systemctl enable --now QRDeskServer QRDeskRelay
 - Other settings go in `/home/QRDServer/data/.env` or a systemd drop-in (`Environment=` in `/etc/systemd/system/QRDeskServer.service.d/*.conf`); for all options see [environment-variables.md](../server/docs/environment-variables.md). Newer ones that operators commonly need:
   - `QRD_ROLE` (`primary` / `backup`, default primary), `QRD_CLUSTER_PEER` (the other server's `https://host:port`, i.e. its base port + 4; required for `backup`), `QRD_CLUSTER_CA` (CA of the peer's certificate, a PEM file; default: the CA at the end of this server's `QRD_TLS_CERT` chain), `QRD_CLUSTER_ALLOW` (extra allowed cluster source ranges; the same IPv6 /64 as the peer's address is allowed automatically), `QRD_CLUSTER_PUBLIC_CA` (default N; Y also accepts a peer certificate from a public CA): primary and backup ID servers, see section 8.4 of [operations.en.md](operations.en.md).
   - `QRD_RELAY_REQUIRE_KEY` (default N): Y refuses relay requests without the Key, see section 7.1 of [operations.en.md](operations.en.md).
-  - `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN` (8192 / 240), `QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN` (4096 / 120): total connections and new connections per source per minute for signalling and relays (IPv6 per /64, loopback exempt). `QRD_SIGNAL_MAX_PER_SOURCE`, `QRD_RELAY_MAX_PER_SOURCE` (256 each): connections one source may hold at a time; `QRD_RELAY_WS_MAX_CONN` (32): WebSocket relay connections in total, including those through a reverse proxy on this host.
+  - `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN` (8192 / 240), `QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN` (4096 / 120): total connections and new connections per source per minute for signalling and relays (IPv6 per /64, loopback exempt). `QRD_SIGNAL_MAX_PER_SOURCE`, `QRD_RELAY_MAX_PER_SOURCE` (256 each): connections one source may hold at a time; `QRD_RELAY_WS` (default `N`): the WebSocket relay (21119) is not listening by default, as QRDesk clients do not use it; `Y` turns it on, and then `QRD_RELAY_WS_MAX_CONN` / `QRD_RELAY_WS_MAX_PER_SOURCE` (8 / 2) cap WebSocket relay connections in total (including those through a reverse proxy on this host) and per source. `QRD_NEW_ID_PER_MIN` (600): device IDs never seen before that the server registers per minute in all; device IDs follow the client's custom-ID rule: 6–64 bytes (UTF-8) of `\w` or `-` (letters of any script and `_`; no spaces, control or other format characters). `QRD_MAX_PEERS` (100000): ceiling on the device table; when it is full, devices never seen before cannot register (alarm 2023), while registered ones are not affected; raise it for deployments with more than 100 000 devices.
   - `QRD_RUNTIME_CONSOLE` (default N): the text runtime console on loopback.
   - `QRD_BACKUP_FILE_MODE` (default 0640; 0600 / 0640 / 0644): set in a drop-in for `qrdesk-backup.service`.
   - The relay's `QRD_RELAY_REGISTER` may list several main servers, comma-separated (with a backup ID server it reports to both).
@@ -151,7 +155,7 @@ sudo ufw allow 21116:21117/udp
 # sudo ufw allow 21114/tcp
 ```
 
-Do **not** open the WebSocket ports 21118/21119 to the internet: they are for a reverse proxy (WSS) on this host or the LAN only, and the proxy's address must be in `TRUSTED_PROXIES` for `X-Real-IP` / `X-Forwarded-For` to count. This matches the port list `install.sh` prints when it finishes.
+Do **not** open the WebSocket ports 21118/21119 to the internet (QRDesk clients do not use WebSocket; the WebSocket relay on 21119 is not even listening unless `QRD_RELAY_WS=Y`): they are for a reverse proxy (WSS) on this host or the LAN only, and the proxy's address must be in `TRUSTED_PROXIES` for `X-Real-IP` / `X-Forwarded-For` to count. This matches the port list `install.sh` prints when it finishes.
 
 If the admin console is only used on the internal network, nothing extra needs to be opened: it shares the port with the HTTPS API, and sources are restricted by `QRD_ADMIN_WEB_ALLOW` and the console whitelist.
 

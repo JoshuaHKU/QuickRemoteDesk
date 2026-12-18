@@ -37,7 +37,7 @@ pub const OPTION_ENABLE: &str = "qrd-mcp-enable";
     feature = "flutter",
     not(any(target_os = "android", target_os = "ios"))
 ))]
-pub use act::screenshot_display;
+pub use act::is_screenshot_sid;
 
 /// What went wrong, for the AI: a fixed code and a sentence that says what to do next.
 #[derive(Debug, Clone, PartialEq)]

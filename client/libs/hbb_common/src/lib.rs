@@ -67,6 +67,7 @@ pub mod webrtc;
 pub use rustls_platform_verifier;
 pub use stream::Stream;
 pub use whoami;
+pub use zeroize;
 pub mod tls;
 pub mod verifier;
 // QRDesk b47 (doc 22): server-key-bound TLS certificates.

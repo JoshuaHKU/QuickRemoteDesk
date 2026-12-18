@@ -57,7 +57,11 @@ impl Layout {
             let size = size as f64 / s;
             // The middle of the pixel, kept on the display.
             let v = ((v + 0.5) * size / img as f64).min(size - 1.0).max(0.0);
-            at + v.floor() as i32
+            // In i64: the host reports the displays, and an extreme origin
+            // must not overflow (doc 46 MCP-03). `as` saturates from f64.
+            (at as i64)
+                .saturating_add(v.floor() as i64)
+                .clamp(i32::MIN as i64, i32::MAX as i64) as i32
         };
         Ok((map(x, img.0, d.w, d.x), map(y, img.1, d.h, d.y)))
     }
@@ -118,6 +122,20 @@ mod tests {
             &[(0, 0, 1920, 1080, 1.0), (-1280, -200, 1280, 1024, 1.0)],
         );
         assert_eq!(l.to_remote(1, (1280, 1024), 10.0, 20.0), Ok((-1270, -180)));
+    }
+
+    #[test]
+    fn qrd_mcp_coords_extreme_displays() {
+        let l = layout(false, &[(i32::MAX - 10, i32::MIN, i32::MAX, i32::MAX, 1.0)]);
+        assert_eq!(
+            l.to_remote(0, (100, 100), 99.0, 0.0),
+            Ok((i32::MAX, i32::MIN + 10737418))
+        );
+        let l = layout(true, &[(5, 0, 1920, 1080, 1e-300)]);
+        assert_eq!(
+            l.to_remote(0, (100, 100), 50.0, 50.0),
+            Ok((i32::MAX, i32::MAX))
+        );
     }
 
     #[test]

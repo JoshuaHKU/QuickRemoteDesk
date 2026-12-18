@@ -17,7 +17,7 @@ U() { sudo -u qrdesk bash -c 'cd /home/QRDServer/data && exec /home/QRDServer/bi
 | 操作 | 命令 |
 |---|---|
 | 状态 | `systemctl status QRDeskServer QRDeskRelay` |
-| 日志 | `/home/QRDServer/logs/QRDeskServer.log`、`QRDeskRelay.log`（logrotate 每天轮转，保留 14 天） |
+| 日志 | `/home/QRDServer/logs/QRDeskServer.log`、`QRDeskRelay.log`（logrotate 每天轮转，单个文件超过 200 MB 时提前轮转（每小时检查），保留 14 份） |
 | 重新加载证书 | `systemctl reload QRDeskServer` |
 | 重启 | `systemctl restart QRDeskServer`（正在进行的会话不受影响：会话走点对点或中继；重启中继 `QRDeskRelay` 会断开所有中继会话） |
 | 自检 | `U doctor --host rd.example.com`（`--host` 可填域名或 IP；旧写法 `--domain` 仍可用）；从外部检查端口：`U doctor rd.example.com` |
@@ -155,12 +155,12 @@ restrict,command="/usr/local/bin/qrdesk-backup-serve" ssh-ed25519 AAAA... backup
 ### 6.3 恢复
 
 1. 按 [install-server.md](install-server.md) 装好同版本或更新版本的服务端，**先不要启动**。
-2. 在保存私钥的电脑上解密：`age -d -i backup-identity.txt qrdesk-backup-<时间>.tar.gz.age | tar xzf - -C <临时目录>`，查看其中的 `BACKUP-INFO.txt`，把目录拷到服务器。
+2. 在保存私钥的电脑上解密：`age -d -i backup-identity.txt qrdesk-backup-<时间>.tar.gz.age | tar xzf - -C <临时目录>`，查看其中的 `BACKUP-INFO.txt`，把目录拷到服务器上只有 root 能进的位置，例如 `/root/qrd-restore`（不要放在 `/tmp` 这类人人可写的目录：别人可以预先放好同名目录，换掉要恢复的数据库和私钥）。
 3. 在服务器上（root）：
 
 ```bash
 systemctl stop QRDeskServer
-D=/home/QRDServer/data; R=/tmp/restore
+D=/home/QRDServer/data; R=/root/qrd-restore
 install -o qrdesk -g qrdesk -m 0644 $R/db_v2.sqlite3 $D/db_v2.sqlite3
 rm -f $D/db_v2.sqlite3-wal $D/db_v2.sqlite3-shm
 install -o qrdesk -g qrdesk -m 0600 $R/id_ed25519 $D/
@@ -184,7 +184,7 @@ shred -u $R/id_ed25519 $R/tls/key.pem; rm -rf $R
 ## 7. 升级服务端
 
 1. 编译新版本（[build.md](build.md)），先在测试机上跑 `cargo test`。
-2. 拷贝新二进制到 `/home/QRDServer/bin/`（先备份旧的）。从 v1.0.3 或更早版本手工升级时，还要改日志目录并换上新的 logrotate 文件：`chown root:qrdesk /home/QRDServer/logs && chmod 750 /home/QRDServer/logs`，再 `cp server/systemd/qrdeskserver.logrotate /etc/logrotate.d/qrdeskserver`。
+2. 把新二进制装到 `/home/QRDServer/bin/`（先备份旧的，例如 `cp -p QRDeskServer QRDeskServer.prev`）：用 `sudo install -o root -g root -m 0755 <新程序> /home/QRDServer/bin/`，或先 `rm` 再拷贝。程序在运行时直接 `cp` 覆盖会失败（`Text file busy`）。从 v1.0.3 或更早版本手工升级时，还要改日志目录并换上新的 logrotate 文件：`chown root:qrdesk /home/QRDServer/logs && chmod 750 /home/QRDServer/logs`，再 `cp server/systemd/qrdeskserver.logrotate /etc/logrotate.d/qrdeskserver`。从 v1.0.4 或更早版本手工升级时，还要 `chmod 600 /home/QRDServer/data/id_ed25519`（旧版按 umask 写成 0644），并按 [install-server.md](install-server.md) 第 5 节装上 logrotate 每小时检查的 drop-in（`install.sh` 会自动做这两件事）。
 3. `systemctl restart QRDeskServer`；中继有改动时，确认没有中继会话后再 `systemctl restart QRDeskRelay`。
 4. `U doctor --host rd.example.com`，并看日志里有没有 `ERROR`。
 

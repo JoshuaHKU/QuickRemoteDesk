@@ -633,6 +633,10 @@ pub const DEVICE_PER_MIN: u32 = 60;
 pub const LISTPEERS_PER_MIN: u32 = 20;
 /// legacy 1.8 (webhook SSRF guard): notify/test sends to every channel; per account per minute.
 pub const NOTIFY_TEST_PER_MIN: u32 = 3;
+/// Doc 46 S-08: notifications pushed per device per minute. The merge window
+/// is keyed by the controller's self-reported ID, so a controller that changes
+/// it every time would otherwise get every attempt pushed.
+pub const NOTIFY_PER_DEVICE_PER_MIN: u32 = 20;
 /// Requests per IP per minute that present a token which does not resolve
 /// (Bearer and ListPeers alike); counted before the database is asked.
 pub const BAD_TOKEN_PER_MIN: u32 = 20;
@@ -676,6 +680,7 @@ impl Limits {
         LISTPEERS.prune();
         LISTPEERS_FAIL.prune();
         NOTIFY_TEST.prune();
+        NOTIFY_PER_DEVICE.prune();
         RDV_PROOFS.prune();
         RDV_PROOFS_PER_KID.prune();
     }
@@ -697,6 +702,9 @@ lazy_static::lazy_static! {
     /// legacy 1.8 (webhook SSRF guard): notify/test, keyed by account.
     pub static ref NOTIFY_TEST: RateLimiter =
         RateLimiter::new(NOTIFY_TEST_PER_MIN, Duration::from_secs(60));
+    /// Doc 46 S-08: pushed notifications, keyed by device ID.
+    pub static ref NOTIFY_PER_DEVICE: RateLimiter =
+        RateLimiter::new(NOTIFY_PER_DEVICE_PER_MIN, Duration::from_secs(60));
     /// Doc 29 (29b B5): same-account grants per credential (key id).
     pub static ref SAME_ACCOUNT_GRANTS: RateLimiter =
         RateLimiter::new(60, Duration::from_secs(60));
@@ -775,6 +783,17 @@ mod tests {
         ] {
             assert_eq!(crate::conngate::source_key(ip(a)), ip_key(ip(a)), "{a}");
         }
+    }
+
+    /// Doc 46 S-08: a device's pushed notifications are capped per minute,
+    /// whatever controller IDs they name; other devices are not affected.
+    #[test]
+    fn notifications_capped_per_device() {
+        for _ in 0..NOTIFY_PER_DEVICE_PER_MIN {
+            assert!(NOTIFY_PER_DEVICE.allow("s08-dev-a"));
+        }
+        assert!(!NOTIFY_PER_DEVICE.allow("s08-dev-a"));
+        assert!(NOTIFY_PER_DEVICE.allow("s08-dev-b"));
     }
 
     #[test]

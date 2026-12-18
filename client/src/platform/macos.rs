@@ -969,8 +969,19 @@ pub fn toggle_blank_screen(_v: bool) {
     // https://unix.stackexchange.com/questions/17115/disable-keyboard-mouse-temporarily
 }
 
-pub fn block_input(_v: bool) -> (bool, String) {
-    (true, "".to_owned())
+/// CP-14 (doc 46): blocking local input is not implemented on macOS. It used to
+/// report success, so the controller showed keyboard and mouse as blocked while
+/// nothing was. As on Linux: turning blocking on fails, turning it off (nothing
+/// held) succeeds.
+pub fn block_input(v: bool) -> (bool, String) {
+    if v {
+        (
+            false,
+            "Blocking local input is not supported on macOS".to_owned(),
+        )
+    } else {
+        (true, String::new())
+    }
 }
 
 pub fn is_installed() -> bool {

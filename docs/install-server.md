@@ -27,7 +27,7 @@ sqlx 在编译期按仓库里的 `server/db_v2.sqlite3`（只含表结构）校�
 
 ## 2.1 一键安装（可选）
 
-编译后可以直接用 `server/install.sh` 完成第 3、5 节的全部步骤（账号、目录与权限、程序、systemd 单元、logrotate、备份单元），并按你的地址和基准端口改写单元文件：
+编译后可以直接用 `server/install.sh` 完成第 3、5 节的全部步骤（账号、目录与权限、程序、systemd 单元、logrotate 及其每小时检查的 drop-in、备份单元），并按你的地址和基准端口改写单元文件：
 
 ```bash
 cd server
@@ -40,7 +40,7 @@ sudo ./install.sh --host 192.168.1.10 --port 21116
 - `--port` 是基准端口（默认 21116），其余端口按 [architecture.md](architecture.md) 第 2 节派生；`--bin` 指定程序所在目录（默认 `target/release`）；`--host` 接受域名、IPv4 或 IPv6（IPv6 在中继地址 `-r` 里会写成 `[2001:db8::10]:21117`），旧参数名 `--domain` 仍可用。`--cert` / `--key` 可选，要一起给；不给且 `tls/` 里没有证书时，脚本提示账号接口将使用 Key 绑定证书，以后要换成 CA 证书时自己放进 `tls/`（第 4 节）。
 - `--dry-run` 只打印将执行的命令；`--no-start` 装好不启动。
 - 备份单元总会装好；`data/backup-recipients.txt` 已存在并且装了 `age` 时，脚本同时启用定时器，否则结尾提示“not enabled”及原因。先按 [operations.md](operations.md) 第 6 节放好 `backup-recipients.txt`，再运行一次 `install.sh`（或手工 `systemctl enable --now qrdesk-backup.timer`）。
-- 再次运行即升级：数据目录、证书和 drop-in 不会被覆盖，旧程序留一份 `.prev`；正在运行的中继默认不重启（会断开中继会话），需要时加 `--restart-relay`。
+- 再次运行即升级：数据目录、证书和 drop-in 不会被覆盖，旧程序留一份 `.prev`；已有的服务器私钥 `id_ed25519` 会被改回 0600（旧版按 umask 写成 0644）；正在运行的中继默认不重启（会断开中继会话），需要时加 `--restart-relay`。
 - 装完后照第 6 节取 Key、改管理员密码、自检。
 
 下面是手工安装的步骤。
@@ -87,7 +87,11 @@ Key 绑定证书的两个文件不需要备份（加密备份里也没有它们�
 ```bash
 sudo cp server/systemd/QRDeskServer.service server/systemd/QRDeskRelay.service /etc/systemd/system/
 sudo cp server/systemd/qrdeskserver.logrotate /etc/logrotate.d/qrdeskserver
+# 让 logrotate 每小时检查一次，日志超过 200 MB 不必等到第二天才轮转（影响本机所有 logrotate 规则，但只有按大小的规则会多转）
+sudo mkdir -p /etc/systemd/system/logrotate.timer.d
+sudo cp server/systemd/logrotate-hourly.conf /etc/systemd/system/logrotate.timer.d/qrdesk-hourly.conf
 sudo systemctl daemon-reload
+sudo systemctl restart logrotate.timer
 sudo systemctl enable --now QRDeskServer QRDeskRelay
 ```
 
@@ -96,7 +100,7 @@ sudo systemctl enable --now QRDeskServer QRDeskRelay
 - 其他配置写在 `/home/QRDServer/data/.env` 或 systemd drop-in（`/etc/systemd/system/QRDeskServer.service.d/*.conf` 的 `Environment=`），全部选项见 [environment-variables.md](../server/docs/environment-variables.md)。较新加入、运维常用的几项：
   - `QRD_ROLE`（`primary` / `backup`，默认 primary）、`QRD_CLUSTER_PEER`（另一台的 `https://主机:端口`，即它的基准端口 +4；`backup` 时必填）、`QRD_CLUSTER_CA`（对端证书的 CA，PEM 文件；不设时用本机 `QRD_TLS_CERT` 证书链末尾的 CA）、`QRD_CLUSTER_ALLOW`（另外允许的集群来源网段；对端地址的同一 IPv6 /64 自动允许）、`QRD_CLUSTER_PUBLIC_CA`（默认 N；Y 时对端证书也可以是公共 CA 签发）：主备 ID 服务器，见 [operations.md](operations.md) 第 8.4 节。
   - `QRD_RELAY_REQUIRE_KEY`（默认 N）：Y 时不带 Key 的中继请求一律拒绝，见 [operations.md](operations.md) 第 7.1 节。
-  - `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN`（8192 / 240）、`QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN`（4096 / 120）：信令与中继的连接总数和每个来源每分钟新建连接的上限（IPv6 按 /64，回环不受限）。`QRD_SIGNAL_MAX_PER_SOURCE`、`QRD_RELAY_MAX_PER_SOURCE`（各 256）：每个来源同时持有的连接；`QRD_RELAY_WS_MAX_CONN`（32）：WebSocket 中继连接总数，包括经本机反向代理来的。
+  - `QRD_SIGNAL_MAX_CONN` / `QRD_SIGNAL_CONN_PER_MIN`（8192 / 240）、`QRD_RELAY_MAX_CONN` / `QRD_RELAY_CONN_PER_MIN`（4096 / 120）：信令与中继的连接总数和每个来源每分钟新建连接的上限（IPv6 按 /64，回环不受限）。`QRD_SIGNAL_MAX_PER_SOURCE`、`QRD_RELAY_MAX_PER_SOURCE`（各 256）：每个来源同时持有的连接；`QRD_RELAY_WS`（默认 `N`）：WebSocket 中继（21119）默认不监听，QRDesk 客户端不用它，设为 `Y` 才开；开启后 `QRD_RELAY_WS_MAX_CONN` / `QRD_RELAY_WS_MAX_PER_SOURCE`（8 / 2）：WebSocket 中继连接总数（包括经本机反向代理来的）和每个来源同时持有的连接。`QRD_NEW_ID_PER_MIN`（600）：全服务器每分钟最多登记多少个从未见过的设备 ID；设备 ID 的规则与客户端自定义 ID 相同：6–64 字节（UTF-8）的 `\w` 或 `-`（含非英文字母和 `_`，不含空格、控制字符和其他格式字符）。`QRD_MAX_PEERS`（100000）：设备表的上限，满了从未见过的设备不能注册（告警 2023），已注册的不受影响；超过 10 万台设备的部署要调高。
   - `QRD_RUNTIME_CONSOLE`（默认 N）：回环上的文本运行时控制台。
   - `QRD_BACKUP_FILE_MODE`（默认 0640，可选 0600 / 0640 / 0644）：写在 `qrdesk-backup.service` 的 drop-in 里。
   - 中继的 `QRD_RELAY_REGISTER` 可以是逗号分隔的多个主服务器地址（主备 ID 服务器时同时向两台报到）。
@@ -151,7 +155,7 @@ sudo ufw allow 21116:21117/udp
 # sudo ufw allow 21114/tcp
 ```
 
-**不要**对外开放 WebSocket 端口 21118/21119：它们只给本机或内网的反向代理（WSS）用，而且代理的地址必须写进 `TRUSTED_PROXIES`，`X-Real-IP` / `X-Forwarded-For` 才会被采信。这与 `install.sh` 结束时打印的端口清单一致。
+**不要**对外开放 WebSocket 端口 21118/21119（QRDesk 客户端不用 WebSocket；21119 的 WebSocket 中继默认根本不监听，要设 `QRD_RELAY_WS=Y` 才开）：它们只给本机或内网的反向代理（WSS）用，而且代理的地址必须写进 `TRUSTED_PROXIES`，`X-Real-IP` / `X-Forwarded-For` 才会被采信。这与 `install.sh` 结束时打印的端口清单一致。
 
 只在内网使用管理台时，不需要额外放行：它和 HTTPS 接口同端口，靠 `QRD_ADMIN_WEB_ALLOW` 和管理台白名单限制来源。
 

@@ -1274,12 +1274,10 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
         },
         MOUSE_TYPE_WHEEL | MOUSE_TYPE_TRACKPAD => {
             #[allow(unused_mut)]
-            let mut x = -evt.x;
-            #[allow(unused_mut)]
-            let mut y = evt.y;
+            let (mut x, mut y) = scroll_deltas(evt.x, evt.y, evt_type == MOUSE_TYPE_TRACKPAD);
             #[cfg(not(windows))]
             {
-                y = -y;
+                y = y.saturating_neg();
             }
 
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1309,8 +1307,8 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
 
             #[cfg(windows)]
             if !is_track_pad {
-                x *= WHEEL_DELTA as i32;
-                y *= WHEEL_DELTA as i32;
+                x = x.saturating_mul(WHEEL_DELTA as i32);
+                y = y.saturating_mul(WHEEL_DELTA as i32);
             }
 
             #[cfg(not(target_os = "macos"))]
@@ -1329,6 +1327,26 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
     for key in to_release {
         en.key_up(key.clone());
     }
+}
+
+/// CP-15 (doc 46): wheel and trackpad values come straight from the peer.
+/// A controller sends a few notches per wheel event (its acceleration) and
+/// trackpad pixel deltas of at most a few thousand (speed and the Mac->Windows
+/// factor included); anything beyond these bounds is clamped. Unclamped, `-x`
+/// of i32::MIN and `x * WHEEL_DELTA` overflow (a panic in debug builds), and
+/// huge values scroll the host's windows far away.
+const MAX_WHEEL_NOTCHES: i32 = 120;
+const MAX_TRACKPAD_DELTA: i32 = 10_000;
+
+/// The peer's `(x, y)` clamped, with `x` negated as the platforms expect.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn scroll_deltas(x: i32, y: i32, trackpad: bool) -> (i32, i32) {
+    let m = if trackpad {
+        MAX_TRACKPAD_DELTA
+    } else {
+        MAX_WHEEL_NOTCHES
+    };
+    (x.clamp(-m, m).saturating_neg(), y.clamp(-m, m))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2589,4 +2607,31 @@ lazy_static::lazy_static! {
         (ControlKey::Insert, true),
         (ControlKey::Delete, true),
     ].iter().map(|(a, b)| (a.value(), b.clone())).collect();
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod scroll_tests {
+    use super::*;
+
+    #[test]
+    fn scroll_values_are_clamped_without_overflow() {
+        assert_eq!(scroll_deltas(1, -2, false), (-1, -2));
+        assert_eq!(scroll_deltas(-300, 250, true), (300, 250));
+        assert_eq!(
+            scroll_deltas(i32::MIN, i32::MAX, false),
+            (MAX_WHEEL_NOTCHES, MAX_WHEEL_NOTCHES)
+        );
+        assert_eq!(
+            scroll_deltas(i32::MAX, i32::MIN, false),
+            (-MAX_WHEEL_NOTCHES, -MAX_WHEEL_NOTCHES)
+        );
+        assert_eq!(
+            scroll_deltas(i32::MIN, i32::MIN, true),
+            (MAX_TRACKPAD_DELTA, -MAX_TRACKPAD_DELTA)
+        );
+        // Windows multiplies wheel notches by WHEEL_DELTA (120): still in range.
+        let (x, y) = scroll_deltas(i32::MAX, i32::MIN, false);
+        assert_eq!(x.saturating_mul(120), -MAX_WHEEL_NOTCHES * 120);
+        assert_eq!(y.saturating_neg(), MAX_WHEEL_NOTCHES);
+    }
 }

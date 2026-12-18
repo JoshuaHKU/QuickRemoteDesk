@@ -6,9 +6,9 @@ use hbb_common::tokio::sync::Notify;
 use image::{imageops, DynamicImage, RgbImage};
 use scrap::{ImageFormat, ImageRgb};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -18,6 +18,17 @@ use std::{
 const COPY_EVERY: Duration = Duration::from_millis(250);
 /// Base64 of a picture; the IPC message around it stays below 8 MB.
 const MAX_ENCODED: usize = 6 * 1024 * 1024;
+/// A host's answer to our screenshot request counts this long (doc 46 MCP-02).
+/// Generous: a GPU host encodes a 4K PNG and sends it over a home line through
+/// the public relay, which can take several seconds.
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
+/// Requests waiting for an answer, all displays together; the hub asks at
+/// most about once a second, so this covers ANSWER_WITHIN.
+const MAX_ASKED: usize = 32;
+/// What a host's PNG may be: more than any screen, less than a 16K one.
+const PNG_MAX_SIDE: u32 = 8192;
+/// Most memory the decoder may take for one PNG (doc 46 MCP-02).
+const PNG_MAX_ALLOC: u64 = 128 * 1024 * 1024;
 
 /// A decoded frame.
 pub struct Picture {
@@ -45,6 +56,27 @@ pub struct Tap {
     wanted: AtomicBool,
     displays: Mutex<HashMap<usize, PerDisplay>>,
     pub changed: Notify,
+    /// Screenshot requests sent to the host and not yet answered: sid, display, when.
+    asked: Mutex<VecDeque<(String, usize, Instant)>>,
+    next_ask: AtomicU64,
+    /// A host's PNG is being decoded; another one that comes meanwhile is dropped.
+    decoding: AtomicBool,
+}
+
+/// Holds [`Tap::decoding`] while a PNG is decoded, also if the decoder panics.
+struct Decoding(Arc<Tap>);
+
+impl Decoding {
+    /// `None` while another PNG is being decoded: one at a time.
+    fn claim(tap: &Arc<Tap>) -> Option<Self> {
+        (!tap.decoding.swap(true, Ordering::SeqCst)).then(|| Self(tap.clone()))
+    }
+}
+
+impl Drop for Decoding {
+    fn drop(&mut self) {
+        self.0.decoding.store(false, Ordering::SeqCst);
+    }
 }
 
 /// What is known of a display's picture.
@@ -71,7 +103,50 @@ impl Tap {
     /// Pictures of an earlier connection do not count.
     pub fn forget(&self) {
         self.displays.lock().unwrap().clear();
+        self.asked.lock().unwrap().clear();
         self.wanted.store(false, Ordering::SeqCst);
+    }
+
+    /// A screenshot request for the host, remembered so that only its answer is taken.
+    pub fn ask(&self, display: usize) -> hbb_common::message_proto::Message {
+        let n = self.next_ask.fetch_add(1, Ordering::SeqCst) + 1;
+        let sid = super::act::screenshot_sid(display, n);
+        let now = Instant::now();
+        let mut a = self.asked.lock().unwrap();
+        a.retain(|(_, _, t)| now.duration_since(*t) < ANSWER_WITHIN);
+        if a.len() >= MAX_ASKED {
+            a.pop_front();
+        }
+        a.push_back((sid.clone(), display, now));
+        super::act::screenshot(display, sid)
+    }
+
+    /// The display, when `sid` answers a request of ours younger than ANSWER_WITHIN;
+    /// each request is answered once.
+    fn answered(&self, sid: &str, now: Instant) -> Option<usize> {
+        let mut a = self.asked.lock().unwrap();
+        let i = a.iter().position(|(s, _, t)| {
+            s == sid && now.checked_duration_since(*t).unwrap_or_default() < ANSWER_WITHIN
+        })?;
+        a.remove(i).map(|(_, d, _)| d)
+    }
+
+    /// A host's screenshot answer with our sid. Decoded off the network thread,
+    /// one at a time; answers we did not ask for, late ones and ones that come
+    /// while another is decoded are dropped (doc 46 MCP-02).
+    pub fn take_png(self: &Arc<Self>, sid: &str, png: hbb_common::bytes::Bytes) {
+        // Busy first: an answer dropped because another is being decoded
+        // does not use up its request.
+        let Some(busy) = Decoding::claim(self) else {
+            return;
+        };
+        let Some(display) = self.answered(sid, Instant::now()) else {
+            hbb_common::log::debug!("mcp: screenshot answer not asked for, dropped");
+            return;
+        };
+        hbb_common::tokio::task::spawn_blocking(move || {
+            busy.0.put_png(display, &png);
+        });
     }
 
     pub fn want(&self) {
@@ -146,16 +221,16 @@ impl Tap {
     }
 
     /// The host's answer to a screenshot request, for GPU frames. Takes a while at 4K.
-    pub fn put_png(&self, display: usize, png: &[u8]) {
+    fn put_png(&self, display: usize, png: &[u8]) {
         if !self.on.load(Ordering::Relaxed) {
             return;
         }
         let mut r =
             image::io::Reader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
         let mut limits = image::io::Limits::default();
-        limits.max_image_width = Some(16384);
-        limits.max_image_height = Some(16384);
-        limits.max_alloc = Some(256 * 1024 * 1024);
+        limits.max_image_width = Some(PNG_MAX_SIDE);
+        limits.max_image_height = Some(PNG_MAX_SIDE);
+        limits.max_alloc = Some(PNG_MAX_ALLOC);
         r.limits(limits);
         let Ok(image) = r.decode() else {
             return;
@@ -327,6 +402,55 @@ mod tests {
         assert!(s.gpu && s.current().is_none());
         t.set_on(false);
         assert!(t.status(0).picture.is_none());
+    }
+
+    #[test]
+    fn qrd_mcp_frame_screenshot_answers() {
+        let t = Arc::new(Tap::default());
+        let sid = |m: hbb_common::message_proto::Message| m.screenshot_request().sid.clone();
+        let (a, b) = (sid(t.ask(1)), sid(t.ask(1)));
+        assert_ne!(a, b);
+        assert!(super::super::act::is_screenshot_sid(&a));
+        let now = Instant::now();
+        assert_eq!(t.answered("qrd-mcp:1", now), None, "not asked");
+        assert_eq!(t.answered("someone-else", now), None);
+        assert_eq!(t.answered(&b, now), Some(1));
+        assert_eq!(t.answered(&b, now), None, "answered once");
+        assert_eq!(t.answered(&a, now + ANSWER_WITHIN), None, "too late");
+        // The oldest go when too many wait.
+        let all: Vec<_> = (0..MAX_ASKED + 2).map(|d| sid(t.ask(d))).collect();
+        assert_eq!(t.answered(&all[0], Instant::now()), None);
+        assert_eq!(
+            t.answered(&all[MAX_ASKED + 1], Instant::now()),
+            Some(MAX_ASKED + 1)
+        );
+        // A new connection: what was asked before does not count.
+        let c = sid(t.ask(0));
+        t.forget();
+        assert_eq!(t.answered(&c, Instant::now()), None);
+        // One decode at a time.
+        let busy = Decoding::claim(&t).unwrap();
+        assert!(Decoding::claim(&t).is_none());
+        drop(busy);
+        assert!(Decoding::claim(&t).is_some());
+    }
+
+    #[test]
+    fn qrd_mcp_frame_png_limits() {
+        let t = Tap::default();
+        t.set_on(true);
+        t.offer_gpu(0);
+        let png = |w, h| {
+            let mut out = Vec::new();
+            image::DynamicImage::ImageRgb8(RgbImage::new(w, h))
+                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .unwrap();
+            out
+        };
+        t.put_png(0, &png(PNG_MAX_SIDE + 1, 1));
+        assert!(t.status(0).picture.is_none(), "too wide");
+        t.put_png(0, &png(16, 8));
+        assert_eq!(t.status(0).current().unwrap().image.dimensions(), (16, 8));
     }
 
     #[test]

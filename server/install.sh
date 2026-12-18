@@ -14,7 +14,8 @@
 # with --restart-relay (that drops every relayed session: check first).
 #
 # --port is the base port P: P-2 HTTP API, P-1 NAT test, P signalling, P+1
-# relay, P+2/P+3 WebSocket, P+4 HTTPS API (docs/architecture.md section 2).
+# relay, P+2/P+3 WebSocket (P+3, the relay's, only with QRD_RELAY_WS=Y), P+4
+# HTTPS API (docs/architecture.md section 2).
 set -euo pipefail
 
 DOMAIN="" PORT=21116 BIN="target/release" CERT="" KEY="" START=1 DRY=0 RELAY=0
@@ -81,6 +82,14 @@ run mkdir -p "$ROOT"/{bin,data,tls,logs,backup}
 run chown root:root "$ROOT" "$ROOT/bin"
 run chown -R "$USER_NAME:$USER_NAME" "$ROOT/data" "$ROOT/backup"
 run chmod 750 "$ROOT/data" "$ROOT/backup"
+# Doc 46 S-B02: a key written by an older build followed the umask (0644);
+# new keys are created 0600.
+if [ -f "$ROOT/data/id_ed25519" ] && [ ! -L "$ROOT/data/id_ed25519" ]; then
+  run chmod 600 "$ROOT/data/id_ed25519"
+fi
+if [ -f "$ROOT/data/id_ed25519.pub" ] && [ ! -L "$ROOT/data/id_ed25519.pub" ]; then
+  run chmod 644 "$ROOT/data/id_ed25519.pub"
+fi
 run chown root:"$USER_NAME" "$ROOT/tls"
 run chmod 750 "$ROOT/tls"
 # Doc 43 (SA-01): systemd opens the units' StandardOutput=append: files as root
@@ -141,9 +150,22 @@ for u in QRDeskServer.service QRDeskRelay.service; do
   fi
 done
 run install -m 0644 "$HERE/systemd/qrdeskserver.logrotate" /etc/logrotate.d/qrdeskserver
+# Doc 46 S-11: logrotate checks hourly, so the rule's maxsize takes effect
+# within the hour (why a drop-in: see the file). Hosts that run logrotate
+# from cron instead of logrotate.timer are left as they are.
+LOGROTATE_HOURLY=0
+if systemctl cat logrotate.timer >/dev/null 2>&1; then
+  LOGROTATE_HOURLY=1
+  run mkdir -p /etc/systemd/system/logrotate.timer.d
+  run install -m 0644 "$HERE/systemd/logrotate-hourly.conf" /etc/systemd/system/logrotate.timer.d/qrdesk-hourly.conf
+else
+  echo "note: no logrotate.timer here; logrotate keeps its own schedule (maxsize is checked when it runs)"
+fi
 run install -m 0644 "$HERE/systemd/qrdesk-backup.service" "$HERE/systemd/qrdesk-backup.timer" /etc/systemd/system/
 run install -m 0755 "$HERE/systemd/qrdesk-backup-serve" /usr/local/bin/qrdesk-backup-serve
 run systemctl daemon-reload
+# A running timer keeps its old schedule until restarted.
+if [ "$LOGROTATE_HOURLY" = 1 ]; then run systemctl restart logrotate.timer; fi
 
 # Doc 29 (P2-E): backups are on as soon as there is somewhere to encrypt them
 # to; without a recipients file the timer stays off, said loudly. A timer
@@ -198,7 +220,9 @@ Done. Next:
   Firewall:            TCP $((PORT - 1))-$((PORT + 1)) and $((PORT + 4)) (+$((PORT - 2)) if the plain API is on), UDP $PORT-$((PORT + 1))
                        Do NOT open the WebSocket ports $((PORT + 2))/$((PORT + 3)) to the internet: they
                        are for a reverse proxy (WSS) on this host or LAN only, and its
-                       address must be in TRUSTED_PROXIES for X-Real-IP/X-Forwarded-For to count
+                       address must be in TRUSTED_PROXIES for X-Real-IP/X-Forwarded-For to count.
+                       QRDesk clients do not use them; the relay's ($((PORT + 3))) is off
+                       unless QRD_RELAY_WS=Y
   Backups:             qrdesk-backup.timer $BACKUP_STATE
                        docs/operations.md (English: docs/operations.en.md) section 6
   Plain HTTP API:      off by default ($((PORT - 2)) not listening); QRD_PLAIN_API=updates|full to enable
