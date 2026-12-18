@@ -163,8 +163,10 @@ static NEW_IDS_LOGGED: AtomicU64 = AtomicU64::new(0);
 const PEER_ROWS_MAX_DEFAULT: u32 = 100_000;
 /// Doc 48 H-1: how often rows that look made up are deleted
 /// (`PeerMap::purge_unused`), and how old they must be.
-const PEER_PURGE_EVERY: Duration = Duration::from_secs(3600);
-const PEER_PURGE_AGE_HOURS: i64 = 72;
+/// Doc 49 R-3: 24 h and every 10 min, so a full table recovers about a day
+/// after a flood stops (it was 72 h and hourly: about 77 h).
+const PEER_PURGE_EVERY: Duration = Duration::from_secs(600);
+const PEER_PURGE_AGE_HOURS: i64 = 24;
 
 /// `QRD_MAX_PEERS`, or its default when unset or not a positive number.
 fn peer_rows_max() -> u32 {
@@ -220,8 +222,8 @@ fn new_id_per_min() -> u32 {
     }
 }
 
-/// Doc 46 S-01 / doc 48 M-1: a device ID that may be registered: 6-64 bytes
-/// of `\w` or `-`, with `\w` read as the `regex` crate reads it (Unicode
+/// Doc 46 S-01 / doc 48 M-1: a device ID that may be registered: 6-64 bytes,
+/// an ASCII letter or digit first, then `\w` or `-`, with `\w` read as the `regex` crate reads it (Unicode
 /// letters, combining marks, digits, connector punctuation, ZWJ/ZWNJ). That is
 /// the client's own custom-ID rule (`is_valid_custom_id`, `[\w-]`), so any ID
 /// a client could take passes: one refused here gets UUID_MISMATCH and
@@ -229,8 +231,11 @@ fn new_id_per_min() -> u32 {
 /// control characters and other format characters (bidi overrides, zero-width
 /// space) are not `\w`, so they stay out of the logs and the table.
 pub(crate) fn registrable_id(id: &str) -> bool {
+    // Doc 49 R-6: the first character is an ASCII letter or digit, as in
+    // every ID a client takes (custom: `^[a-zA-Z]`, generated: digits), so
+    // no ID starts with something invisible (ZWJ, a combining mark).
     static ID_RE: Lazy<regex::Regex> =
-        Lazy::new(|| regex::Regex::new(r"^[\w-]+$").expect("ID pattern"));
+        Lazy::new(|| regex::Regex::new(r"^[A-Za-z0-9][\w-]*$").expect("ID pattern"));
     (6..=64).contains(&id.len()) && ID_RE.is_match(id)
 }
 
@@ -716,17 +721,21 @@ impl RendezvousServer {
                 }
             });
         }
-        // Doc 48 H-1: rows made up through spoofed RegisterPk go after three
-        // days, so a full table (QRD_MAX_PEERS) heals once the flood stops.
+        // Doc 48 H-1: rows made up through spoofed RegisterPk go after a day,
+        // so a full table (QRD_MAX_PEERS) heals once the flood stops.
         // Not in a cluster: the peer table is mirrored, a delete would reach
         // the other server, and a device registered only there has no trace
-        // of use here.
+        // of use here. Doc 49 R-1: there the count is still redone each round
+        // (mirrored rows do not go through `update_pk`).
         {
             let pm = rs.pm.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(PEER_PURGE_EVERY).await;
                     if crate::cluster::enabled() {
+                        if let Err(e) = pm.recount().await {
+                            log::warn!("counting device rows failed: {e}");
+                        }
                         continue;
                     }
                     match pm.purge_unused(PEER_PURGE_AGE_HOURS, Duration::from_millis(REG_TIMEOUT as u64)).await {
@@ -795,6 +804,7 @@ impl RendezvousServer {
                 }
             });
         };
+        let flush_pm = rs.pm.clone();
         let main_task = async move {
             loop {
                 log::info!("Start");
@@ -836,7 +846,16 @@ impl RendezvousServer {
         let listen_signal = listen_signal();
         tokio::select!(
             res = main_task => res,
-            res = listen_signal => res,
+            res = listen_signal => {
+                // Doc 49 R-4: memory goes with the process; keep each device's
+                // last registration as its "last seen". At most 5 s.
+                match tokio::time::timeout(Duration::from_secs(5), flush_pm.flush_last_seen()).await {
+                    Ok(Ok(n)) => log::info!("wrote back the last registration of {n} devices"),
+                    Ok(Err(e)) => log::warn!("writing back last registrations failed: {e}"),
+                    Err(_) => log::warn!("writing back last registrations timed out"),
+                }
+                res
+            }
         )
     }
 
@@ -973,7 +992,7 @@ impl RendezvousServer {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
                     // B registered. Doc 46 S-01: an ID that could never have
                     // been registered is not stored (see the branches below).
-                    if registrable_id(&rp.id) {
+                    if self.pm.may_register(&rp.id) {
                         log::trace!("New peer registered: {:?} {:?}", rp.id, addr);
                         self.update_addr(rp.id, addr, socket).await?;
                         if self.inner.serial > rp.serial {
@@ -1024,7 +1043,7 @@ impl RendezvousServer {
                     let ip = addr.ip().to_string();
                     // Doc 46 S-01: checked before anything is stored or
                     // logged, so the ID is safe to print from here on.
-                    if !registrable_id(&id) {
+                    if !self.pm.may_register(&id) {
                         return send_rk_res(socket, addr, UUID_MISMATCH, nonce).await;
                     } else if !self
                         .check_ip_blocker(&crate::ratelimit::ip_key(addr.ip()), &id)
@@ -1057,7 +1076,7 @@ impl RendezvousServer {
                                 if peer.info.ip != ip && peer.pk != rk.pk {
                                     log::warn!(
                                         "Peer {} ip/pk mismatch: {}/{:?} vs {}/{:?}",
-                                        id,
+                                        crate::qrd::log_safe(&id, 64),
                                         ip,
                                         rk.pk,
                                         peer.info.ip,
@@ -1067,10 +1086,10 @@ impl RendezvousServer {
                                     return send_rk_res(socket, addr, UUID_MISMATCH, nonce).await;
                                 }
                             } else {
-                                log::warn!("Peer {} uuid mismatch", id);
+                                log::warn!("Peer {} uuid mismatch", crate::qrd::log_safe(&id, 64));
                                 log::debug!(
                                     "Peer {} uuid mismatch: #{} vs #{}",
-                                    id,
+                                    crate::qrd::log_safe(&id, 64),
                                     crate::peer::uuid_hint(&rk.uuid),
                                     crate::peer::uuid_hint(&peer.uuid)
                                 );
@@ -3240,6 +3259,17 @@ mod tests {
             assert!(!registrable_id(bad), "{bad:?}");
         }
         assert!(registrable_id(&"a".repeat(64)) && !registrable_id(&"a".repeat(65)));
+        // Doc 49 R-6: never an invisible or combining first character.
+        for bad in [
+            "\u{200d}".repeat(3),
+            "\u{203f}abcdef".to_owned(),
+            "\u{301}cafe12".to_owned(),
+            "_abcdef".to_owned(),
+            "-abcdef".to_owned(),
+        ] {
+            assert!(!registrable_id(&bad), "{bad:?}");
+        }
+        assert!(registrable_id("9abcdef") && registrable_id("Zabcdef"));
         // Labels are cut to their limits, on character boundaries.
         assert_eq!(
             cut_chars("é".repeat(200), RK_HOSTNAME_MAX).chars().count(),
@@ -3312,6 +3342,33 @@ mod tests {
             Some(OK)
         );
         assert_eq!(rs.pm.rows(), 2);
+    }
+
+    /// Doc 49 R-7: an ID stored by an older server that the rule refuses
+    /// still registers (and keeps its ID); the same shape, new, does not.
+    #[hbb_common::tokio::test]
+    async fn legacy_ids_keep_registering() {
+        use register_pk_response::Result::*;
+        let (_d, mut rs) = test_server().await;
+        let old = "_old.id1";
+        rs.pm
+            .db
+            .insert_peer(old, b"uuid-old", &[6u8; 32], "{}")
+            .await
+            .unwrap();
+        let legacy = rs.pm.load_legacy_ids().await.unwrap();
+        assert!(legacy.contains(old));
+        rs.pm = rs.pm.clone().with_legacy_ids(legacy);
+        let mut u = udp().await;
+        assert_eq!(
+            register(&mut rs, &mut u, old, b"uuid-old", &[6u8; 32]).await,
+            Some(OK)
+        );
+        assert_eq!(
+            register(&mut rs, &mut u, "_new.id1", b"uuid-new", &[7u8; 32]).await,
+            Some(UUID_MISMATCH)
+        );
+        assert!(rs.pm.db.get_peer("_new.id1").await.unwrap().is_none());
     }
 
     #[hbb_common::tokio::test]

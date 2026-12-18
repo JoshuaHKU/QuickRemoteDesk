@@ -1109,6 +1109,8 @@ async fn mirrored_peer_rows_reload_the_cache() {
         .unwrap();
     let mut pb = puller(&b, &a);
     pb.pull_once(std::time::Duration::ZERO).await.unwrap(); // snapshot
+                                                            // Doc 49 R-1: mirrored rows count toward QRD_MAX_PEERS.
+    assert_eq!(b.qrd.peer_map().rows(), 1);
     let p = b.qrd.peer_map().get("DEV1").await.unwrap();
     p.write().await.info.ip = "198.51.100.7".into();
     // Re-created on the primary under a new guid with a new key.
@@ -1144,6 +1146,7 @@ async fn mirrored_peer_rows_reload_the_cache() {
     .await
     .unwrap();
     pb.pull_once(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(b.qrd.peer_map().rows(), 0);
     let p = p.read().await;
     assert!(p.guid.is_empty() && p.pk.is_empty());
 }

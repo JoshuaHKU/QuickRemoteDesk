@@ -1552,10 +1552,27 @@ pub async fn device_seen_ms(db: &Database) -> std::collections::HashMap<String, 
     out
 }
 
-/// Doc 48 N-1: `seen_at` for devices that left memory, from when each last
-/// registered (`secs` ago). Only rows that exist are touched (a made-up ID has
-/// none) and only moved forward. One transaction.
+/// Doc 48 N-1: `seen_at` for devices that left memory (or a server about to
+/// stop, doc 49 R-4), from when each last registered (`secs` ago). Only rows
+/// that exist are touched (a made-up ID has none) and only moved forward.
+/// Doc 49 R-5: `seen_at` therefore means "last update check or last
+/// registration written back, whichever is later". Doc 49 R-4: one
+/// transaction per `LAST_SEEN_BATCH` rows, so the single SQLite writer is not
+/// held for long.
 pub async fn note_last_seen(db: &Database, seen: Vec<(String, u64)>) -> hbb_common::ResultType<()> {
+    for batch in seen.chunks(LAST_SEEN_BATCH) {
+        note_last_seen_batch(db, batch.to_vec()).await?;
+    }
+    Ok(())
+}
+
+/// Rows per transaction in `note_last_seen`.
+const LAST_SEEN_BATCH: usize = 2000;
+
+async fn note_last_seen_batch(
+    db: &Database,
+    seen: Vec<(String, u64)>,
+) -> hbb_common::ResultType<()> {
     db.with_conn_detached(move |mut c| async move {
         sqlx::query("begin immediate")
             .execute(c.deref_mut())

@@ -165,7 +165,19 @@ pub(crate) struct PeerMap {
     /// Doc 48 H-1: rows in `peer`: counted at start-up and after each purge,
     /// plus one per row `update_pk` inserts. Read against `QRD_MAX_PEERS`.
     rows: Arc<AtomicI64>,
+    /// Doc 49 R-7: IDs in the table at start-up that the ID rule refuses.
+    legacy_ids: Arc<HashSet<String>>,
 }
+
+/// Doc 48 H-1 / doc 49 R-2: the rows `purge_unused` deletes (`?1`: the age
+/// modifier). The select and the delete use this same text.
+const PURGE_COND: &str = "user is null and status is null and coalesce(note, '') = ''
+    and created_at < datetime('now', ?1)
+    and id not in (select device_id from qrd_update_status)
+    and id not in (select device_id from qrd_device_group)
+    and id not in (select device_id from qrd_device_pin)";
+/// Doc 49 R-2: rows judged and deleted per hold of the map's write lock.
+const PURGE_BATCH: usize = 2000;
 
 impl PeerMap {
     /// A peer map over an already opened database (tests).
@@ -175,6 +187,7 @@ impl PeerMap {
             map: Default::default(),
             db,
             rows: Default::default(),
+            legacy_ids: Default::default(),
         }
     }
 
@@ -187,10 +200,42 @@ impl PeerMap {
             map: Default::default(),
             db: database::Database::open(&db, mode).await?,
             rows: Default::default(),
+            legacy_ids: Default::default(),
         };
         let n = pm.recount().await?;
         log::info!("{n} devices in the database");
-        Ok(pm)
+        let legacy = pm.load_legacy_ids().await?;
+        if !legacy.is_empty() {
+            log::warn!(
+                "{} stored device IDs do not follow the ID rule; they may still register",
+                legacy.len()
+            );
+        }
+        Ok(Self {
+            legacy_ids: Arc::new(legacy),
+            ..pm
+        })
+    }
+
+    /// Doc 49 R-7: stored IDs the ID rule refuses (read once, at start-up:
+    /// never per datagram, so made-up IDs cannot turn into database reads).
+    pub(crate) async fn load_legacy_ids(&self) -> ResultType<HashSet<String>> {
+        let mut c = self.db.conn().await?;
+        let ids: Vec<String> = sqlx::query_scalar("select id from peer")
+            .fetch_all(c.deref_mut())
+            .await?;
+        Ok(ids
+            .into_iter()
+            .filter(|id| !crate::rendezvous_server::registrable_id(id))
+            .collect())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_legacy_ids(self, ids: HashSet<String>) -> Self {
+        Self {
+            legacy_ids: Arc::new(ids),
+            ..self
+        }
     }
 
     /// Doc 48 H-1: rows in the device table, as last counted.
@@ -216,87 +261,119 @@ impl PeerMap {
 
     /// Doc 48 H-1: deletes device rows nobody ever used, older than
     /// `min_age_hours`, and recounts. Such a row has no account, no note or
-    /// state set in the console, no group or pin, no trace of an API call or
-    /// update check (`qrd_update_status`, which every QRDesk client makes
-    /// soon after it starts), and is not online now. That is what a spoofed
+    /// state set in the console, no group or pin, no trace of an API call
+    /// (`qrd_update_status`: every QRDesk client's signed heartbeat writes it
+    /// through `verify_device`), and is not online now. That is what a spoofed
     /// RegisterPk leaves behind. A real device caught by it (one that never
     /// reached the API, so nobody could have bound or named it) registers
     /// again under the same ID next time it comes online.
+    ///
+    /// Doc 49 R-2: each batch of `PURGE_BATCH` is judged and deleted under
+    /// the map's write lock, so a device cannot come online between the check
+    /// and the delete (a registration needs that lock to find its entry, and
+    /// one in progress holds a clone, which keeps it). The delete checks every
+    /// condition again, and only rows really deleted leave memory. Nothing
+    /// takes this lock while holding a database connection, so waiting for
+    /// one here cannot deadlock.
     pub(crate) async fn purge_unused(
         &self,
         min_age_hours: i64,
         online_within: std::time::Duration,
     ) -> ResultType<usize> {
+        let age = format!("-{min_age_hours} hours");
         let ids: Vec<String> = {
             let mut c = self.db.conn().await?;
-            sqlx::query_scalar(
-                "select id from peer where user is null and status is null
-                 and coalesce(note, '') = '' and created_at < datetime('now', ?)
-                 and id not in (select device_id from qrd_update_status)
-                 and id not in (select device_id from qrd_device_group)
-                 and id not in (select device_id from qrd_device_pin)
-                 limit 20000",
-            )
-            .bind(format!("-{min_age_hours} hours"))
+            sqlx::query_scalar(&format!(
+                "select id from peer where {PURGE_COND} limit 20000"
+            ))
+            .bind(&age)
             .fetch_all(c.deref_mut())
             .await?
         };
-        let ids: Vec<String> = {
-            let map = self.map.read().await;
-            ids.into_iter()
-                .filter(|id| match map.get(id) {
+        let mut total = 0;
+        for chunk in ids.chunks(PURGE_BATCH) {
+            let mut map = self.map.write().await;
+            let del: Vec<String> = chunk
+                .iter()
+                .filter(|id| match map.get(*id) {
                     None => true,
-                    Some(p) => p
-                        .try_read()
-                        .map(|r| r.last_reg_time.elapsed() >= online_within)
-                        .unwrap_or(false),
+                    Some(p) => {
+                        Arc::strong_count(p) == 1
+                            && p.try_read()
+                                .map(|r| r.last_reg_time.elapsed() >= online_within)
+                                .unwrap_or(false)
+                    }
                 })
-                .collect()
-        };
-        let n = ids.len();
-        if n > 0 {
-            let del = ids.clone();
-            self.db
+                .cloned()
+                .collect();
+            if del.is_empty() {
+                continue;
+            }
+            let age = age.clone();
+            let deleted: Vec<String> = self
+                .db
                 .with_conn_detached(move |mut c| async move {
                     sqlx::query("begin immediate")
                         .execute(c.deref_mut())
                         .await?;
+                    let mut deleted = Vec::new();
                     let r = async {
                         for id in &del {
-                            // The conditions again: one of them may have
-                            // changed since the select.
-                            sqlx::query(
-                                "delete from peer where id = ? and user is null and status is null
-                                 and coalesce(note, '') = ''
-                                 and id not in (select device_id from qrd_update_status)",
-                            )
+                            let n = sqlx::query(&format!(
+                                "delete from peer where {PURGE_COND} and id = ?2"
+                            ))
+                            .bind(&age)
                             .bind(id)
                             .execute(c.deref_mut())
-                            .await?;
+                            .await?
+                            .rows_affected();
+                            if n > 0 {
+                                deleted.push(id.clone());
+                            }
                         }
                         Ok::<_, hbb_common::anyhow::Error>(())
                     }
                     .await;
                     let end = if r.is_ok() { "commit" } else { "rollback" };
                     sqlx::query(end).execute(c.deref_mut()).await?;
-                    r
+                    r.map(|_| deleted)
                 })
                 .await?;
-            let mut map = self.map.write().await;
-            for id in &ids {
-                let idle = map.get(id).map_or(false, |p| {
-                    Arc::strong_count(p) == 1
-                        && p.try_read()
-                            .map(|r| r.last_reg_time.elapsed() >= online_within)
-                            .unwrap_or(false)
-                });
-                if idle {
-                    map.remove(id);
-                }
+            for id in &deleted {
+                map.remove(id);
             }
+            total += deleted.len();
         }
         self.recount().await?;
+        Ok(total)
+    }
+
+    /// Doc 49 R-4: writes back when each device in memory last registered,
+    /// as eviction does, for a server about to stop (its memory goes with it).
+    pub(crate) async fn flush_last_seen(&self) -> ResultType<usize> {
+        let seen: Vec<(String, u64)> = {
+            let map = self.map.read().await;
+            map.iter()
+                .filter_map(|(id, p)| {
+                    let r = p.try_read().ok()?;
+                    (r.socket_addr.port() != 0)
+                        .then(|| (id.clone(), r.last_reg_time.elapsed().as_secs()))
+                })
+                .collect()
+        };
+        let n = seen.len();
+        if n > 0 {
+            crate::qrd_update::note_last_seen(&self.db, seen).await?;
+        }
         Ok(n)
+    }
+
+    /// Doc 49 R-7: whether device `id` may register: it follows the ID rule
+    /// (`registrable_id`), or it was already in the table when this process
+    /// started (an older server only checked the length; such a device must
+    /// keep its ID, not be pushed to a new random one).
+    pub(crate) fn may_register(&self, id: &str) -> bool {
+        crate::rendezvous_server::registrable_id(id) || self.legacy_ids.contains(id)
     }
 
     /// Records a (re)registration of device `id`: new address, uuid, public key
@@ -317,8 +394,14 @@ impl PeerMap {
     ) -> register_pk_response::Result {
         // The uuid is the only secret a pk replacement needs: never at
         // info level, and only a hash prefix at debug.
-        log::info!("update_pk {} {:?}", id, addr);
-        log::debug!("update_pk {} uuid#{} pk {:?}", id, uuid_hint(&uuid), pk);
+        // Doc 49 R-7: an ID kept from an older server may hold any character.
+        log::info!("update_pk {} {:?}", crate::qrd::log_safe(&id, 64), addr);
+        log::debug!(
+            "update_pk {} uuid#{} pk {:?}",
+            crate::qrd::log_safe(&id, 64),
+            uuid_hint(&uuid),
+            pk
+        );
         // The database first; memory only once it took the change, so a failed
         // write leaves the old key in force everywhere.
         let (info_str, guid, old_pk) = {
@@ -390,7 +473,10 @@ impl PeerMap {
             }
         }
         if let Some(user) = unbound {
-            log::warn!("{id}: public key replaced from {addr}; account binding removed");
+            log::warn!(
+                "{}: public key replaced from {addr}; account binding removed",
+                crate::qrd::log_safe(&id, 64)
+            );
             crate::qrd::device_key_changed(&self.db, &id, user, &info_str, addr.ip()).await;
         }
         register_pk_response::Result::OK
@@ -773,7 +859,8 @@ mod qrd_wakeable_tests {
             .unwrap();
         crate::qrd::migrate(&db).await.unwrap();
         for id in [
-            "junk01", "junk02", "used01", "bound1", "noted1", "group1", "fresh1", "online",
+            "junk01", "junk02", "used01", "bound1", "noted1", "group1", "pinned", "fresh1",
+            "online",
         ] {
             db.insert_peer(id, b"u", &[1u8; 32], "{}").await.unwrap();
         }
@@ -783,6 +870,7 @@ mod qrd_wakeable_tests {
             "insert into qrd_update_status(device_id, seen_at) values('used01', current_timestamp)",
             "update peer set note = 'desk' where id = 'noted1'",
             "insert into qrd_device_group(device_id, group_id, verdict, by_user) values('group1', 'g', 'auto', 'admin')",
+            "insert into qrd_device_pin(device_id, by_user) values('pinned', 'admin')",
         ] {
             sqlx::query(q).execute(c.deref_mut()).await.unwrap();
         }
@@ -792,12 +880,18 @@ mod qrd_wakeable_tests {
         let pm = PeerMap::from_db(db);
         pm.get_or("online").await.write().await.last_reg_time = Instant::now();
         let secs = std::time::Duration::from_secs(30);
+        // An idle entry in memory for a junk row goes with it.
+        drop(pm.get("junk02").await);
         assert_eq!(pm.purge_unused(72, secs).await.unwrap(), 2);
-        assert_eq!(pm.rows(), 6);
+        assert_eq!(pm.rows(), 7);
+        assert!(pm.get_in_memory("junk02").await.is_none());
+        assert!(pm.get_in_memory("online").await.is_some());
         for id in ["junk01", "junk02"] {
             assert!(pm.db.get_peer(id).await.unwrap().is_none(), "{id}");
         }
-        for id in ["used01", "bound1", "noted1", "group1", "fresh1", "online"] {
+        for id in [
+            "used01", "bound1", "noted1", "group1", "pinned", "fresh1", "online",
+        ] {
             assert!(pm.db.get_peer(id).await.unwrap().is_some(), "{id}");
         }
         assert_eq!(pm.purge_unused(72, secs).await.unwrap(), 0);
@@ -834,6 +928,48 @@ mod qrd_wakeable_tests {
         let ms = seen["dev001"];
         assert!((7_100_000..7_400_000).contains(&ms), "{ms}");
         assert!(!seen.contains_key("madeup"));
+    }
+
+    /// Doc 49 R-4/R-8: last-seen write-back only moves forward, works in
+    /// batches, and a stopping server writes back what is in memory.
+    #[tokio::test]
+    async fn last_seen_forward_batched_and_flushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = dir.path().join("db_v2.sqlite3");
+        let db = database::Database::open(url.to_str().unwrap(), database::OpenMode::Create)
+            .await
+            .unwrap();
+        crate::qrd_update::migrate(&db).await.unwrap();
+        let mut c = db.conn().await.unwrap();
+        for q in [
+            "with recursive n(i) as (select 0 union all select i + 1 from n where i < 2499)
+             insert into qrd_update_status(device_id, seen_at)
+             select 'd' || i, datetime('now', '-30 days') from n",
+            "insert into qrd_update_status(device_id, seen_at) values('recent', current_timestamp)",
+        ] {
+            sqlx::query(q).execute(c.deref_mut()).await.unwrap();
+        }
+        drop(c);
+        let mut seen: Vec<(String, u64)> = (0..2500).map(|i| (format!("d{i}"), 3600)).collect();
+        seen.push(("recent".into(), 3600));
+        crate::qrd_update::note_last_seen(&db, seen).await.unwrap();
+        let m = crate::qrd_update::device_seen_ms(&db).await;
+        assert!((0..2500).all(|i| (3_500_000..3_800_000).contains(&m[&format!("d{i}")])));
+        // Newer than the write-back: left alone.
+        assert!(m["recent"] < 60_000);
+        // A stopping server writes back what registered; placeholders not.
+        let pm = PeerMap::from_db(db);
+        {
+            let p = pm.get_or("d1").await;
+            let mut w = p.write().await;
+            w.socket_addr = "192.0.2.1:5000".parse().unwrap();
+            w.last_reg_time = Instant::now();
+        }
+        drop(pm.get_or("d2").await);
+        assert_eq!(pm.flush_last_seen().await.unwrap(), 1);
+        let m = crate::qrd_update::device_seen_ms(&pm.db).await;
+        assert!(m["d1"] < 60_000);
+        assert!(m["d2"] > 3_500_000);
     }
 
     /// Doc 46 S-01: idle entries leave memory (and come back from the

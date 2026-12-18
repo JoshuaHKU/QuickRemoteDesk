@@ -711,6 +711,10 @@ impl Puller {
         crate::relays::reload(&self.state.db).await;
         qrd::refresh_device_users(&self.state.db).await;
         self.state.peer_map().reload_from_db(None).await;
+        // Doc 49 R-1: the table was replaced; QRD_MAX_PEERS reads the count.
+        if let Err(e) = self.state.peer_map().recount().await {
+            log::warn!("cluster: counting device rows failed: {e}");
+        }
         super::with_status(|s| s.snapshot_ms = Some(qrd::now_ms()));
         Ok(())
     }
@@ -727,6 +731,13 @@ async fn after_apply(state: &QrdState, a: &store::Applied) {
     if a.tables.iter().any(|t| t == "peer" || t == "user") {
         // Device -> account map (blacklist, same-account checks).
         qrd::refresh_device_users(&state.db).await;
+    }
+    if a.tables.iter().any(|t| t == "peer") {
+        // Doc 49 R-1: mirrored rows do not go through `update_pk`, which
+        // counts the rows QRD_MAX_PEERS is checked against.
+        if let Err(e) = state.peer_map().recount().await {
+            log::warn!("cluster: counting device rows failed: {e}");
+        }
     }
     if !a.peers.is_empty() {
         // Doc 29 cluster audit F14: the rendezvous cache follows the rows.
