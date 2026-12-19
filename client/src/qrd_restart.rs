@@ -22,6 +22,8 @@ use std::{
 
 lazy_static::lazy_static! {
     static ref FV: Mutex<Option<((bool, bool), Instant)>> = Default::default();
+    /// Doc 54: pre-boot SSH unlock (enabled, host public keys), refreshed with `FV`.
+    static ref FVSSH: Mutex<Option<(bool, Vec<String>)>> = Default::default();
     static ref LOCKOUT: Mutex<Lockout> = Default::default();
 }
 
@@ -92,6 +94,72 @@ pub fn filevault_cached() -> Option<(bool, bool)> {
     FV.lock().unwrap().map(|(v, _)| v)
 }
 
+/// Doc 54: (pre-boot SSH unlock enabled, its host public keys as `"<alg> <base64>"`),
+/// `None` until the refresher has run once.
+pub fn fvssh_cached() -> Option<(bool, Vec<String>)> {
+    start_filevault_refresher();
+    FVSSH.lock().unwrap().clone()
+}
+
+/// Where macOS keeps the pre-boot copy of sshd's state (doc 54 §9.2):
+/// `/System/Volumes/Preboot/<UUID>/var/db/sshd/` holds `sshd-fvunlock.plist`
+/// (`Enabled`) and `ssh_host_*_key.pub` (the private keys are only there
+/// encrypted). All of it is world-readable; we never touch the private keys.
+const PREBOOT: &str = "/System/Volumes/Preboot";
+
+fn read_fvssh() -> (bool, Vec<String>) {
+    read_fvssh_in(std::path::Path::new(PREBOOT), |plist| {
+        Command::new("/usr/bin/plutil")
+            .args(["-extract", "Enabled", "raw", "-o", "-"])
+            .arg(plist)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+            .unwrap_or(false)
+    })
+}
+
+/// `read_fvssh` with the Preboot root and the plist check as parameters (tests).
+fn read_fvssh_in(
+    root: &std::path::Path,
+    enabled: impl Fn(&std::path::Path) -> bool,
+) -> (bool, Vec<String>) {
+    let mut on = false;
+    let mut keys: Vec<String> = vec![];
+    let Ok(dirs) = std::fs::read_dir(root) else {
+        return (false, keys);
+    };
+    for d in dirs.flatten() {
+        let sshd = d.path().join("var/db/sshd");
+        let plist = sshd.join("sshd-fvunlock.plist");
+        if !plist.is_file() || !enabled(&plist) {
+            continue;
+        }
+        on = true;
+        let Ok(files) = std::fs::read_dir(&sshd) else {
+            continue;
+        };
+        let mut names: Vec<_> = files
+            .flatten()
+            .map(|f| f.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("ssh_host_") && n.ends_with("_key.pub"))
+            .collect();
+        names.sort();
+        for n in names {
+            if let Ok(line) = std::fs::read_to_string(sshd.join(&n)) {
+                // "<alg> <base64> [comment]" -> "<alg> <base64>"
+                let k: Vec<&str> = line.split_whitespace().take(2).collect();
+                if k.len() == 2 && k[1].len() < 4096 {
+                    let k = k.join(" ");
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+            }
+        }
+    }
+    (on && !keys.is_empty(), keys)
+}
+
 /// Refreshes the FileVault state now and every ten minutes, off any login path.
 /// Started from `--server` at launch; idempotent.
 pub fn start_filevault_refresher() {
@@ -103,6 +171,13 @@ pub fn start_filevault_refresher() {
                 *FV.lock().unwrap() = None; // force a fresh read
                 let v = filevault();
                 log::debug!("qrd_restart: FileVault {:?}", v);
+                let ssh = if v.0 { read_fvssh() } else { (false, vec![]) };
+                log::debug!(
+                    "qrd_restart: pre-boot SSH unlock {} ({} keys)",
+                    ssh.0,
+                    ssh.1.len()
+                );
+                *FVSSH.lock().unwrap() = Some(ssh);
                 std::thread::sleep(Duration::from_secs(600));
             });
     });
@@ -362,6 +437,29 @@ async fn tokio_blocking<F: FnOnce() -> Result<(), String> + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preboot_ssh_keys_are_read_without_the_private_parts() {
+        let root = std::env::temp_dir().join(format!("qrd-preboot-{}", std::process::id()));
+        let sshd = root.join("2ED92251-0000/var/db/sshd");
+        std::fs::create_dir_all(&sshd).unwrap();
+        std::fs::write(sshd.join("sshd-fvunlock.plist"), "x").unwrap();
+        std::fs::write(
+            sshd.join("ssh_host_ed25519_key.pub"),
+            "ssh-ed25519 AAAAC3Nz host\n",
+        )
+        .unwrap();
+        std::fs::write(sshd.join("ssh_host_rsa_key.pub"), "ssh-rsa AAAAB3Nz\n").unwrap();
+        std::fs::write(sshd.join("ssh_host_ed25519_key.enc"), "secret").unwrap();
+        std::fs::create_dir_all(root.join("Cryptexes")).unwrap();
+        let (on, keys) = read_fvssh_in(&root, |_| true);
+        assert!(on);
+        assert_eq!(keys, vec!["ssh-ed25519 AAAAC3Nz", "ssh-rsa AAAAB3Nz"]);
+        // Not enabled: nothing is reported.
+        assert_eq!(read_fvssh_in(&root, |_| false), (false, vec![]));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read_fvssh_in(&root, |_| true), (false, vec![]));
+    }
 
     #[test]
     fn lockout_after_five_failures_for_twenty_minutes() {

@@ -13,6 +13,12 @@ pub enum Stream {
     Tcp(tcp::FramedStream),
     /// QRDesk 1.0 b32: a session that can move between paths.
     Mig(Box<crate::qrd_mig::MigStream>),
+    /// QRDesk doc 53: the local link between a session agent and the session
+    /// broker. Frames are length-prefixed protobuf messages in clear: the
+    /// broker owns the network session, its encryption and path migration.
+    /// The `u32` is the network session's encryption version, which decides
+    /// how a tunnel's bytes are framed (always framed here, see `set_raw`).
+    Local(tcp::FramedStream, u32),
 }
 
 impl Stream {
@@ -23,6 +29,7 @@ impl Stream {
             Stream::WebRTC(s) => s.set_send_timeout(ms),
             Stream::WebSocket(s) => s.set_send_timeout(ms),
             Stream::Tcp(s) => s.set_send_timeout(ms),
+            Stream::Local(s, _) => s.set_send_timeout(ms),
             Stream::Mig(s) => s.set_send_timeout(ms),
         }
     }
@@ -42,6 +49,7 @@ impl Stream {
             Stream::WebRTC(s) => s.set_raw(),
             Stream::WebSocket(s) => s.set_raw(),
             Stream::Tcp(s) => s.set_raw(),
+            Stream::Local(..) => {} // tunnel bytes stay framed on the local link
             Stream::Mig(_) => crate::log::warn!("set_raw on a migrating stream ignored"),
         }
     }
@@ -58,6 +66,7 @@ impl Stream {
             Stream::WebRTC(_) => {}
             Stream::WebSocket(_) => {}
             Stream::Tcp(s) => s.set_max_packet_length(n),
+            Stream::Local(s, _) => s.set_max_packet_length(n),
             Stream::Mig(_) => {
                 crate::log::warn!("set_max_packet_length on a migrating stream ignored")
             }
@@ -71,6 +80,7 @@ impl Stream {
             Stream::WebRTC(s) => s.send_bytes(bytes).await,
             Stream::WebSocket(s) => s.send_bytes(bytes).await,
             Stream::Tcp(s) => s.send_bytes(bytes).await,
+            Stream::Local(s, _) => s.send_bytes(bytes).await,
             Stream::Mig(s) => s.send_bytes(bytes).await,
         }
     }
@@ -82,6 +92,7 @@ impl Stream {
             Stream::WebRTC(s) => s.send_raw(bytes).await,
             Stream::WebSocket(s) => s.send_raw(bytes).await,
             Stream::Tcp(s) => s.send_raw(bytes).await,
+            Stream::Local(s, _) => s.send_raw(bytes).await,
             Stream::Mig(s) => s.send_raw(bytes).await,
         }
     }
@@ -93,6 +104,7 @@ impl Stream {
             Stream::WebRTC(s) => s.set_key(key),
             Stream::WebSocket(s) => s.set_key(key),
             Stream::Tcp(s) => s.set_key(key),
+            Stream::Local(..) => crate::log::warn!("set_key on a local link ignored"),
             Stream::Mig(_) => crate::log::warn!("set_key on a migrating stream ignored"),
         }
     }
@@ -105,6 +117,7 @@ impl Stream {
             Stream::WebRTC(s) => s.set_encrypt(enc),
             Stream::WebSocket(s) => s.set_encrypt(enc),
             Stream::Tcp(s) => s.set_encrypt(enc),
+            Stream::Local(..) => crate::log::warn!("set_encrypt on a local link ignored"),
             Stream::Mig(_) => crate::log::warn!("set_encrypt on a migrating stream ignored"),
         }
     }
@@ -117,6 +130,7 @@ impl Stream {
             Stream::WebRTC(s) => s.is_secured() as u32,
             Stream::WebSocket(s) => s.enc_version(),
             Stream::Tcp(s) => s.enc_version(),
+            Stream::Local(_, v) => *v,
             Stream::Mig(s) => s.enc_version(),
         }
     }
@@ -150,6 +164,10 @@ impl Stream {
             Stream::WebRTC(s) => s.is_secured(),
             Stream::WebSocket(s) => s.is_secured(),
             Stream::Tcp(s) => s.is_secured(),
+            // Doc 53: in clear, but only between two processes of this program
+            // on one Mac, over the broker's authorized socket; the network leg
+            // is the broker's, and it is encrypted there.
+            Stream::Local(..) => true,
             Stream::Mig(_) => true,
         }
     }
@@ -164,6 +182,7 @@ impl Stream {
             Stream::WebRTC(s) => s.next_timeout(timeout).await,
             Stream::WebSocket(s) => s.next_timeout(timeout).await,
             Stream::Tcp(s) => s.next_timeout(timeout).await,
+            Stream::Local(s, _) => s.next_timeout(timeout).await,
             Stream::Mig(s) => s.next_timeout(timeout).await,
         }
     }
@@ -190,6 +209,7 @@ impl Stream {
             Self::WebRTC(s) => s.send(msg).await,
             Self::WebSocket(ws) => ws.send(msg).await,
             Self::Tcp(tcp) => tcp.send(msg).await,
+            Self::Local(s, _) => s.send(msg).await,
             Self::Mig(s) => s.send(msg).await,
         }
     }
@@ -202,6 +222,7 @@ impl Stream {
             Self::WebRTC(s) => s.next().await,
             Self::WebSocket(ws) => ws.next().await,
             Self::Tcp(tcp) => tcp.next().await,
+            Self::Local(s, _) => s.next().await,
             Self::Mig(s) => s.next().await,
         }
     }
@@ -213,6 +234,7 @@ impl Stream {
             Self::WebRTC(s) => s.local_addr(),
             Self::WebSocket(ws) => ws.local_addr(),
             Self::Tcp(tcp) => tcp.local_addr(),
+            Self::Local(s, _) => s.local_addr(),
             Self::Mig(s) => s.local_addr(),
         }
     }
@@ -222,6 +244,35 @@ impl Stream {
         // legacy 1.9 (send backpressure): accepted sessions get the same send backpressure.
         crate::tcp::set_notsent_lowat(&stream);
         Self::Tcp(tcp::FramedStream::from(stream, stream_addr))
+    }
+
+    /// QRDesk doc 53: a local link (see [`Stream::Local`]) over any byte
+    /// stream, for a session whose network side uses encryption `enc_version`.
+    pub fn local(
+        io: impl tcp::TcpStreamTrait + Send + Sync + 'static,
+        peer_addr: SocketAddr,
+        enc_version: u32,
+    ) -> Self {
+        Self::Local(tcp::FramedStream::from(io, peer_addr), enc_version)
+    }
+
+    /// [`Self::local`] on a stream another framing has already read from:
+    /// `read_buf` holds what it had read beyond its last frame.
+    pub fn local_with_buffered(
+        io: impl tcp::TcpStreamTrait + Send + Sync + 'static,
+        peer_addr: SocketAddr,
+        enc_version: u32,
+        read_buf: bytes::BytesMut,
+    ) -> Self {
+        Self::Local(
+            tcp::FramedStream::from_with_buffered(io, peer_addr, read_buf),
+            enc_version,
+        )
+    }
+
+    /// Whether this is a session agent's local link to the broker.
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local(..))
     }
 
     /// QRDesk 1.0 b32: turns a secured framed stream into a migrating one.

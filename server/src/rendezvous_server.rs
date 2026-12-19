@@ -359,7 +359,8 @@ fn ip_blocker_id_hash(id: &str) -> u64 {
 /// When the map is full even after a sweep, a source not in it is let
 /// through without being recorded. Refusing instead would let whoever fills
 /// the map with spoofed sources stop every new device from registering; the
-/// global cap on new IDs a minute (`QRD_NEW_ID_PER_MIN`) still applies.
+/// global cap on new IDs a minute (`QRD_NEW_ID_PER_MIN`) still applies
+/// (doc 46a §5, 388aa46; kept by design after doc 47 #7).
 fn ip_blocker_admit(map: &mut IpBlockMap, ip: &str, id: &str, max: usize) -> bool {
     let now = Instant::now();
     // Doc 46 S-01: past 10 000 sources every new one used to sweep the
@@ -1007,7 +1008,7 @@ impl RendezvousServer {
                     } else if is_self_test(&rp.id) {
                         // Our own start-up check (test_hbbs) exits the
                         // process when nothing answers: answer it, store
-                        // nothing.
+                        // nothing (doc 46a, 47220e8; doc 47 #1).
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_register_peer_response(RegisterPeerResponse::default());
                         socket.send(&msg_out, addr).await?;
@@ -1016,7 +1017,8 @@ impl RendezvousServer {
                         // server does not (see `registrable_id`): ask for its
                         // key, store nothing. Its RegisterPk then gets
                         // UUID_MISMATCH and the client takes a new random
-                        // ID. Unanswered, it would just stay offline.
+                        // ID. Unanswered, it would just stay offline (doc 47
+                        // #2). Nothing is stored, so this costs no memory.
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_register_peer_response(RegisterPeerResponse {
                             request_pk: true,
@@ -1042,7 +1044,8 @@ impl RendezvousServer {
                     };
                     let ip = addr.ip().to_string();
                     // Doc 46 S-01: checked before anything is stored or
-                    // logged, so the ID is safe to print from here on.
+                    // logged. A legacy ID let through by doc 49 G5 may not
+                    // follow the rule, so IDs are still logged via `log_safe`.
                     if !self.pm.may_register(&id) {
                         return send_rk_res(socket, addr, UUID_MISMATCH, nonce).await;
                     } else if !self
@@ -2258,6 +2261,10 @@ impl RendezvousServer {
     /// Whether the requester at `to` waits for an answer from device `id`. `id` is
     /// what the sender claims, so this does not prove who it is (the session's key
     /// exchange does); it keeps one device from answering for another's request.
+    /// Still open (doc 46 S-03, S-04; doc 46a "later"): over TCP the sender's
+    /// address is not compared with `id`'s registration, and an answer with
+    /// no ID passes while the requester waits for a relay (b35-b58 send none;
+    /// `strip_anonymous_relay_answer` removes what it could steer).
     async fn may_answer(&self, to: SocketAddr, id: &str, from: SocketAddr) -> bool {
         let m = self.tcp_punch.lock().await;
         let ok = match m.get(&try_into_v4(to)) {
@@ -2734,9 +2741,10 @@ impl RendezvousServer {
 
 // temp solution to solve udp socket failure
 /// The ID test_hbbs registers with: not a registrable ID, so it is answered
-/// on its own. It carries a number drawn at start, so only this process
-/// knows it; the source address is not checked, because with `BIND` or
-/// `TEST_HBBS` the self-test comes from a non-loopback address.
+/// on its own. It carries a number drawn at start (doc 47 #1), so only this
+/// process knows it and nobody else gets this answer; the source address is
+/// not checked, because with `BIND` or `TEST_HBBS` the self-test comes from a
+/// non-loopback address.
 static SELF_TEST_ID: Lazy<String> = Lazy::new(|| {
     let n: String = sodiumoxide::randombytes::randombytes(8)
         .iter()

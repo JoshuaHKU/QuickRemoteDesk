@@ -354,8 +354,8 @@ void showRemoteWakeDialog(String id, String name) async {
   var closed = false;
   await gFFI.dialogManager.show((setState, close, ctx) {
     timer ??= Timer.periodic(const Duration(seconds: 3), (t) async {
-      // Doc 46 F-06: values from the server are encoded before they go
-      // back into a path or query.
+      // F-06 (doc 39, fixed with doc 46): values from the server are encoded
+      // before they go back into a path or query.
       final r = parseQrdAnswer(await qrdUserApi(
           'GET', '/api/qrd/wake/${Uri.encodeComponent(task)}'));
       if (closed) return;
@@ -430,6 +430,8 @@ void showAccessRecordsDialog({String? deviceId}) async {
     var path = '/api/qrd/audit?kind=$kind&limit=50';
     if (device.isNotEmpty)
       path += '&device=${Uri.encodeQueryComponent(device)}';
+    // F-06 (doc 39): the server's cursor is encoded, so it cannot add
+    // parameters of its own.
     if (more && next != null) {
       path += '&before=${Uri.encodeQueryComponent('$next')}';
     }

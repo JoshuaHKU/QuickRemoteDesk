@@ -58,7 +58,29 @@ sudo -H /Applications/QRDesk.app/Contents/MacOS/QRDesk --option custom-rendezvou
 
 ### 2.2 FileVault
 
-开了 FileVault 的 Mac 重启后会停在开机解锁界面，这时还没有任何程序能联网。远程重启这类 Mac 时，在会话菜单里选“重启”，QRDesk 会走安全重启（`fdesetup authrestart`，需要服务已安装），重启后直接进登录窗口并上线。
+开了 FileVault 的 Mac 重启后会停在开机解锁界面，这时数据盘还没解锁，QRDesk 还没有运行，任何人都连不上它。
+
+- **计划内重启**：在会话菜单里选“重启远程电脑”，QRDesk 会走安全重启（`fdesetup authrestart`，需要服务已安装），重启后直接进登录窗口并上线。从苹果菜单或其他方式重启的话，它会停在开机解锁界面；支持安全重启的 FileVault Mac 第一次连上时，控制端会提示一次。
+- **意外重启后远程解锁**（停电、死机、系统自己重启）：macOS 允许在开机解锁界面用 SSH 登录一次来解锁。QRDesk 的控制端会自动利用这一点：
+  1. 前提：这台 Mac 在“系统设置 › 通用 › 共享”里开启了**远程登录**（Remote Login）；发起连接的控制端在 90 天内连上过它，并且和它在同一局域网（能连到它的内网地址）。
+  2. 连接时服务器回答“对方不在线”，控制端就用记下的内网地址试连它的 22 端口，只做 SSH 密钥交换，核对主机密钥是否与这台 Mac 以前经加密会话上报的一致，不发送任何口令。
+  3. 对得上时弹出“解锁 FileVault”对话框：输入这台 Mac 上开了 FileVault 的用户的登录密码，点“解锁”。之后控制端等它上线（最多 2 分钟）并自动连接。
+  4. 密码只发给这一条 SSH 连接，不保存、不写日志；同一台设备 10 分钟内失败 5 次，20 分钟内不能再试。没有得到明确成功回应的尝试（连接断开、没有回应，解锁成功时也常常如此）先按失败计，这台 Mac 上线后才清零。主机密钥对不上时不发密码，并提示身份不一致。
+  5. 不想自动识别时，在控制端的“设置 › 远程控制 › 会话窗口”里取消“连接时自动识别并解锁停在开机界面的 FileVault Mac”（本机选项 `qrd-fv-auto`，默认开）。
+
+  控制端记下过的 FileVault Mac 探测不到时（没开远程登录、不在同一局域网），“对方不在线”之外会多一条说明，需要有人在这台 Mac 跟前输入密码。从没连过（或 90 天内没连过）的 Mac，控制端不知道它开了 FileVault，不会有额外提示。
+
+### 2.3 登录时的会话
+
+在登录界面连上一台 Mac、再远程输入密码登录时，macOS 会结束登录界面的所有进程。QRDesk 的做法是：登录一开始，被控端就告诉控制端“正在进入桌面”，并给它一张用本机设备密钥签名、90 秒内只能用一次的交接票据；控制端保留窗口和最后一帧，每 2 秒重连一次，这期间控制端显示“正在连接...”，用户桌面一侧的 QRDesk 起来后凭票据放行，不再要密码（“只允许点击访问”时仍要点接受）。桌面一侧起来后几秒内接上。
+
+另有一个**实验性**的开关 `qrd-broker`（默认关）：打开后，网络连接改由常驻的 root 服务持有，登录、注销、快速切换用户时连接不断开，只是画面冻结几秒并显示“对方电脑正在进入用户桌面，连接保持不断，请稍候…”。改接后的会话**不再要密码，也不再要求点接受**，即使“只允许点击访问”、即使切换到了另一个用户的桌面——打开前请确认这符合你的要求。需要控制端也是支持它的版本，旧控制端退回上面的票据重连。打开方法（关闭时把 `Y` 换成 `N`，同样执行后两步）：
+
+```bash
+sudo -H /Applications/QRDesk.app/Contents/MacOS/QRDesk --option qrd-broker Y
+sudo launchctl kickstart -k system/com.quickremotedesk.QRDesk_service
+launchctl kickstart -k gui/$(id -u)/com.quickremotedesk.QRDesk_server
+```
 
 ## 3. Linux（Ubuntu 24.04 / 26.04）
 
@@ -111,10 +133,11 @@ journalctl -u qrdesk -e          # 服务的系统日志
 | AI 助手（MCP） | 设置 › 远程控制 › AI 助手（MCP），默认关闭。打开后点“复制配置”，粘贴到 AI 程序的 MCP 配置里。AI 看到的画面会发送给你使用的 AI 服务 |
 | 被控端的权限与断开 | 被控端提示窗；有连接时不能关闭，可以收起成贴边小条或最小化。授权后几秒提示窗会自动让开：托盘图标看得见时完全隐藏，从图标菜单里可以改权限、发消息、断开连接或重新显示提示窗；看不见时，macOS 上最小化到 Dock，Windows 和 Linux 上收成小条。有新连接、来电或新消息时自动还原。Windows 11 默认把新图标收在任务栏的“^”里，拖到任务栏上才算看得见。支持隐私屏的设备上可以点“立即开启隐私屏”，对方马上看不到本机屏幕 |
 | 固定密码、权限默认值、隐私屏、虚拟显示屏 | 设置 › 本机被控。隐私模式在 macOS 和 Windows 上都是“黑屏”和“显示提示文字”（提示文字在“隐私屏提示文字”里改，Windows 也适用）；Windows 被控端装了虚拟显示器驱动并在运行时另有“虚拟显示器”。Linux 暂不支持隐私屏和虚拟显示屏设置 |
+| 允许远程修改配置 | 设置 › 本机被控 › 权限。**默认开**：本机被控期间，已获授权的控制端可以操作本机的设置页、修改 QRDesk 设置（访问权限为仅查看时不行；锁住的安全、网络设置仍要本机管理员密码或 PIN 解锁）。不需要别人远程改设置时关掉，关掉后被控期间设置页变暗、不可操作（完全访问时除外） |
 | 局域网模式、IP 直接访问、已核对指纹的局域网设备 | 设置 › 网络、设置 › 本机被控 › 安全、设置 › 远程控制 › 局域网设备（见下文 5.3） |
 | 连接方式（自动 / 优先直连（私网）/ 总是中继）、启用 IPv6 P2P 连接、启用 UDP 打洞、禁用 UDP | 设置 › 网络 › 高级（见下文 5.1） |
 | 仅在本账号的远程设备之间共享剪贴板 | 设置 › 远程控制 › 会话窗口。默认开：同时连着几台本账号的设备时，在其中一台复制的文本或图片可以粘贴到另一台（需要本机已登录，单项不超过 8 MB）；关掉后只在本机与各台设备之间同步 |
-| 更新 | 有新版本时导航栏出现“新版本 bN”；设置 › 更新 里可开启自动更新（只在凌晨 2–5 点、无会话时安装），并显示本机所在的更新渠道和版本的发布日期。本机第一次检查更新时记住服务器指定的渠道（正式 / 测试），之后正式渠道的设备只接受正式版 |
+| 更新 | 有新版本时导航栏出现“新版本 bN”；设置 › 更新 里可开启自动更新（只在凌晨 2–5 点、无会话、开机已满 15 分钟时安装；手动安装不受限），并显示本机所在的更新渠道和版本的发布日期。本机第一次检查更新时记住服务器指定的渠道（正式 / 测试），之后正式渠道的设备只接受正式版 |
 | 进入密码 | 设置 › 账号与安全（见下文 5.2） |
 | 诊断信息 | 设置 › 关于 › 复制诊断信息（不含密钥和密码） |
 
@@ -168,7 +191,7 @@ journalctl -u qrdesk -e          # 服务的系统日志
 |---|---|---|---|
 | 程序 | `/Applications/QRDesk.app` | `C:\Program Files\QRDesk` | `/usr/share/qrdesk/`，命令 `/usr/bin/qrdesk` |
 | 用户配置 | `~/Library/Preferences/com.quickremotedesk.QRDesk/` | `%APPDATA%\QRDesk\config\` | `~/.config/qrdesk/`（服务：`/root/.config/qrdesk/`） |
-| 进入密码、路径记忆、局域网设备指纹 | 用户配置目录下的 `QRDesk_applock.json`、`qrd_pathmem.json`、`qrd_lan_pins.json` | 同左 | 同左 |
+| 进入密码、路径记忆、局域网设备指纹、FileVault Mac 记录 | 用户配置目录下的 `QRDesk_applock.json`、`qrd_pathmem.json`、`qrd_lan_pins.json`、`qrd_fv_peers.json`（控制端记下的 FileVault Mac 的内网地址、SSH 主机公钥和上次的用户名，不含密码） | 同左 | 同左 |
 | 日志：主窗口与发起的会话（控制端） | `~/Library/Logs/QRDesk/` | `%APPDATA%\QRDesk\log\` | `~/.local/share/logs/QRDesk/` |
 | 日志：被控进程（被控端） | `~/Library/Logs/QRDesk/server/` | `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\log\server\`（以 SYSTEM 运行，要用管理员身份的命令提示符才能读） | `~/.local/share/logs/QRDesk/server/` |
 | 日志：服务 | `/var/root/Library/Logs/QRDesk/service/` | `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\log\service\` | `/root/.local/share/logs/QRDesk/service/` |

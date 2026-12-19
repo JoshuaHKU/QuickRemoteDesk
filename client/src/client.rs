@@ -106,6 +106,11 @@ const RELAY_UNREACHABLE: &str = "relay unreachable";
 /// keeps the handshake's own `READ_TIMEOUT`.
 const RELAY_PAIR_TIMEOUT_MS: u64 = 30_000;
 const RESTART_REMOTE_DEVICE_GRACE: Duration = Duration::from_secs(5 * 60);
+/// A hand-over ticket is good for 90 s on the host (qrd_handover::TICKET_SECS);
+/// stop sending it a little before that.
+const QRD_HANDOVER_KEEP: Duration = Duration::from_secs(85);
+/// `LoginRequest.qrd_caps` bit: we follow a moved session (doc 53).
+pub const QRD_CAP_SESSION_RESUME: u32 = 1;
 pub const VIDEO_QUEUE_SIZE: usize = 120;
 const MAX_DECODE_FAIL_COUNTER: usize = 3;
 
@@ -2290,6 +2295,9 @@ pub struct LoginConfigHandler {
     // Start time of the restart grace window. On Windows the peer may briefly
     // reconnect before the real reboot disconnect.
     restart_remote_device_at: Option<Instant>,
+    /// 1.0 b63 (doc 52): the hand-over ticket a macOS host gave us when a login
+    /// ended its login-window side, and when; sent with the reconnect's login.
+    pub qrd_handover: Option<(Vec<u8>, Instant)>,
     /// legacy 1.8 (FileVault restart): "" | "pending" | "accepted" | "failed:<code>",
     /// polled by the restart dialog.
     pub qrd_auth_restart_state: String,
@@ -3163,6 +3171,8 @@ impl LoginConfigHandler {
     /// * `username` - The name of the peer.
     /// * `pi` - The peer info.
     pub fn handle_peer_info(&mut self, pi: &PeerInfo) {
+        // Logged in: a hand-over ticket has done its job (or was not needed).
+        self.qrd_handover = None;
         if !pi.version.is_empty() {
             self.version = hbb_common::get_version_number(&pi.version);
         }
@@ -3407,6 +3417,14 @@ impl LoginConfigHandler {
                 lr.qrd_same_sig = sig.into();
             }
         }
+        if let Some((ticket, at)) = self.qrd_handover.as_ref() {
+            if at.elapsed() < QRD_HANDOVER_KEEP {
+                lr.qrd_handover = ticket.clone().into();
+            }
+        }
+        // Doc 53: we follow a session that a macOS host's broker moves to
+        // another GUI session (Misc.qrd_session_resumed).
+        lr.qrd_caps |= QRD_CAP_SESSION_RESUME;
         // QRDesk: tell a macOS peer our display size, so a virtual display
         // it creates for this session matches it.
         if self.conn_type == ConnType::DEFAULT_CONN {
@@ -3521,6 +3539,16 @@ impl LoginConfigHandler {
         self.restart_remote_device_at
             .map(|started_at| started_at.elapsed() < RESTART_REMOTE_DEVICE_GRACE)
             .unwrap_or(false)
+    }
+
+    /// 1.0 b63 (doc 52): the `link` of a "restarting" event: "qrd-switch" while
+    /// a host hand-over is under way, so the UI retries sooner than after a
+    /// reboot.
+    pub fn qrd_restart_link(&self) -> &'static str {
+        match self.qrd_handover.as_ref() {
+            Some((_, at)) if at.elapsed() < QRD_HANDOVER_KEEP => "qrd-switch",
+            _ => "",
+        }
     }
 
     pub fn get_conn_token(&self) -> Option<String> {
@@ -4416,11 +4444,40 @@ async fn send_login(
     password: Vec<u8>,
     peer: &mut Stream,
 ) {
-    let msg_out = lc
-        .read()
-        .unwrap()
-        .create_login_msg(os_username, os_password, password);
+    let (mut msg_out, challenge) = {
+        let lc = lc.read().unwrap();
+        (
+            lc.create_login_msg(os_username, os_password, password),
+            lc.hash.challenge.clone(),
+        )
+    };
+    qrd_same_sig_from_server(&mut msg_out, &challenge).await;
     allow_err!(peer.send(&msg_out).await);
+}
+
+/// 1.0 b60: the same-account signature must be made with the key the ID server
+/// holds for this device, which is the key of `--server` (it registers it). This
+/// process's copy can be stale -- on macOS the main window syncs the config from
+/// `--server` only when it starts, while `--server` follows the root service --
+/// and a stale key turns every same-account login into a password prompt. So
+/// ask `--server` to sign; keep our own signature when it does not answer.
+async fn qrd_same_sig_from_server(msg: &mut Message, challenge: &str) {
+    let Some(message::Union::LoginRequest(lr)) = msg.union.as_mut() else {
+        return;
+    };
+    // Empty: no same-account proof is due on this login (see create_login_msg).
+    if lr.qrd_same_sig.is_empty() || challenge.is_empty() {
+        return;
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(sig) = crate::ipc::qrd_same_sig(&lr.username, challenge).await {
+        if sig[..] != lr.qrd_same_sig[..] {
+            log::warn!(
+                "device key here differs from the one --server registered: signed by --server"
+            );
+        }
+        lr.qrd_same_sig = sig.into();
+    }
 }
 
 /// Handle login request made from ui.
@@ -4549,9 +4606,14 @@ pub trait Interface: Send + Clone + 'static + Sized {
         let title = "Connection Error";
         let text = err.to_string();
         let lch = self.get_lch();
-        let (is_restarting, direct, received) = {
+        let (is_restarting, direct, received, link) = {
             let lc = lch.read().unwrap();
-            (lc.is_restarting_remote_device(), lc.direct, lc.received)
+            (
+                lc.is_restarting_remote_device(),
+                lc.direct,
+                lc.received,
+                lc.qrd_restart_link(),
+            )
         };
         if is_restarting {
             log::info!("Restart remote device, suppress connection error: {err}");
@@ -4561,7 +4623,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
                 "restarting",
                 "Restarting remote device",
                 "Connection in progress. Please wait.",
-                "",
+                link,
             );
             return;
         }

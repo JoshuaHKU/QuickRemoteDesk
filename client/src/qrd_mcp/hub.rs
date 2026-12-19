@@ -520,6 +520,21 @@ impl Entry {
                 "permission_denied",
                 "The remote computer does not allow AI assistants any more.",
             ),
+            // 1.0 b60: the question was withdrawn because the connection dropped
+            // (or QRDesk was reconnecting) before the user answered; `not_approved`
+            // read as if the user had said no.
+            Some(&"session_gone") | Some(&"reconnect_timeout") => Fail::new(
+                "reconnecting",
+                "The connection to the remote computer dropped, so the approval was withdrawn. Wait a few seconds, then call attach_session again.",
+            ),
+            Some(&"expired") => Fail::new(
+                "not_approved",
+                "The user did not answer in time. Ask the user to watch the QRDesk window, then call attach_session again.",
+            ),
+            Some(&"other_device") | Some(&"reconnected_by_user") => Fail::new(
+                "not_approved",
+                "The session was connected anew, which ends the approval. Call attach_session to ask again.",
+            ),
             _ => machine::not_approved(),
         }
     }

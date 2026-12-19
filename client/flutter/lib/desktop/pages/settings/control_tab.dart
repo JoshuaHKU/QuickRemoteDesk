@@ -187,6 +187,13 @@ class _ControlState extends State<_Control> {
           kOptionQrdClipboardRelay,
           isServer: false,
         ),
+      if (!isWeb)
+        _OptionCheckBox(
+          context,
+          'qrd_fv_auto',
+          kOptionQrdFvAuto,
+          isServer: false,
+        ),
       _OptionCheckBox(
         context,
         'Show monitor switch button on the main toolbar',

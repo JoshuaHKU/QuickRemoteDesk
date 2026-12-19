@@ -212,6 +212,22 @@ impl FramedStream {
         )
     }
 
+    /// QRDesk doc 53: like [`Self::from`], with bytes already read from
+    /// `stream` (a frame the peer sent right behind the last one read through
+    /// another framing of the same stream). They are read first.
+    pub fn from_with_buffered(
+        stream: impl TcpStreamTrait + Send + Sync + 'static,
+        addr: SocketAddr,
+        read_buf: BytesMut,
+    ) -> Self {
+        let mut parts = tokio_util::codec::FramedParts::new::<Bytes>(
+            DynTcpStream(Box::new(stream)),
+            BytesCodec::new(),
+        );
+        parts.read_buf = read_buf;
+        Self(Framed::from_parts(parts), addr, None, 0)
+    }
+
     pub fn set_raw(&mut self) {
         self.0.codec_mut().set_raw();
         self.2 = None;

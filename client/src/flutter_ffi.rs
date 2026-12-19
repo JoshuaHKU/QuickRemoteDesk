@@ -2895,6 +2895,11 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
+    // Doc 54: state of the FileVault unlock of a device ("qrd-fv-state:<id>").
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(id) = key.strip_prefix("qrd-fv-state:") {
+        return crate::qrd_fv_unlock::state(id);
+    }
     // QRDesk: macOS virtual displays, owned by the --server process.
     // "vdisplay-status" -> status JSON; "vdisplay-cmd:<json>" -> "OK:..."/"ERR:...".
     if key == "vdisplay-status" || key.starts_with("vdisplay-cmd:") {
@@ -3177,6 +3182,34 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
 }
 
 pub fn main_set_common(_key: String, _value: String) {
+    // Doc 54: probe a device that is offline ("qrd-fv-probe", id); unlock it
+    // ("qrd-fv-unlock", {"id","user","password"}: the password is wiped after
+    // use); forget the UI state ("qrd-fv-clear", id).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if _key == "qrd-fv-probe" {
+            crate::qrd_fv_unlock::start_probe(&_value);
+            return;
+        }
+        if _key == "qrd-fv-clear" {
+            crate::qrd_fv_unlock::clear(&_value);
+            return;
+        }
+        if _key == "qrd-fv-unlock" {
+            let value = zeroize::Zeroizing::new(_value);
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&value) {
+                let id = v["id"].as_str().unwrap_or_default().to_owned();
+                let user = v["user"].as_str().unwrap_or_default().to_owned();
+                let password =
+                    zeroize::Zeroizing::new(v["password"].as_str().unwrap_or_default().to_owned());
+                if let Some(serde_json::Value::String(p)) = v.get_mut("password") {
+                    zeroize::Zeroize::zeroize(p);
+                }
+                crate::qrd_fv_unlock::start_unlock(&id, &user, password);
+            }
+            return;
+        }
+    }
     // Time to first picture: the main window asked to connect; the session window measures
     // its time to the first picture from here.
     if _key == "qrd-connect-click" {

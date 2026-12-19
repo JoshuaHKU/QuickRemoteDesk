@@ -105,6 +105,10 @@ pub struct ConnectionMeta {
     /// Doc 30 (b50): came in on the encrypted LAN port; H(handshake), to
     /// which the login proof must be bound (`Hash.qrd_lan_bind`).
     pub qrd_lan_bind: Option<[u8; 32]>,
+    /// Doc 53: the session broker moved this session here from another GUI
+    /// session, where the controller had logged in; the replayed login is
+    /// let in without asking again.
+    pub qrd_broker_resume: bool,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -174,6 +178,16 @@ pub fn qrd_notify_restarting() -> usize {
         return 0;
     };
     server.qrd_send_close_reason(QRD_CLOSE_HOST_RESTARTING)
+}
+
+/// Doc 53: the session broker's server object: no local services (it never
+/// captures or injects; its sessions are served by the agents).
+pub fn new_empty() -> ServerPtr {
+    Arc::new(RwLock::new(Server {
+        connections: HashMap::new(),
+        services: HashMap::new(),
+        id_count: hbb_common::rand::random::<i32>() % 1000 + 1000,
+    }))
 }
 
 pub fn new() -> ServerPtr {
@@ -324,6 +338,11 @@ pub async fn create_tcp_connection(
     }
 
     wake_macos();
+    #[cfg(target_os = "macos")]
+    if crate::qrd_broker::is_broker() {
+        crate::qrd_broker::adopt(addr, stream, meta).await;
+        return Ok(());
+    }
     Connection::start(addr, stream, id, Arc::downgrade(&server), meta).await;
     Ok(())
 }
@@ -367,6 +386,11 @@ pub async fn create_lan_connection(
         qrd_lan_bind: Some(bind),
         ..Default::default()
     };
+    #[cfg(target_os = "macos")]
+    if crate::qrd_broker::is_broker() {
+        crate::qrd_broker::adopt(addr, stream, meta).await;
+        return Ok(());
+    }
     Connection::start(addr, stream, id, Arc::downgrade(&server), meta).await;
     Ok(())
 }
@@ -810,6 +834,8 @@ pub async fn start_server(is_server: bool, no_server: bool) {
             log::warn!("drm: could not spawn the availability warm ({err}); skipping it");
         }
         input_service::fix_key_down_timeout_loop();
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::hand_over_at_login();
         #[cfg(target_os = "linux")]
         {
             crate::platform::linux::exit_cleanly_on_sigterm();
@@ -825,6 +851,15 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         crate::platform::try_kill_broker();
         #[cfg(feature = "hwcodec")]
         scrap::hwcodec::start_check_process();
+        // Doc 53: with the session broker, the root service owns the network;
+        // this process serves the sessions it hands over.
+        #[cfg(target_os = "macos")]
+        if crate::qrd_broker::enabled() {
+            let server = new();
+            qrd_register_host_server(&server);
+            crate::qrd_broker::run_agent_side(server).await;
+            return;
+        }
         crate::RendezvousMediator::start_all().await;
     } else {
         match crate::ipc::connect(1000, "").await {
@@ -867,7 +902,33 @@ pub async fn start_server(is_server: bool, no_server: bool) {
 #[tokio::main(flavor = "current_thread")]
 pub async fn start_ipc_url_server() {
     log::debug!("Start an ipc server for listening to url schemes");
-    match crate::ipc::new_listener("_url").await {
+    // 1.0 b60: a main window that starts while the previous one is still
+    // quitting finds `_url` taken. Without a retry it never listens, and
+    // `QRDesk --connect` (which hands the ID to `_url`) then opens its own
+    // window in a separate process, one the main window -- and so the AI
+    // assistant (MCP) -- does not see. Keep trying until the old owner is gone.
+    let mut tries = 0u32;
+    let listener = loop {
+        match crate::ipc::new_listener("_url").await {
+            Ok(l) => {
+                if tries > 0 {
+                    log::info!("ipc_url server started after {tries} retries");
+                }
+                break Ok(l);
+            }
+            Err(err) => {
+                if tries == 0 {
+                    log::warn!("ipc_url server not started ({err}); retrying every 2 s");
+                }
+                tries += 1;
+                if tries > 900 {
+                    break Err(err);
+                }
+                hbb_common::sleep(2.0).await;
+            }
+        }
+    };
+    match listener {
         Ok(mut incoming) => {
             while let Some(Ok(conn)) = incoming.next().await {
                 let mut conn = crate::ipc::Connection::new(conn);

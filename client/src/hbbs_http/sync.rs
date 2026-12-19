@@ -294,7 +294,7 @@ async fn start_hbbs_sync_async() {
                             }
                         }
                         // Only verified answers get here (see above).
-                        crate::qrd_update::on_heartbeat(rsp.remove("update_hint"), rsp.remove("update"));
+                        crate::qrd_broker::on_heartbeat_update(rsp.remove("update_hint"), rsp.remove("update"));
                         if let Some(stored) = rsp.remove("bind_seq_stored").and_then(|x| x.as_u64()) {
                             super::qrd_api::note_bind_stored(stored);
                         }

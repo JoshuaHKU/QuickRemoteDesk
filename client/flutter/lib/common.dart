@@ -1723,6 +1723,10 @@ String bool2option(String option, bool b) {
       option != kOptionEnableUdpPunch &&
       option != kOptionEnableIpv6Punch) {
     res = b ? defaultOptionYes : 'N';
+  } else if (option == kOptionAllowRemoteConfigModification) {
+    // On by default (QRD_DEFAULT_OPTIONS in hbb_common): "off" must be stored
+    // as 'N', since an empty value means the default.
+    res = b ? 'Y' : 'N';
   } else if (option.startsWith('allow-') ||
       option == kOptionStopService ||
       option == kOptionDirectServer ||

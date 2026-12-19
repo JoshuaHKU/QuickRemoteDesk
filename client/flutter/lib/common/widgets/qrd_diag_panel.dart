@@ -229,6 +229,7 @@ class _QrdPanelState extends State<_QrdPanel> {
         'qrd_diag_capture',
         [
           d.capture.isEmpty ? '—' : d.capture,
+          // Doc 46 DG-01: the desktop name is the peer's text; cleaned and cut.
           if (desktop is String && qrdPeerText(desktop).isNotEmpty)
             qrdPeerText(desktop),
         ].join(' · ')

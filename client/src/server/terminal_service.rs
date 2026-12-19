@@ -497,7 +497,8 @@ impl OutputBuffer {
             }
         }
 
-        // Keep only the tail of an unfinished line, cut at a character start.
+        // CP-12 (doc 46): keep only the tail of an unfinished line, cut at a
+        // character start, so output without newlines cannot exhaust memory.
         if self.last_line_incomplete {
             if let Some(last_line) = self.lines.back_mut() {
                 if last_line.len() > MAX_INCOMPLETE_LINE {

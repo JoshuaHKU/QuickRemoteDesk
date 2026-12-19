@@ -110,6 +110,8 @@ pub struct Remote<T: InvokeUiSession> {
     remove_jobs: HashMap<i32, RemoveJob>,
     timer: crate::RustDeskInterval,
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
+    /// Doc 53: the host's broker is moving the session to another GUI session.
+    qrd_switching: bool,
     /// QRDesk 1.0 b32: label of the path the session started on.
     qrd_stream_type: &'static str,
     /// QRD (doc 29c C-5): the address that path went to (None: relay, or unknown).
@@ -255,6 +257,7 @@ impl<T: InvokeUiSession> Remote<T> {
             remove_jobs: Default::default(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             last_update_jobs_status: (Instant::now(), Default::default()),
+            qrd_switching: false,
             qrd_stream_type: "",
             qrd_first_addr: None,
             is_connected: false,
@@ -453,7 +456,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             } else {
                                 if self.handler.is_restarting_remote_device() {
                                     log::info!("Restart remote device");
-                                    self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
+                                    let link = self.handler.lc.read().unwrap().qrd_restart_link();
+                                    self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", link);
                                 } else {
                                     log::info!("Reset by the peer");
                                     self.handler.msgbox("error", "Connection Error", "Reset by the peer", "");
@@ -2233,6 +2237,54 @@ impl<T: InvokeUiSession> Remote<T> {
                                 s.cursor_embedded,
                                 scale,
                             );
+                        }
+                    }
+                    Some(misc::Union::QrdSessionSwitch(s)) if s.phase != 0 => {
+                        // Doc 53: the host's session broker is moving the session
+                        // to another GUI session (login, logout, user switch); the
+                        // connection stays. Keep the last frame and say so.
+                        match s.phase {
+                            1 | 2 => {
+                                if !self.qrd_switching {
+                                    self.qrd_switching = true;
+                                    log::info!("host session switching (phase {})", s.phase);
+                                    self.handler.msgbox(
+                                        "qrd-switching",
+                                        "qrd_switching_title",
+                                        "qrd_switching_text",
+                                        "",
+                                    );
+                                }
+                            }
+                            _ => {
+                                // A ticket and "host restarting" follow.
+                                log::info!("host session switch failed");
+                                self.qrd_switching = false;
+                            }
+                        }
+                    }
+                    Some(misc::Union::QrdSessionResumed(r)) => {
+                        log::info!("host session switched: resuming");
+                        self.qrd_switching = false;
+                        if let Some(pi) = r.peer_info.into_option() {
+                            self.set_peer_info(&pi);
+                            self.handler.handle_peer_info(pi);
+                        }
+                        self.handler.msgbox("qrd-switched", "", "", "");
+                    }
+                    Some(misc::Union::QrdSessionSwitch(s)) => {
+                        // 1.0 b63 (doc 52): a macOS host is handing us over from its
+                        // login window to the user's desktop. Keep the window and
+                        // reconnect with the ticket when this connection drops.
+                        log::info!(
+                            "host is switching to the user's desktop (about {} s), handover ticket: {}",
+                            s.wait_secs,
+                            !s.handover.is_empty()
+                        );
+                        let mut lc = self.handler.lc.write().unwrap();
+                        lc.mark_restarting_remote_device();
+                        if !s.handover.is_empty() {
+                            lc.qrd_handover = Some((s.handover.to_vec(), Instant::now()));
                         }
                     }
                     Some(misc::Union::CloseReason(c)) => {

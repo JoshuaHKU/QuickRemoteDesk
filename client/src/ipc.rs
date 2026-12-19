@@ -394,6 +394,8 @@ pub enum Data {
     NatType(Option<i32>),
     ConfirmedKey(Option<(Vec<u8>, Vec<u8>)>),
     RawMessage(Vec<u8>),
+    /// QRDesk doc 53: session broker local protocol.
+    QrdBroker(Box<crate::qrd_broker::BrokerMsg>),
     Socks(Option<config::Socks5Server>),
     FS(FS),
     Test,
@@ -436,6 +438,16 @@ pub enum Data {
     /// "install" | "skip" (qrd_update::ipc_command). Answered with QrdUpdateState.
     QrdUpdate(String),
     QrdUpdateState(String),
+    /// 1.0 b60: main window -> `--server`: sign a same-account login
+    /// challenge (`LoginRequest.qrd_same_sig`) with the device key that
+    /// `--server` registered with the ID server. The main window's own copy of
+    /// the key can be stale (macOS: synced from root once, at start). Sent with
+    /// `sig` empty; answered with `sig` filled in (empty: no usable key).
+    QrdSameSig {
+        target: String,
+        challenge: String,
+        sig: Vec<u8>,
+    },
     /// legacy 1.7.0 (macOS): user `--server` -> root service, install a
     /// downloaded release. The root side re-verifies everything
     /// (qrd_update::install_as_root). Only accepted on `_service`.
@@ -1112,6 +1124,26 @@ async fn handle(data: Data, stream: &mut Connection) {
         Data::QrdUpdate(cmd) => {
             let s = crate::qrd_update::ipc_command(&cmd);
             allow_err!(stream.send(&Data::QrdUpdateState(s)).await);
+        }
+        // Signs for whoever reaches this user's `""` socket. What it signs is
+        // bound to this device's own ID, the named target and the target's
+        // one-time challenge (qrd_auth::same_login_sig), so an answer only
+        // proves "this device logs in to that target now"; the target still
+        // checks the server-registered key and the account (b35 B1, doc 15).
+        Data::QrdSameSig {
+            target, challenge, ..
+        } => {
+            let sig = crate::hbbs_http::qrd_auth::same_login_sig_here(&target, &challenge)
+                .unwrap_or_default();
+            allow_err!(
+                stream
+                    .send(&Data::QrdSameSig {
+                        target,
+                        challenge,
+                        sig
+                    })
+                    .await
+            );
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Data::QrdBind { action, token, seq } => {
@@ -1977,6 +2009,16 @@ where
         Ok(())
     }
 
+    /// QRDesk doc 53: the underlying stream for a session's local link, with
+    /// what was read beyond the last frame. The peer may write its first
+    /// session frame right behind the frame that ends the IPC part; one read
+    /// can take both, so that buffer must go along (b66 lost the agent's
+    /// login challenge this way when the broker was slow to read).
+    pub fn into_parts(self) -> (T, bytes::BytesMut) {
+        let p = self.inner.into_parts();
+        (p.io, p.read_buf)
+    }
+
     pub async fn next_raw(&mut self) -> ResultType<bytes::BytesMut> {
         match self.inner.next().await {
             Some(Ok(res)) => Ok(res),
@@ -2008,6 +2050,22 @@ async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<Stri
         }
     }
     return Ok(None);
+}
+
+/// 1.0 b60: `QrdSameSig` from `--server`; `None` when it does not answer.
+pub async fn qrd_same_sig(target: &str, challenge: &str) -> Option<Vec<u8>> {
+    let mut c = connect(1000, "").await.ok()?;
+    c.send(&Data::QrdSameSig {
+        target: target.to_owned(),
+        challenge: challenge.to_owned(),
+        sig: Vec::new(),
+    })
+    .await
+    .ok()?;
+    match c.next_timeout(1000).await.ok()? {
+        Some(Data::QrdSameSig { sig, .. }) if !sig.is_empty() => Some(sig),
+        _ => None,
+    }
 }
 
 pub async fn set_config_async(name: &str, value: String) -> ResultType<()> {
@@ -2695,4 +2753,25 @@ mod test {
     fn test_select_server_uid_fails_when_multiple_servers_are_ambiguous() {
         assert!(select_server_uid_for_user_main_ipc(&[501, 502], None, false).is_err());
     }
+}
+
+/// QRDesk doc 53: who may use the session broker's socket: this program
+/// (same executable), as root (the login window's agent) or as the console
+/// user (a desktop agent; `qrd_broker` checks the check-in against the uid).
+/// Returns the peer's uid.
+#[cfg(target_os = "macos")]
+pub(crate) fn qrd_authorize_broker_peer(conn: &Connection) -> Option<u32> {
+    let uid = conn.peer_uid()?;
+    let console = crate::platform::macos::qrd_console_uid();
+    if uid != 0 && Some(uid) != console {
+        log::warn!("session broker: refused a peer of uid {uid} (console {console:?})");
+        return None;
+    }
+    if let Err(e) =
+        ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(conn.peer_pid(), "_broker")
+    {
+        log::warn!("session broker: refused a peer of uid {uid}: {e}");
+        return None;
+    }
+    Some(uid)
 }

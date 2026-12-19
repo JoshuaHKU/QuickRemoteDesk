@@ -432,6 +432,8 @@ impl PeerMap {
                 }
                 Ok(g) => {
                     new_guid = Some(g);
+                    // Doc 48 T2: counted only once the row exists, for the
+                    // `QRD_MAX_PEERS` ceiling (doc 49 R-8: not on a failed insert).
                     self.rows.fetch_add(1, Ordering::Relaxed);
                 }
             }

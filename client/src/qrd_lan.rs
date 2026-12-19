@@ -74,7 +74,7 @@ const MISC_FP_LEN: usize = 16;
 /// options, the service reads `Config`.
 fn option(k: &str) -> String {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if !crate::is_server() {
+    if !crate::is_server() && !crate::qrd_broker::is_broker() {
         return crate::ui_interface::get_option(k);
     }
     Config::get_option(k)

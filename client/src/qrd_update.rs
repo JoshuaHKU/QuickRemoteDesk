@@ -510,6 +510,7 @@ pub fn on_heartbeat(hint: Option<Value>, push: Option<Value>) {
                 });
             } else if Config::get_option(OPT_AUTO) == "Y"
                 && auto_window()
+                && settled_after_boot(system_uptime())
                 && !recently_failed(b)
                 && !deferred_recently(&LocalConfig::get_option(OPT_DEFERRED), b, now())
             {
@@ -528,6 +529,21 @@ fn auto_window() -> bool {
     use chrono::Timelike;
     let h = chrono::Local::now().hour();
     (2..5).contains(&h)
+}
+
+/// 1.0 b61: no unattended install in the first minutes after the computer
+/// starts (a power cut in the night window would otherwise reinstall the
+/// service right as remote access comes back). Only the unattended path waits:
+/// an install the user or a controller asks for runs at once.
+const AUTO_AFTER_BOOT_SECS: u64 = 15 * 60;
+
+fn settled_after_boot(uptime_secs: u64) -> bool {
+    uptime_secs >= AUTO_AFTER_BOOT_SECS
+}
+
+fn system_uptime() -> u64 {
+    // An empty `System` (no process scan); `uptime` reads the boot time.
+    hbb_common::sysinfo::System::new().uptime()
 }
 
 /// Whether the unattended install of build `b` was put off within the last
@@ -1011,7 +1027,7 @@ fn download_dir_candidates(uid: u32) -> Vec<PathBuf> {
         let mut v = user_cache_candidates(xdg, home);
         // Last resort when the cache cannot be used (e.g. ~/.cache made by
         // an earlier sudo run): the per-user runtime directory, private and
-        // in memory; enough for one package.
+        // in memory; enough for one package (doc 47 #5).
         let run = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -1023,6 +1039,10 @@ fn download_dir_candidates(uid: u32) -> Vec<PathBuf> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        // Doc 47 #6 (left for a later round): a root process with no
+        // per-user $TMPDIR lands in the shared /tmp. `private_dir_of` and
+        // O_NOFOLLOW stop symlink tricks; another user can still create the
+        // directory first and make that one update fail.
         let _ = uid;
         vec![std::env::temp_dir().join("qrdesk-update")]
     }
@@ -1049,7 +1069,8 @@ fn user_cache_candidates(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Vec<Pat
 /// Makes `dir` a real directory (not a symlink) owned by `uid` with no group or
 /// other permission bits; anything else at that path (a symlink, a file, a
 /// directory of someone else or with a wider mode) is removed first and the
-/// directory recreated with mode 0700. Missing parents are created.
+/// directory recreated with mode 0700. Missing parents are created. CP-11
+/// (doc 46): a directory someone else made first is not trusted, whatever its mode.
 #[cfg(unix)]
 fn private_dir_of(dir: &Path, uid: u32) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -1089,7 +1110,7 @@ fn private_dir_of(dir: &Path, uid: u32) -> Result<(), String> {
 }
 
 /// Opens a file in the download directory without following a symlink as its
-/// last component (CP-11), and without blocking on a FIFO. On Windows the
+/// last component (CP-11, doc 46), and without blocking on a FIFO. On Windows the
 /// directory is secured and the files' owner checked instead.
 fn open_dl_file(p: &Path, o: &mut std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
@@ -2149,6 +2170,13 @@ pub async fn gui_command(cmd: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_unattended_install_right_after_boot() {
+        assert!(!super::settled_after_boot(0));
+        assert!(!super::settled_after_boot(super::AUTO_AFTER_BOOT_SECS - 1));
+        assert!(super::settled_after_boot(super::AUTO_AFTER_BOOT_SECS));
+        assert!(super::system_uptime() > 0);
+    }
     use super::*;
 
     // Doc 29 P3-A: "update now" during a pushed or unattended run.

@@ -412,6 +412,7 @@ QRDeskServer 维护一份中继名单：服务文件 `-r` 给出的中继（管�
 | 同一局域网却一直走中继 | 会话开始几秒后会在后台测量对方的私网地址，明显更好就切过去；看控制端日志的 `path:` 行（第 10 节）：没有 `path: migration on` 说明一端版本较旧或关了 `qrd-path-migrate`；`no usable candidates offered` / `none of … answered` 说明对方没有可用的私网地址或连不上（防火墙）；`… switching back` 说明切过去后变差，24 小时内不再选这个地址 |
 | Windows 上装了 VPN 或虚拟网卡后连接明显变慢 | 网关不回 ARP 的网卡会让 Windows 枚举网卡每次耗时数秒。客户端已改为后台刷新的网卡快照，只有进程启动后第一次会等；日志里的 `listing network interfaces took … (gateway ARP); served from a cache` 说明遇到了这种网卡。如果仍然慢，确认两端都是最新版本，或停用不用的虚拟网卡 |
 | 在一台远程设备上复制的内容粘贴不到另一台 | 设置 › 远程控制 › 会话窗口 ›“仅在本账号的远程设备之间共享剪贴板”是否开着；本机是否已登录，两台设备是否都属于本账号（服务器较旧时不转发）；内容是否超过 8 MB；目标会话是否设了“禁用剪贴板”或“仅查看”；被控端是否允许剪贴板。文件的复制粘贴不在此列。不转发的原因写在控制端日志里 |
+| 开了 FileVault 的 Mac 重启后一直离线 | 它停在开机解锁界面，QRDesk 还没运行。计划内的重启请用会话菜单的“重启远程电脑”（安全重启）。意外重启后，从同一局域网里、90 天内连过它的控制端连接即可弹出“解锁 FileVault”（[install-client.md](install-client.md) 第 2.2 节）；不弹时检查：这台 Mac 是否开了“远程登录”、控制端能否连到它的内网地址的 22 端口、控制端是否关了“连接时自动识别并解锁……”（`qrd-fv-auto`）。提示“身份不一致”时不要继续，密码没有发出 |
 | 忘记进入密码 | 退出 QRDesk，删除用户配置目录（[install-client.md](install-client.md) 第 6 节）下的 `QRDesk_applock.json`，重新打开。服务器上没有任何记录，管理员也无法重置 |
 | 被控端提示窗不见了 | 授权后会自动让开：托盘图标看得见时完全隐藏，点图标菜单里的“显示连接窗口”可以叫出来；看不见时，macOS 上最小化到 Dock，Windows 和 Linux 上收成贴边小条。有新连接、来电或新消息时自动还原 |
 
@@ -448,6 +449,7 @@ findstr /c:"used to establish" /c:"network changed" /c:"path:" "%APPDATA%\QRDesk
 | `path:` | 会话中择优与切换：`migration on`、`looking for a better path`、`now on …`、`switching back`、`resumed on …` 等（控制端主窗口日志） |
 | `wake <ID>: N packet(s) sent from this machine` | 本机发出的唤醒包（主窗口日志） |
 | `qrd_update:` | 检查更新、下载、安装（被控进程的 `server` 日志） |
+| `qrd_fv_unlock:` | FileVault 远程解锁：探测结果（`… is offline but its SSH at … answers`）、输入密码后的回应类型和用时（控制端主窗口日志，不含密码） |
 | `relay probe:` | 本机测到的各中继延迟，例如 `1=23ms+udp 2=no_ipv6`（主窗口和 `server` 日志各测各的） |
 | `relay … failed (…), trying the next one` | 选中的中继连不上，换服务器给的备选中继（控制端） |
 

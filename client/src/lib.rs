@@ -16,6 +16,8 @@ mod client;
 mod lan;
 mod qrd_candidates;
 mod qrd_repunch;
+pub mod qrd_handover;
+pub mod qrd_broker;
 pub mod qrd_diag;
 pub mod qrd_mcp;
 pub mod qrd_pathfinder;
@@ -30,6 +32,9 @@ pub mod qrd_ttff;
 pub mod qrd_id_servers;
 // Doc 30 (b50): LAN mode and the encrypted LAN channel.
 pub mod qrd_lan;
+// Doc 54: unlock a FileVault Mac waiting at its pre-boot screen.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_fv_unlock;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;
 #[cfg(not(any(target_os = "ios")))]

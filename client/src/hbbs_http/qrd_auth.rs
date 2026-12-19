@@ -8,7 +8,13 @@
 //!
 //! Compiled on every platform (unlike qrd_api.rs), since iOS logs in too.
 
-use hbb_common::{bail, config::LocalConfig, log, sealed, sodiumoxide::crypto::box_, ResultType};
+use hbb_common::{
+    bail,
+    config::{Config, LocalConfig},
+    log, sealed,
+    sodiumoxide::crypto::box_,
+    ResultType,
+};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 use zeroize::Zeroize;
@@ -172,6 +178,16 @@ pub fn same_login_sig(sk: &[u8], from: &str, target: &str, challenge: &str) -> O
             .to_bytes()
             .to_vec(),
     )
+}
+
+/// `same_login_sig` with this process's device key and ID: what `--server`
+/// answers to `ipc::Data::QrdSameSig`.
+pub fn same_login_sig_here(target: &str, challenge: &str) -> Option<Vec<u8>> {
+    if challenge.is_empty() {
+        return None;
+    }
+    let kp = Config::get_key_pair();
+    same_login_sig(&kp.0, &Config::get_id(), target, challenge)
 }
 
 /// On the target: does `sig` prove the requester holds the key the server

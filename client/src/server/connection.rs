@@ -399,6 +399,8 @@ pub struct Connection {
     /// The device the server vouched for as same-account and its
     /// registered key; see `qrd_check_same_account`.
     qrd_requester: Option<(String, Vec<u8>)>,
+    /// Doc 53: see `server::ConnectionMeta::qrd_broker_resume`.
+    qrd_broker_resume: bool,
     lr: LoginRequest,
     peer_argb: u32,
     session_last_recv_time: Option<Arc<Mutex<Instant>>>,
@@ -546,6 +548,7 @@ impl Connection {
             qrd_requester,
             qrd_routed_peer,
             qrd_lan_bind,
+            qrd_broker_resume,
         } = meta;
         if let Some(p) = qrd_routed_peer {
             crate::qrd_candidates::track_routed(id, p);
@@ -649,6 +652,7 @@ impl Connection {
             controlled_context,
             same_account,
             qrd_requester,
+            qrd_broker_resume,
             lr: Default::default(),
             peer_argb: 0u32,
             session_last_recv_time: None,
@@ -2341,9 +2345,33 @@ impl Connection {
             // 1.8 (non-blocking login path): the cached value only (refreshed in the background);
             // unknown right after start = not declared, rather than running
             // fdesetup on the login path.
-            if let Some((fv, auth)) = crate::qrd_restart::filevault_cached() {
+            // Doc 54 P0-3: right after start, wait briefly for the first read
+            // instead of leaving the secure restart out of this session.
+            let mut fv_state = crate::qrd_restart::filevault_cached();
+            let fv_wait = std::time::Instant::now();
+            while fv_state.is_none() && fv_wait.elapsed() < std::time::Duration::from_millis(1500) {
+                hbb_common::sleep(0.1).await;
+                fv_state = crate::qrd_restart::filevault_cached();
+            }
+            if let Some((fv, auth)) = fv_state {
                 platform_additions.insert("qrd_fv".into(), json!(fv as i32));
                 platform_additions.insert("qrd_authrestart".into(), json!(auth as i32));
+                // Doc 54 §5.2/§5.4: what a controller needs to unlock this Mac
+                // at its pre-boot screen later: whether pre-boot SSH unlock is on,
+                // its host keys (the same keys as the running sshd) and our LAN
+                // addresses. Sent inside the authenticated, encrypted session.
+                if fv {
+                    if let Some((on, keys)) = crate::qrd_restart::fvssh_cached() {
+                        platform_additions.insert("qrd_fvssh".into(), json!(on as i32));
+                        if on {
+                            platform_additions.insert("qrd_fvssh_keys".into(), json!(keys));
+                            platform_additions.insert(
+                                "qrd_lan_addrs".into(),
+                                json!(crate::qrd_fv_unlock::host_lan_addrs()),
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -2558,7 +2586,8 @@ impl Connection {
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
         self.send(msg_out).await;
-        if qrd_path {
+        // Doc 53: on a broker's local link the broker runs path migration.
+        if qrd_path && !self.stream.is_local() {
             if let Some(ctl) = self.stream.qrd_wrap("session", false) {
                 let auth = ctl.set_version(hbb_common::qrd_mig::negotiate(self.lr.qrd_path_v));
                 log::info!(
@@ -2846,9 +2875,10 @@ impl Connection {
                     mask: (1 << n) << 3 | MOUSE_TYPE_UP,
                     ..Default::default()
                 };
-                // FL-05: a left-button up counts as a click, as on the normal
-                // path, so the connection window still ignores the remote
-                // "click" that this release could land on it.
+                // FL-05 (doc 43, fixed with doc 46): a left-button up counts as
+                // a click, as on the normal path, so the connection window
+                // still ignores the remote "click" that this release could
+                // land on it.
                 if is_left_up(&me) {
                     CLICK_TIME.store(get_time(), Ordering::SeqCst);
                 }
@@ -3178,6 +3208,29 @@ impl Connection {
             }
         }
         false
+    }
+
+    /// QRDesk 1.0 b63 (doc 52): the controller comes back after a login on
+    /// this computer with the ticket the login-window side gave it.
+    fn qrd_handover_ok(&mut self) -> bool {
+        if self.lr.qrd_handover.is_empty() {
+            return false;
+        }
+        if crate::qrd_handover::accept_here(&self.lr.qrd_handover, &self.lr.my_id) {
+            log::info!(
+                "#{} authorized without password: session hand-over after a login, from {}",
+                self.inner.id(),
+                self.lr.my_id
+            );
+            true
+        } else {
+            log::warn!(
+                "#{} hand-over ticket from {} refused",
+                self.inner.id(),
+                self.lr.my_id
+            );
+            false
+        }
     }
 
     fn is_recent_session(&mut self, tfa: bool) -> bool {
@@ -3562,6 +3615,26 @@ impl Connection {
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
 
+            // Doc 53: the session broker moved this session here from another
+            // GUI session (a login, logout or user switch) where the controller
+            // had already been let in. Checked before the approve-mode gate on
+            // purpose (user decision 2026-12-19): the person at this Mac just
+            // logged in themselves; asking again would only stall the session.
+            // Only the broker sets the flag, over its authorized `_broker`
+            // link (`ipc::qrd_authorize_broker_peer`); a controller cannot.
+            if self.qrd_broker_resume && err_msg.is_empty() {
+                log::info!(
+                    "#{} authorized without password: session moved here by the broker, from {}",
+                    self.inner.id(),
+                    lr.my_id
+                );
+                if !self.send_logon_response_and_keep_alive().await {
+                    return false;
+                }
+                self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
+                return true;
+            }
+
             if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
             {
@@ -3580,7 +3653,7 @@ impl Connection {
                         .await;
                 }
                 return true;
-            } else if self.same_account || self.is_recent_session(false) {
+            } else if self.same_account || self.is_recent_session(false) || self.qrd_handover_ok() {
                 // LOCAL FORK: `same_account` means the rendezvous server matched the
                 // caller's address-book account against this machine's, and both are
                 // bound to the same one. It rides in on PunchHole / FetchLocalAddr /
@@ -7722,6 +7795,41 @@ pub fn get_control_permission_state(
             None
         }
     }
+}
+
+/// QRDesk 1.0 b63 (doc 52): tell every controller that this side is going
+/// away because a user is logging in, and give each a hand-over ticket so the
+/// desktop side lets it back in. Returns how many were told.
+pub fn notify_session_switch(wait_secs: u32) -> usize {
+    // Doc 53: with the session broker, sessions move to the next GUI session
+    // instead; the broker tells the controllers.
+    if crate::qrd_broker::enabled() {
+        return 0;
+    }
+    use hbb_common::protobuf::Message as _;
+    let conns = AUTHED_CONNS.lock().unwrap();
+    let mut told = 0;
+    for c in conns.iter() {
+        let mut s = QrdSessionSwitch::new();
+        s.wait_secs = wait_secs;
+        match crate::qrd_handover::make_here(&c.session_key.peer_id) {
+            Some(t) => s.handover = t.into(),
+            None => log::warn!("session switch: no hand-over ticket for #{}", c.conn_id),
+        }
+        let mut misc = Misc::new();
+        misc.set_qrd_session_switch(s);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        match msg.write_to_bytes() {
+            Ok(bytes) => {
+                if c.sender.send(Data::RawMessage(bytes)).is_ok() {
+                    told += 1;
+                }
+            }
+            Err(e) => log::error!("session switch: cannot encode the notice: {e}"),
+        }
+    }
+    told
 }
 
 pub struct AuthedConn {

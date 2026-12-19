@@ -60,6 +60,8 @@ typedef ReconnectHandle = Function(OverlayDialogManager, SessionID, bool);
 final _constSessionId = Uuid().v4obj();
 // Empirical restart reconnect cadence: keep the last frame briefly and retry quickly.
 const _restartReconnectSilentDelaySecs = 5;
+// After a login-window to desktop hand-over (doc 52) the host is back in seconds.
+const _switchReconnectDelaySecs = 2;
 
 class CachedPeerData {
   Map<String, dynamic> updatePrivacyMode = {};
@@ -147,6 +149,8 @@ class FfiModel with ChangeNotifier {
   late VirtualMouseMode virtualMouseMode;
   Timer? _timer;
   Timer? _restartReconnectDelayTimer;
+  // Doc 54: the FileVault probe ran in this session.
+  bool _qrdFvProbed = false;
   var _reconnects = 1;
   DateTime? _offlineReconnectStartTime;
   bool _viewOnly = false;
@@ -998,8 +1002,12 @@ class FfiModel with ChangeNotifier {
         clearPermissions();
         // Retry once more after the silent window so restart reconnect attempts
         // are spaced by the empirical short cadence instead of only updating UI.
-        _restartReconnectDelayTimer =
-            Timer(Duration(seconds: _restartReconnectSilentDelaySecs), () {
+        // QRDesk b63 (doc 52): a macOS host handing us over from its login
+        // window to the desktop comes back within seconds: retry sooner.
+        final delaySecs = link == 'qrd-switch'
+            ? _switchReconnectDelaySecs
+            : _restartReconnectSilentDelaySecs;
+        _restartReconnectDelayTimer = Timer(Duration(seconds: delaySecs), () {
           _restartReconnectDelayTimer = null;
           if (parent.target?.closed == true) {
             return;
@@ -1015,6 +1023,16 @@ class FfiModel with ChangeNotifier {
       showWaitAcceptDialog(sessionId, type, title, text, dialogManager);
     } else if (type == 'on-uac' || type == 'on-foreground-elevated') {
       showOnBlockDialog(sessionId, type, title, text, dialogManager);
+    } else if (type == 'qrd-switching') {
+      // QRDesk doc 53: the host's broker is moving the session to another
+      // GUI session (login, logout, user switch). The connection stays; the
+      // last frame stays under a "switching" overlay until it resumes.
+      parent.target?.inputModel.setRelativeMouseMode(false);
+      dialogManager.dismissAll();
+      dialogManager.showLoading(translate('qrd_switching_text'),
+          onCancel: closeConnection);
+    } else if (type == 'qrd-switched') {
+      dialogManager.dismissAll();
     } else if (type == 'wait-uac') {
       showWaitUacDialog(sessionId, dialogManager, type);
     } else if (type == 'elevation-error') {
@@ -1033,7 +1051,75 @@ class FfiModel with ChangeNotifier {
         hasRetry = shouldAutoRetryOnOffline(type, title, text);
       }
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
+      // QRDesk doc 54: an offline FileVault Mac may wait at its pre-boot
+      // screen; look whether we can unlock it.
+      if (isDesktop && type == 'error' && _qrdFvOfflineText(text)) {
+        _qrdFvProbe(sessionId, peerId, dialogManager);
+      }
     }
+  }
+
+  bool _qrdFvOfflineText(String text) {
+    final t = text.toLowerCase();
+    return text == 'Remote desktop is offline' ||
+        t.contains('timeout') ||
+        t.contains('timed out');
+  }
+
+  /// Doc 54: once per session, ask the Rust side whether the offline device is
+  /// a FileVault Mac that waits at its pre-boot screen (SSH answers on its
+  /// reported LAN address with its reported host key). Doc 54 §5.6: only for
+  /// a connection the user opened, at most once per session, and only with
+  /// the "unlock FileVault Macs" setting on, so nothing probes in the background.
+  void _qrdFvProbe(
+      SessionID sessionId, String peerId, OverlayDialogManager dialogManager) {
+    if (_qrdFvProbed) return;
+    _qrdFvProbed = true;
+    if (!mainGetLocalBoolOptionSync(kOptionQrdFvAuto)) return;
+    bind.mainSetCommon(key: 'qrd-fv-probe', value: peerId);
+    final started = DateTime.now();
+    Timer.periodic(const Duration(milliseconds: 500), (t) async {
+      if (parent.target?.closed == true ||
+          DateTime.now().difference(started).inSeconds > 30) {
+        t.cancel();
+        return;
+      }
+      final raw = await bind.mainGetCommon(key: 'qrd-fv-state:$peerId');
+      Map st = {};
+      try {
+        st = jsonDecode(raw) as Map;
+      } catch (_) {}
+      final state = st['state'] ?? '';
+      if (state == '' || state == 'probing') return;
+      t.cancel();
+      if (state == 'locked') {
+        // Stop the automatic retries while the user types the password.
+        _timer?.cancel();
+        dialogManager.dismissAll();
+        showQrdFvUnlockDialog(
+            peerId, st['addr'] ?? '', st['user'] ?? '', dialogManager, () {
+          reconnect(dialogManager, sessionId, false);
+        });
+      } else if (state == 'key_mismatch') {
+        bind.mainSetCommon(key: 'qrd-fv-clear', value: peerId);
+        BotToast.showText(
+            contentColor: Colors.red,
+            text: translate('qrd_fv_key_mismatch'),
+            duration: const Duration(seconds: 8),
+            clickClose: true);
+      } else {
+        bind.mainSetCommon(key: 'qrd-fv-clear', value: peerId);
+        // P0-1: a FileVault Mac we cannot unlock from here.
+        if (st['fv'] == 1) {
+          BotToast.showText(
+              text: translate(st['fvssh'] == 1
+                  ? 'qrd_fv_offline_hint_lan'
+                  : 'qrd_fv_offline_hint'),
+              duration: const Duration(seconds: 10),
+              clickClose: true);
+        }
+      }
+    });
   }
 
   void resetRestartReconnectState() {
@@ -1445,6 +1531,18 @@ class FfiModel with ChangeNotifier {
 
     _pi.isSet.value = true;
     stateGlobal.resetLastResolutionGroupValues(peerId);
+    // Doc 54 P0-2: once per device on this computer, remind that a FileVault
+    // Mac restarted from its Apple menu stops at the pre-boot screen.
+    if (!isCache && isDesktop && _pi.qrdAuthRestart) {
+      final key = 'qrd-fv-tip-$peerId';
+      if (bind.mainGetLocalOption(key: key) != 'Y') {
+        bind.mainSetLocalOption(key: key, value: 'Y');
+        BotToast.showText(
+            text: translate('qrd_fv_restart_tip'),
+            duration: const Duration(seconds: 10),
+            clickClose: true);
+      }
+    }
 
     if (isDesktop || isWebDesktop) {
       // checkDesktopKeyboardMode may change the keyboard mode if the current

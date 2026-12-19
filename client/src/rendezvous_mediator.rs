@@ -83,6 +83,7 @@ async fn connection_meta(
         },
         qrd_routed_peer: None,
         qrd_lan_bind: None,
+        qrd_broker_resume: false,
     }
 }
 
@@ -248,7 +249,11 @@ impl RendezvousMediator {
             crate::updater::start_auto_update();
         }
         check_zombie();
-        let server = new_server();
+        let server = if crate::qrd_broker::is_broker() {
+            crate::server::new_empty()
+        } else {
+            new_server()
+        };
         crate::server::qrd_register_host_server(&server);
         if config::option2bool("stop-service", &Config::get_option("stop-service")) {
             crate::test_rendezvous_server();

@@ -1,0 +1,2021 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuickRemoteDesk 系统安装与维护指南</title>
+<link rel="stylesheet" href="../manual.css">
+</head>
+<body>
+<main>
+
+<header class="cover">
+  <div class="brand">
+    <div class="logo">QR</div>
+    <div>
+      <h1>QuickRemoteDesk 系统安装与维护指南</h1>
+      <p class="sub">版本 1.0.0（build 70，即 GitHub 发布版 v1.0.6）· 2026-12</p>
+    </div>
+  </div>
+  <p class="muted">适用于：客户端 QRDesk 1.0.0（macOS / Windows / Linux），服务端 QRDeskServer、QRDeskRelay、QRDesk-utils 1.0.0。读者：自行部署并长期运维这套系统的管理员。</p>
+</header>
+
+<nav class="toc">
+<ol>
+  <li><a href="#overview">系统概述</a>
+    <ol>
+      <li><a href="#components">组件</a></li>
+      <li><a href="#how-it-works">工作原理</a></li>
+      <li><a href="#ports">端口</a></li>
+      <li><a href="#platforms">支持的平台</a></li>
+    </ol></li>
+  <li><a href="#prepare">部署前准备</a>
+    <ol>
+      <li><a href="#server-req">服务器要求</a></li>
+      <li><a href="#dns">域名与 DNS</a></li>
+      <li><a href="#firewall">防火墙与端口转发</a></li>
+      <li><a href="#tls">TLS 证书</a></li>
+      <li><a href="#secrets">密钥与秘密：谁保管什么</a></li>
+    </ol></li>
+  <li><a href="#install">服务端安装</a>
+    <ol>
+      <li><a href="#build-server">从源码编译</a></li>
+      <li><a href="#install-sh">install.sh 的参数</a></li>
+      <li><a href="#install-sh-does">install.sh 做了什么</a></li>
+      <li><a href="#manual-install">手工安装</a></li>
+      <li><a href="#first-start">首次启动</a></li>
+      <li><a href="#verify">验证服务正常</a></li>
+    </ol></li>
+  <li><a href="#config">服务端配置</a>
+    <ol>
+      <li><a href="#config-sources">配置从哪里来</a></li>
+      <li><a href="#dropin">用 systemd drop-in 设置环境变量</a></li>
+      <li><a href="#env">环境变量逐项说明</a></li>
+      <li><a href="#compat">兼容开关与安全默认</a></li>
+      <li><a href="#limits">资源上限与沙箱</a></li>
+      <li><a href="#ddns">服务端 DDNS：让域名跟着地址走</a></li>
+      <li><a href="#relays">中继名单与自动择优</a></li>
+      <li><a href="#relay-register">增加中继主机与中继报到</a></li>
+      <li><a href="#backup-id">主备 ID 服务器</a></li>
+    </ol></li>
+  <li><a href="#accounts">账号与设备管理</a>
+    <ol>
+      <li><a href="#utils-run">运行 QRDesk-utils 的正确方式</a></li>
+      <li><a href="#utils-ref">子命令一览</a></li>
+      <li><a href="#utils-user">账号</a></li>
+      <li><a href="#utils-token">登录令牌</a></li>
+      <li><a href="#utils-device">设备绑定与网卡</a></li>
+      <li><a href="#utils-audit">访问记录与告警</a></li>
+      <li><a href="#utils-doctor">自检 doctor</a></li>
+      <li><a href="#admin-account">管理员账号</a></li>
+      <li><a href="#console">网页管理台</a></li>
+    </ol></li>
+  <li><a href="#client">客户端部署</a>
+    <ol>
+      <li><a href="#client-get">取得客户端</a></li>
+      <li><a href="#client-win">Windows 安装</a></li>
+      <li><a href="#client-mac">macOS 安装</a></li>
+      <li><a href="#wizard">首次向导</a></li>
+      <li><a href="#client-network">之后修改服务器：设置 › 网络</a></li>
+      <li><a href="#client-batch">批量部署</a></li>
+      <li><a href="#client-ca">私有 CA 下客户端如何信任</a></li>
+      <li><a href="#client-files">客户端文件位置</a></li>
+      <li><a href="#client-linux">Linux（Ubuntu）安装</a></li>
+    </ol></li>
+  <li><a href="#updates">客户端更新分发</a>
+    <ol>
+      <li><a href="#upd-principle">原理</a></li>
+      <li><a href="#upd-key">发布密钥与签名工具</a></li>
+      <li><a href="#upd-add">发布一个版本</a></li>
+      <li><a href="#upd-channel">渠道与灰度</a></li>
+      <li><a href="#upd-promote">测试版转正式</a></li>
+      <li><a href="#upd-renew">清单有效期与续期</a></li>
+      <li><a href="#upd-manage">撤回、状态与自动清理</a></li>
+      <li><a href="#upd-client">设备什么时候升级</a></li>
+    </ol></li>
+  <li><a href="#maint">日常维护</a>
+    <ol>
+      <li><a href="#svc">服务管理</a></li>
+      <li><a href="#logs">日志</a></li>
+      <li><a href="#backup">备份</a></li>
+      <li><a href="#restore">恢复</a></li>
+      <li><a href="#upgrade">升级服务端</a></li>
+      <li><a href="#rollback">回滚</a></li>
+      <li><a href="#cert-renew">证书续期</a></li>
+      <li><a href="#key-change">更换服务器公钥的影响</a></li>
+      <li><a href="#monitor">监控与健康检查</a></li>
+      <li><a href="#checklist">定期检查清单</a></li>
+    </ol></li>
+  <li><a href="#trouble">故障排查</a></li>
+  <li><a href="#appendix">安全建议与附录</a>
+    <ol>
+      <li><a href="#security">安全建议</a></li>
+      <li><a href="#app-ports">附录 A　端口速查</a></li>
+      <li><a href="#app-files">附录 B　文件与目录速查</a></li>
+      <li><a href="#app-env">附录 C　环境变量速查</a></li>
+      <li><a href="#app-cmd">附录 D　命令速查</a></li>
+    </ol></li>
+</ol>
+</nav>
+
+<div class="note"><b>约定</b>本文中的 <code>rd.example.com</code> 代表你的服务器域名，<code>203.0.113.10</code> 代表服务器公网地址，<code>192.168.1.10</code> 代表服务器内网地址，<code>&lt;服务器公钥&gt;</code>、<code>&lt;发布公钥&gt;</code> 等尖括号内容要换成你自己的值。命令前没有 <code>sudo</code> 的，按“以 root 运行”理解，或自行加上 <code>sudo</code>。</div>
+
+<div class="note"><b>关于端口</b>服务端所有端口都由一个<b>基准端口 P</b> 派生。程序和 <code>install.sh</code> 不指定时 P = <b>21116</b>（与上游 RustDesk 相同，派生端口为 21114–21120）。本文的示例统一用 <b>P = 41116</b>（派生端口 41114–41120），以提醒你：<b>只要不是 21116，客户端里填服务器地址时就必须带上端口</b>（<code>rd.example.com:41116</code>）。换算关系见 <a href="#ports">1.3 节</a>。</div>
+
+<!-- ============================================================ 1 -->
+<h2 id="overview">1. 系统概述</h2>
+
+<p>QuickRemoteDesk 是一套自建服务器的 Windows / macOS / Linux 远程桌面系统，基于开源的 RustDesk 及其服务端修改而来，按 AGPL-3.0 发布。它<b>不内置任何公共服务器</b>：客户端第一次启动时必须填写你自己部署的服务器。</p>
+
+<h3 id="components">1.1 组件</h3>
+
+<table>
+<tr><th>组件</th><th>运行在</th><th>作用</th></tr>
+<tr><td><b>QRDesk</b>（客户端）</td><td>每台 Windows / macOS / Ubuntu 电脑</td><td>同一个程序既是控制端也是被控端。安装后在后台以服务运行，负责被控、自动更新、注销与安全重启等需要高权限的操作</td></tr>
+<tr><td><b>QRDeskServer</b></td><td>服务器</td><td>信令服务器：设备 ID 注册、打洞协调、中继调度；同时提供账号与设备 API（HTTPS）和网页管理台</td></tr>
+<tr><td><b>QRDeskRelay</b></td><td>服务器（通常与 QRDeskServer 同机；也可以在其他主机上再加几台，见 <a href="#relay-register">4.8 节</a>）</td><td>中继：两台设备无法直连时转发会话数据（TCP、WebSocket、UDP/KCP）。只转发密文</td></tr>
+<tr><td><b>QRDesk-utils</b></td><td>服务器本机</td><td>管理命令行：账号、登录令牌、设备绑定、访问记录、版本发布、备份、自检</td></tr>
+<tr><td><b>qrd-sign.py</b>（可选）</td><td>管理员自己的电脑（离线）</td><td>给客户端更新包签名的工具（源码仓库 <code>release-tools/</code> 下）。只在使用自动更新时需要</td></tr>
+</table>
+
+<figure>
+<svg viewBox="0 0 900 470" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="14">
+  <defs>
+    <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1A66E0"/></marker>
+    <marker id="a1g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a94a6"/></marker>
+  </defs>
+  <!-- server box -->
+  <rect x="300" y="20" width="300" height="250" rx="12" fill="#E8F0FE" stroke="#1A66E0" stroke-width="1.5"/>
+  <text x="450" y="44" text-anchor="middle" font-weight="700" fill="#1A66E0">服务器（Linux + systemd）</text>
+  <rect x="320" y="60" width="260" height="78" rx="8" fill="#fff" stroke="#1A66E0"/>
+  <text x="450" y="82" text-anchor="middle" font-weight="600">QRDeskServer</text>
+  <text x="450" y="102" text-anchor="middle" font-size="12" fill="#5d6676">信令 · 打洞协调 · 中继调度</text>
+  <text x="450" y="120" text-anchor="middle" font-size="12" fill="#5d6676">账号与设备 API（HTTPS）· 网页管理台</text>
+  <rect x="320" y="148" width="125" height="52" rx="8" fill="#fff" stroke="#1A66E0"/>
+  <text x="382" y="170" text-anchor="middle" font-weight="600">QRDeskRelay</text>
+  <text x="382" y="189" text-anchor="middle" font-size="12" fill="#5d6676">中继（只见密文）</text>
+  <rect x="455" y="148" width="125" height="52" rx="8" fill="#fff" stroke="#8a94a6"/>
+  <text x="517" y="170" text-anchor="middle" font-weight="600">QRDesk-utils</text>
+  <text x="517" y="189" text-anchor="middle" font-size="12" fill="#5d6676">本机管理命令</text>
+  <rect x="320" y="210" width="260" height="46" rx="8" fill="#fff" stroke="#cfd5de"/>
+  <text x="450" y="230" text-anchor="middle" font-size="12">data/：SQLite 数据库 · 服务器密钥</text>
+  <text x="450" y="247" text-anchor="middle" font-size="12">id_ed25519 · 版本文件 releases/</text>
+  <!-- clients -->
+  <rect x="20" y="300" width="230" height="110" rx="12" fill="#fff" stroke="#1A66E0" stroke-width="1.5"/>
+  <text x="135" y="326" text-anchor="middle" font-weight="700">QRDesk（控制端）</text>
+  <text x="135" y="348" text-anchor="middle" font-size="12" fill="#5d6676">Windows / macOS / Linux</text>
+  <text x="135" y="368" text-anchor="middle" font-size="12" fill="#5d6676">填写：服务器地址 + 服务器公钥</text>
+  <rect x="650" y="300" width="230" height="110" rx="12" fill="#fff" stroke="#1A66E0" stroke-width="1.5"/>
+  <text x="765" y="326" text-anchor="middle" font-weight="700">QRDesk（被控端）</text>
+  <text x="765" y="348" text-anchor="middle" font-size="12" fill="#5d6676">Windows / macOS / Linux</text>
+  <text x="765" y="368" text-anchor="middle" font-size="12" fill="#5d6676">后台服务常驻，向服务器注册</text>
+  <!-- admin -->
+  <rect x="650" y="30" width="230" height="70" rx="12" fill="#fff" stroke="#8a94a6"/>
+  <text x="765" y="58" text-anchor="middle" font-weight="600">管理员浏览器</text>
+  <text x="765" y="80" text-anchor="middle" font-size="12" fill="#5d6676">https://…:P+4/admin/（默认关闭）</text>
+  <rect x="20" y="30" width="230" height="70" rx="12" fill="#fff" stroke="#8a94a6" stroke-dasharray="5 4"/>
+  <text x="135" y="58" text-anchor="middle" font-weight="600">签名电脑（离线）</text>
+  <text x="135" y="80" text-anchor="middle" font-size="12" fill="#5d6676">发布私钥 · qrd-sign.py</text>
+  <!-- arrows -->
+  <line x1="200" y1="300" x2="330" y2="200" stroke="#1A66E0" stroke-width="1.5" marker-end="url(#a1)"/>
+  <line x1="700" y1="300" x2="570" y2="200" stroke="#1A66E0" stroke-width="1.5" marker-end="url(#a1)"/>
+  <text x="190" y="250" font-size="12" fill="#1A66E0">注册 / 信令 / API</text>
+  <text x="625" y="250" font-size="12" fill="#1A66E0">注册 / 信令 / API</text>
+  <line x1="250" y1="385" x2="650" y2="385" stroke="#166534" stroke-width="2.2" marker-end="url(#a1)" marker-start="url(#a1)"/>
+  <text x="450" y="378" text-anchor="middle" font-size="13" fill="#166534" font-weight="600">首选：直连（打洞 / 私网 / IPv6），端到端加密</text>
+  <path d="M250,405 C330,450 360,300 382,200" fill="none" stroke="#b45309" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <path d="M650,405 C570,450 400,300 382,200" fill="none" stroke="#b45309" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="450" y="455" text-anchor="middle" font-size="12" fill="#b45309">直连不成时：经 QRDeskRelay 中继（仍是端到端加密的密文）</text>
+  <line x1="650" y1="65" x2="600" y2="80" stroke="#8a94a6" stroke-width="1.5" marker-end="url(#a1g)"/>
+  <line x1="250" y1="65" x2="300" y2="90" stroke="#8a94a6" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#a1g)"/>
+  <text x="135" y="118" text-anchor="middle" font-size="11" fill="#5d6676">签名后的安装包 → 服务器</text>
+</svg>
+<figcaption>图 1　系统组成与数据流</figcaption>
+</figure>
+
+<h3 id="how-it-works">1.2 工作原理</h3>
+
+<h4>注册与信令</h4>
+<p>每台装好的 QRDesk 都会用 UDP 向 QRDeskServer 的基准端口 P 注册（屏蔽 UDP 的网络可在客户端开“禁用 UDP”改用 TCP），注册时带上本设备的公钥。控制端输入对方 ID 发起连接时，请求里带着<b>服务器公钥</b>（客户端里填的 Key）；与服务器不匹配的请求一律被拒绝。服务器判断两端的 NAT 类型、是否在同一局域网，然后通知被控端。</p>
+
+<h4>打洞直连、私网直连与 IPv6</h4>
+<p>收到通知后，双方同时尝试几条路径：</p>
+<ul>
+  <li><b>打洞直连</b>：经 UDP（KCP）或 TCP 穿越双方的 NAT。服务器端由 <code>UDP_PUNCH</code> 控制，默认开启。</li>
+  <li><b>私网候选</b>：双方网卡在同一局域网或同一 VPN 网段时，直接连对方的私网地址。</li>
+  <li><b>IPv6 直连</b>：两端都有公网 IPv6 时，即使 IPv4 只能走中继，也能经 IPv6 直连。服务器只负责转发双方的全球单播 IPv6 地址（<code>QRD_IPV6_PUNCH</code>，默认开启），服务器本身<b>不需要</b> IPv6。客户端不访问任何第三方 STUN 服务器。</li>
+</ul>
+<p>先完成加密握手的路径胜出。会话开始后，控制端还会在后台寻找更好的路径（例如同一局域网的直连），在会话中途无缝切换；这一机制只在客户端之间进行，服务器与中继不参与。</p>
+
+<h4>中继</h4>
+<p>直连都不成功时，控制端请求 QRDeskServer 安排中继：服务器通知被控端连接 QRDeskRelay，两端在中继上配对。中继支持 TCP 和 UDP（KCP，可选前向纠错）；UDP 不通时自动退回 TCP。中继只接受带正确服务器公钥的配对请求。QRDeskServer 只会让被控端去连<b>中继名单</b>里的中继（启动参数 <code>-r</code> 加上网页管理台“中继”页里的中继），不接受请求方自带的其他中继地址。名单里有多台中继时，客户端各自测量到每台中继的延迟，服务器选两端延迟之和最小的一台，连不上时主控端自动换下一台（见 <a href="#relays">4.7 节</a>）。</p>
+
+<h4>端到端加密</h4>
+<p>会话内容用双方公钥协商的会话密钥端到端加密，信令服务器和中继只转发密文。</p>
+
+<figure>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13">
+  <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1A66E0"/></marker></defs>
+  <text x="120" y="24" text-anchor="middle" font-weight="700">控制端</text>
+  <text x="450" y="24" text-anchor="middle" font-weight="700">QRDeskServer</text>
+  <text x="780" y="24" text-anchor="middle" font-weight="700">被控端</text>
+  <line x1="120" y1="34" x2="120" y2="290" stroke="#cfd5de" stroke-width="2"/>
+  <line x1="450" y1="34" x2="450" y2="290" stroke="#cfd5de" stroke-width="2"/>
+  <line x1="780" y1="34" x2="780" y2="290" stroke="#cfd5de" stroke-width="2"/>
+  <line x1="780" y1="56" x2="455" y2="56" stroke="#8a94a6" stroke-dasharray="4 3" marker-end="url(#a2)"/>
+  <text x="615" y="50" text-anchor="middle" font-size="12" fill="#5d6676">① 注册（UDP P，带设备公钥），定期保持</text>
+  <line x1="120" y1="96" x2="445" y2="96" stroke="#1A66E0" stroke-width="1.5" marker-end="url(#a2)"/>
+  <text x="285" y="90" text-anchor="middle" font-size="12">② 连接请求：对方 ID + 服务器公钥</text>
+  <line x1="450" y1="126" x2="775" y2="126" stroke="#1A66E0" stroke-width="1.5" marker-end="url(#a2)"/>
+  <text x="615" y="120" text-anchor="middle" font-size="12">③ 转告：对方地址、NAT 类型、中继地址</text>
+  <line x1="120" y1="170" x2="775" y2="170" stroke="#166534" stroke-width="2.2" marker-end="url(#a2)"/>
+  <text x="450" y="162" text-anchor="middle" font-size="12" fill="#166534" font-weight="600">④ 并行尝试：打洞直连 · 私网候选 · IPv6 直连</text>
+  <rect x="380" y="200" width="140" height="34" rx="6" fill="#fff7e6" stroke="#b45309"/>
+  <text x="450" y="222" text-anchor="middle" fill="#b45309" font-weight="600">QRDeskRelay（P+1）</text>
+  <line x1="120" y1="217" x2="378" y2="217" stroke="#b45309" stroke-dasharray="6 4" stroke-width="1.5"/>
+  <line x1="522" y1="217" x2="780" y2="217" stroke="#b45309" stroke-dasharray="6 4" stroke-width="1.5"/>
+  <text x="450" y="256" text-anchor="middle" font-size="12" fill="#b45309">⑤ 直连不成：两端各自连中继配对（TCP，或 UDP/KCP）</text>
+  <text x="450" y="282" text-anchor="middle" font-size="12" fill="#5d6676">先完成加密握手的路径胜出；会话中仍会在后台择优切换</text>
+</svg>
+<figcaption>图 2　建立一次连接的过程</figcaption>
+</figure>
+
+<h4>HTTPS API 与网页管理台</h4>
+<p>QRDeskServer 在 P+4 端口用 HTTPS 提供账号与设备 API：登录、我的设备、访问记录、告警推送设置、远程唤醒、版本检查等。服务器可以同时挂两张证书，按客户端在 TLS 握手里报出的主机名（SNI）挑选：用域名连接、且域名被 CA 证书覆盖时给 CA 证书，客户端按<b>域名</b>校验；用 IP 连接时给服务器自动生成的 <b>Key 绑定证书</b>，客户端用填写的 <b>Key</b> 校验（见 <a href="#tls">2.4 节</a>）。所以服务器地址填域名或 IP 都能使用账号功能，填 IP 时必须填 Key。此外服务器对每个 API 回答都用服务器私钥签名，客户端用配置里的服务器公钥验证——即使有人拿到了合法证书做中间人，也伪造不了回答。</p>
+<p>明文 HTTP API（P−2 端口）默认关闭。网页管理台挂在同一个 HTTPS 端口的 <code>/admin/</code> 下，默认关闭，开启后默认也只允许服务器本机访问，可以把局域网地址加进白名单（见 <a href="#console">5.9 节</a>）。</p>
+<h4>服务端 DDNS</h4>
+<p>服务器的公网地址会变（动态 IPv4、会变的 IPv6 前缀）时，QRDeskServer 可以自己维护域名的 A / AAAA 记录，设置方式与 ddns-go 基本一致，在网页管理台里配置（见 <a href="#ddns">4.6 节</a>）。</p>
+
+<h4>账号与设备名单</h4>
+<p>服务器自带账号系统。客户端登录账号后，本设备自动绑定到该账号：</p>
+<ul>
+  <li>同一账号的设备会自动出现在客户端的“我的设备”里；</li>
+  <li>同一账号的设备之间<b>免密连接</b>：控制端在连接请求里附一次性证明（绑定目标设备、120 秒内有效、只能用一次），被控端还会核对请求方设备私钥的签名；被控端的提示窗照样弹出并标明“同账号”；</li>
+  <li>设备的访问记录、告警推送按账号归属。</li>
+</ul>
+<p>管理员可以用 QRDesk-utils 或网页管理台建账号、绑定 / 解绑设备、注销登录。</p>
+
+<h4>客户端自动更新</h4>
+<p>每个更新包都附一份用<b>离线发布私钥</b>签名的清单。客户端在编译时内置对应的发布公钥，只安装签名有效、产品为 QRDesk、build 号更高的版本。服务器只负责存储和分发：即使服务器被攻破，也只能扣住更新，不能让客户端装任何未签名的东西。版本分为正式（stable）和测试（test）两个渠道，可以先让少数设备试用。详见 <a href="#updates">第 7 章</a>。</p>
+
+<h3 id="ports">1.3 端口</h3>
+
+<p>QRDeskServer 用 <code>-p P</code> 指定基准端口，其余端口由它派生，<b>不能分别指定</b>（HTTPS 端口例外，可用 <code>QRD_TLS_PORT</code> 改）。QRDeskRelay 用自己的 <code>-p</code> 指定中继端口，安装脚本把它设为 P+1。</p>
+
+<table>
+<tr><th>端口</th><th>默认（P=21116）</th><th>本文示例（P=41116）</th><th>协议</th><th>进程</th><th>用途</th><th>是否对外</th></tr>
+<tr><td>P−2</td><td>21114</td><td>41114</td><td>TCP</td><td>QRDeskServer</td><td>明文 HTTP API，<b>默认关闭</b>（<code>QRD_PLAIN_API=off</code>）</td><td>默认不监听；开启后才需要放行</td></tr>
+<tr><td>P−1</td><td>21115</td><td>41115</td><td>TCP</td><td>QRDeskServer</td><td>NAT 类型探测</td><td>对外</td></tr>
+<tr><td>P</td><td>21116</td><td>41116</td><td>TCP + UDP</td><td>QRDeskServer</td><td>ID 注册、信令、打洞</td><td>对外（TCP 与 UDP 都要）</td></tr>
+<tr><td>P+1</td><td>21117</td><td>41117</td><td>TCP + UDP</td><td>QRDeskRelay</td><td>中继；UDP 上是 KCP</td><td>对外（TCP 与 UDP 都要）</td></tr>
+<tr><td>P+2</td><td>21118</td><td>41118</td><td>TCP</td><td>QRDeskServer</td><td>WebSocket 信令</td><td><b>不要</b>对外</td></tr>
+<tr><td>P+3</td><td>21119</td><td>41119</td><td>TCP</td><td>QRDeskRelay</td><td>WebSocket 中继（默认不监听，<code>QRD_RELAY_WS=Y</code> 才开）</td><td><b>不要</b>对外</td></tr>
+<tr><td>P+4</td><td>21120</td><td>41120</td><td>TCP</td><td>QRDeskServer</td><td>账号与设备 API（HTTPS）、网页管理台 <code>/admin/</code></td><td>对外（管理台另有来源限制）</td></tr>
+</table>
+
+<figure>
+<svg viewBox="0 0 900 330" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13">
+  <rect x="10" y="10" width="200" height="310" rx="10" fill="#fff" stroke="#cfd5de"/>
+  <text x="110" y="36" text-anchor="middle" font-weight="700">互联网 / 客户端</text>
+  <text x="110" y="70" text-anchor="middle" font-size="12" fill="#5d6676">QRDesk 客户端</text>
+  <text x="110" y="250" text-anchor="middle" font-size="12" fill="#5d6676">管理员浏览器</text>
+  <text x="110" y="268" text-anchor="middle" font-size="11" fill="#5d6676">（需在允许的网段内）</text>
+  <rect x="250" y="10" width="120" height="310" rx="10" fill="#E8F0FE" stroke="#1A66E0"/>
+  <text x="310" y="36" text-anchor="middle" font-weight="700" fill="#1A66E0">防火墙</text>
+  <text x="310" y="56" text-anchor="middle" font-size="11" fill="#1A66E0">/ 路由器转发</text>
+  <rect x="410" y="10" width="480" height="310" rx="10" fill="#fff" stroke="#1A66E0"/>
+  <text x="650" y="28" text-anchor="middle" font-weight="700">服务器</text>
+  <g font-size="12">
+    <rect x="430" y="52" width="200" height="30" rx="6" fill="#E8F0FE" stroke="#1A66E0"/><text x="530" y="72" text-anchor="middle">P−1 TCP　NAT 探测</text>
+    <rect x="430" y="90" width="200" height="30" rx="6" fill="#E8F0FE" stroke="#1A66E0"/><text x="530" y="110" text-anchor="middle">P TCP+UDP　注册 / 信令</text>
+    <rect x="430" y="128" width="200" height="30" rx="6" fill="#E8F0FE" stroke="#1A66E0"/><text x="530" y="148" text-anchor="middle">P+4 TCP　HTTPS API</text>
+    <rect x="430" y="166" width="200" height="30" rx="6" fill="#f6f7f9" stroke="#8a94a6" stroke-dasharray="4 3"/><text x="530" y="186" text-anchor="middle" fill="#5d6676">P−2 TCP　明文 API（默认关）</text>
+    <rect x="430" y="204" width="200" height="30" rx="6" fill="#fff7e6" stroke="#b45309"/><text x="530" y="224" text-anchor="middle">P+2 TCP　WS 信令（仅本机/内网）</text>
+    <text x="530" y="47" text-anchor="middle" font-weight="600">QRDeskServer</text>
+    <rect x="660" y="90" width="210" height="30" rx="6" fill="#E8F0FE" stroke="#1A66E0"/><text x="765" y="110" text-anchor="middle">P+1 TCP+UDP　中继</text>
+    <rect x="660" y="128" width="210" height="30" rx="6" fill="#fff7e6" stroke="#b45309"/><text x="765" y="148" text-anchor="middle">P+3 TCP　WS 中继（仅本机/内网）</text>
+    <text x="765" y="80" text-anchor="middle" font-weight="600">QRDeskRelay</text>
+    <rect x="430" y="250" width="440" height="56" rx="6" fill="#fff" stroke="#cfd5de"/>
+    <text x="650" y="272" text-anchor="middle">网页管理台 = P+4 上的 /admin/，默认关闭；开启后默认只允许 127.0.0.1</text>
+    <text x="650" y="292" text-anchor="middle" fill="#5d6676">内网访问：管理台白名单或 QRD_ADMIN_WEB_ALLOW</text>
+  </g>
+  <g stroke="#1A66E0" stroke-width="1.5">
+    <line x1="160" y1="67" x2="428" y2="67"/><line x1="160" y1="105" x2="428" y2="105"/><line x1="160" y1="143" x2="428" y2="143"/>
+    <path d="M160,95 C300,95 300,80 400,80 L640,80 L640,105 L658,105" fill="none"/>
+  </g>
+  <line x1="160" y1="255" x2="428" y2="160" stroke="#8a94a6" stroke-dasharray="4 3"/>
+  <g stroke="#b45309" stroke-width="2"><line x1="300" y1="210" x2="320" y2="230"/><line x1="320" y1="210" x2="300" y2="230"/></g>
+  <text x="310" y="250" text-anchor="middle" font-size="11" fill="#b45309">P+2 / P+3 / P−2</text>
+  <text x="310" y="265" text-anchor="middle" font-size="11" fill="#b45309">不放行</text>
+</svg>
+<figcaption>图 3　端口与放行关系（P 为基准端口）</figcaption>
+</figure>
+
+<div class="warn"><b>注意</b>WebSocket 端口 P+2 / P+3 只给本机或内网的反向代理（WSS）使用，不要直接暴露到互联网；代理的地址还必须写进 <code>TRUSTED_PROXIES</code>，服务器才会采信 <code>X-Real-IP</code> / <code>X-Forwarded-For</code> 头。QRDesk 客户端默认不使用 WebSocket；P+3 的 WebSocket 中继默认根本不监听，设 <code>QRD_RELAY_WS=Y</code> 才开。</div>
+<div class="note"><b>客户端上的两个端口</b>客户端（被控端）自己也可能监听两个端口，与服务器无关，也不需要在服务器上放行：TCP 21121 是不经服务器的<b>加密局域网连接</b>（局域网模式下默认开启，服务器模式下默认关）；TCP 21118 是上游继承的<b>IP 直接访问</b>（明文，默认关）。客户端的 21118 与服务器默认端口里的 P+2（21118，WebSocket 信令）只是数字相同，是不同机器上的不同端口。两者的用法与注意事项见《用户手册》4.8、4.9 节。</div>
+
+<h3 id="platforms">1.4 支持的平台</h3>
+<table>
+<tr><th>平台</th><th>状态</th></tr>
+<tr><td>Windows 10 / 11（x64）</td><td>支持、经过测试</td></tr>
+<tr><td>macOS 12.3 及以上（Apple Silicon）</td><td>支持、经过测试；Intel Mac 未测试</td></tr>
+<tr><td>Ubuntu 24.04 / 26.04（x86_64，GNOME Wayland）</td><td>支持、经过测试；其他发行版、桌面环境和 X11 会话未测试</td></tr>
+<tr><td>Android、iOS 客户端</td><td>暂不提供</td></tr>
+<tr><td>服务端</td><td>Linux x86_64 + systemd（在 Ubuntu 22.04 / 24.04 上测试）</td></tr>
+</table>
+
+<!-- ============================================================ 2 -->
+<h2 id="prepare">2. 部署前准备</h2>
+
+<h3 id="server-req">2.1 服务器要求</h3>
+<table>
+<tr><th>项目</th><th>要求与建议</th></tr>
+<tr><td>操作系统</td><td>Linux x86_64，使用 systemd。安装脚本与本文命令按 Ubuntu 22.04 / 24.04 编写</td></tr>
+<tr><td>网络</td><td>一个公网 IPv4 地址（或能做端口转发的路由器后面）。地址最好固定；会变时（动态 IPv4、会变的 IPv6 前缀）用服务端内置的 DDNS 让域名跟着地址走（<a href="#ddns">4.6 节</a>）。服务器本身不需要 IPv6</td></tr>
+<tr><td>CPU / 内存</td><td>信令与 API 负载很轻，本文不给固定的配置下限。systemd 单元给 QRDeskServer、QRDeskRelay 各设了 <code>MemoryMax=1G</code> 的上限，单元文件的注释说明这“远高于正常用量”。上线后可以用 <code>systemctl status</code> 的 Memory 行观察实际用量（见 <a href="#monitor">8.9 节</a>）</td></tr>
+<tr><td>带宽</td><td>只有走中继的会话消耗服务器带宽。中继要把数据收进来再发出去，所以一路中继会话大约占用<b>上行与下行各一份会话码率</b>。估算方法：同时走中继的会话数 × 单路码率。单路码率可在客户端会话的连接面板里看到（随画面内容和画质设置变化）。中继自带上限：单连接默认 128 Mb/s、全部中继合计默认 1024 Mb/s（<code>SINGLE_BANDWIDTH</code>、<code>TOTAL_BANDWIDTH</code>）</td></tr>
+<tr><td>磁盘</td><td>数据库与日志很小；版本分发会保存安装包（每个平台每个渠道保留最近 3 个版本）；加密备份默认保留 14 份。预留几 GB 足够</td></tr>
+<tr><td>软件</td><td><code>logrotate</code>（日志轮转）；<code>age</code>（加密备份用，可选）；编译需要的工具见 <a href="#build-server">3.1 节</a></td></tr>
+<tr><td>时间同步</td><td>请启用 NTP。设备签名请求的时间戳偏差不能超过 300 秒，客户端的“测试连接”在时钟相差超过 5 分钟时会报错</td></tr>
+</table>
+
+<h3 id="dns">2.2 域名与 DNS</h3>
+<p>域名是可选的：没有域名时，客户端直接填服务器 IP（如 <code>192.168.1.10</code>）和 Key 即可，跳过本节。用域名的好处是浏览器打开管理台不报证书警告，服务器换地址时客户端不用改。</p>
+<ol class="steps">
+  <li>准备一个域名，例如 <code>rd.example.com</code>，在 DNS 里加一条 A 记录指向服务器公网地址 <code>203.0.113.10</code>。</li>
+  <li>如果内网设备也用同一个域名访问服务器，而路由器不支持回环（hairpin）NAT，可以在内网 DNS 里把同一个域名解析到服务器内网地址 <code>192.168.1.10</code>（分离解析）。</li>
+  <li>确认解析生效：<pre><code>dig +short rd.example.com</code></pre></li>
+</ol>
+<div class="tip"><b>地址会变时</b>不必另装 DDNS 工具：QRDeskServer 内置 DDNS，支持阿里云、DNSPod（腾讯云）、Cloudflare、华为云，可以自动维护 A（IPv4）和 AAAA（IPv6）记录，见 <a href="#ddns">4.6 节</a>。</div>
+<div class="warn"><b>只用 IP 时必须填 Key</b>客户端用 IP 连接账号 API 时拿到的是 Key 绑定证书，靠客户端里填的 Key 认证；不填 Key 时证书校验一律失败，登录、我的设备、访问记录、自动更新等账号功能都不可用。Key 填错时“测试连接”会报“服务器证书绑定的是另一个 Key”。</div>
+
+<h3 id="firewall">2.3 防火墙与端口转发</h3>
+
+<p>以下按本文示例 P = 41116 列出。用默认端口时把 411xx 换成 211xx。</p>
+
+<table>
+<tr><th>协议</th><th>端口</th><th>用途</th><th>要不要对外放行</th></tr>
+<tr><td>TCP</td><td>41115–41117</td><td>NAT 探测、信令、中继</td><td><b>要</b></td></tr>
+<tr><td>TCP</td><td>41120</td><td>HTTPS API、网页管理台</td><td><b>要</b></td></tr>
+<tr><td>UDP</td><td>41116–41117</td><td>注册与打洞、UDP 中继</td><td><b>要</b>（中继 UDP 不通时会退回 TCP，但更慢）</td></tr>
+<tr><td>TCP</td><td>41114</td><td>明文 HTTP API</td><td>默认不监听；只有设了 <code>QRD_PLAIN_API=updates|full</code> 才需要</td></tr>
+<tr><td>TCP</td><td>41118、41119</td><td>WebSocket 信令 / 中继</td><td><b>不要</b>对外放行</td></tr>
+</table>
+
+<p>ufw 示例：</p>
+<pre><code>sudo ufw allow 41115:41117/tcp
+sudo ufw allow 41120/tcp
+sudo ufw allow 41116:41117/udp
+# 只有开启了明文 API（QRD_PLAIN_API=updates|full）时才需要：
+# sudo ufw allow 41114/tcp</code></pre>
+
+<p>服务器在家庭或办公路由器后面时，在路由器上把上表中“要”的端口（TCP 与 UDP 分别）转发到服务器的内网地址 <code>192.168.1.10</code>，外部端口与内部端口保持相同。</p>
+
+<div class="tip"><b>提示</b><code>install.sh</code> 执行结束时会按你给的基准端口打印一份需要放行的端口清单（“Firewall:” 一行），可以直接对照。</div>
+<div class="note"><b>另外的中继主机与 DDNS</b>在其他主机上增加的中继（<a href="#relay-register">4.8 节</a>）要放行它自己的中继端口（TCP 与 UDP，例如 41117），而且不但客户端、<b>主服务器</b>也要能访问它：主服务器每 10 秒检查一次每台中继。中继报到是中继主动连主服务器的 HTTPS 端口（P+4），主服务器不需要为此另开端口。DDNS 只需要服务器能出站访问 DNS 服务商和查询网址（HTTPS）。</div>
+
+<h3 id="tls">2.4 TLS 证书</h3>
+
+<p>HTTPS API 有两种证书，服务器按客户端报出的主机名（SNI）挑选：</p>
+<ul>
+  <li><b>Key 绑定证书</b>（默认开启，<code>QRD_TLS_PINNED=N</code> 关闭）：服务器启动时在数据目录自动生成 <code>qrd-tls-pinned.crt</code> / <code>qrd-tls-pinned.key</code>（私钥 600），自签 ECDSA P-256，有效期 365 天，剩不到 30 天或与服务器密钥不再对应时自动换新，不用管理。证书里带一段服务器私钥 <code>id_ed25519</code> 的签名，填了正确 Key 的 QRDesk 客户端不管用 IP、内网名还是域名连接都认它。用 IP 连接（不发 SNI）或报出的名字不在 CA 证书里时，给的是这张。没有 CA 证书时，HTTPS 接口只用它，启动时立即开始监听。</li>
+  <li><b>CA 证书</b>（可选）：覆盖服务器域名，客户端用这个域名连接时给它；浏览器和按域名连接的客户端行为与以前相同。</li>
+</ul>
+<p>浏览器不认 Key 绑定证书，用 IP 打开管理台时会警告，处理办法见 <a href="#console">5.9 节</a>。下面说的都是可选的 CA 证书。证书与私钥放在：</p>
+<table>
+<tr><th>文件</th><th>内容</th><th>属主与权限</th></tr>
+<tr><td><code>/home/QRDServer/tls/fullchain.pem</code></td><td>证书链，叶证书在前</td><td>root:qrdesk 0644</td></tr>
+<tr><td><code>/home/QRDServer/tls/key.pem</code></td><td>私钥，支持 PKCS#8、RSA（PKCS#1）、SEC1 EC 三种格式</td><td>root:qrdesk 0640</td></tr>
+</table>
+<p>两条路线二选一：</p>
+
+<h4>路线一：公共 CA（推荐）</h4>
+<p>用 Let's Encrypt 等公共 CA 签发证书（例如用 acme.sh 或 certbot）。<b>从公开源码编译、未设 <code>QRD_API_CA</code> 的客户端只信任公共根证书</b>，所以这是最省事的做法。</p>
+<ul>
+  <li>续期后让服务重新加载证书：把 acme.sh 的 reloadcmd 设成 <code>systemctl reload QRDeskServer</code>（服务收到 SIGHUP 重新加载，不断开现有连接）。不设也可以：服务每 10 分钟检查一次证书文件是否变化。</li>
+  <li>签发证书时如果用 HTTP 验证，需要临时放行 80 端口；用 DNS 验证则不需要。这部分按你所用 ACME 工具的说明操作。</li>
+</ul>
+
+<h4>路线二：私有 CA</h4>
+<p>不想依赖公共 CA 时，可以自建一个只签你这一个域名的 CA。代价是：<b>客户端必须在编译时用 <code>QRD_API_CA</code> 内置这张 CA 证书</b>，而且内置后客户端<b>只信任</b>这张 CA（不再信任公共根证书）。更换 CA 意味着所有客户端都要重新编译、重新安装，务必提前规划。</p>
+<ol class="steps">
+  <li>在一台安全的电脑上（不是服务器）建 CA，用 nameConstraints 限定它只能为你的域名签证书：
+<pre><code>openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+openssl req -x509 -new -key ca.key -sha256 -days 3650 \
+  -subj "/CN=My QRDesk Private CA" \
+  -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -addext "nameConstraints=critical,permitted;DNS:rd.example.com" \
+  -addext "subjectKeyIdentifier=hash" \
+  -out ca.crt</code></pre>
+    <code>ca.key</code> 要离线保管并做加密备份；<code>ca.crt</code> 是公开的，用来编译客户端。</li>
+  <li>在服务器上生成服务器私钥和证书请求（私钥不离开服务器）：
+<pre><code>install -d -o root -g qrdesk -m 0750 /home/QRDServer/tls
+cd /home/QRDServer/tls
+openssl ecparam -name prime256v1 -genkey -noout -out key.pem
+chown root:qrdesk key.pem &amp;&amp; chmod 0640 key.pem
+openssl req -new -key key.pem -subj "/CN=rd.example.com" -out /tmp/server.csr</code></pre></li>
+  <li>把 <code>server.csr</code> 拷到 CA 电脑上签发（证书里要有 subjectAltName）：
+<pre><code>cat &gt; ext.cnf &lt;&lt;EOF
+basicConstraints=CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:rd.example.com
+authorityKeyIdentifier=keyid
+EOF
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key \
+  -set_serial 0x$(openssl rand -hex 16) -days 825 -sha256 \
+  -extfile ext.cnf -out server.crt
+cat server.crt ca.crt &gt; fullchain.pem
+openssl verify -CAfile ca.crt server.crt</code></pre></li>
+  <li>把 <code>fullchain.pem</code> 拷回服务器：
+<pre><code>install -o root -g qrdesk -m 0644 fullchain.pem /home/QRDServer/tls/
+systemctl reload QRDeskServer      # 服务已运行时</code></pre></li>
+  <li>用 <code>QRDesk-utils doctor --host rd.example.com --ca ca.crt</code> 核对证书能加载、覆盖域名、链到这张 CA（见 <a href="#utils-doctor">5.7 节</a>）。</li>
+</ol>
+<div class="note"><b>注意</b>账号接口证书剩 30、14、7、3、1、0 天时，服务器各给全部管理员推送一次告警 2001（需要管理员在客户端里配置了推送渠道）；网页管理台首页的证书卡片也会变黄 / 变红。到期前可以在管理台“系统 › 证书”里续签。私有 CA 签发的证书同样要记得在到期前重签。</div>
+
+<h3 id="secrets">2.5 密钥与秘密：谁保管什么</h3>
+<p>部署之前先想清楚以下几样东西放在哪里、谁能接触。它们泄露或丢失的后果各不相同：</p>
+<table>
+<tr><th>秘密</th><th>位置</th><th>泄露的后果</th><th>丢失的后果</th></tr>
+<tr><td>服务器私钥 <code>id_ed25519</code></td><td>服务器 <code>data/</code>（首次启动自动生成）；配置了备用 ID 服务器时，备用服务器上有同一把的副本（<a href="#backup-id">4.9 节</a>）</td><td>可冒充你的服务器</td><td>换新密钥后<b>每台客户端都要改 Key</b>（见 <a href="#key-change">8.8 节</a>）。务必备份</td></tr>
+<tr><td>TLS 私钥 <code>key.pem</code></td><td>服务器 <code>tls/</code></td><td>配合 DNS 劫持可冒充 HTTPS 接口（API 回答仍有服务器签名保护）</td><td>重新签发证书即可</td></tr>
+<tr><td>Key 绑定证书 <code>qrd-tls-pinned.crt</code> / <code>qrd-tls-pinned.key</code></td><td>服务器 <code>data/</code>（服务自动生成；私钥 0600）</td><td>私钥泄露时，配合流量劫持可冒充用 IP 连接时的 HTTPS 接口（API 回答仍有服务器签名保护）。删掉这两个文件再重启服务，就会换一张新的</td><td>无影响：下次启动（或每天的检查）时自动生成新的一张，只是 SHA-256 指纹随之改变，用 IP 打开管理台时要重新核对指纹（<a href="#console">5.9 节</a>）</td></tr>
+<tr><td>DDNS 服务商的 AccessKey Secret（若使用 DDNS）</td><td>数据库里加密保存，密钥是服务器 <code>data/secret.key</code>（0600，首次保存 Secret 时生成，已包含在加密备份里）</td><td>可修改该账号有权限的 DNS 记录。请在服务商处用只有 DNS 权限的子账号</td><td><code>secret.key</code> 丢失后已保存的 Secret 解不开，在管理台 DDNS 页重新填写即可</td></tr>
+<tr><td>中继报到令牌（若有中继报到）</td><td>中继主机的 drop-in（服务器只存哈希）</td><td>可以冒充这台中继报到，改变 <code>auto</code> 中继被分配的地址（会话内容仍端到端加密）</td><td>在管理台“中继”页点<span class="ui">换新令牌</span>，把新令牌写进中继主机</td></tr>
+<tr><td>私有 CA 私钥（若使用）</td><td>离线电脑，加密备份</td><td>可为你的域名签发任意证书</td><td>无法续签服务器证书，只能换 CA 并重编译全部客户端</td></tr>
+<tr><td>发布私钥（若用自动更新）</td><td>离线电脑或密码管理器，加密备份，<b>绝不放到服务器上</b></td><td>可向所有设备推送任意“更新”</td><td>无法再发布更新，只能用新公钥重编译并逐台手工重装客户端</td></tr>
+<tr><td>备份解密私钥（age identity）</td><td>离线保存，<b>绝不放到服务器上</b></td><td>可读取备份内容（含服务器私钥）</td><td>已有的备份全部无法解密</td></tr>
+<tr><td>管理员账号密码</td><td>管理员本人</td><td>可管理账号、设备、版本</td><td>用 <code>QRDesk-utils user passwd</code> 在服务器上重置</td></tr>
+</table>
+
+<!-- ============================================================ 3 -->
+<h2 id="install">3. 服务端安装</h2>
+
+<h3 id="build-server">3.1 从源码编译</h3>
+<p>服务端在 Linux 上编译。所需依赖：</p>
+<table>
+<tr><th>依赖</th><th>说明</th></tr>
+<tr><td>Rust</td><td>stable，1.75 及以上（用 rustup 安装）</td></tr>
+<tr><td>clang / libclang</td><td>KCP 的 bindgen 需要</td></tr>
+<tr><td>build-essential、pkg-config</td><td>常规编译工具</td></tr>
+</table>
+<pre><code>sudo apt install build-essential clang libclang-dev pkg-config
+curl https://sh.rustup.rs -sSf | sh
+cd server
+cargo test            # 可选：单元与接口测试
+cargo build --release
+ls target/release/QRDeskServer target/release/QRDeskRelay target/release/QRDesk-utils</code></pre>
+<ul>
+  <li>sqlx 在编译期按仓库里的 <code>server/db_v2.sqlite3</code>（只含表结构）校验 SQL，不需要连接真实数据库。</li>
+  <li>bindgen 找不到 libclang 时设 <code>LIBCLANG_PATH</code>（例如 <code>/usr/lib/llvm-18/lib</code>）；报找不到 <code>stddef.h</code> 时设 <code>KCP_SYS_EXTRA_HEADER_PATH</code> 为 gcc 的 include 目录（例如 <code>/usr/lib/gcc/x86_64-linux-gnu/13/include</code>）。</li>
+  <li>离线编译：先在联网机器上 <code>cargo vendor</code>，把 <code>vendor/</code> 和生成的 <code>.cargo/config.toml</code> 一起拷过去。</li>
+</ul>
+
+<h3 id="install-sh">3.2 install.sh 的参数</h3>
+<p>编译后用 <code>server/install.sh</code> 一键完成安装。必须以 root 在 <code>server/</code> 目录下运行：</p>
+<pre><code>cd server
+sudo ./install.sh --host rd.example.com --port 41116 \
+     --cert /path/fullchain.pem --key /path/key.pem</code></pre>
+
+<table>
+<tr><th>参数</th><th>默认</th><th>说明</th></tr>
+<tr><td><code>--host H</code></td><td>（必填）</td><td>服务器域名、IPv4 或 IPv6 地址（旧参数名 <code>--domain</code> 仍可用）。写进 QRDeskServer 单元的 <code>-r H:P+1</code>（下发给客户端的中继地址；IPv6 写成 <code>[2001:db8::10]:P+1</code>），以及结束时打印的提示</td></tr>
+<tr><td><code>--port P</code></td><td>21116</td><td>基准端口，范围 1026–65531。脚本把单元文件里的端口整体换算到 P−2…P+4</td></tr>
+<tr><td><code>--bin DIR</code></td><td><code>target/release</code></td><td>三个程序所在目录；缺任何一个就退出</td></tr>
+<tr><td><code>--cert F</code> <code>--key F</code></td><td>（无）</td><td>证书链与私钥，<b>必须一起给</b>。安装为 <code>tls/fullchain.pem</code>（0644）与 <code>tls/key.pem</code>（0640），属组 qrdesk。可选。不给且 <code>tls/</code> 里还没有证书时，脚本提示账号接口将使用 Key 绑定证书（浏览器会警告，核对 <code>doctor</code> 给出的指纹）；以后要用 CA 证书时再放进 <code>tls/</code></td></tr>
+<tr><td><code>--no-start</code></td><td></td><td>装好但不启用、不启动服务</td></tr>
+<tr><td><code>--restart-relay</code></td><td></td><td>升级时也重启正在运行的 QRDeskRelay（会断开所有中继会话，先确认没有会话）</td></tr>
+<tr><td><code>--dry-run</code></td><td></td><td>只打印将执行的命令，不改任何东西（不需要 root）</td></tr>
+<tr><td><code>-h</code>、<code>--help</code></td><td></td><td>显示用法</td></tr>
+</table>
+
+<div class="tip"><b>提示</b>第一次安装前先跑一遍 <code>sudo ./install.sh --host rd.example.com --port 41116 --dry-run</code>，确认它渲染出的 <code>ExecStart</code> 行里端口和地址正确。</div>
+
+<h3 id="install-sh-does">3.3 install.sh 做了什么</h3>
+<ol class="steps">
+  <li><b>服务账号</b>：没有 <code>qrdesk</code> 用户时创建系统账号（家目录 <code>/home/QRDServer</code>，shell 为 <code>/usr/sbin/nologin</code>，不能登录）。</li>
+  <li><b>目录与权限</b>：创建 <code>/home/QRDServer/{bin,data,tls,logs,backup}</code>，并设置下表的属主与权限；数据目录里已有服务器私钥 <code>id_ed25519</code> 时把它改回 0600（旧版按 umask 写成 0644），公钥 0644；预先创建四个日志文件并交给 qrdesk；<code>logs/</code> 目录本身归 root。日志目录里有符号链接或不是普通文件的东西时，脚本拒绝继续。</li>
+  <li><b>程序</b>：把三个程序以 root:root 0755 装进 <code>bin/</code>（用 <code>install</code>，正在运行的程序也能替换）；已有旧程序时先复制一份 <code>*.prev</code>（用于回滚）。</li>
+  <li><b>证书</b>：给了 <code>--cert/--key</code> 时安装到 <code>tls/</code>；没给时提示将使用 Key 绑定证书（由服务启动时生成，见 <a href="#tls">2.4 节</a>）。</li>
+  <li><b>systemd 单元</b>：把 <code>systemd/QRDeskServer.service</code>、<code>QRDeskRelay.service</code> 按地址和端口改写后写入 <code>/etc/systemd/system/</code>；安装 logrotate 规则 <code>/etc/logrotate.d/qrdeskserver</code>（每天轮转，单个文件超过 200 MB 时提前轮转），本机用 <code>logrotate.timer</code> 时再装 drop-in <code>/etc/systemd/system/logrotate.timer.d/qrdesk-hourly.conf</code>，让 logrotate 每小时检查一次（影响本机所有 logrotate 规则，但只有按大小的规则会多转）；安装备份单元 <code>qrdesk-backup.service</code>、<code>qrdesk-backup.timer</code> 和只读拉取脚本 <code>/usr/local/bin/qrdesk-backup-serve</code>（备份定时器<b>不启用</b>，需要先配置收件人公钥，见 <a href="#backup">8.3 节</a>）；然后 <code>systemctl daemon-reload</code>。</li>
+  <li><b>启动</b>（除非 <code>--no-start</code>）：<code>enable</code> 两个服务，重启 QRDeskServer；首次安装或带 <code>--restart-relay</code> 时才重启 QRDeskRelay；最后显示两个服务的状态。</li>
+  <li><b>打印后续步骤</b>：取服务器公钥、初始管理员密码、改密码、自检、防火墙端口清单、管理台和明文 API 的开关说明。</li>
+</ol>
+
+<table>
+<tr><th>路径</th><th>属主 / 权限</th><th>内容</th></tr>
+<tr><td><code>/home/QRDServer/</code></td><td>root:root</td><td>安装根目录（路径固定）</td></tr>
+<tr><td><code>bin/</code></td><td>root:root，程序 0755</td><td><code>QRDeskServer</code>、<code>QRDeskRelay</code>、<code>QRDesk-utils</code> 及其 <code>.prev</code></td></tr>
+<tr><td><code>data/</code></td><td>qrdesk:qrdesk 0750</td><td>两个服务的工作目录：数据库 <code>db_v2.sqlite3</code>（及 <code>-wal</code>/<code>-shm</code>）、服务器密钥 <code>id_ed25519</code> / <code>id_ed25519.pub</code>、<code>initial-admin-password</code>、<code>QRDeskServer.pid</code>、版本文件 <code>releases/</code>、可选的 <code>.env</code>、<code>release.pub</code>、<code>backup-recipients.txt</code>、<code>blacklist.txt</code> / <code>blocklist.txt</code></td></tr>
+<tr><td><code>tls/</code></td><td>root:qrdesk 0750</td><td><code>fullchain.pem</code>（0644）、<code>key.pem</code>（0640）</td></tr>
+<tr><td><code>logs/</code></td><td>root:qrdesk 0750</td><td><code>QRDeskServer.log</code> / <code>.error</code>、<code>QRDeskRelay.log</code> / <code>.error</code>（0640）</td></tr>
+<tr><td><code>backup/</code></td><td>qrdesk:qrdesk 0750</td><td>加密备份 <code>qrdesk-backup-*.tar.gz.age</code></td></tr>
+</table>
+
+<p>安装后的 QRDeskServer 单元关键行（P = 41116 时）：</p>
+<pre><code>ExecStart=/home/QRDServer/bin/QRDeskServer -p 41116 -r rd.example.com:41117 -k _
+ExecReload=/bin/kill -HUP $MAINPID
+WorkingDirectory=/home/QRDServer/data
+User=qrdesk
+Restart=always
+MemoryMax=1G
+TasksMax=1024</code></pre>
+<ul>
+  <li><code>-p</code>：基准端口。</li>
+  <li><code>-r</code>：本机中继的地址。它和管理台“中继”页里添加的中继一起组成<b>中继名单</b>：打洞失败时服务器从名单里挑一台交给双方，名单以外的中继一律拒绝（<a href="#relays">4.7 节</a>）。<code>-r</code> 和管理台都没有中继时，服务器不限制中继地址，并在启动时记一条警告。</li>
+  <li><code>-k _</code>：使用工作目录下的 <code>id_ed25519</code>（首次启动自动生成），并要求客户端持有匹配的公钥。QRDeskRelay 也用 <code>-k _</code>，只接受带正确公钥的配对。</li>
+</ul>
+
+<h3 id="manual-install">3.4 手工安装</h3>
+<p>不想用脚本时，手工完成与 3.3 节相同的步骤（以下命令在源码的 <code>server/</code> 目录下执行）：</p>
+<pre><code>sudo useradd --system --home /home/QRDServer --shell /usr/sbin/nologin qrdesk
+sudo mkdir -p /home/QRDServer/{bin,data,tls,logs,backup}
+sudo chown root:root /home/QRDServer /home/QRDServer/bin
+sudo install -o root -g root -m 0755 target/release/{QRDeskServer,QRDeskRelay,QRDesk-utils} /home/QRDServer/bin/
+sudo chown -R qrdesk:qrdesk /home/QRDServer/data /home/QRDServer/backup
+sudo chown root:qrdesk /home/QRDServer/logs &amp;&amp; sudo chmod 750 /home/QRDServer/logs
+sudo chmod 750 /home/QRDServer/data /home/QRDServer/backup
+sudo chown root:qrdesk /home/QRDServer/tls &amp;&amp; sudo chmod 750 /home/QRDServer/tls
+for f in QRDeskServer.log QRDeskServer.error QRDeskRelay.log QRDeskRelay.error; do
+  sudo install -o qrdesk -g qrdesk -m 0640 /dev/null /home/QRDServer/logs/$f
+done
+sudo cp systemd/QRDeskServer.service systemd/QRDeskRelay.service /etc/systemd/system/
+sudo nano /etc/systemd/system/QRDeskServer.service   # ExecStart 的 -p P 与 -r 域名或IP:P+1（IPv6 加方括号）
+sudo nano /etc/systemd/system/QRDeskRelay.service    # ExecStart 的 -p P+1
+sudo install -m 0644 systemd/qrdeskserver.logrotate /etc/logrotate.d/qrdeskserver
+# 让 logrotate 每小时检查一次，日志超过 200 MB 不必等到第二天才轮转
+sudo mkdir -p /etc/systemd/system/logrotate.timer.d
+sudo install -m 0644 systemd/logrotate-hourly.conf /etc/systemd/system/logrotate.timer.d/qrdesk-hourly.conf
+sudo systemctl daemon-reload
+sudo systemctl restart logrotate.timer
+sudo systemctl enable --now QRDeskServer QRDeskRelay</code></pre>
+<p>仓库里的单元文件写的是示例值（域名 <code>rd.example.com</code>、端口 41116 / 41117），手工安装时要改成你自己的。有域名证书时按 2.4 节放进 <code>tls/</code>；没有也能用（服务端启动时自动生成与 Key 绑定的证书，客户端凭 Key 核验）；备份单元见 8.3 节。</p>
+<div class="warn"><b>注意</b><code>logs/</code> 目录必须归 root、qrdesk 不可写：systemd 以 root 身份打开日志文件，目录若归服务账号，服务一旦被攻陷就能用链接让 root 写别的文件。</div>
+
+<h3 id="first-start">3.5 首次启动</h3>
+<p>QRDeskServer 第一次启动时会：</p>
+<ul>
+  <li>生成服务器密钥对 <code>data/id_ed25519</code>（私钥）和 <code>data/id_ed25519.pub</code>（公钥）；</li>
+  <li>创建数据库 <code>data/db_v2.sqlite3</code>，并建一个名为 <code>admin</code> 的管理员账号，随机 20 位初始密码写进 <code>data/initial-admin-password</code>（0600，日志里只记路径）。</li>
+</ul>
+<ol class="steps">
+  <li>取服务器公钥（客户端要填的 Key）：
+<pre><code>sudo cat /home/QRDServer/data/id_ed25519.pub; echo</code></pre>
+    启动日志里也有一行 <code>Key: …</code>：<code>grep "Key:" /home/QRDServer/logs/QRDeskServer.log</code>。</li>
+  <li>取初始管理员密码：
+<pre><code>sudo cat /home/QRDServer/data/initial-admin-password; echo</code></pre></li>
+  <li>立即修改管理员密码（交互输入两次，至少 10 位）；改完后初始密码文件自动删除：
+<pre><code>sudo -u qrdesk bash -c 'cd /home/QRDServer/data &amp;&amp; /home/QRDServer/bin/QRDesk-utils user passwd admin'</code></pre></li>
+</ol>
+<div class="note"><b>数据库保护</b>只有在“首次启动”（数据目录此前没被用过：没有 <code>id_ed25519</code>、没有 <code>-wal</code>/<code>-shm</code>、没有 <code>releases/</code>）或带 <code>--init</code>（或 <code>QRD_DB_INIT=Y</code>）启动时，服务才会新建数据库。用过的数据目录里数据库不见了，服务会报错停止，而不是悄悄从空库开始。</div>
+
+<h3 id="verify">3.6 验证服务正常</h3>
+<ol class="steps">
+  <li>服务状态：
+<pre><code>systemctl status QRDeskServer QRDeskRelay</code></pre></li>
+  <li>监听端口（P = 41116 时应看到 41115/tcp、41116/tcp+udp、41117/tcp+udp、41118/tcp、41120/tcp；设了 <code>QRD_RELAY_WS=Y</code> 时还有 41119/tcp）：
+<pre><code>sudo ss -lntup | grep -E 'QRDesk'</code></pre></li>
+  <li>启动日志：
+<pre><code>tail -50 /home/QRDServer/logs/QRDeskServer.log
+tail -50 /home/QRDServer/logs/QRDeskRelay.log
+cat /home/QRDServer/logs/QRDeskServer.error</code></pre>
+    QRDeskServer 日志里应有 <code>Listening on tcp/udp …</code>、<code>HTTPS API listening on …</code>；QRDeskRelay 日志里应有 <code>Listening on tcp :…</code> 和 <code>Listening on udp :… (KCP relay legs)</code>。</li>
+  <li>本机自检：
+<pre><code>sudo -u qrdesk bash -c 'cd /home/QRDServer/data &amp;&amp; /home/QRDServer/bin/QRDesk-utils doctor --host rd.example.com'</code></pre>
+    检查数据文件属主、默认管理员密码、初始密码文件是否还在、证书能否与私钥配对、是否过期或 30 天内到期、是否覆盖域名，Key 绑定证书是否与本服务器的密钥对应及其指纹，以及有没有连向上游厂商服务器的连接。<code>--host</code> 可以填 IP。用私有 CA 时加 <code>--ca /path/ca.crt</code>。</li>
+  <li>从外部检查 HTTPS 接口（在另一台电脑上）：
+<pre><code>curl https://rd.example.com:41120/api/health          # 应返回 ok
+# 私有 CA：curl --cacert ca.crt https://rd.example.com:41120/api/health</code></pre></li>
+  <li>最终验证：在一台客户端的首次向导里点<span class="ui">测试连接</span>，四项都应通过（见 <a href="#wizard">6.4 节</a>）。</li>
+</ol>
+
+<!-- ============================================================ 4 -->
+<h2 id="config">4. 服务端配置</h2>
+
+<h3 id="config-sources">4.1 配置从哪里来</h3>
+<p>QRDeskServer 的每个选项都可以从以下来源设置，优先级从高到低：</p>
+<ol>
+  <li>命令行参数（单元文件 <code>ExecStart</code> 里的 <code>-p</code>、<code>-r</code>、<code>-k</code> 等）；</li>
+  <li><code>-c/--config &lt;文件&gt;</code> 指定的 INI 文件；</li>
+  <li>工作目录（<code>/home/QRDServer/data</code>）下的 <code>.env</code> 文件（INI 格式，<code>名称=值</code>）；</li>
+  <li>进程环境变量（systemd 单元或 drop-in 的 <code>Environment=</code>）。</li>
+</ol>
+<p>QRDeskRelay 的优先级是：命令行 → <code>.env</code> → 进程环境变量。</p>
+<div class="warn"><b>例外</b>日志级别 <code>RUST_LOG</code> 在读取 <code>.env</code> 之前就已生效，所以只能放在进程环境变量里（systemd drop-in），写在 <code>.env</code> 里无效。</div>
+<p>本文推荐统一用 <b>systemd drop-in</b> 设置：升级时 <code>install.sh</code> 会重写单元文件本体，但不会碰 drop-in 和 <code>.env</code>。</p>
+
+<h3 id="dropin">4.2 用 systemd drop-in 设置环境变量</h3>
+<ol class="steps">
+  <li>创建 drop-in（文件名任意，以 <code>.conf</code> 结尾）：
+<pre><code>sudo systemctl edit QRDeskServer
+# 或手工：
+sudo install -d /etc/systemd/system/QRDeskServer.service.d
+sudo nano /etc/systemd/system/QRDeskServer.service.d/qrd.conf</code></pre></li>
+  <li>写入需要偏离默认值的项，例如：
+<pre><code>[Service]
+Environment=QRD_ADMIN_WEB=Y
+Environment=QRD_ADMIN_WEB_ALLOW=192.168.1.0/24</code></pre></li>
+  <li>生效：
+<pre><code>sudo systemctl daemon-reload
+sudo systemctl restart QRDeskServer
+systemctl show QRDeskServer -p Environment     # 确认环境变量已加载</code></pre></li>
+</ol>
+<p>QRDeskRelay 的选项（如 <code>QRD_RELAY_UDP</code>、带宽限制）写在 <code>/etc/systemd/system/QRDeskRelay.service.d/</code> 下，改完重启中继——<b>重启中继会断开所有中继会话</b>，先确认没有会话。</p>
+<div class="tip"><b>提示</b>drop-in 里只放需要改的项。默认值已经是最严格的安全设置，不要把默认值“抄一遍”写进去；尤其不要留下放宽兼容开关的旧设置（见 <a href="#compat">4.4 节</a>）。</div>
+<div class="note"><b>取值写法</b>标为“是/否”的开关大多接受 <code>Y/N</code>、<code>yes/no</code>、<code>true/false</code>、<code>1/0</code>、<code>on/off</code>（不分大小写），写错的值按默认值处理并在日志里警告。以下几项例外：<code>UDP_PUNCH</code>、<code>QRD_IPV6_PUNCH</code>、<code>QRD_HEARTBEAT</code>、<code>QRD_UPDATE</code>、<code>QRD_RELAY_UDP</code>、<code>QRD_RELAY_UDP_FEC</code> 只把 <code>N</code>（不分大小写）当作关闭，其他任何值都是开；<code>ALWAYS_USE_RELAY</code>、<code>QRD_DB_INIT</code> 只把 <code>Y</code> 当作开启。<b>这几项请一律写 <code>Y</code> 或 <code>N</code></b>，写错也不会有警告。</div>
+
+<h3 id="env">4.3 环境变量逐项说明</h3>
+
+<h4>启动参数（QRDeskServer）</h4>
+<table>
+<tr><th>参数 / 变量</th><th>默认</th><th>含义</th><th>何时改</th></tr>
+<tr><td><code>-p</code> / <code>PORT</code></td><td>21116</td><td>基准端口</td><td>安装时由 <code>install.sh --port</code> 决定</td></tr>
+<tr><td><code>-r</code> / <code>RELAY-SERVERS</code></td><td>（空）</td><td>命令行来源的中继（<code>主机:端口</code>，可逗号分隔多个），与管理台“中继”页的中继合成生效的中继名单（<a href="#relays">4.7 节</a>）。端口省略时按 21117 计</td><td>中继不在同机或端口非默认时；安装脚本已设好</td></tr>
+<tr><td><code>-k</code> / <code>KEY</code></td><td><code>-</code></td><td><code>-</code> 或 <code>_</code>：从工作目录读取（或首次生成）密钥对，要求客户端公钥匹配</td><td>一般不改</td></tr>
+<tr><td><code>-b</code> / <code>BIND</code></td><td>全部网卡</td><td>信令、WebSocket 监听绑定的本机地址（不影响告诉客户端的地址）</td><td>多网卡服务器只想在某个地址上监听时</td></tr>
+<tr><td><code>-M</code> / <code>RMEM</code></td><td>0（系统默认）</td><td>UDP 接收缓冲区字节数；先调大 <code>net.core.rmem_max</code></td><td>设备很多、UDP 丢包时</td></tr>
+<tr><td><code>--init</code> / <code>QRD_DB_INIT</code></td><td>N</td><td>允许在用过的数据目录里新建缺失的数据库（只认 <code>Y</code>）</td><td>确定要从空库重新开始时（一次性）</td></tr>
+<tr><td><code>--mask</code></td><td>（已弃用）</td><td>按网段判断连接是否来自局域网</td><td>不建议使用</td></tr>
+</table>
+
+<h4>API 监听与证书</h4>
+<table>
+<tr><th>变量</th><th>默认</th><th>含义</th><th>何时改</th></tr>
+<tr><td><code>API_BIND</code></td><td>全部 IPv4 地址（<code>0.0.0.0</code>）</td><td>两个 API 监听（明文、HTTPS）绑定的本机地址</td><td>客户端要经 IPv6 访问账号 API 时（例如服务器只有 IPv6、或用 DDNS 只发布 AAAA 记录）设为 <code>::</code></td></tr>
+<tr><td><code>QRD_TLS_PORT</code></td><td>P+4</td><td>HTTPS API 端口；<code>0</code> 关闭 HTTPS。CA 证书加载失败时先只用 Key 绑定证书监听并继续重试（关了 Key 绑定证书时等待并重试）</td><td>端口冲突时；不建议关闭</td></tr>
+<tr><td><code>QRD_TLS_PINNED</code></td><td>Y</td><td>同时提供 Key 绑定证书，让客户端能用 IP 访问账号 API。<code>N</code>/<code>NO</code>/<code>0</code>/<code>OFF</code>/<code>FALSE</code> 关闭，只用 CA 证书</td><td>只用域名、不想让 IP 访问时</td></tr>
+<tr><td><code>QRD_TLS_CERT</code></td><td><code>/home/QRDServer/tls/fullchain.pem</code></td><td>证书链（叶证书在前）</td><td>证书放在别处时（例如 ACME 工具的输出目录）</td></tr>
+<tr><td><code>QRD_TLS_KEY</code></td><td><code>/home/QRDServer/tls/key.pem</code></td><td>私钥（PKCS#8 / RSA / SEC1 EC）</td><td>同上</td></tr>
+<tr><td><code>QRD_PLAIN_API</code></td><td><code>off</code></td><td>明文端口 P−2 提供什么：<code>off</code> 不监听；<code>updates</code> 只提供能力查询、心跳、设备信息、版本检查与下载、健康检查，其余请求回 426；<code>full</code> 全部。无法识别的值按 <code>off</code></td><td>基本不需要：所有 QRDesk 客户端都走 HTTPS</td></tr>
+<tr><td><code>QRD_HTTP_MAX_CONN</code></td><td>2048</td><td>每个 HTTP 监听的并发连接上限；空闲 120 秒的连接被关闭</td><td>设备数非常多时</td></tr>
+</table>
+
+<h4>网页管理台</h4>
+<table>
+<tr><th>变量</th><th>默认</th><th>含义</th><th>何时改</th></tr>
+<tr><td><code>QRD_ADMIN_WEB</code></td><td>N</td><td><code>Y</code>：在 <code>https://&lt;域名&gt;:P+4/admin/</code> 提供管理台。明文端口永远不提供</td><td>需要用浏览器管理时</td></tr>
+<tr><td><code>QRD_ADMIN_WEB_ALLOW</code></td><td><code>127.0.0.0/8,::1/128</code></td><td>允许访问管理台的来源地址（CIDR，逗号或空格分隔），其他来源一律 404。写了但一个都解析不出来时，谁都不能访问。与管理台“系统 › 管理台访问”里的白名单合并生效（<a href="#console">5.9 节</a>）</td><td>要放行公网地址时（管理台上只能加局域网地址）；局域网地址也可以写在这里，例如 <code>192.168.1.0/24</code></td></tr>
+<tr><td><code>QRD_RELEASE_PUBKEY</code></td><td>（空）</td><td>发布公钥（base64），供管理台上传版本和 <code>release add</code> 使用；不设时读数据目录的 <code>release.pub</code></td><td>使用自动更新时（推荐用 <code>release.pub</code> 文件）</td></tr>
+<tr><td><code>QRD_BACKUP_DIR</code></td><td><code>/home/QRDServer/backup</code></td><td>管理台“健康检查”页查找最新备份的目录</td><td>备份放在别处时</td></tr>
+</table>
+
+<h4>登录、凭据与设备信任</h4>
+<p>这一组的默认值都是最严格的取值，也是当前 QRDesk 客户端需要的取值。放宽只为接入更早的客户端，见 <a href="#compat">4.4 节</a>。</p>
+<table>
+<tr><th>变量</th><th>默认</th><th>含义</th></tr>
+<tr><td><code>QRD_LOGIN_PLAIN</code></td><td>N</td><td>登录 / 改密请求是否接受明文请求体。<code>Y</code> 任何来源；<code>loopback</code> 仅本机；<code>N</code> 只接受加密请求体</td></tr>
+<tr><td><code>QRD_RDV_ONLY</code></td><td>Y</td><td>信令（同账号免密、设备名单）只接受登录时签发的专用信令凭据；<code>N</code> 也接受 API 令牌</td></tr>
+<tr><td><code>QRD_LISTPEERS_TOKEN</code></td><td>Y</td><td>取设备名单必须带有效凭据，否则回 <code>login_required</code></td></tr>
+<tr><td><code>QRD_RDV_RAW</code></td><td>N</td><td><code>Y</code>：信令里也接受原始令牌（而不是一次性证明）</td></tr>
+<tr><td><code>QRD_RDV_P1</code></td><td>N</td><td>同账号免密是否接受不含请求方设备的旧式证明。<code>N</code> 时只认新式证明，被控端还会核对请求方设备签名</td></tr>
+<tr><td><code>QRD_SIG_NONCE</code></td><td>Y</td><td>设备签名请求（心跳、版本检查、访问记录等）必须使用带一次性 nonce 的签名格式（防重放）</td></tr>
+<tr><td><code>TRUSTED_PROXIES</code></td><td>（空）</td><td>可信反向代理的 IP / CIDR；只有来自它们的 <code>X-Forwarded-For</code> 才被采信。同机反向代理不写进来，所有客户端都会被看成 127.0.0.1。QRDeskRelay 也读这个变量</td></tr>
+<tr><td><code>NOTIFY_ALLOW_HOSTS</code></td><td>（空）</td><td>允许告警推送使用的内网主机名（默认推送目标解析后不能是私网、回环或本服务器）</td></tr>
+<tr><td><code>QRD_SELF_HOSTS</code></td><td>（空）</td><td>本服务器的其他名字；推送渠道不得指向它们</td></tr>
+</table>
+<p>不可配置的固定限制（了解即可）：同一（用户名, IP）300 秒内失败 5 次锁定 300 秒；每 IP 每 300 秒最多 20 次登录请求；每用户名每小时失败 30 次后每次再加 2 秒延迟；新密码至少 10 位；每令牌每分钟 120 次调用；每设备每分钟 60 次签名请求；同一 IP（IPv6 按 /64）每天最多注册 300 个新设备 ID。</p>
+
+<h4>数据库</h4>
+<table>
+<tr><th>变量</th><th>默认</th><th>含义</th></tr>
+<tr><td><code>DB_URL</code></td><td><code>./db_v2.sqlite3</code></td><td>数据库文件（相对工作目录）。注意不要与仅在编译期使用的 <code>DATABASE_URL</code> 混淆</td></tr>
+<tr><td><code>MAX_DATABASE_CONNECTIONS</code></td><td>4</td><td>连接池大小；等待超过 5 秒回 503 <code>server_busy</code></td></tr>
+<tr><td><code>QRD_DATA</code></td><td><code>/home/QRDServer/data</code></td><td>QRDesk-utils 操作数据库前切换到的数据目录</td></tr>
+</table>
+
+<h4>设备 API、告警与版本分发</h4>
+<table>
+<tr><th>变量</th><th>默认</th><th>含义</th></tr>
+<tr><td><code>QRD_HEARTBEAT</code></td><td>Y</td><td><code>N</code> 关闭心跳命令通道。服务器经它给设备下发命令：推送升级、远程断开、代发远程唤醒包</td></tr>
+<tr><td><code>AUDIT_RETENTION_DAYS</code></td><td>180</td><td>访问记录保留天数，每小时清理一次</td></tr>
+<tr><td><code>QRD_UPDATE</code></td><td>Y</td><td><code>N</code> 关闭版本分发</td></tr>
+<tr><td><code>QRD_RELEASE_DIR</code></td><td><code>releases</code></td><td>版本文件目录（相对工作目录）</td></tr>
+</table>
+
+<h4>点对点辅助（信令）</h4>
+<table>
+<tr><th>变量</th><th>默认</th><th>含义</th></tr>
+<tr><td><code>UDP_PUNCH</code></td><td>Y</td><td>响应 UDP NAT 探测、转发 UDP 打洞请求。<code>N</code>：只有 TCP 打洞和中继</td></tr>
+<tr><td><code>QRD_IPV6_PUNCH</code></td><td>Y</td><td>在打洞请求与回答里转发双方的公网 IPv6 地址（只转发全球单播地址）。<code>N</code>：不转发，客户端默认不开 IPv6 直连</td></tr>
+<tr><td><code>ALWAYS_USE_RELAY</code></td><td>N</td><td><code>Y</code>：所有会话强制走中继（只认 <code>Y</code>）</td></tr>
+<tr><td><code>TEST_HBBS</code></td><td>（自动）</td><td>启动时的 UDP 自检目标；<code>no</code> 跳过，也可以写成 <code>主机:端口</code></td></tr>
+<tr><td><code>QRD_RELAY_REQUIRE_KEY</code></td><td>N</td><td><code>Y</code>：不带 Key 的中继请求（RequestRelay）一律拒绝（“Key mismatch”），与打洞请求一致。1.0.0 的现行客户端都会带 Key，较早的测试版客户端设了 <code>Y</code> 后不能再经服务器走中继（打洞和直连不受影响）。服务器未用 <code>-k</code> 启动时无效。确认所有设备都已升级后再打开（<a href="#compat">4.4 节</a>）</td></tr>
+</table>
+
+<h4>连接上限与运行时控制台</h4>
+<table>
+<tr><th>变量</th><th>默认</th><th>含义</th></tr>
+<tr><td><code>QRD_SIGNAL_MAX_CONN</code> / <code>QRD_SIGNAL_CONN_PER_MIN</code></td><td>8192 / 240</td><td>信令端口（P−1、P、P+2）的 TCP 连接总数上限，以及每个来源地址（IPv6 按 /64）每分钟新建连接上限；回环不受限</td></tr>
+<tr><td><code>QRD_RELAY_MAX_CONN</code> / <code>QRD_RELAY_CONN_PER_MIN</code></td><td>4096 / 120</td><td>中继的同样两项（QRDeskRelay 读取）。配对前每帧最多 64 KiB，配对后 16 MiB；等待配对的连接最多 2048 条，发送 30 秒超时</td></tr>
+<tr><td><code>QRD_SIGNAL_MAX_PER_SOURCE</code> / <code>QRD_RELAY_MAX_PER_SOURCE</code></td><td>256 / 256</td><td>每个来源（IPv6 按 /64）同时持有的信令 / 中继连接上限；一个出口地址后面设备很多时调大</td></tr>
+<tr><td><code>QRD_RELAY_WS</code></td><td>N</td><td><code>Y</code>：QRDeskRelay 在 P+3 监听 WebSocket 中继。默认关：QRDesk 客户端不用 WebSocket，而未配对的 WebSocket 连接会让中继占用几十 MiB 内存</td></tr>
+<tr><td><code>QRD_RELAY_WS_MAX_CONN</code> / <code>QRD_RELAY_WS_MAX_PER_SOURCE</code></td><td>8 / 2</td><td>开启 WebSocket 中继时，连接总数（包括经本机反向代理来的）和每个来源同时持有的连接；每分钟新建数按 <code>QRD_RELAY_CONN_PER_MIN</code>。较早版本总数默认 32，且同时当作每个来源的上限</td></tr>
+<tr><td><code>QRD_NEW_ID_PER_MIN</code></td><td>600</td><td>QRDeskServer 全服务器每分钟最多登记多少个从未见过的设备 ID；超过时新设备收到“太频繁”，稍后重试即可。注册走 UDP，来源可以伪造，这一项限制设备表增长的速度。设备 ID 的规则与客户端自定义 ID 相同：6–64 字节（UTF-8），第一个字符是 ASCII 字母或数字，其余是 <code>\w</code> 或 <code>-</code>，<code>\w</code> 按 Unicode（各种文字的字母、组合符号、数字、<code>_</code> 等连接标点，以及零宽连接符 / 非连接符），不含空格、控制字符和其他格式字符（如双向控制符、零宽空格）；服务器启动时数据库里已有的、不合规则的 ID（旧版服务端只查长度时存下的）仍可注册、保留原 ID，启动日志记有多少个；同一来源（IPv6 按 /64）每天最多登记 100 个不同的设备 ID，注册限速表最多记 5 万个来源，只存 ID 的哈希，满了新来源不记录、照常处理；24 小时没有动静的设备移出内存（离开时把最后在线时间写回数据库），需要时再从数据库读回。服务正常停止时（SIGTERM，如 <code>systemctl stop</code> / <code>restart</code>）也把内存里每台设备的最后注册时间写回，最多 5 秒；异常退出时最后在线时间最多损失一天的精度。所以 <code>qrd_update_status.seen_at</code>（<code>QRDesk-utils release status</code> 里的 <code>seen</code>，以及管理台上不在内存里的设备的最后在线时间）是“最近一次检查更新”与“写回的最近一次注册”中较晚的那个</td></tr>
+<tr><td><code>QRD_MAX_PEERS</code></td><td>100000</td><td>QRDeskServer 设备表的记录数上限。到达后，从未见过的设备 ID 收到“太频繁”，不能注册；已注册的设备不受影响。每分钟记一条警告日志，并记服务器告警 2023，每小时最多推送一次给全部管理员。注册走 UDP，来源可以伪造，没有这一项时编造的 ID 可以占满内存和磁盘。超过 10 万台设备的部署要调高。服务器每 10 分钟还会删除这样的设备记录：没有绑定账号、管理台里没有设过备注或状态、不在任何分组也没有置顶、没有调用过接口的痕迹（<code>qrd_update_status</code> 里没有记录；每个 QRDesk 客户端的签名心跳都会写这一条）、24 小时前建的、当前不在线（日志记删除条数）；所以伪造的注册停止约 1 天后设备表自己恢复。真实设备即使碰巧符合，也因为从未连过接口而不会有绑定或名称，下次上线时用同一个 ID 重新注册。配置了主备服务器（集群）时不删记录（设备表在两台之间同步），但照样重新计数；这时设备表满了要手工清理或调高这一项</td></tr>
+<tr><td><code>QRD_RUNTIME_CONSOLE</code></td><td>N</td><td><code>Y</code>：允许从本机回环连 P−1 / P+1 发送文本命令的运行时控制台。默认关，日常运维请用管理台和 QRDesk-utils</td></tr>
+</table>
+
+<h4>主备 ID 服务器（集群）</h4>
+<p>只有配置备用 ID 服务器时才需要，做法见 <a href="#backup-id">4.9 节</a>。</p>
+<table>
+<tr><th>变量</th><th>默认</th><th>含义</th></tr>
+<tr><td><code>QRD_ROLE</code></td><td><code>primary</code></td><td>本机角色：<code>primary</code>（主）或 <code>backup</code>（备）。写错时服务拒绝启动</td></tr>
+<tr><td><code>QRD_CLUSTER_PEER</code></td><td>（空）</td><td>另一台服务器的 HTTPS 地址 <code>https://主机:端口</code>（P+4，不带路径）。空：单台服务器，不镜像。<code>QRD_ROLE=backup</code> 时必填</td></tr>
+<tr><td><code>QRD_CLUSTER_CA</code></td><td>（空）</td><td>校验对端证书用的 CA 证书（PEM 文件）。不设时用本机 <code>QRD_TLS_CERT</code> 证书链末尾的 CA；对端用 IP 访问时也接受与同一 Key 绑定的证书</td></tr>
+<tr><td><code>QRD_CLUSTER_ALLOW</code></td><td>（空）</td><td>集群请求额外允许的来源网段（逗号或空格分隔）。默认只接受 <code>QRD_CLUSTER_PEER</code> 主机名解析出的地址，IPv6 同一 /64 也算</td></tr>
+<tr><td><code>QRD_CLUSTER_PUBLIC_CA</code></td><td>N</td><td><code>Y</code>：对端证书也接受公共 CA 签发的。默认只接受私有 CA 与 Key 绑定证书</td></tr>
+</table>
+
+<h4>中继（QRDeskRelay）</h4>
+<table>
+<tr><th>变量</th><th>默认</th><th>含义</th></tr>
+<tr><td><code>QRD_RELAY_UDP</code></td><td>Y</td><td>在中继端口的同号 UDP 上接受 KCP 中继。<code>N</code>：只有 TCP 中继</td></tr>
+<tr><td><code>QRD_RELAY_UDP_FEC</code></td><td>Y</td><td>接受要求异或前向纠错的 UDP 中继会话</td></tr>
+<tr><td><code>SINGLE_BANDWIDTH</code></td><td>128（Mb/s）</td><td>每个中继连接的正常带宽上限</td></tr>
+<tr><td><code>TOTAL_BANDWIDTH</code></td><td>1024（Mb/s）</td><td>所有中继连接合计上限</td></tr>
+<tr><td><code>LIMIT_SPEED</code></td><td>32（Mb/s）</td><td>降级后的单连接上限，也用于 <code>blacklist.txt</code> 里的 IP</td></tr>
+<tr><td><code>DOWNGRADE_THRESHOLD</code></td><td>0.66</td><td>连接平均吞吐超过 <code>SINGLE_BANDWIDTH × 此值</code> 时降级</td></tr>
+<tr><td><code>DOWNGRADE_START_CHECK</code></td><td>1800（秒）</td><td>连接开始多久后才参加降级判断</td></tr>
+<tr><td><code>QRD_RELAY_REGISTER</code></td><td>（空）</td><td>向主服务器报到：<code>https://&lt;主服务器&gt;:&lt;P+4&gt;</code>（不带路径）。有备用 ID 服务器时可以写多个，用逗号分隔，向每台各自报到（<a href="#backup-id">4.9 节</a>）。空：不报到（<a href="#relay-register">4.8 节</a>）</td></tr>
+<tr><td><code>QRD_RELAY_TOKEN</code></td><td>（空）</td><td>管理台“中继”页生成的报到令牌；设了 <code>QRD_RELAY_REGISTER</code> 时必填</td></tr>
+<tr><td><code>QRD_RELAY_CA</code></td><td>（空）</td><td>PEM 文件路径，其中的证书在系统根证书之外也被信任；主服务器用私有 CA 证书时指向含该 CA 的文件</td></tr>
+<tr><td><code>QRD_RELAY_SERVER_KEY</code></td><td>（空）</td><td>主服务器公钥（与客户端的 Key 相同）。有它时中继也接受主服务器的 Key 绑定证书，<code>QRD_RELAY_REGISTER</code> 可以写 IP 地址。只在 Linux 上支持</td></tr>
+</table>
+<p>中继还会读取工作目录下两个可选文件：<code>blacklist.txt</code>（每行一个 IP，限速）和 <code>blocklist.txt</code>（每行一个 IP，拒绝）。</p>
+
+<h4>日志</h4>
+<table>
+<tr><th>变量</th><th>默认</th><th>含义</th></tr>
+<tr><td><code>RUST_LOG</code></td><td>info</td><td>日志级别（<code>debug</code> 更详细）。只能在进程环境里设（drop-in 的 <code>Environment=</code>）</td></tr>
+</table>
+<p><code>QRD_REEXEC</code> 是 QRDesk-utils 内部使用的变量，不要手工设置。</p>
+
+<h3 id="compat">4.4 兼容开关与安全默认</h3>
+<p>1.0.0 的服务端默认就是最严格的设置：登录必须加密、信令只认一次性证明和专用凭据、取设备名单必须登录、同账号免密只认绑定请求方设备的新式证明、设备签名必须带 nonce、明文 API 关闭、管理台关闭。<b>新部署、所有设备都装 1.0.0 正式版时，不需要放宽任何一项。</b></p>
+<p>只有在必须接入更早的测试版客户端时才按需放宽，并在这些设备升级后删掉：</p>
+<table>
+<tr><th>情况</th><th>默认设置下的现象</th><th>放宽方法</th></tr>
+<tr><td>客户端不发带 nonce 的设备签名</td><td>心跳、检查更新、上传访问记录失败（HTTP 401 <code>nonce required</code>）</td><td><code>QRD_SIG_NONCE=N</code></td></tr>
+<tr><td>客户端只发旧式同账号证明</td><td>同账号设备之间要输密码</td><td><code>QRD_RDV_P1=Y</code></td></tr>
+<tr><td>客户端在信令里发原始令牌</td><td>同上，且设备名单回 <code>login_required</code></td><td><code>QRD_RDV_RAW=Y</code>（必要时再加 <code>QRD_RDV_ONLY=N</code>）</td></tr>
+<tr><td>客户端登录不加密请求体</td><td><code>Encrypted login required</code></td><td><code>QRD_LOGIN_PLAIN=loopback</code> 或 <code>Y</code></td></tr>
+</table>
+<p>反方向还有一个可以<b>收紧</b>的开关：<code>QRD_RELAY_REQUIRE_KEY=Y</code> 让服务器拒绝不带 Key 的中继请求。它默认是 <code>N</code>，因为较早的测试版客户端在中继请求里不带 Key；所有设备都升级到现行 1.0.0 后再在 drop-in 里打开。</p>
+<p>用 <code>QRDesk-utils release status</code> 可以看到每台设备上报的 build 号，判断还有没有旧设备。上游 RustDesk 客户端不在支持范围，默认设置下无法登录或取设备名单，不建议为它放宽。</p>
+
+<h3 id="limits">4.5 资源上限与沙箱</h3>
+<ul>
+  <li><b>资源上限</b>：两个服务各有 <code>MemoryMax=1G</code>、<code>TasksMax=1024</code>、<code>LimitNOFILE=1000000</code>。失控（内存暴涨、线程泄漏）时被 systemd 杀掉并在 10 秒后自动重启，而不会拖垮整台机器。大型部署确需更高时在 drop-in 里调高，例如：
+<pre><code>[Service]
+MemoryMax=2G</code></pre></li>
+  <li><b>沙箱</b>：单元默认启用了保守的沙箱（<code>NoNewPrivileges</code>、<code>PrivateTmp</code>、<code>ProtectSystem=full</code> 等），<code>/usr</code>、<code>/boot</code>、<code>/etc</code> 对服务只读。</li>
+  <li><b>更严格的沙箱（试用）</b>：仓库里的 <code>server/systemd/sandbox-strict.conf.example</code> 是一份更严格的 drop-in（<code>ProtectSystem=strict</code>、只允许写 <code>data/</code> 与 <code>logs/</code>、去掉全部 capability 等），<code>install.sh</code> 不安装。文件开头列出了试用时要逐项验证的功能（启动与服务、证书热加载、QRDesk-utils 发信号、管理台上传、备份、日志轮转）。试用方法：
+<pre><code>sudo install -d /etc/systemd/system/QRDeskServer.service.d
+sudo cp server/systemd/sandbox-strict.conf.example /etc/systemd/system/QRDeskServer.service.d/sandbox-strict.conf
+sudo systemctl daemon-reload &amp;&amp; sudo systemctl restart QRDeskServer
+systemd-analyze security QRDeskServer      # 对比前后得分</code></pre>
+    出问题时删除这个文件、<code>daemon-reload</code>、重启即可恢复。</li>
+</ul>
+
+<h3 id="ddns">4.6 服务端 DDNS：让域名跟着地址走</h3>
+<p>服务器的公网地址会变（家庭或小型办公宽带的动态 IPv4、运营商下发的会变的 IPv6 前缀）时，QRDeskServer 可以自己维护 DNS 记录：定期取本机地址，变了就修改 DNS 服务商那里的 A / AAAA 记录。设置项与 ddns-go 基本一致，在网页管理台的 <span class="ui">DDNS</span> 页配置（管理台的开启见 <a href="#console">5.9 节</a>）；命令行 <code>QRDesk-utils ddns …</code> 用来查看、测试和应急。一套配置都没有时 DDNS 不运行。</p>
+<table>
+<tr><th>DNS 服务商</th><th>状态</th></tr>
+<tr><td>阿里云</td><td>已实测</td></tr>
+<tr><td>DNSPod（腾讯云）、Cloudflare、华为云</td><td>标“实验”：必须先点<span class="ui">测试</span>并通过，之后 30 分钟内才能启用</td></tr>
+</table>
+<p>AccessKey 请用服务商处<b>只有 DNS 权限的子账号</b>。Cloudflare 用 API Token，填在 Secret 一栏。</p>
+
+<h4>新建一套配置</h4>
+<ol class="steps">
+  <li>打开管理台 <span class="ui">DDNS</span> 页，点<span class="ui">新建配置</span>，填<span class="ui">配置名称</span>（1–64 个字符）。可以建多套（最多 20 套），用页面顶部的下拉框切换，也可以<span class="ui">改名</span>、<span class="ui">删除配置</span>。</li>
+  <li><b>服务商</b>：选 <span class="ui">DNS 服务商</span>，填 <span class="ui">AccessKey ID</span> 和 <span class="ui">AccessKey Secret</span>，选 <span class="ui">TTL</span>（<span class="ui">自动（服务商默认）</span>、1、2、10 分钟或 1 小时）。Secret 只写：保存后只显示后 4 位，留空表示不改；注意别让浏览器把登录密码自动填进这一栏。</li>
+  <li><b>IPv6</b>（默认启用）：<span class="ui">获取方式</span>选<span class="ui">网卡</span>（默认）或<span class="ui">接口（查询网址）</span>。网卡方式下选<span class="ui">网卡</span>（或<span class="ui">任意网卡</span>）；<span class="ui">地址选择</span>留空为自动（优先 SLAAC 稳定地址），<code>@N</code> 取第 N 个候选，其他内容按正则匹配，页面会实时显示“会选中：”哪个地址。<span class="ui">域名</span>每行一个。</li>
+  <li><b>IPv4</b>（默认不启用）：<span class="ui">获取方式</span>默认是<span class="ui">接口（查询网址）</span>，也可以选<span class="ui">网卡</span>。取到的地址必须是公网 IPv4：私网、CGNAT（100.64.0.0/10）、回环等地址一律不发布。适合服务器有公网 IPv4、但地址会变的情况；如果网卡上是路由器分的内网地址，请用查询网址方式。</li>
+  <li><b>其他</b>：<span class="ui">检查间隔（秒）</span>30–600，默认 60；<span class="ui">与 DNS 比对</span>：地址不变时每 N 次检查查一次服务商的记录，默认 30。</li>
+  <li>点<span class="ui">测试</span>：只读，登录服务商、读主域和记录，不修改任何记录，通过时显示“测试通过（只读，没有修改任何记录）”。Secret 要先保存才能测试。</li>
+  <li>点<span class="ui">保存 DDNS 配置</span>。与管理台的其他修改一样，要再输入一次你的密码，并记为告警 2004。</li>
+</ol>
+
+<h4>域名写法</h4>
+<table>
+<tr><th>写法</th><th>含义</th></tr>
+<tr><td><code>rd.example.com</code></td><td>自动判断主域：向服务商列出账号下的主域，取最长匹配</td></tr>
+<tr><td><code>rd:example.com</code></td><td>冒号前是主机名，后面是主域；自动判断不准时用</td></tr>
+<tr><td><code>example.com</code></td><td>主域本身（记录名 <code>@</code>）</td></tr>
+</table>
+<p>某一族的<span class="ui">域名</span>框留空，这一族就不更新；IPv4、IPv6 都没填时，保存前会问“这套配置不会更新任何记录。仍要保存吗？”。写错的行在保存时就报错。同一个域名的同一类记录不能出现在两套配置里。</p>
+
+<h4>IPv6 地址怎么选</h4>
+<ul>
+  <li>只考虑全局单播地址；<b>临时地址、已废弃的地址和检测中的地址从不作为候选</b>。SLAAC 稳定地址优先，其次 DHCPv6 地址。管理台的网卡下拉框和 <code>U ddns ifaces</code> 给每个地址标出“稳定”“临时”“已废弃”“DHCPv6”“本地”等标签，并显示“自动”会选哪个。</li>
+  <li><b>出站验证</b>：网卡方式取到的 IPv6 地址，会以它为源地址访问查询网址，看外面看到的是不是它。上游做了前缀转换时，发布外面看到的那个地址并记警告；连不出去时换下一个候选，都不行就不更新。查询网址只接受 https，按顺序尝试，在<span class="ui">查询网址</span>框里可以改（每行一个）。</li>
+  <li>状态里的“入站未验证”是正常显示，不影响更新。</li>
+</ul>
+<div class="note"><b>客户端经 IPv6 访问时</b>账号 API 默认只监听 IPv4（<code>API_BIND</code> 为 <code>0.0.0.0</code>）。服务器只有 IPv6，或者域名只发布了 AAAA 记录时，在 drop-in 里加 <code>Environment=API_BIND=::</code> 并重启 QRDeskServer。</div>
+
+<h4>运行、状态与告警</h4>
+<ul>
+  <li>每个检查间隔取一次本机地址。与上次相同就跳过，每隔“与 DNS 比对”次才查一次服务商的记录；地址变了，或点了<span class="ui">立即更新</span>时，逐个域名查记录：已是新地址为“未改变”，不同就修改（“已更新”），没有就新建（“已新建”）。同名记录有多条时只改第一条。</li>
+  <li>失败后按 1、2、4……分钟退避，最长 30 分钟；<b>连续 3 次失败</b>记告警 2010（DDNS 更新失败）并推送给全部管理员；写入了记录或从失败中恢复时，记告警 2011（DDNS 已更新）并推送。</li>
+  <li><span class="ui">状态</span>卡片显示每个域名的当前解析值、<span class="ui">本机地址</span>、出站 / 入站验证结果、<span class="ui">上次检查</span>、<span class="ui">上次更新</span>、<span class="ui">连续失败</span>次数；<span class="ui">日志（最近 50 条）</span>每 5 秒刷新。同样的内容也写进 <code>QRDeskServer.log</code>（以 <code>ddns</code> 开头的行）。</li>
+  <li>地址变化的那一刻：新连接最多要等一个 TTL 才解析到新地址；正走旧地址的会话会断开，客户端自动重连。</li>
+</ul>
+
+<h4>Secret 的保存</h4>
+<p>Secret 加密后存在数据库里，密钥是数据目录下的 <code>secret.key</code>（32 字节随机数，0600，首次保存 Secret 时生成）。网页和命令行都只写不读，只显示后 4 位。这样数据库被单独拷走时 AccessKey 不会泄露；能读整个 <code>data/</code> 的人照样能解开（与服务器私钥同级）。<code>secret.key</code> 已包含在加密备份里，恢复时要和数据库一起恢复（<a href="#restore">8.4 节</a>），否则要重新填写 Secret。</p>
+
+<h4>命令行</h4>
+<pre><code>U ddns list                    # 各套配置及上次结果
+U ddns show &lt;名称&gt;             # 一套配置与状态（不含 Secret）
+U ddns ifaces                  # 网卡、IPv6 地址标签、“自动”会选哪个
+U ddns secret &lt;名称&gt;           # 交互输入 Secret，不进命令行历史
+U ddns test &lt;名称&gt;             # 登录服务商并读记录，不写入
+U ddns update-now &lt;名称&gt;       # 立即与 DNS 比对
+U ddns enable|disable|rm &lt;名称&gt;</code></pre>
+<p>新建与修改以管理台为主（字段较多）；命令行侧重查看、测试和应急。</p>
+
+<h3 id="relays">4.7 中继名单与自动择优</h3>
+<p>QRDeskServer 维护一份<b>中继名单</b>，来源有两个：</p>
+<ul>
+  <li>服务文件里的 <code>-r</code>（<code>install.sh</code> 写的是本机中继 <code>主机:P+1</code>）。在管理台上只读，来源显示为“服务文件 -r”，要改只能改服务文件；</li>
+  <li>管理台 <span class="ui">中继</span> 页或 <code>QRDesk-utils relay add</code> 添加的中继，存在数据库里，最多 32 台。</li>
+</ul>
+<p>两者合起来是生效名单：被控端只会被派去连名单里的中继，名单以外的中继一律拒绝（“Relay server not allowed by the ID server”）。在管理台或命令行改名单后不用重启，进行中的会话不受影响。</p>
+
+<h4>服务器检查中继</h4>
+<p>服务器每 10 秒对每台中继做一次 TCP 连接检查，每分钟做一次 UDP（KCP）握手检查。TCP 检查失败的中继暂停分配（全部失败时照常分配），所以<b>主服务器自己必须能访问每台中继的中继端口</b>。</p>
+
+<h4>客户端测量、服务器择优</h4>
+<ol class="steps">
+  <li>服务器把名单（启用且没发现故障的中继：名称、地址、UDP 是否可用）放在签过名的能力列表里发给客户端，客户端只读。</li>
+  <li>客户端在启动约 30 秒后、之后每 10 分钟、以及本机网络变化后，测量到每台中继的 TCP 握手时间（测 3 次取中位数），并试一次 UDP（KCP）握手。中继只有 IPv6 地址、而本机没有公网 IPv6 时，直接记为不可达。结果只放在内存里。</li>
+  <li>被控端经心跳把最快的 4 台报给服务器；主控端发起连接时附上自己的测量。</li>
+  <li>需要中继时，服务器只在<b>两端都测到</b>的中继里，选“主控端延迟 + 被控端延迟 + 负载惩罚”最小的一台；负载惩罚是：中继报到的当前流量超过它近 7 天峰值的 80% 时加 30 ms（只对报到的中继计算）。排在后面的最多 2 台作为备选一起发给主控端。</li>
+  <li>任何一端没有测量数据（较旧的客户端、刚启动）时，退回轮流分配。</li>
+  <li>主控端连不上选中的中继时，自动换备选里的下一台；连上了、但 30 秒内没等到被控端配上对（被控端连不上这台中继）时，也换下一台（最后一台仍按原来的 18 秒超时）。服务器明确拒绝（如对方离线）时不换。</li>
+  <li>主控端换下一台时会顺带报告刚放弃的那台；同一台中继 30 秒内被报告 2 次，服务器记告警 <b>2016</b>“中继 30 秒内连续连接失败”，推送给全部管理员（同一台 10 分钟最多一次）。较早的客户端不报告，只是不触发告警。</li>
+</ol>
+<p>服务器日志里每次择优都有一行 <code>relay pick for &lt;设备ID&gt;: &lt;中继地址&gt; … score=… (ctl …ms + peer …ms), alts=[…]</code>，可以看出选了哪台、为什么。客户端的“测试连接”会逐台列出本机到各中继的延迟和 UDP 是否可用（<a href="#wizard">6.4 节</a>）；客户端 <span class="ui">设置 › 网络 › ID/中继服务器</span> 对话框里“中继服务器”输入框下面也常驻一份只读名单（<a href="#client-network">6.5 节</a>）。</p>
+
+<h4>在管理台管理中继</h4>
+<p><span class="ui">中继</span>页（“中继服务器”）的表格列出：<span class="ui">名称</span>、<span class="ui">地址</span>（<code>auto</code> 中继显示为 <code>auto → 当前地址</code>，还没报到时显示“等待报到”）、<span class="ui">来源</span>（服务文件 -r / 管理台）、<span class="ui">状态</span>（在线并附延迟 / 连不上 / 未检查 / 已停用）、<span class="ui">UDP</span>（可用 / 不可用）、<span class="ui">分配中</span>、<span class="ui">报到</span>（已报到并附版本、会话数、Mbit/s / 未报到 / 未配置）、<span class="ui">最近检查</span>。管理台添加的中继每行有：<span class="ui">测试</span>（从主服务器测一次 TCP 和 UDP（KCP））、<span class="ui">修改</span>、<span class="ui">报到令牌</span>（已有令牌时是<span class="ui">换新令牌</span>和<span class="ui">撤销令牌</span>）、<span class="ui">停用</span> / <span class="ui">启用</span>、<span class="ui">删除</span>。这些都是修改操作，要重输密码并记告警 2004。</p>
+<p>添加一台地址固定的中继：点<span class="ui">添加中继</span>，填<span class="ui">名称</span>（1–64 个字符）和<span class="ui">地址</span>（<code>主机:端口</code>，IPv6 写成 <code>[地址]:端口</code>）；或者在服务器上：</p>
+<pre><code>U relay add relay2 relay2.example.com:41117
+U relay test relay2            # 从本机测 TCP 与 UDP（KCP）
+U relay list                   # 管理台添加的中继及最近检查结果（-r 的中继只在管理台列出）
+U relay addr relay2 203.0.113.20:41117
+U relay enable|disable|rm relay2</code></pre>
+<p>该行状态变成“在线”、<span class="ui">分配中</span>为“是”就可以用了。地址会变的中继见下一节。</p>
+
+<h3 id="relay-register">4.8 增加中继主机与中继报到</h3>
+<p>中继可以放在另一台主机上（例如离一部分设备更近，或者作为备用）。中继只转发密文，只需要主服务器的<b>公钥</b>；不要把服务器私钥 <code>id_ed25519</code> 拷到中继主机上。</p>
+
+<h4>在中继主机上安装 QRDeskRelay</h4>
+<p><code>install.sh</code> 会同时安装并启动 QRDeskServer，不适合只跑中继的主机。按 <a href="#manual-install">3.4 节</a>手工安装其中与中继有关的部分：</p>
+<ol class="steps">
+  <li>建服务账号 <code>qrdesk</code> 和目录，把 <code>QRDeskRelay</code> 装进 <code>/home/QRDServer/bin/</code>，预先建好 <code>QRDeskRelay.log</code> / <code>QRDeskRelay.error</code> 并交给 qrdesk（命令同 3.4 节）。</li>
+  <li>把 <code>systemd/QRDeskRelay.service</code> 拷到 <code>/etc/systemd/system/</code>，把 <code>ExecStart</code> 改成：
+<pre><code>ExecStart=/home/QRDServer/bin/QRDeskRelay -p 41117 -k &lt;服务器公钥&gt;</code></pre>
+    <b>不要用 <code>-k _</code></b>：那会在中继主机上生成一对新密钥，与主服务器的 Key 不一致，中继会拒绝所有配对。</li>
+  <li>放行中继端口的 TCP 与 UDP（客户端和主服务器都要能访问）。中继的 UDP 默认同时监听 IPv4 和 IPv6，只有 IPv6 的主机也能提供 UDP 中继。</li>
+  <li><code>systemctl daemon-reload &amp;&amp; systemctl enable --now QRDeskRelay</code>。日志里的 <code>Key: …</code> 应与主服务器的公钥相同。</li>
+</ol>
+<p>地址固定的中继，按 <a href="#relays">4.7 节</a>在管理台添加即可。</p>
+
+<h4>地址会变的中继：<code>auto</code> 地址与报到令牌</h4>
+<p>中继主机的地址会变（例如只有动态 IPv6）时，不必给它配域名：让中继定期向主服务器<b>报到</b>，主服务器按报上来的地址分配它。</p>
+<ol class="steps">
+  <li>在主服务器的管理台 <span class="ui">中继</span>页点<span class="ui">添加中继</span>，<span class="ui">地址</span>填 <code>auto</code>。</li>
+  <li>在该行点<span class="ui">报到令牌</span>并确认身份。对话框“&lt;名称&gt; 的报到设置”给出要写进中继主机的几行。<b>令牌只显示这一次</b>，服务器只保存它的哈希。</li>
+  <li>把这几行写进中继主机的 <code>/etc/systemd/system/QRDeskRelay.service.d/qrd.conf</code>（里面有令牌，建议设为 0600），然后 <code>systemctl daemon-reload &amp;&amp; systemctl restart QRDeskRelay</code>（会断开经这台中继的会话）。</li>
+  <li>中继日志出现 <code>relay registration: ok, handed out as …</code>，管理台该行的<span class="ui">报到</span>列显示“已报到”（附版本、会话数、Mbit/s），<span class="ui">地址</span>列显示 <code>auto → 当前地址</code>，就成功了。</li>
+</ol>
+<p>用域名打开管理台时，对话框给出的内容形如：</p>
+<pre><code>[Service]
+Environment=QRD_RELAY_REGISTER=https://rd.example.com:41120
+Environment=QRD_RELAY_TOKEN=&lt;报到令牌&gt;
+Environment=QRD_RELAY_SERVER_KEY=&lt;服务器公钥&gt;
+Environment=QRD_RELAY_CA=/home/QRDServer/tls/fullchain.pem</code></pre>
+<ul>
+  <li><code>QRD_RELAY_REGISTER</code> 取自你打开管理台时浏览器地址栏里的协议、主机和端口。经 SSH 端口转发用 <code>https://localhost:8443</code> 打开时，要把它改成中继主机能访问到的主服务器地址，例如 <code>https://rd.example.com:41120</code>。格式必须是 <code>https://主机:端口</code>，不带路径。</li>
+  <li><code>QRD_RELAY_CA</code>：主服务器用私有 CA 证书时，中继要信任这张 CA。它指向<b>中继主机上</b>一个含该 CA 证书的 PEM 文件（可以是整条证书链；用本系统的私有 CA 做法装过证书的主机，<code>fullchain.pem</code> 末尾就是 CA）。中继主机上没有这个文件时，把 CA 证书拷过去并改成它的路径。主服务器用公共 CA 证书时这一行可以删掉。</li>
+  <li><code>QRD_RELAY_SERVER_KEY</code>：主服务器公钥（与客户端的 Key 相同）。服务器有密钥时对话框会给出这一行；有它时，中继在常规证书校验失败后还接受主服务器的 Key 绑定证书。</li>
+</ul>
+
+<h4>主服务器只有 IP 地址时</h4>
+<p>主服务器没有域名时，用 IP 打开管理台（例如 <code>https://192.168.1.10:41120/admin/</code>）再点<span class="ui">报到令牌</span>。对话框会多一句说明“你是用 IP 地址打开的管理台：中继会凭 QRD_RELAY_SERVER_KEY（服务器公钥，即客户端的 Key）认证主服务器，地址用 IP 即可。”，并且<b>不再给出 <code>QRD_RELAY_CA</code></b>：</p>
+<pre><code>[Service]
+Environment=QRD_RELAY_REGISTER=https://192.168.1.10:41120
+Environment=QRD_RELAY_TOKEN=&lt;报到令牌&gt;
+Environment=QRD_RELAY_SERVER_KEY=&lt;服务器公钥&gt;</code></pre>
+<p>这时 <code>QRD_RELAY_SERVER_KEY</code> 是必需的：没有它，中继无法校验主服务器的 Key 绑定证书，报到会失败。<code>QRD_RELAY_SERVER_KEY</code> <b>只在 Linux 上支持</b>（中继本来也只部署在 Linux 上）。</p>
+
+<h4>报到的内容与规则</h4>
+<ul>
+  <li>中继每 30 秒（或按服务器要求的 10–300 秒）报一次：版本、端口、UDP 是否开启、当前会话数、当前 Mbit/s，以及本机的稳定全局 IPv6 地址（挑选规则与 DDNS 相同）和公网 IPv4 地址。</li>
+  <li><code>auto</code> 中继按报到里第一个可路由的地址分配；没有时用主服务器看到的来源地址。<b>90 秒没报到</b>就移出生效名单，恢复报到后自动回来。</li>
+  <li>地址固定的中继也可以配令牌，只用来在管理台显示版本、会话数和流量。</li>
+  <li><span class="ui">换新令牌</span>生成一个新令牌，旧令牌随之失效；<span class="ui">撤销令牌</span>删除令牌。令牌错误的报到计入限速，并记告警 2013（中继报到令牌错误；同一来源 10 分钟最多记一次，只记录不推送）；已停用的中继报到会被拒绝（HTTP 403）。</li>
+  <li>报到失败只在状态变化时记一行日志（<code>relay registration: …</code>），不会每次都记。</li>
+  <li>中继的在线状态和 <code>auto</code> 地址<b>只有它报到的那台服务器知道</b>，不经主备镜像。配置了备用 ID 服务器（<a href="#backup-id">4.9 节</a>）时，<code>auto</code> 中继要同时向两台报到：<code>QRD_RELAY_REGISTER=https://rd.example.com:41120,https://rd2.example.com:41120</code>（逗号分隔，每台一个心跳；令牌、<code>QRD_RELAY_CA</code>、<code>QRD_RELAY_SERVER_KEY</code> 对两台通用，因为中继名单连同令牌哈希会镜像到备用服务器）。地址固定的中继不受影响，两台服务器各自检查它。</li>
+</ul>
+
+
+<h3 id="backup-id">4.9 主备 ID 服务器</h3>
+<p>一台 QRDeskServer 停机时，设备之间就无法按 ID 互相找到。可以再部署一台<b>备用 ID 服务器</b>，与主服务器组成热互备：两台共用同一把服务器密钥（客户端只填一个 Key），账号与设备数据实时互相镜像；客户端同时向两台登记，主服务器连不上时自动改用备用服务器。下文用 <code>rd.example.com</code> 表示主服务器、<code>rd2.example.com</code> 表示备用服务器，基准端口都是 41116。两台都必须是同一版本（1.0.0 build 50 或更新，GitHub 发布版 v1.0.2 起）的服务端。</p>
+
+<h4>两台的分工</h4>
+<table>
+<tr><th>功能</th><th>主服务器</th><th>备用服务器（<code>QRD_ROLE=backup</code>）</th></tr>
+<tr><td>设备注册、在线状态、打洞、中继分配、签名应答</td><td>✓</td><td>✓（设备同时向两台注册）</td></tr>
+<tr><td>登录、我的设备、同账号免密、设备绑定 / 改名、地址簿、告警通道、黑名单、审计与告警处理</td><td>✓</td><td>✓（本地写入，经镜像回到主服务器）</td></tr>
+<tr><td>新建 / 停用 / 删除账号、改密码、授予管理员</td><td>✓</td><td>拒绝：客户端改密码时提示到主服务器上改（主服务器不可用时提示“主服务器不可用，请稍后再试”）；管理台和 QRDesk-utils 提示只能在主服务器上做</td></tr>
+<tr><td>版本发布与自动更新分发</td><td>✓</td><td>不分发（检查更新总是回答“没有新版”）；发布相关的修改拒绝</td></tr>
+<tr><td>中继名单、备用 ID 服务器名单</td><td>维护</td><td>从主服务器镜像，只读</td></tr>
+<tr><td>DDNS、管理台白名单</td><td>各管各的</td><td>各管各的（不镜像）</td></tr>
+</table>
+
+<h4>镜像什么</h4>
+<ul>
+  <li>双向：账号（含密码哈希）、登录令牌（不含网页管理台会话）、设备（按设备 ID 对齐）；访问记录与告警只镜像加入之后新产生的。冲突按修改时间新者为准，同一毫秒主服务器优先；删除保留墓碑 30 天。</li>
+  <li>只从主到备：中继名单、备用 ID 服务器名单。</li>
+  <li>不镜像：版本文件与发布记录、DDNS 配置、管理台白名单、<code>secret.key</code>、中继的在线状态与 <code>auto</code> 地址。</li>
+  <li>备用服务器第一次连上主服务器时，用主服务器的全量快照<b>整体替换</b>自己的账号、设备和令牌数据（它原来的管理员账号、设备表都会消失，改用主服务器的），之后增量同步，正常延迟在 1 秒以内。主服务器永远不接收快照。</li>
+  <li>集群通道只走两台的 HTTPS 端口（P+4）：每个请求用服务器私钥签名，来源地址必须是 <code>QRD_CLUSTER_PEER</code> 解析出的地址（IPv6 同一 /64 也算），两台时钟相差不能超过 60 秒。</li>
+</ul>
+<div class="warn"><b>注意</b>备用服务器上保存着服务器私钥的<b>第二份副本</b>，以及全部账号的密码哈希和令牌哈希，按主服务器同样的级别保护。私钥一旦怀疑泄露，两台要一起换钥（重新生成 <code>id_ed25519</code>、拷到另一台，所有客户端改 Key，见 <a href="#key-change">8.8 节</a>）。备用服务器退役时删除它上面的 <code>id_ed25519</code>，并在主服务器上 <code>U idsrv rm</code>。</div>
+
+<h4>配置步骤</h4>
+<ol class="steps">
+  <li><b>先备份两台</b>：主服务器跑一次备份（8.3 节）；备用服务器（若已经作为独立服务器运行过）把 <code>data/</code> 整体拷一份到只有 root 能读的目录，例如 <code>/root/qrd-pre-backup/</code>。</li>
+  <li><b>安装备用服务器</b>：按第 3 章在第二台主机上装好同版本的服务端（<code>install.sh --host rd2.example.com --port 41116 --no-start</code>），证书按 2.4 节为 <code>rd2.example.com</code> 签发。备用服务器只有 IPv6 时在 drop-in 里设 <code>API_BIND=::</code>（4.3 节）。</li>
+  <li><b>共用服务器密钥</b>（两台必须同一把）：停掉备用服务器的 QRDeskServer，把主服务器的 <code>/home/QRDServer/data/id_ed25519</code> 和 <code>id_ed25519.pub</code> 经安全渠道（例如 <code>scp -p</code>，中转副本用完立即删除）拷到备用服务器的同一路径，然后：
+<pre><code>sudo chown qrdesk:qrdesk /home/QRDServer/data/id_ed25519*
+sudo chmod 600 /home/QRDServer/data/id_ed25519
+sudo chmod 644 /home/QRDServer/data/id_ed25519.pub
+sha256sum /home/QRDServer/data/id_ed25519.pub        # 两台结果必须一致（只比公钥）
+sudo rm -f /home/QRDServer/data/qrd-tls-pinned.*     # 与旧密钥绑定的证书，启动时会按新密钥重新生成</code></pre>
+    备用服务器上 <code>install.sh</code> 装的中继（<code>-k _</code>）从同一数据目录读密钥，确认没有中继会话后重启一次 QRDeskRelay；中继若设了 <code>QRD_RELAY_SERVER_KEY</code> 或 <code>-k &lt;公钥&gt;</code>，改成主服务器的公钥。</li>
+  <li><b>证书</b>：两台都用同一私有 CA 签发的证书时，把 CA 证书放到两台的 <code>/home/QRDServer/tls/ca.pem</code>（证书链里已含 CA 时可省，见 <code>QRD_CLUSTER_CA</code>）。用 IP 互相访问时，两台凭同一 Key 的 Key 绑定证书也能通过。只有对端用公共 CA 证书时才设 <code>QRD_CLUSTER_PUBLIC_CA=Y</code>。</li>
+  <li><b>drop-in</b>（<code>/etc/systemd/system/QRDeskServer.service.d/</code> 下的 <code>.conf</code>，各加几行）：
+<pre><code># 主服务器 rd.example.com
+[Service]
+Environment=QRD_CLUSTER_PEER=https://rd2.example.com:41120
+Environment=QRD_CLUSTER_CA=/home/QRDServer/tls/ca.pem
+# 备用服务器的出站地址是会变的 IPv6 时：同一 /64 自动放行，必要时再加网段
+# Environment=QRD_CLUSTER_ALLOW=2001:db8::/32
+
+# 备用服务器 rd2.example.com
+[Service]
+Environment=QRD_ROLE=backup
+Environment=QRD_CLUSTER_PEER=https://rd.example.com:41120
+Environment=QRD_CLUSTER_CA=/home/QRDServer/tls/ca.pem</code></pre>
+    两台各 <code>systemctl daemon-reload</code>，<b>先启动备用服务器，再重启主服务器的 QRDeskServer</b>（重启 QRDeskServer 不会断开已建立的会话）。</li>
+  <li><b>防火墙</b>：备用服务器对外放行 P（TCP + UDP，信令）、P+1（TCP + UDP，若也跑中继）和 P+4（TCP，客户端账号接口；主服务器停机时客户端要用它，集群通道也走这个端口）。主服务器的 P+4 要让备用服务器进得来。集群请求本身已由签名和来源地址保护，不需要另外限制 P+4。</li>
+  <li><b>检查同步</b>：两台各运行 <code>U cluster status</code>：<code>role</code> 分别是 primary / backup，<code>state</code> 为 <code>ok</code>；备用服务器的日志里有一次 <code>cluster: replaced the account data with the primary's snapshot (…)</code>。管理台的 <span class="ui">自检</span> 页也有“主备镜像”一节（本机角色、对端、状态、最近一次拉取成功、已应用的变更、最近一次全量快照、设备冲突）。在主服务器管理台改一个设备名，几秒内在备用服务器管理台上能看到。</li>
+  <li><b>登记备用 ID 服务器名单</b>（只能在主服务器上做）：
+<pre><code>U idsrv add rd2 rd2.example.com:41116                 # API 默认取同一主机的 P+4（https://rd2.example.com:41120）
+U idsrv add rd2 [2001:db8::20]:41116 https://rd2.example.com:41120   # API 不同时写在最后
+U idsrv list</code></pre>
+    或在管理台 <span class="ui">网络 › ID 服务器</span> 页点 <span class="ui">添加备用 ID 服务器</span>（填名称、信令地址 <code>主机:端口</code>、API 地址，留空即信令端口 + 4 的 HTTPS）。名单随签名的能力列表下发，客户端最迟约 1 小时拿到，之后在 <span class="ui">设置 › 网络 › ID/中继服务器</span> 里能看到标“来自服务器”的一行。</li>
+  <li><b>中继报到</b>：地址是 <code>auto</code> 的中继要同时向两台报到（<a href="#relay-register">4.8 节</a>最后一条）。</li>
+</ol>
+
+<h4>客户端怎样使用备用服务器</h4>
+<ul>
+  <li>被控端同时向主服务器和每台备用服务器注册；某一台断开只重连那一台。</li>
+  <li>主控端按 ID 连接时先给主服务器 3 秒，连不上再逐台试备用服务器（各 3 秒），都不通时再给主服务器完整的超时。改 ID 只发给主服务器。</li>
+  <li>登录、我的设备等账号接口连不上主服务器（或回 5xx）时，改用第一台能应答的备用服务器；令牌已镜像，不用重新登录。之后每 60 秒检查一次主服务器，恢复后自动切回。</li>
+  <li>用户也可以在客户端手动添加备用服务器（<span class="ui">+</span>），但它必须用同一 Key 应答，否则不能保存。导出的配置字符串会带上备用服务器（<a href="#client-batch">6.6 节</a>）。</li>
+  <li>较早的客户端不认识备用服务器，只连主服务器；主服务器停机期间经备用服务器连不到这些设备。</li>
+</ul>
+
+<h4>告警</h4>
+<table>
+<tr><th>告警</th><th>含义</th><th>推送</th></tr>
+<tr><td>2012</td><td>集群对端不可达（连续 3 次拉取失败），恢复时再记一次</td><td>全部管理员</td></tr>
+<tr><td>2014</td><td>集群请求被拒绝（签名或来源不符；同一来源 10 分钟一次）</td><td>只记录</td></tr>
+<tr><td>2015</td><td>同一设备 ID 在两台服务器上是不同的安装（保留先注册的一方）</td><td>全部管理员</td></tr>
+</table>
+
+<h4>维护与回退</h4>
+<ul>
+  <li>升级时两台一起升级到同一版本（集群请求的签名格式随版本变化）。</li>
+  <li><code>U cluster resync</code>：在备用服务器上运行，下次拉取时重新取一次全量快照；在主服务器上运行，跳过备用服务器上更早的改动。</li>
+  <li>备用服务器离线超过 7 天后，主服务器从它的当前位置接着读，备用服务器离线前那段时间里更早的改动不会回到主服务器（日志里有警告）。</li>
+  <li>回退为单台服务器：两台 drop-in 删掉上面几行，<code>daemon-reload</code> 并重启；主服务器上 <code>U idsrv rm rd2</code>。备用服务器要改回独立服务器时，从第 1 步的备份恢复 <code>data/</code>（尤其是它原来的 <code>id_ed25519*</code> 和数据库）。</li>
+</ul>
+
+<!-- ============================================================ 5 -->
+<h2 id="accounts">5. 账号与设备管理</h2>
+
+<h3 id="utils-run">5.1 运行 QRDesk-utils 的正确方式</h3>
+<p>QRDesk-utils 直接读写服务的数据库，必须<b>以服务账号 qrdesk 的身份、在数据目录 <code>/home/QRDServer/data</code> 下</b>运行。数据目录是 750、属 qrdesk，普通管理员账号 <code>cd</code> 不进去，所以 <code>cd</code> 要放在 <code>sudo -u qrdesk bash -c '…'</code> <b>里面</b>：</p>
+<pre><code>sudo -u qrdesk bash -c 'cd /home/QRDServer/data &amp;&amp; /home/QRDServer/bin/QRDesk-utils user list'</code></pre>
+<div class="warn"><b>常见错误</b>写成 <code>cd /home/QRDServer/data &amp;&amp; sudo -u qrdesk …</code> 会在 <code>cd</code> 这一步就失败，后面的命令根本不会执行。以 root 直接运行也不好：数据库的 <code>-wal</code>/<code>-shm</code> 文件可能变成 root 所有，服务就再也写不了自己的数据库。</div>
+<p>为了少打字，可以在管理员的 shell 里定义一个函数 <code>U</code>（下文统一用它）：</p>
+<pre><code>U() { sudo -u qrdesk bash -c 'cd /home/QRDServer/data &amp;&amp; exec /home/QRDServer/bin/QRDesk-utils "$@"' QRDesk-utils "$@"; }</code></pre>
+<ul>
+  <li>QRDesk-utils 自己也有保护：以其他用户运行、而机器上有 sudo 时，涉及数据库的命令会自动经 sudo 以 qrdesk 身份重新执行自己（屏幕上显示 <code>(running as qrdesk via sudo)</code>），并切换到数据目录（<code>QRD_DATA</code>，默认 <code>/home/QRDServer/data</code>）。</li>
+  <li>传给它的文件（清单、安装包）要写<b>绝对路径</b>（用 <code>U</code> 函数时工具已经在数据目录下运行，相对路径会按数据目录解析），并且 qrdesk 账号要能读（例如放在 <code>/tmp/qrd-upload/</code>，目录 755、文件 644）。</li>
+  <li><code>doctor</code> 的本机检查不会自动切换身份（它检查的正是文件属主），请同样用 <code>U</code> 函数运行。</li>
+  <li>改了账号、令牌、绑定或版本后，QRDesk-utils 会按数据目录里的 <code>QRDeskServer.pid</code> 给服务发 SIGUSR1，服务立即刷新缓存（屏幕显示 <code>(running server notified)</code>），不必重启。</li>
+  <li>数据库结构比工具旧或新时，工具拒绝操作并提示：先停服务、装新程序、启动服务（它负责迁移），再使用工具；也可加 <code>--migrate</code> 让工具自己迁移。</li>
+  <li>出错时退出码为 1，错误信息写到 stderr；不带参数运行打印全部子命令。</li>
+</ul>
+
+<h3 id="utils-ref">5.2 子命令一览</h3>
+<table>
+<tr><th>分类</th><th>命令</th><th>作用</th></tr>
+<tr><td rowspan="9">账号</td><td><code>user list</code></td><td>列出账号（名称、状态、是否管理员）</td></tr>
+<tr><td><code>user add &lt;名称&gt;</code></td><td>新建账号（交互输入密码，至少 10 位）</td></tr>
+<tr><td><code>user passwd &lt;名称&gt;</code></td><td>重置密码，同时注销该账号在其他设备上的登录</td></tr>
+<tr><td><code>user disable &lt;名称&gt;</code></td><td>停用账号，并立即注销它的所有登录</td></tr>
+<tr><td><code>user enable &lt;名称&gt;</code></td><td>启用账号</td></tr>
+<tr><td><code>user delete &lt;名称&gt;</code></td><td>删除账号、它的登录和设备绑定</td></tr>
+<tr><td><code>user admin &lt;名称&gt; on|off</code></td><td>授予 / 取消管理员（始终保留至少一个启用的管理员）</td></tr>
+<tr><td><code>user devices &lt;名称&gt;</code></td><td>列出绑定到该账号的设备</td></tr>
+<tr><td><code>user bind &lt;名称&gt; &lt;设备ID&gt;</code>　<code>user unbind &lt;设备ID&gt;</code></td><td>手工绑定 / 解绑设备</td></tr>
+<tr><td rowspan="2">登录令牌</td><td><code>token list [名称]</code></td><td>列出登录（8 位 ID、用户、设备、类型、签发与到期时间）</td></tr>
+<tr><td><code>token revoke &lt;ID前缀&gt;|--user &lt;名称&gt;|--device &lt;设备ID&gt;</code></td><td>注销一次登录 / 一个账号的全部登录 / 一台设备上的登录</td></tr>
+<tr><td rowspan="3">记录与设备</td><td><code>audit list [--device ID] [--kind conn|file|alarm] [--limit N]</code></td><td>查看访问记录（最新在前；默认 conn、50 条）</td></tr>
+<tr><td><code>audit purge --days N</code></td><td>删除早于 N 天的记录（N ≥ 1）</td></tr>
+<tr><td><code>peer nics &lt;设备ID&gt; &lt;mac,mac,…&gt;</code></td><td>为远程唤醒手工登记网卡 MAC</td></tr>
+<tr><td rowspan="7">版本</td><td><code>release add &lt;manifest.json&gt; &lt;manifest.sig&gt; &lt;安装包&gt; [--pubkey B64]</code></td><td>发布一个签名的版本</td></tr>
+<tr><td><code>release list</code></td><td>列出已发布版本（需要续期的标 <code>RENEW</code> / <code>EXPIRED</code>）</td></tr>
+<tr><td><code>release withdraw &lt;平台&gt; &lt;build&gt;</code></td><td>撤回，不再分发</td></tr>
+<tr><td><code>release promote &lt;平台&gt; &lt;build&gt;</code></td><td>只改数据库里的渠道。<code>qrd-sign.py</code> 签出的测试版清单会被拒绝，转正式请用重签 + <code>reissue</code>（见 7.5）</td></tr>
+<tr><td><code>release reissue &lt;manifest.json&gt; &lt;manifest.sig&gt; [--pubkey B64]</code></td><td>换成重新签名的清单（转正式、续期）</td></tr>
+<tr><td><code>release target &lt;设备ID&gt; stable|test</code></td><td>指定设备跟随的渠道</td></tr>
+<tr><td><code>release status</code></td><td>每台设备的 build 与最近一次升级结果</td></tr>
+<tr><td>备份</td><td><code>backup [--out DIR] [--keep N] [--recipients FILE] [--tls DIR]</code></td><td>生成一份加密备份（见 8.3）</td></tr>
+<tr><td rowspan="7">DDNS（见 4.6）</td><td><code>ddns list</code></td><td>各套配置及上次结果</td></tr>
+<tr><td><code>ddns show &lt;名称&gt;</code></td><td>一套配置及其状态（不含 Secret）</td></tr>
+<tr><td><code>ddns ifaces</code></td><td>网卡、IPv6 地址标签、“自动”会选哪个</td></tr>
+<tr><td><code>ddns secret &lt;名称&gt;</code></td><td>设置服务商 Secret（交互输入）</td></tr>
+<tr><td><code>ddns test &lt;名称&gt;</code></td><td>登录服务商并读记录，不写入</td></tr>
+<tr><td><code>ddns update-now &lt;名称&gt;</code></td><td>立即与 DNS 比对</td></tr>
+<tr><td><code>ddns enable|disable|rm &lt;名称&gt;</code></td><td>启用 / 停用 / 删除一套配置</td></tr>
+<tr><td rowspan="5">中继（见 4.7）</td><td><code>relay list</code></td><td>管理台添加的中继及最近检查结果（<code>-r</code> 的中继只在管理台列出）</td></tr>
+<tr><td><code>relay add &lt;名称&gt; &lt;主机:端口&gt;</code></td><td>添加中继（启用）</td></tr>
+<tr><td><code>relay addr &lt;名称&gt; &lt;主机:端口&gt;</code></td><td>修改地址</td></tr>
+<tr><td><code>relay enable|disable|rm &lt;名称&gt;</code></td><td>启用 / 停用 / 删除</td></tr>
+<tr><td><code>relay test &lt;名称|主机:端口&gt;</code></td><td>从本机测 TCP 与 UDP（KCP）</td></tr>
+<tr><td rowspan="6">主备 ID 服务器（见 4.9）</td><td><code>cluster status</code></td><td>本机角色、对端、最近一次拉取、日志大小、状态</td></tr>
+<tr><td><code>cluster resync</code></td><td>备用服务器：下次拉取时重新取全量快照；主服务器：跳过备用服务器上更早的改动</td></tr>
+<tr><td><code>idsrv list</code></td><td>下发给客户端的备用 ID 服务器名单</td></tr>
+<tr><td><code>idsrv add &lt;名称&gt; &lt;主机:端口&gt; [https://API]</code></td><td>添加（启用；API 默认为同一主机的信令端口 + 4）</td></tr>
+<tr><td><code>idsrv edit &lt;名称&gt; &lt;主机:端口&gt; [https://API]</code></td><td>修改</td></tr>
+<tr><td><code>idsrv enable|disable|rm &lt;名称&gt;</code></td><td>启用 / 停用 / 删除。在备用服务器上，账号、版本、中继和 idsrv 的修改都会被拒绝，要到主服务器上做</td></tr>
+<tr><td rowspan="3">管理台白名单（见 5.9）</td><td><code>admin-allow list</code></td><td>列出白名单（另显示服务文件里的 <code>QRD_ADMIN_WEB_ALLOW</code>）</td></tr>
+<tr><td><code>admin-allow add &lt;地址或网段&gt; [备注]</code></td><td>加入一个局域网地址或网段</td></tr>
+<tr><td><code>admin-allow rm &lt;地址或网段&gt;</code></td><td>移除</td></tr>
+<tr><td rowspan="3">自检</td><td><code>doctor [--host H] [--ca CA.pem] [--cert P] [--key P]</code></td><td>本机检查：文件属主、默认管理员密码、对外连接、TLS 证书</td></tr>
+<tr><td><code>doctor devices [--port P]</code></td><td>每台设备最近一次用什么协议和地址访问 API（P 填基准端口）</td></tr>
+<tr><td><code>doctor &lt;服务器地址&gt; [--port P]</code></td><td>从当前机器检查一个服务器的 TCP 端口 P−2…P+4（P 为基准端口，默认 21116）</td></tr>
+<tr><td rowspan="2">密钥工具</td><td><code>genkeypair</code></td><td>生成一对 Ed25519 密钥（打印公钥与私钥）</td></tr>
+<tr><td><code>validatekeypair &lt;公钥&gt; &lt;私钥&gt;</code></td><td>校验一对密钥是否匹配</td></tr>
+</table>
+
+<h3 id="utils-user">5.3 账号</h3>
+<pre><code>U user add alice              # 交互输入两次密码
+U user list
+U user passwd alice           # 重置密码（会注销 alice 在其他设备上的登录）
+U user disable alice          # 停用并注销全部登录
+U user enable alice
+U user admin alice on         # 设为管理员
+U user delete alice</code></pre>
+<ul>
+  <li>网页管理台建账号时，账号名限 1–64 个字符、不能含空白；命令行不做这项检查，建议遵守同样的规则。</li>
+  <li>密码<b>不要</b>写在命令行上（<code>user add alice 密码</code> 虽然可用，但会留在 shell 历史和 <code>ps</code> 里，工具会给出警告）；省略密码参数即交互输入。</li>
+  <li>停用、删除、取消管理员时，如果对象是最后一个启用的管理员，工具会拒绝。</li>
+</ul>
+
+<h3 id="utils-token">5.4 登录令牌</h3>
+<pre><code>U token list                  # 全部登录
+U token list alice            # alice 的登录
+U token revoke 3fa9c2         # 按 ID 前缀（至少 6 位十六进制）注销一次登录
+U token revoke --user alice   # 注销 alice 的全部登录
+U token revoke --device &lt;设备ID&gt;</code></pre>
+<p>“类型”一列：客户端每登录一次会出现两行，<code>api</code>（API 令牌）和 <code>rdv</code>（同一次登录签发的信令凭据），按 ID 前缀注销时两行一起注销；<code>web</code> 是网页管理台会话。设备丢失或员工离职时，先 <code>token revoke --device</code> 或 <code>--user</code>，再视情况 <code>user disable</code> / <code>user unbind</code>。</p>
+
+<h3 id="utils-device">5.5 设备绑定与网卡</h3>
+<p>设备一般在客户端登录账号时自动绑定。不方便在某台设备上登录时，管理员可以在服务器上直接指派：</p>
+<pre><code>U user bind alice &lt;设备ID&gt;     # 设备必须先在服务器注册过（装好并联网一次）
+U user devices alice
+U user unbind &lt;设备ID&gt;</code></pre>
+<p>远程唤醒需要服务器知道目标设备的网卡 MAC。设备在线时会自动上报（虚拟网卡、VPN 和随机化的 Wi-Fi 地址不计）；没有上报过的可以手工登记：</p>
+<pre><code>U peer nics &lt;设备ID&gt; aa:bb:cc:dd:ee:ff,11:22:33:44:55:66</code></pre>
+<p>只接受硬件 MAC（不能是本地管理地址）。</p>
+<div class="note"><b>设备换公钥</b>同一台设备（同 uuid、同 IP）重新登记了不同的设备公钥时，服务器会解除它的账号绑定并发告警 2005；合法设备下一次带登录凭据的心跳会重新绑定。换了 uuid 或 IP 又换公钥的登记一律拒绝。</div>
+
+<h3 id="utils-audit">5.6 访问记录与告警</h3>
+<pre><code>U audit list --limit 50
+U audit list --device &lt;设备ID&gt; --kind conn     # conn 连接 / file 文件传输 / alarm 告警
+U audit purge --days 90</code></pre>
+<ul>
+  <li>访问记录默认保留 180 天（<code>AUDIT_RETENTION_DAYS</code>），每小时自动清理。</li>
+  <li>告警推送渠道（企业微信、Bark、通用 Webhook）由用户在客户端<span class="ui">设置 › 账号与安全 › 提醒设置</span>里配置；设备告警推给设备所属账号，服务器自身的告警推给全部启用的管理员。</li>
+</ul>
+<table>
+<tr><th>告警类型</th><th>含义</th><th>推送给</th></tr>
+<tr><td>0–10</td><td>被控端的安全告警（IP / ID 白名单拒绝、密码错误过多等）</td><td>设备所属账号</td></tr>
+<tr><td>1001–1004</td><td>安全重启、远程断开、黑名单拒绝、安全重启认证失败</td><td>设备所属账号</td></tr>
+<tr><td>1005</td><td>被控端在提示窗里改了权限</td><td>只记录</td></tr>
+<tr><td>1006</td><td>远程退出登录：控制端在会话菜单里注销了被控端的当前用户</td><td>设备所属账号</td></tr>
+<tr><td>1007</td><td>控制端的 AI 助手开始或停止操作被控端</td><td>只记录</td></tr>
+<tr><td>2001</td><td>证书快到期：账号接口证书剩 30、14、7、3、1、0 天，Key 绑定证书剩 20、7、1 天，CA 证书剩 365、180、90、30 天，每个阈值推一次</td><td>全部管理员</td></tr>
+<tr><td>2002 / 2003</td><td>网页管理台登录成功 / 失败</td><td>全部管理员</td></tr>
+<tr><td>2004</td><td>网页管理台上的修改操作</td><td>全部管理员（“标记已处理”只记录）</td></tr>
+<tr><td>2005</td><td>设备公钥被更换，已解除账号绑定</td><td>原来绑定的账号</td></tr>
+<tr><td>2010</td><td>DDNS 更新失败（连续 3 次，见 4.6）</td><td>全部管理员</td></tr>
+<tr><td>2011</td><td>DDNS 已更新（写入了记录，或从失败中恢复）</td><td>全部管理员</td></tr>
+<tr><td>2012</td><td>主备镜像：对端不可达（连续 3 次拉取失败），或已恢复（见 4.9）</td><td>全部管理员</td></tr>
+<tr><td>2013</td><td>中继报到令牌错误（见 4.8）</td><td>只记录</td></tr>
+<tr><td>2014</td><td>集群请求被拒绝（签名或来源不符，见 4.9）</td><td>只记录</td></tr>
+<tr><td>2015</td><td>同一设备 ID 在主备两台服务器上是不同的安装（见 4.9）</td><td>全部管理员</td></tr>
+<tr><td>2016</td><td>中继 30 秒内连续连接失败（同一台中继被主控端报告 2 次；同一台 10 分钟最多一次，见 4.7）</td><td>全部管理员</td></tr>
+<tr><td>2017 / 2018</td><td>服务器证书已更换 / 证书发布失败，已回滚</td><td>全部管理员</td></tr>
+<tr><td>2019</td><td>ACME 续签连续失败 3 次</td><td>全部管理员</td></tr>
+<tr><td>2020 / 2021</td><td>GitHub 版本验签失败 / GitHub 有可发布的新版本</td><td>全部管理员</td></tr>
+<tr><td>2022</td><td>服务连续启动失败，已撤销上次重启前改的设置</td><td>全部管理员</td></tr>
+<tr><td>2023</td><td>设备数达到上限，新设备无法注册（<code>QRD_MAX_PEERS</code>，见 4.3）</td><td>全部管理员（每小时最多一次）</td></tr>
+</table>
+
+<h3 id="utils-doctor">5.7 自检 doctor</h3>
+<pre><code>U doctor --host rd.example.com                  # 本机检查
+U doctor --host rd.example.com --ca /path/ca.crt   # 私有 CA：同时核对证书链
+U doctor devices --port 41116                     # 设备访问 API 的方式
+/home/QRDServer/bin/QRDesk-utils doctor rd.example.com   # 外部端口检查（可在任意机器运行）</code></pre>
+<table>
+<tr><th>输出项</th><th>含义与处理</th></tr>
+<tr><td><code>OK / WRONG &lt;文件&gt;</code></td><td>数据库、<code>-wal</code>/<code>-shm</code>、<code>id_ed25519</code>、版本目录是否属于 qrdesk。<code>WRONG</code> 时照提示 <code>chown qrdesk:qrdesk</code></td></tr>
+<tr><td><code>Default admin password</code></td><td>是否还有管理员在用旧的默认密码（只允许从本机登录）</td></tr>
+<tr><td><code>Initial admin password file … still present</code></td><td>还没改初始密码</td></tr>
+<tr><td><code>TLS certificate</code> 各行</td><td>证书能否加载、与私钥是否配对、是否过期 / 30 天内到期、是否覆盖域名、是否链到 <code>--ca</code>。<code>--host</code> 是 IP 时不查域名，提示客户端校验的是下面的 Key 绑定证书</td></tr>
+<tr><td><code>Key-bound TLS certificate</code> 各行</td><td>数据目录里的 Key 绑定证书是否与本服务器的密钥对应、还剩多少天（自动续期），以及 SHA-256 指纹（用 IP 打开管理台时与浏览器显示的核对）。<code>WRONG</code> 时重启服务即生成新证书</td></tr>
+<tr><td><code>Outbound connections to rustdesk.com</code></td><td>应为 none</td></tr>
+</table>
+<div class="note"><b>说明</b><code>doctor &lt;服务器地址&gt;</code> 的外部端口检查按基准端口 P 检查 TCP 端口 P−2…P+4（含 HTTPS 端口），不给 <code>--port</code> 时 P = 21116；基准端口不是 21116 时要带上，例如 <code>doctor rd.example.com --port 41116</code>。它只测 TCP，UDP 端口请用客户端的<span class="ui">测试连接</span>。P−2（明文 API）默认不监听，显示 ERROR 是正常的；P+2/P+3 不对外开放时从外网测也是 ERROR。</div>
+
+<h3 id="admin-account">5.8 管理员账号</h3>
+<ul>
+  <li>新数据库自动创建 <code>admin</code> 账号（见 <a href="#first-start">3.5 节</a>），首次启动后立即改密码。</li>
+  <li>建议给每位管理员单独建账号并 <code>user admin &lt;名称&gt; on</code>，便于在告警 2002–2004 里分辨是谁登录、谁做了修改；不再需要时 <code>user admin &lt;名称&gt; off</code>。</li>
+  <li>管理员账号同时也是普通账号：可以在客户端登录、绑定设备。</li>
+  <li>忘记管理员密码：在服务器上 <code>U user passwd &lt;名称&gt;</code> 重置。</li>
+</ul>
+
+<h3 id="console">5.9 网页管理台</h3>
+
+<h4>启用与访问</h4>
+<ol class="steps">
+  <li>在 drop-in 里打开管理台，并指定允许访问的内网网段：
+<pre><code>[Service]
+Environment=QRD_ADMIN_WEB=Y
+Environment=QRD_ADMIN_WEB_ALLOW=192.168.1.0/24</code></pre>
+    不设 <code>QRD_ADMIN_WEB_ALLOW</code> 时只允许服务器本机（127.0.0.1 / ::1）和管理台白名单里的地址访问（见下面的“访问控制”），可以先用 SSH 端口转发使用：<code>ssh -L 8443:127.0.0.1:41120 管理员@rd.example.com</code>，再在本机浏览器打开 <code>https://localhost:8443/admin/</code>（证书域名不符，浏览器会警告）。</li>
+  <li><code>systemctl daemon-reload &amp;&amp; systemctl restart QRDeskServer</code>。</li>
+  <li>在允许的网段内用浏览器打开 <code>https://rd.example.com:41120/admin/</code>，用<b>启用的管理员账号</b>登录（非管理员会被拒绝）。不在允许网段内的访问一律返回 404。</li>
+</ol>
+<div class="note"><b>用 IP 打开管理台</b>用 <code>https://192.168.1.10:41120/admin/</code> 这样的 IP 地址打开时，服务器给出的是 Key 绑定证书，浏览器会提示连接不安全。先在浏览器的证书详情里查看 SHA-256 指纹，与 <code>U doctor</code> 的“Key-bound TLS certificate”一节或服务启动日志里的 <code>key-bound TLS certificate SHA-256 …</code> 核对，一致后再继续访问。想彻底消除提示，就给服务器配域名和 CA 证书，用域名打开。</div>
+<h4>访问控制：管理台白名单</h4>
+<p>除了服务文件里的 <code>QRD_ADMIN_WEB_ALLOW</code>，还可以在管理台 <span class="ui">系统 › 管理台访问</span>页里放行局域网地址。页面说明：“默认只允许本机访问。加入白名单的局域网地址或网段也能直接打开管理台。公网地址只能写在服务文件的 QRD_ADMIN_WEB_ALLOW 里。本机永远允许，改错了不会把自己锁在外面。”</p>
+<ul>
+  <li><span class="ui">添加地址或网段</span>（可写备注）、<span class="ui">移除</span>。只能加局域网范围内的地址或网段：<code>10.0.0.0/8</code>、<code>172.16.0.0/12</code>、<code>192.168.0.0/16</code>、<code>fc00::/7</code>、<code>fe80::/10</code>。增删都是修改操作（重输密码、记告警 2004），不用重启。</li>
+  <li>页面还显示“你现在的地址：”，以及只读的“服务文件中的 QRD_ADMIN_WEB_ALLOW”。两处合并生效；回环地址永远允许。</li>
+  <li>常见用法：先经 SSH 端口转发从服务器本机打开管理台，把你所在的内网网段（如 <code>192.168.1.0/24</code>）加进白名单，以后在内网直接打开。</li>
+  <li>命令行：<code>U admin-allow list</code>、<code>U admin-allow add 192.168.1.0/24 办公室</code>、<code>U admin-allow rm 192.168.1.0/24</code>。公网地址会被拒绝，提示改写到服务文件。</li>
+</ul>
+<div class="warn"><b>注意</b>不要因为“方便”把 <code>QRD_ADMIN_WEB_ALLOW</code> 设成 <code>0.0.0.0/0</code>。服务器在同机反向代理、Docker 端口映射或 SNAT 后面时，外部访问者看起来可能像内网地址，所以默认不放行任何私网段，必须显式指定；有反向代理时还要设 <code>TRUSTED_PROXIES</code>。</div>
+
+<figure><img src="../img/admin-login.png" alt="网页管理台登录页：账号、密码、登录按钮"><figcaption>图 4　网页管理台登录页（“QRDesk 管理台”，下方注明“仅限管理员账号。”）</figcaption></figure>
+
+<h4>会话与安全</h4>
+<ul>
+  <li>登录与客户端登录共用限流和锁定。会话 8 小时绝对过期、空闲 30 分钟过期；改密、停用或取消管理员会立即结束会话。会话在 <code>token list</code> 里显示为 <code>web</code> 类型，可用 <code>token revoke</code> 结束。</li>
+  <li>修改操作分三级。日常操作（置顶、备注、处理告警等）和一般修改（建账号、发布版本、改设置等）在弹窗里<b>输入一次你自己的密码</b>（“你的密码（确认身份）”，输错计入限流与锁定）后，分别有 10 分钟和 5 分钟不用再输；页头显示剩余时间。不容易撤销的操作（删除账号或设备、授予 / 取消管理员、证书发布与回滚、重启服务、ACME 设置）<b>每次都要密码，并再次输入操作对象</b>。服务重启后要重新输入。</li>
+  <li>每次修改（失败的也算）都记进操作日志（<span class="ui">系统 › 操作日志</span>，保留一年）；日常操作以外的修改还记为告警 2004 推送给全部管理员。重置自己的密码会结束当前网页会话。</li>
+  <li>跨站提交的请求一律拒绝（检查 <code>Origin</code> 与 <code>Sec-Fetch-Site</code>）。</li>
+  <li>页面按浏览器语言显示中文或英文。</li>
+  <li>每页页脚有“源码”链接（指向本软件的源代码，按 AGPL-3.0 提供）和许可证链接。</li>
+  <li>在备用 ID 服务器（<a href="#backup-id">4.9 节</a>）上，页头标“备用服务器”；只能在主服务器上做的修改会提示“这是备用服务器，此项只能在主服务器上修改”。</li>
+</ul>
+<figure><img src="../img/admin-action-dialog.png" alt="修改操作的确认弹窗：操作名称、对象、你的密码（确认身份）、取消与确认按钮"><figcaption>图 5　修改操作前的确认弹窗：标题是操作名称，下方是操作对象和“你的密码（确认身份）”</figcaption></figure>
+
+<h4>各页说明</h4>
+<table>
+<tr><th>页面</th><th>显示内容</th><th>可做的修改</th></tr>
+<tr><td><span class="ui">首页</span></td><td>卡片：在线设备 / 总数、今日连接、24 小时内告警、未处理告警、证书剩余天数、服务端版本、运行时长；下方是最近连接、自检（全部正常时显示“全部正常”，否则列出需注意的项）和版本分布</td><td>—</td></tr>
+<tr><td><span class="ui">设备</span></td><td>名称、ID、在线状态、账号、平台、版本（build）、渠道、上次升级结果、网卡、最后在线时间、最后注册 IP；可搜索名称 / ID / 账号</td><td>绑定账号、解绑、改为测试渠道 / 改回正式渠道、登记网卡、推送升级（在线且版本已知的设备）</td></tr>
+<tr><td><span class="ui">访问记录</span></td><td>按类型（连接 / 文件传输 / 告警）、设备 ID、起始时间（<code>YYYY-MM-DD</code> 或 <code>YYYY-MM-DD HH:MM</code>）筛选；连接记录显示对端、IP、认证方式、结束时间（未结束显示“进行中”，未通过认证显示“未通过”）；可加载更多、导出 CSV</td><td>告警可“标记已处理”（2002 管理台登录成功、2004 管理台操作两类除外）</td></tr>
+<tr><td><span class="ui">账号</span></td><td>账号、管理员、状态、设备数、活跃登录、管理台会话、登录（令牌 ID）、提醒渠道</td><td>新建账号、重置密码、启用 / 停用、删除账号、授予 / 取消管理员</td></tr>
+<tr><td><span class="ui">版本</span></td><td>顶部卡片：版本分发（开 / 关）、测试渠道设备数；版本表格：平台、build、版本、渠道、状态、大小、发布时间、签名时间（需续期时标“需续期”/“已过期”并在表格上方提示）、已装设备数、文件、SHA-256 前 16 位</td><td>上传已签名版本（需要服务器配置了发布公钥，安装包上限 200 MB）、转正式（需要重签的版本会提示改用 <code>release reissue</code>）、撤回</td></tr>
+<tr><td><span class="ui">中继</span></td><td>中继名单：名称、地址、来源、状态、UDP、是否分配中、报到情况、最近检查（见 <a href="#relays">4.7 节</a>）</td><td>添加中继、修改、测试、报到令牌（生成 / 换新 / 撤销）、启用 / 停用、删除（来自服务文件 <code>-r</code> 的中继只读）</td></tr>
+<tr><td><span class="ui">网络 › ID 服务器</span></td><td>备用 ID 服务器的名称、信令地址、API 地址、状态（见 <a href="#backup-id">4.9 节</a>）</td><td>添加、修改、启用 / 停用、删除（只在主服务器上，备用服务器上只读）</td></tr>
+<tr><td><span class="ui">DDNS</span></td><td>配置下拉框，服务商、IPv4、IPv6、其他各区，状态卡片与最近 50 条日志（见 <a href="#ddns">4.6 节</a>）</td><td>新建配置、改名、删除配置、保存、测试、立即更新</td></tr>
+<tr><td><span class="ui">系统 › 管理台访问</span></td><td>管理台白名单、你现在的地址、服务文件中的 <code>QRD_ADMIN_WEB_ALLOW</code></td><td>添加 / 移除白名单地址或网段（只限局域网范围）</td></tr>
+<tr><td><span class="ui">系统 › 健康检查</span></td><td>检查项（“正常”/“注意”）：TLS 证书剩余天数（不足 30 天为“注意”）与证书各项检查、服务器密钥、明文 API 端口关闭、信令端口与中继端口（TCP，从本机探测）、数据库结构版本、最近备份（满 2 天为“注意”）、初始管理员密码文件仍在（仅在存在时列出）、默认管理员密码；“主备镜像”一节（未配置时显示“未配置对端（单台服务器）”，配置后显示本机角色、对端、状态、最近一次拉取成功、已应用的变更、最近一次全量快照、设备冲突、最近一次入站验证通过）；下方列出端口、开关（<code>QRD_LOGIN_PLAIN</code>、<code>QRD_RDV_ONLY</code>、<code>QRD_RDV_RAW</code>、<code>QRD_LISTPEERS_TOKEN</code>、<code>QRD_UPDATE</code>）、最近备份与备份目录</td><td>—</td></tr>
+</table>
+
+<figure><img src="../img/admin-overview.png" alt="管理台首页：统计卡片、最近连接、健康检查、版本分布"><figcaption>图 6　首页</figcaption></figure>
+<figure><img src="../img/admin-devices.png" alt="管理台设备页：搜索框、设备表格与每行的操作按钮"><figcaption>图 7　设备页：每行右侧是绑定账号、改为测试渠道、登记网卡、推送升级等操作</figcaption></figure>
+<figure><img src="../img/admin-audit.png" alt="管理台访问记录页：类型、设备 ID、起始时间筛选与导出 CSV"><figcaption>图 8　访问记录页</figcaption></figure>
+<figure><img src="../img/admin-users.png" alt="管理台账号页：新建账号按钮与账号表格"><figcaption>图 9　账号页</figcaption></figure>
+<figure><img src="../img/admin-releases.png" alt="管理台版本页：顶部卡片、上传已签名版本表单、版本表格"><figcaption>图 10　版本页：上方是“上传已签名版本”表单，下方是版本表格</figcaption></figure>
+<figure><img src="../img/admin-health.png" alt="管理台健康检查页：检查项、端口、开关、最近备份"><figcaption>图 11　健康检查页</figcaption></figure>
+
+<!-- ============================================================ 6 -->
+<h2 id="client">6. 客户端部署</h2>
+
+<h3 id="client-get">6.1 取得客户端</h3>
+<p>客户端从源码编译（Windows 用 Visual Studio 2022 + LLVM，macOS 用完整 Xcode；Rust、Flutter 3.24.5、vcpkg、Python 3.9+）。编译方法见源码仓库的 <code>docs/build.md</code>。编译期有两个可选变量，直接决定客户端的行为，部署前要定下来：</p>
+<table>
+<tr><th>变量</th><th>作用</th><th>不设时</th></tr>
+<tr><td><code>QRD_RELEASE_PUBKEY</code></td><td>内置发布公钥（base64，由 <code>qrd-sign.py keygen</code> 生成）。设了才启用自动更新，客户端只安装用对应私钥签名的版本</td><td>不检查更新，“更新”页只显示版本信息</td></tr>
+<tr><td><code>QRD_API_CA</code></td><td>内置私有 CA 证书（PEM 内容）。设了之后 HTTPS 接口<b>只信任这张 CA</b></td><td>只信任公共根证书</td></tr>
+</table>
+<p>产物：Windows 为 <code>QRDesk-&lt;版本&gt;-install.exe</code>（安装与便携两用）；macOS 为 <code>QRDesk.app</code>，分发时打成 zip；Ubuntu 为 <code>.deb</code>。安装目录（Windows）和 <code>QRDesk.app/Contents/Resources/</code>（macOS）、<code>/usr/share/qrdesk/</code>（Linux）里随附 <code>LICENSE.txt</code>（AGPL-3.0）、<code>THIRD_PARTY_LICENSES.txt</code>（第三方组件许可）和 <code>SOURCE.txt</code>（源代码的取得方式）。自行编译并分发客户端时，请保留这三个文件，并按 AGPL-3.0 向用户提供对应的源代码。</p>
+<div class="warn"><b>macOS 代码签名</b>要用自动更新，macOS 包必须<b>每个 build 都用同一个代码签名身份</b>签名（Apple Developer ID，或自建的代码签名证书）。未签名或 ad-hoc 签名的 app 无法作为自动更新发布；换了签名身份，客户端会拒收更新，升级后屏幕录制、辅助功能授权也会失效。</div>
+
+<h3 id="client-win">6.2 Windows 安装</h3>
+<ol class="steps">
+  <li>双击运行 <code>QRDesk-&lt;版本&gt;-install.exe</code>，出现<span class="ui">安装</span>页面：<span class="ui">安装路径</span>默认 <code>C:\Program Files\QRDesk</code>（可点<span class="ui">更改路径</span>），以及<span class="ui">创建启动菜单快捷方式</span>、<span class="ui">创建桌面图标</span>、<span class="ui">安装 QRDesk 打印机</span>三个选项。点<span class="ui">同意并安装</span>。安装程序会注册 Windows 服务 <code>QRDesk</code> 和开始菜单项。</li>
+  <li>安装完成后启动 QRDesk，首次向导会自动弹出（见 <a href="#wizard">6.4 节</a>）。</li>
+  <li>文件名不以 <code>install.exe</code> 结尾时，程序不进入安装页面，而是直接以<b>便携方式</b>运行；这时首页会显示提示卡片，点<span class="ui">安装</span>可以随时安装。便携方式受 UAC 限制，作为被控端时某些情况下无法控制鼠标键盘或录制屏幕，也<b>不能自动更新</b>，不建议用于长期被控的电脑。</li>
+</ol>
+<figure>
+<svg viewBox="0 0 700 430" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="14"><rect x="1" y="1" width="698" height="428" rx="8" fill="#fff" stroke="#cfd5de"/><rect x="1" y="1" width="698" height="34" rx="8" fill="#f3f5f8"/><text x="16" y="23" font-size="13" fill="#5d6676">QRDesk</text><text x="640" y="23" font-size="13" fill="#5d6676">—　☐　✕</text><text x="48" y="86" font-size="26" fill="#1f2329">安装</text><text x="48" y="136" fill="#1f2329">安装路径:</text><rect x="124" y="114" width="400" height="34" rx="4" fill="#fff" stroke="#cfd5de"/><text x="136" y="136" fill="#1f2329">C:\Program Files\QRDesk</text><rect x="536" y="114" width="116" height="34" rx="6" fill="#fff" stroke="#1A66E0"/><text x="594" y="136" text-anchor="middle" fill="#1A66E0">更改路径</text><rect x="50" y="177" width="16" height="16" rx="3" fill="#1A66E0" stroke="#1A66E0" stroke-width="1.4"/><path d="M53.5,185 l3.5,3.5 l6,-7" fill="none" stroke="#fff" stroke-width="2"/><text x="76" y="190" fill="#1f2329">创建启动菜单快捷方式</text><rect x="50" y="207" width="16" height="16" rx="3" fill="#1A66E0" stroke="#1A66E0" stroke-width="1.4"/><path d="M53.5,215 l3.5,3.5 l6,-7" fill="none" stroke="#fff" stroke-width="2"/><text x="76" y="220" fill="#1f2329">创建桌面图标</text><rect x="50" y="237" width="16" height="16" rx="3" fill="#fff" stroke="#8a94a6" stroke-width="1.4"/><text x="76" y="250" fill="#1f2329">安装 QRDesk 打印机</text><rect x="48" y="276" width="604" height="74" rx="8" fill="#f3f5f8" stroke="#8a94a6"/><circle cx="80" cy="313" r="13" fill="none" stroke="#5d6676" stroke-width="2"/><text x="80" y="319" text-anchor="middle" font-weight="700" fill="#5d6676">i</text><text x="110" y="304" fill="#1f2329">开始安装即表示接受许可协议。</text><text x="110" y="332" fill="#1f2329" text-decoration="underline">用户协议</text><rect x="420" y="372" width="100" height="32" rx="6" fill="#fff" stroke="#1A66E0"/><text x="470.0" y="393" text-anchor="middle" fill="#1A66E0">取消</text><rect x="532" y="372" width="120" height="32" rx="6" fill="#1A66E0"/><text x="592.0" y="393" text-anchor="middle" fill="#fff" font-weight="600">同意并安装</text></svg>
+<figcaption>图 12　Windows 安装页面（示意图，按程序界面文字绘制）</figcaption>
+</figure>
+
+<h3 id="client-mac">6.3 macOS 安装</h3>
+<ol class="steps">
+  <li>解压分发的 zip（例如 <code>QuickRemoteDesk-1.0.5-macos-arm64.zip</code>），把 <code>QRDesk.app</code> 拖到“应用程序”。</li>
+  <li>自行编译、未经公证的 app 第一次打开会被 Gatekeeper 拦下：在 Finder 里右键 › 打开，或执行 <code>xattr -dr com.apple.quarantine /Applications/QRDesk.app</code>。</li>
+  <li>授予系统权限。缺少权限时，QRDesk 首页显示<span class="ui">macOS 权限</span>横幅“还缺少系统权限，这台 Mac 无法被完整控制。”，点<span class="ui">检查权限</span>打开权限对话框，逐项列出：
+    <ul>
+      <li><b>屏幕录制</b>：让对方看到本机画面；</li>
+      <li><b>辅助功能</b>：让对方操作本机的鼠标和键盘；</li>
+      <li><b>输入监控</b>：让你在会话中的快捷键传到远程电脑。</li>
+    </ul>
+    未授权的项点<span class="ui">去设置</span>，打开“系统设置 › 隐私与安全性”的对应页面，打开 QRDesk 的开关。部分权限要在 QRDesk 重启后才生效。这一步必须在那台 Mac 上手工完成，无法远程或用脚本代劳。</li>
+  <li>安装系统服务。权限齐全后，首页显示“为了开机启动，请安装系统服务。”，点<span class="ui">安装</span>并输入管理员密码。服务让 QRDesk 在登录窗口和没人登录时也能被控，并负责自动更新、注销和安全重启。以后要卸载服务，在 <span class="ui">设置 › 常规 › 服务</span> 点 <span class="ui">停止</span>（或托盘菜单的 <span class="ui">停止服务</span>）并输入管理员密码；macOS 上“停止”就是卸载系统服务，再点 <span class="ui">启动</span> 会重新安装。</li>
+</ol>
+<div class="note"><b>FileVault</b>开了 FileVault 的 Mac 重启后停在开机解锁界面，此时还没有任何程序能联网。远程重启这类 Mac 时，在会话菜单选<span class="ui">重启远程电脑</span>，再选<span class="ui">安全重启（推荐）</span>并填写这台 Mac 的登录用户名和密码（只用于这一次重启，不保存）：重启后自动解锁 FileVault 一次，设备直接回到在线状态。选<span class="ui">普通重启</span>则会停在解锁界面，需要有人在本地输入密码。安全重启需要服务已安装。<br>停电、死机等意外重启后，如果这台 Mac 开启了“远程登录”（系统设置 › 通用 › 共享），在同一局域网里、90 天内连过它的电脑连接它时会弹出<span class="ui">解锁 FileVault</span>：QRDesk 先核对它的 SSH 主机密钥与它以前经加密会话上报的一致，再把你输入的密码经 SSH 交给它（不保存、不写日志），解锁后自动连上。因此建议给 FileVault Mac 开启“远程登录”；不需要时，控制端可以在 <span class="ui">设置 › 远程控制 › 会话窗口</span> 关闭自动识别。</div>
+
+<h3 id="wizard">6.4 首次向导</h3>
+<p>客户端没有配置服务器时，主窗口打开后会自动弹出<span class="ui">设置服务器</span>向导（每次启动最多弹一次）。向导上方的说明是“QRDesk 通过你自己的服务器连接。请填写服务器地址（域名或 IP 地址）和 Key，或者粘贴管理员分享的配置。用 IP 地址时 Key 必填：它用来确认服务器是你的。”</p>
+<ol class="steps">
+  <li><b>填写服务器</b>：
+    <ul>
+      <li><span class="ui">服务器地址</span>：服务器域名或 IP（输入框提示“域名或 IP，如 rd.example.com 或 192.168.1.10”）。基准端口是 21116 时只填地址，如 <code>rd.example.com</code> 或 <code>192.168.1.10</code>；<b>其他端口必须带端口</b>，例如 <code>rd.example.com:41116</code>、<code>192.168.1.10:41116</code>。客户端据此推出中继地址（端口 +1）和账号服务地址（<code>https://</code>，端口 +4）。</li>
+      <li><span class="ui">Key</span>：服务器公钥，即服务器上 <code>id_ed25519.pub</code> 的内容。服务器地址填 IP 时<b>必须填</b>：账号服务的证书要靠它核验。</li>
+      <li><span class="ui">粘贴配置</span>：先把管理员分享的配置字符串复制到剪贴板，再点这个按钮，自动填好上面各项（见 <a href="#client-batch">6.6 节</a>）。</li>
+      <li><span class="ui">高级</span>：展开后可单独填<span class="ui">中继服务器</span>和 <span class="ui">API 服务器</span>。一般留空，由服务器地址推出。</li>
+    </ul></li>
+  <li><b>测试连接</b>：点<span class="ui">测试连接</span>，客户端依次检查（不改动已保存的设置）：
+    <table>
+    <tr><th>检查项</th><th>检查内容</th><th>常见失败原因</th></tr>
+    <tr><td>ID 服务器</td><td>连接信令端口，并用填写的 Key 发一个探测请求</td><td>“连不上 ID 服务器，请检查地址和端口。”“Key 与该服务器不匹配。”“Key 格式不对，请从服务器重新复制。”“这不是 QRDeskServer，或者版本过旧。”“服务器没有应答。”</td></tr>
+    <tr><td>中继服务器（TCP）</td><td>连接中继端口</td><td>“连不上中继服务器。”</td></tr>
+    <tr><td>中继服务器（UDP）</td><td>向中继端口发 KCP 探测</td><td>“到中继的 UDP 不通。会话仍可经 TCP 进行，但可能较慢。”（只是警告）</td></tr>
+    <tr><td>账号服务（HTTPS）</td><td>取服务器能力列表：证书必须可信（CA 签发，或由 Key 认证），回答必须带有与 Key 匹配的服务器签名。证书是靠 Key 认证的，结果里注明“证书已用 Key 核验”</td><td>“服务器证书绑定的是另一个 Key……”“服务器证书不包含这个域名。”“服务器证书不受信任。”“连不上账号服务。”“本机时钟与服务器相差超过 5 分钟。”</td></tr>
+    </table>
+    账号服务一项通过、服务器的中继名单不为空时，结果下面还有一组“中继服务器”：逐台列出名称、地址和本机测得的结果，例如“23 ms · UDP · 最快”（UDP 表示到这台中继的 UDP 可用，“最快”是延迟最低的一台），连不上的显示“不可达”，中继只有 IPv6 而本机没有公网 IPv6 时显示“不可达（本机没有 IPv6）”。这组结果只是参考，不影响总体是否通过（见 <a href="#relays">4.7 节</a>）。<br>
+    结果逐项显示在向导里：绿色对勾为通过，橙色叹号为警告，红色叉号为失败并附原因。全部通过时显示“全部检查通过。”，否则显示“部分检查未通过，原因见上。”</li>
+  <li><b>下一步</b>：点<span class="ui">下一步</span>保存设置。如果还没测试，会先自动测试；测试未通过时会问“连接测试未通过，仍然保存这些设置吗？”，点<span class="ui">确认</span>仍然保存，点<span class="ui">取消</span>回去修改。</li>
+  <li><b>登录</b>（可<span class="ui">跳过</span>）：向导第二步提示“服务器已设置。登录后可以看到本账号的设备，并免密连接。也可以稍后在设置里登录。”点<span class="ui">登录</span>打开登录对话框。登录后本设备绑定到该账号，同账号的设备之间免密连接，并自动出现在“我的设备”里。</li>
+</ol>
+<p>点<span class="ui">稍后设置</span>可以先关闭向导，之后在<span class="ui">设置 › 网络</span>里填写（6.5 节）。</p>
+<p>向导第一步最下面还有 <span class="ui">仅在局域网内使用（不需要服务器）</span>：确认说明后客户端进入<b>局域网模式</b>，不连任何服务器，只在局域网里按 IP 地址加密连接（被控端 TCP 21121，首次连接核对对方指纹），没有账号、我的设备、自动更新和访问记录，以后启动不再弹向导。之后在 <span class="ui">设置 › 网络</span> 关掉“局域网模式”或保存一个服务器即回到服务器模式。详见《用户手册》4.8 节。</p>
+<figure>
+<svg viewBox="0 0 600 410" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="14"><rect x="1" y="1" width="598" height="408" rx="12" fill="#fff" stroke="#cfd5de"/><text x="28" y="44" font-size="18" font-weight="700" fill="#1f2329">设置服务器</text><text x="28" y="72" font-size="13" fill="#1f2329">QRDesk 通过你自己的服务器连接。请填写服务器地址（域名或 IP 地址）</text><text x="28" y="90" font-size="13" fill="#1f2329">和 Key，或者粘贴管理员分享的配置。用 IP 地址时 Key 必填：它用来确认</text><text x="28" y="108" font-size="13" fill="#1f2329">服务器是你的。</text><text x="28" y="128" font-size="12" fill="#5d6676">服务器地址</text><text x="28" y="150" fill="#1f2329">rd.example.com:41116</text><line x1="28" y1="158" x2="572" y2="158" stroke="#cfd5de" stroke-width="1.2"/><text x="28" y="180" font-size="12" fill="#5d6676">Key</text><text x="28" y="202" fill="#8a94a6">&lt;服务器公钥&gt;</text><line x1="28" y1="210" x2="572" y2="210" stroke="#cfd5de" stroke-width="1.2"/><rect x="30" y="218" width="11" height="14" rx="2" fill="none" stroke="#1A66E0" stroke-width="1.4"/><text x="48" y="230" fill="#1A66E0">粘贴配置</text><text x="548" y="230" text-anchor="end" fill="#1A66E0">高级</text><path d="M556,227 l5,-5 l5,5" fill="none" stroke="#1A66E0" stroke-width="1.6"/><text x="28" y="254" font-size="12" fill="#5d6676">中继服务器</text><line x1="28" y1="284" x2="572" y2="284" stroke="#cfd5de" stroke-width="1.2"/><text x="28" y="302" font-size="12" fill="#5d6676">API 服务器</text><line x1="28" y1="332" x2="572" y2="332" stroke="#cfd5de" stroke-width="1.2"/><rect x="222" y="358" width="104" height="32" rx="6" fill="#fff" stroke="#1A66E0"/><text x="274.0" y="379" text-anchor="middle" fill="#1A66E0">稍后设置</text><rect x="336" y="358" width="104" height="32" rx="6" fill="#fff" stroke="#1A66E0"/><text x="388.0" y="379" text-anchor="middle" fill="#1A66E0">测试连接</text><rect x="450" y="358" width="122" height="32" rx="6" fill="#1A66E0"/><text x="511.0" y="379" text-anchor="middle" fill="#fff" font-weight="600">下一步</text></svg>
+<figcaption>图 13　首次向导第一步：设置服务器（示意图；已展开“高级”，中继服务器与 API 服务器留空）</figcaption>
+</figure>
+<figure>
+<svg viewBox="0 0 600 432" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="14"><rect x="1" y="1" width="598" height="430" rx="12" fill="#fff" stroke="#cfd5de"/><text x="28" y="44" font-size="18" font-weight="700" fill="#1f2329">设置服务器</text><text x="28" y="72" font-size="13" fill="#1f2329">QRDesk 通过你自己的服务器连接。请填写服务器地址（域名或 IP 地址）</text><text x="28" y="90" font-size="13" fill="#1f2329">和 Key，或者粘贴管理员分享的配置。用 IP 地址时 Key 必填：它用来确认</text><text x="28" y="108" font-size="13" fill="#1f2329">服务器是你的。</text><text x="28" y="128" font-size="12" fill="#5d6676">服务器地址</text><text x="28" y="150" fill="#1f2329">rd.example.com:41116</text><line x1="28" y1="158" x2="572" y2="158" stroke="#cfd5de" stroke-width="1.2"/><text x="28" y="180" font-size="12" fill="#5d6676">Key</text><text x="28" y="202" fill="#8a94a6">&lt;服务器公钥&gt;</text><line x1="28" y1="210" x2="572" y2="210" stroke="#cfd5de" stroke-width="1.2"/><rect x="30" y="218" width="11" height="14" rx="2" fill="none" stroke="#1A66E0" stroke-width="1.4"/><text x="48" y="230" fill="#1A66E0">粘贴配置</text><text x="548" y="230" text-anchor="end" fill="#1A66E0">高级</text><path d="M556,222 l5,5 l5,-5" fill="none" stroke="#1A66E0" stroke-width="1.6"/><circle cx="38" cy="255" r="8" fill="#16a34a"/><path d="M34,255 l3,3 l5,-6" fill="none" stroke="#fff" stroke-width="2"/><text x="56" y="260" font-weight="600" fill="#1f2329">ID 服务器</text><circle cx="38" cy="277" r="8" fill="#16a34a"/><path d="M34,277 l3,3 l5,-6" fill="none" stroke="#fff" stroke-width="2"/><text x="56" y="282" font-weight="600" fill="#1f2329">中继服务器（TCP）</text><circle cx="38" cy="299" r="8" fill="#16a34a"/><path d="M34,299 l3,3 l5,-6" fill="none" stroke="#fff" stroke-width="2"/><text x="56" y="304" font-weight="600" fill="#1f2329">中继服务器（UDP）</text><circle cx="38" cy="321" r="8" fill="#16a34a"/><path d="M34,321 l3,3 l5,-6" fill="none" stroke="#fff" stroke-width="2"/><text x="56" y="326" font-weight="600" fill="#1f2329">账号服务（HTTPS）</text><text x="28" y="354" font-weight="600" fill="#16a34a">全部检查通过。</text><rect x="222" y="380" width="104" height="32" rx="6" fill="#fff" stroke="#1A66E0"/><text x="274.0" y="401" text-anchor="middle" fill="#1A66E0">稍后设置</text><rect x="336" y="380" width="104" height="32" rx="6" fill="#fff" stroke="#1A66E0"/><text x="388.0" y="401" text-anchor="middle" fill="#1A66E0">测试连接</text><rect x="450" y="380" width="122" height="32" rx="6" fill="#1A66E0"/><text x="511.0" y="401" text-anchor="middle" fill="#fff" font-weight="600">下一步</text></svg>
+<figcaption>图 14　测试连接全部通过（示意图）</figcaption>
+</figure>
+<figure>
+<svg viewBox="0 0 600 468" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="14"><rect x="1" y="1" width="598" height="466" rx="12" fill="#fff" stroke="#cfd5de"/><text x="28" y="44" font-size="18" font-weight="700" fill="#1f2329">设置服务器</text><text x="28" y="72" font-size="13" fill="#1f2329">QRDesk 通过你自己的服务器连接。请填写服务器地址（域名或 IP 地址）</text><text x="28" y="90" font-size="13" fill="#1f2329">和 Key，或者粘贴管理员分享的配置。用 IP 地址时 Key 必填：它用来确认</text><text x="28" y="108" font-size="13" fill="#1f2329">服务器是你的。</text><text x="28" y="128" font-size="12" fill="#5d6676">服务器地址</text><text x="28" y="150" fill="#1f2329">rd.example.com:41116</text><line x1="28" y1="158" x2="572" y2="158" stroke="#cfd5de" stroke-width="1.2"/><text x="28" y="180" font-size="12" fill="#5d6676">Key</text><text x="28" y="202" fill="#8a94a6">&lt;服务器公钥&gt;</text><line x1="28" y1="210" x2="572" y2="210" stroke="#cfd5de" stroke-width="1.2"/><rect x="30" y="218" width="11" height="14" rx="2" fill="none" stroke="#1A66E0" stroke-width="1.4"/><text x="48" y="230" fill="#1A66E0">粘贴配置</text><text x="548" y="230" text-anchor="end" fill="#1A66E0">高级</text><path d="M556,222 l5,5 l5,-5" fill="none" stroke="#1A66E0" stroke-width="1.6"/><circle cx="38" cy="255" r="8" fill="#16a34a"/><path d="M34,255 l3,3 l5,-6" fill="none" stroke="#fff" stroke-width="2"/><text x="56" y="260" font-weight="600" fill="#1f2329">ID 服务器</text><circle cx="38" cy="277" r="8" fill="#16a34a"/><path d="M34,277 l3,3 l5,-6" fill="none" stroke="#fff" stroke-width="2"/><text x="56" y="282" font-weight="600" fill="#1f2329">中继服务器（TCP）</text><path d="M38,291 L47,306 L29,306 Z" fill="#ea8a00"/><text x="38" y="304" text-anchor="middle" font-size="11" font-weight="700" fill="#fff">!</text><text x="56" y="304" font-weight="600" fill="#1f2329">中继服务器（UDP）</text><text x="56" y="322" font-size="12" fill="#c2410c">到中继的 UDP 不通。会话仍可经 TCP 进行，但可能较慢。</text><circle cx="38" cy="339" r="8" fill="#dc2626"/><path d="M34.5,335.5 l7,7 M41.5,335.5 l-7,7" stroke="#fff" stroke-width="2"/><text x="56" y="344" font-weight="600" fill="#1f2329">账号服务（HTTPS）</text><text x="56" y="362" font-size="12" fill="#b91c1c">服务器证书不受信任。</text><text x="28" y="390" font-weight="600" fill="#dc2626">部分检查未通过，原因见上。</text><rect x="222" y="416" width="104" height="32" rx="6" fill="#fff" stroke="#1A66E0"/><text x="274.0" y="437" text-anchor="middle" fill="#1A66E0">稍后设置</text><rect x="336" y="416" width="104" height="32" rx="6" fill="#fff" stroke="#1A66E0"/><text x="388.0" y="437" text-anchor="middle" fill="#1A66E0">测试连接</text><rect x="450" y="416" width="122" height="32" rx="6" fill="#1A66E0"/><text x="511.0" y="437" text-anchor="middle" fill="#fff" font-weight="600">下一步</text></svg>
+<figcaption>图 15　测试连接未通过时的提示（示意图：中继 UDP 不通只是警告，账号服务证书不受信任为失败）</figcaption>
+</figure>
+<figure>
+<svg viewBox="0 0 600 186" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="14"><rect x="1" y="1" width="598" height="184" rx="12" fill="#fff" stroke="#cfd5de"/><text x="28" y="44" font-size="18" font-weight="700" fill="#1f2329">登录</text><text x="28" y="82" fill="#1f2329">服务器已设置。登录后可以看到本账号的设备，并免密连接。</text><text x="28" y="104" fill="#1f2329">也可以稍后在设置里登录。</text><rect x="340" y="132" width="104" height="32" rx="6" fill="#fff" stroke="#1A66E0"/><text x="392.0" y="153" text-anchor="middle" fill="#1A66E0">跳过</text><rect x="454" y="132" width="118" height="32" rx="6" fill="#1A66E0"/><text x="513.0" y="153" text-anchor="middle" fill="#fff" font-weight="600">登录</text></svg>
+<figcaption>图 16　首次向导第二步：登录（示意图）</figcaption>
+</figure>
+
+<h3 id="client-network">6.5 之后修改服务器：设置 › 网络</h3>
+<p>在<span class="ui">设置 › 网络</span>里修改。已安装的客户端打开这一页时各项为灰色，需要先点顶部的<span class="ui">解锁网络设置</span>。</p>
+<table>
+<tr><th>项目</th><th>说明</th></tr>
+<tr><td><span class="ui">ID/中继服务器</span></td><td>打开对话框，有 <span class="ui">ID 服务器</span>（即向导里的“服务器地址”）、<span class="ui">中继服务器</span>、<span class="ui">API 服务器</span>、<span class="ui">Key</span> 四栏，点<span class="ui">确认</span>保存。API 服务器如果填写，必须以 <code>http://</code> 或 <code>https://</code> 开头。标题栏右侧有两个图标按钮：<span class="ui">导入服务器配置</span>（从剪贴板读取配置字符串）和<span class="ui">导出服务器配置</span>（把当前四项编成配置字符串复制到剪贴板）。<br>
+    “中继服务器”输入框下面是只读的“服务端提供的中继（只读）”列表（服务器名单里的中继、本机测得的延迟、UDP、最快；留空即使用这些中继）。<br>
+    Key 下面是“备用 ID 服务器”列表：服务器下发的（标“来自服务器”，不能删）和用户手动添加的（<span class="ui">+</span>，填地址和可选的 API；必须用同一 Key 应答才能保存），每行显示能否连通与延迟（<a href="#backup-id">4.9 节</a>）</td></tr>
+<tr><td><span class="ui">测试连接</span></td><td>用已保存的设置做 6.4 节的四项检查，并逐台列出服务器各中继的延迟和 UDP 是否可用</td></tr>
+<tr><td><span class="ui">Socks5/Http(s) 代理</span></td><td>经代理连接服务器</td></tr>
+<tr><td><span class="ui">局域网模式（不使用服务器）</span></td><td>切换到局域网模式（见 6.4 节最后一段）；打开时清空本机的服务器设置（先确认）</td></tr>
+<tr><td><span class="ui">高级 › 连接方式</span></td><td>自动 / 优先直连（私网）/ 总是中继</td></tr>
+<tr><td><span class="ui">高级 › 使用 WebSocket</span></td><td>经 WebSocket 连接服务器（ID 端口 +2、中继端口 +2），启用后连接一律经过中继。需要服务器侧另行提供 WebSocket 接入，中继还要设 <code>QRD_RELAY_WS=Y</code>（见 1.3 节的注意）</td></tr>
+<tr><td><span class="ui">高级 › 禁用 UDP</span></td><td>本机改用 TCP 向服务器注册并保持在线，适合屏蔽 UDP 的网络</td></tr>
+<tr><td><span class="ui">高级 › 启用 UDP 打洞</span></td><td>IPv4 UDP 打洞，对自建服务器默认关闭</td></tr>
+<tr><td><span class="ui">高级 › 启用 IPv6 P2P 连接</span></td><td>未手动设置时跟随服务器：服务器开着 <code>QRD_IPV6_PUNCH</code>（默认）时为开</td></tr>
+<tr><td><span class="ui">高级 › 允许回退到不安全的 TLS 连接</span></td><td>上游保留的选项。账号 API 使用固定的 TLS 设置，证书验证失败时不会回退，不受它影响；建议保持关闭</td></tr>
+</table>
+<figure><img src="../img/settings-network.png" alt="设置 › 网络 页面，未解锁状态：顶部“解锁网络设置”按钮，网络与高级两组选项均为灰色"><figcaption>图 17　设置 › 网络（已安装的客户端，尚未解锁）。“网络”组：ID/中继服务器、测试连接、Socks5/Http(s) 代理；“高级”组：连接方式（自动）、使用 WebSocket、禁用 UDP、启用 UDP 打洞、启用 IPv6 P2P 连接、允许回退到不安全的 TLS 连接</figcaption></figure>
+
+<h3 id="client-batch">6.6 批量部署</h3>
+<p>设备多时，不必在每台上手工填向导。以下几种方法可以组合使用：</p>
+
+<h4>方法一：分享配置字符串</h4>
+<p>在一台配好的客户端上，打开<span class="ui">设置 › 网络 › ID/中继服务器</span>，点标题栏右侧的<span class="ui">导出服务器配置</span>图标，配置字符串就复制到了剪贴板。把它发给用户，用户复制后在向导里点<span class="ui">粘贴配置</span>（或在 ID/中继服务器对话框里点<span class="ui">导入服务器配置</span>）即可。两处也接受 JSON 形式：</p>
+<pre><code>{"host":"rd.example.com:41116","key":"&lt;服务器公钥&gt;"}
+{"host":"rd.example.com:41116","key":"&lt;服务器公钥&gt;","ids":[{"host":"rd2.example.com:41116","api":""}]}</code></pre>
+<p>第二行带了备用 ID 服务器（<code>ids</code>，可多项；<code>api</code> 可空）。客户端有备用服务器时，导出的配置字符串会自动带上 <code>ids</code>，导入后写成手动添加的备用服务器；较早的客户端导入时忽略它。安装包文件名（方法二）只能带主服务器。</p>
+
+<h4>方法二：Windows 安装包文件名预置服务器</h4>
+<p>把安装包重命名为带服务器信息的文件名：</p>
+<pre><code>QRDesk-host=rd.example.com,key=&lt;服务器公钥&gt;,.exe
+QRDesk-host=rd.example.com+41116,key=&lt;服务器公钥&gt;,.exe     # 非默认端口：用 + 代替 :</code></pre>
+<ul>
+  <li>这样命名的程序运行时直接使用文件名里的服务器和 Key，不弹首次向导。它的文件名不再以 <code>install.exe</code> 结尾，所以双击后先以便携方式运行；在首页的提示卡片上点<span class="ui">安装</span>完成安装，安装时服务器地址和 Key 写入配置。也可以用方法三的 <code>--silent-install</code> 静默安装。</li>
+  <li>Windows 文件名不能含冒号，所以端口写成 <code>+端口</code>。最后的逗号是终止符，防止 Windows 给重名文件追加的 <code>(1)</code> 混进 Key。</li>
+  <li>Windows 文件名也不能含 <code>/</code>。如果你的服务器公钥里有 <code>/</code> 字符，这种方法不可用，请改用方法一或方法三的命令行配置。</li>
+  <li>这种安装包含有你的服务器地址和 Key，只在内部分发，不要公开发布；也不要拿它去签名发布更新（<code>qrd-sign.py</code> 会拒绝这种文件名）。</li>
+</ul>
+
+<h4>方法三：静默安装加命令行配置（Windows）</h4>
+<pre><code>QRDesk-host=rd.example.com+41116,key=&lt;服务器公钥&gt;,.exe --silent-install
+QRDesk-1.0.0-install.exe --silent-install path=D:\Apps\QRDesk</code></pre>
+<p><code>path=</code> 指定安装目录（省略时为 <code>C:\Program Files\QRDesk</code>），另有 <code>printer=1</code> / <code>printer=0</code> 控制是否安装打印机。静默安装需要管理员权限，结束时弹出“安装成功!”或“安装失败!”的通知。</p>
+<p>安装后用管理员命令行设置（必须已安装、以管理员运行）：</p>
+<pre><code>"C:\Program Files\QRDesk\QRDesk.exe" --option custom-rendezvous-server rd.example.com:41116
+"C:\Program Files\QRDesk\QRDesk.exe" --option key &lt;服务器公钥&gt;
+"C:\Program Files\QRDesk\QRDesk.exe" --get-id            # 记下设备 ID</code></pre>
+
+<h4>方法四：命令行配置（macOS）</h4>
+<pre><code>sudo -H /Applications/QRDesk.app/Contents/MacOS/QRDesk --option custom-rendezvous-server rd.example.com:41116
+sudo -H /Applications/QRDesk.app/Contents/MacOS/QRDesk --option key &lt;服务器公钥&gt;</code></pre>
+<div class="warn"><b>注意</b>macOS 上 <code>--option</code> 必须用 <code>sudo -H</code>，否则会写到 root 的配置目录。三项系统权限仍需在每台 Mac 上手工授予。</div>
+
+<h4>部署后的服务器端操作</h4>
+<ul>
+  <li>不方便在每台设备上登录账号时，在服务器上 <code>U user bind &lt;账号&gt; &lt;设备ID&gt;</code> 绑定。</li>
+  <li>要让某些设备先收测试版，最好在它<b>第一次检查更新之前</b>就 <code>U release target &lt;设备ID&gt; test</code>（原因见 <a href="#upd-channel">7.4 节</a>）。</li>
+</ul>
+
+<h3 id="client-ca">6.7 私有 CA 下客户端如何信任</h3>
+<ul>
+  <li>受支持的做法：编译客户端时设 <code>QRD_API_CA</code> 为私有 CA 证书的 PEM 内容（例如 <code>export QRD_API_CA="$(cat ca.crt)"</code>）。这样编出的客户端只信任这张 CA，不再信任公共根证书；对明文 <code>http://</code> 的 API 地址也会拒绝使用。</li>
+  <li>用私有 CA 时，服务器证书必须由这张 CA 签发、覆盖客户端填写的域名；“测试连接”的“账号服务（HTTPS）”一项会核对。</li>
+  <li>CA 证书本身是公开的，可以随客户端一起分发；CA 私钥绝不能泄露。</li>
+  <li>换 CA 等于让所有内置旧 CA 的客户端失去账号功能，必须重新编译并重装客户端。请把 CA 有效期定得足够长（上面的示例为 10 年）。</li>
+</ul>
+
+<h3 id="client-files">6.8 客户端文件位置</h3>
+<table>
+<tr><th>项目</th><th>macOS</th><th>Windows</th><th>Linux</th></tr>
+<tr><td>程序</td><td><code>/Applications/QRDesk.app</code></td><td><code>C:\Program Files\QRDesk</code></td><td><code>/usr/share/qrdesk/</code></td></tr>
+<tr><td>用户配置</td><td><code>~/Library/Preferences/com.quickremotedesk.QRDesk/</code></td><td><code>%APPDATA%\QRDesk\config\</code></td><td><code>~/.config/qrdesk/</code></td></tr>
+<tr><td>日志：主窗口与发起的会话</td><td><code>~/Library/Logs/QRDesk/</code></td><td><code>%APPDATA%\QRDesk\log\</code></td><td><code>~/.local/share/logs/QRDesk/</code></td></tr>
+<tr><td>日志：被控进程</td><td><code>~/Library/Logs/QRDesk/server/</code></td><td><code>C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\log\server\</code>（以管理员身份读取）</td><td><code>~/.local/share/logs/QRDesk/server/</code></td></tr>
+<tr><td>日志：服务</td><td><code>/var/root/Library/Logs/QRDesk/service/</code></td><td><code>C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\log\service\</code></td><td><code>/root/.local/share/logs/QRDesk/service/</code></td></tr>
+<tr><td>服务</td><td>LaunchDaemon <code>com.quickremotedesk.QRDesk_service</code>、LaunchAgent <code>com.quickremotedesk.QRDesk_server</code></td><td>Windows 服务 <code>QRDesk</code></td><td>systemd 服务 <code>qrdesk</code></td></tr>
+</table>
+<p>服务器相关的配置键：<code>custom-rendezvous-server</code>（服务器地址）、<code>key</code>（服务器公钥）、<code>relay-server</code>、<code>api-server</code>（留空时由服务器地址推出）。日志每天一个文件，保留 31 份。</p>
+
+<h3 id="client-linux">6.9 Linux（Ubuntu）安装</h3>
+<p>支持 Ubuntu 24.04 / 26.04 桌面版（x86_64，GNOME Wayland）。包是一个 <code>.deb</code>：</p>
+<pre><code>sudo apt install ./&lt;安装包文件名&gt;.deb</code></pre>
+<p>用 <code>apt install</code> 而不是 <code>dpkg -i</code>，依赖才会一起装好。安装后 systemd 服务 <code>qrdesk</code> 启动并随开机启动。批量部署时可以在安装后用命令行写入服务器设置：</p>
+<pre><code>sudo qrdesk --option custom-rendezvous-server rd.example.com
+sudo qrdesk --option key &lt;服务器公钥&gt;
+sudo qrdesk --password &lt;固定密码&gt;
+qrdesk --get-id</code></pre>
+<ul>
+  <li>被控时不需要授权，登录界面、锁屏和没接显示器的主机都能连接；暂无隐私屏和可管理的虚拟显示屏。使用细节见《用户手册》2.7 节。</li>
+  <li>升级由应用内更新完成，或者再执行一次 <code>apt install</code>。Linux 上的更新没有自动回滚，退回旧版用 <code>sudo apt install --allow-downgrades ./&lt;旧版&gt;.deb</code>。</li>
+  <li>查看服务：<code>systemctl status qrdesk</code>、<code>journalctl -u qrdesk -e</code>。卸载：<code>sudo apt remove qrdesk</code>；连服务的配置一起删除用 <code>sudo apt purge qrdesk</code>。</li>
+</ul>
+
+<!-- ============================================================ 7 -->
+<h2 id="updates">7. 客户端更新分发</h2>
+
+<h3 id="upd-principle">7.1 原理</h3>
+<figure>
+<svg viewBox="0 0 900 260" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13">
+  <defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1A66E0"/></marker></defs>
+  <rect x="10" y="40" width="230" height="150" rx="12" fill="#fff" stroke="#1A66E0" stroke-dasharray="5 4"/>
+  <text x="125" y="66" text-anchor="middle" font-weight="700">签名电脑（离线）</text>
+  <text x="125" y="92" text-anchor="middle" font-size="12">发布私钥</text>
+  <text x="125" y="112" text-anchor="middle" font-size="12">qrd-sign.py sign</text>
+  <text x="125" y="140" text-anchor="middle" font-size="12" fill="#5d6676">产出：安装包</text>
+  <text x="125" y="158" text-anchor="middle" font-size="12" fill="#5d6676">manifest.json + manifest.sig</text>
+  <rect x="335" y="40" width="230" height="150" rx="12" fill="#E8F0FE" stroke="#1A66E0"/>
+  <text x="450" y="66" text-anchor="middle" font-weight="700" fill="#1A66E0">QRDeskServer</text>
+  <text x="450" y="92" text-anchor="middle" font-size="12">release add：用发布公钥验签</text>
+  <text x="450" y="112" text-anchor="middle" font-size="12">按渠道 stable / test 分发</text>
+  <text x="450" y="132" text-anchor="middle" font-size="12">release target：设备渠道</text>
+  <text x="450" y="158" text-anchor="middle" font-size="12" fill="#5d6676">只存储与分发，不能签名</text>
+  <rect x="660" y="40" width="230" height="150" rx="12" fill="#fff" stroke="#1A66E0"/>
+  <text x="775" y="66" text-anchor="middle" font-weight="700">QRDesk 客户端</text>
+  <text x="775" y="92" text-anchor="middle" font-size="12">内置发布公钥验签</text>
+  <text x="775" y="112" text-anchor="middle" font-size="12">build 更高 · 渠道相符</text>
+  <text x="775" y="132" text-anchor="middle" font-size="12">清单不超过 180 天</text>
+  <text x="775" y="158" text-anchor="middle" font-size="12" fill="#5d6676">安装后 5 分钟内不健康则回滚</text>
+  <line x1="240" y1="115" x2="333" y2="115" stroke="#1A66E0" stroke-width="1.5" marker-end="url(#a3)"/>
+  <text x="287" y="106" text-anchor="middle" font-size="11">上传</text>
+  <line x1="565" y1="115" x2="658" y2="115" stroke="#1A66E0" stroke-width="1.5" marker-end="url(#a3)"/>
+  <text x="612" y="106" text-anchor="middle" font-size="11">心跳提示</text>
+  <text x="612" y="132" text-anchor="middle" font-size="11">下载</text>
+  <text x="450" y="230" text-anchor="middle" font-size="12" fill="#5d6676">服务器被攻破也只能扣住更新，不能让客户端安装未经发布私钥签名的东西</text>
+</svg>
+<figcaption>图 18　更新分发的信任链</figcaption>
+</figure>
+<ul>
+  <li><b>签名清单</b>：每个版本附一份 <code>manifest.json</code>（产品、平台、版本、build、渠道、最低起始 build、文件名、大小、sha256、更新说明、签名时刻，macOS 还有代码签名要求）和它的 Ed25519 签名 <code>manifest.sig</code>。签名用离线的发布私钥完成。</li>
+  <li><b>客户端核对</b>：只安装签名有效、产品为 QRDesk、build 比本机高的版本；macOS 还核对新 app 的代码签名身份与当前安装一致。没有内置发布公钥编译的客户端不检查更新。</li>
+  <li><b>渠道</b>：每个版本属于 <code>stable</code>（正式）或 <code>test</code>（测试），渠道写在签名清单里。设备默认跟随 stable，可用 <code>release target</code> 放到 test；test 设备也会收到更新的 stable 版本。</li>
+  <li><b>最低起始版本</b> <code>min_from_build</code>：低于这个 build 的设备不自动升级到此版本，需要手动重装。</li>
+  <li><b>清单有效期</b>：清单带签名时刻 <code>issued_at</code>。客户端拒收超过 180 天、或比本机时钟超前 1 天以上的清单；服务器在最新版签名满 150 天时开始提醒续期（7.6 节）。</li>
+  <li><b>安装与回滚</b>：客户端的服务进程下载、校验后安装；新版本必须在 5 分钟内确认健康，否则自动回滚，结果上报服务器（<code>release status</code> 可查）。</li>
+</ul>
+
+<h3 id="upd-key">7.2 发布密钥与签名工具</h3>
+<p>签名工具 <code>release-tools/qrd-sign.py</code>（需要 <code>python3 -m pip install cryptography</code>）在<b>你自己的电脑</b>上运行，私钥文件不要放到服务器上：</p>
+<pre><code>python3 release-tools/qrd-sign.py keygen ~/qrdesk-release.key     # 一次；生成 0600 的私钥文件，不会覆盖已有文件
+python3 release-tools/qrd-sign.py pubkey ~/qrdesk-release.key     # 输出公钥（base64）</code></pre>
+<p>公钥有三个用处：编译客户端时设为 <code>QRD_RELEASE_PUBKEY</code>；在服务器上 <code>release add / reissue</code> 时验签；网页管理台上传版本时验签。建议把它写进服务器数据目录的 <code>release.pub</code>：</p>
+<pre><code>echo '&lt;发布公钥&gt;' | sudo -u qrdesk tee /home/QRDServer/data/release.pub</code></pre>
+<div class="warn"><b>私钥保管原则</b>发布私钥只放在离线或受严格保护的电脑上（或密码管理器、加密卷里），并做加密备份。它不应出现在服务器、代码仓库或任何联网共享目录中。泄露意味着别人能给你的全部设备推送“更新”；丢失意味着只能用新公钥重新编译、逐台手工重装客户端。</div>
+
+<h3 id="upd-add">7.3 发布一个版本</h3>
+<ol class="steps">
+  <li>编译新版本客户端（build 号必须比以前发布过的任何版本都大，<b>撤回过的号也不能复用</b>）。macOS 包是只含一个 <code>QRDesk.app</code> 的 zip，其 <code>CFBundleVersion</code> 必须等于 build 号；Windows 包是该 build 的安装程序（.exe）。</li>
+  <li>在签名电脑上生成清单与签名（macOS 包要在 Mac 上签，工具会把 app 的代码签名要求写进清单）：
+<pre><code>python3 release-tools/qrd-sign.py sign ~/qrdesk-release.key QRDesk-1.0.0-b100-macos.zip \
+        --platform macos-arm64 --version 1.0.0 --build 100 --channel test \
+        --min-from 1 --notes-zh "修正……" --notes-en "Fixes ..." --out out-mac
+python3 release-tools/qrd-sign.py verify &lt;发布公钥&gt; out-mac/manifest.json out-mac/manifest.sig QRDesk-1.0.0-b100-macos.zip</code></pre>
+    <ul>
+      <li><code>--platform</code>：<code>macos-arm64</code>、<code>windows-x64</code> 或 <code>linux-x64</code>。</li>
+      <li><code>--channel</code>：默认 <code>stable</code>；建议先发 <code>test</code>。</li>
+      <li><code>--min-from N</code>：低于 build N 的设备不自动升级到这个版本（默认 0）。填一个比本次小的数（例如第一个带发布公钥编译的 build）；<b>写成本次的 build 号，现有设备就都收不到</b>。</li>
+      <li><code>--out</code>：清单与签名的输出目录，默认是安装包旁边的 <code>release-&lt;平台&gt;-&lt;build&gt;/</code>。</li>
+      <li>安装包文件名只能含字母、数字和 <code>. _ + -</code>，签名后不要再改名（服务器核对文件名）。</li>
+      <li>macOS 包必须在 Mac 上签：工具解开 zip，核对 <code>CFBundleVersion</code> 等于 build、<code>CFBundleShortVersionString</code> 等于版本，并用 <code>codesign</code> 验证签名、读出指定要求写进清单。在别的系统上签 macOS 包要加 <code>--no-macos-requirement</code>，清单里就没有代码签名要求，客户端会跳过身份核对，安全性较弱，不建议。</li>
+    </ul></li>
+  <li>把安装包、<code>manifest.json</code>、<code>manifest.sig</code> 传到服务器上 qrdesk 能读的目录（目录 755、文件 644），然后：
+<pre><code>U release add /tmp/qrd-upload/manifest.json /tmp/qrd-upload/manifest.sig /tmp/qrd-upload/QRDesk-1.0.0-b100-macos.zip
+U release list</code></pre>
+    <code>release add</code> 会验签（公钥按 <code>--pubkey</code>、<code>QRD_RELEASE_PUBKEY</code>、<code>release.pub</code> 的顺序查找）、核对文件名 / 大小 / sha256、检查 build 严格递增和签名时刻，任何一项不过都拒绝入库。</li>
+  <li>也可以在网页管理台的<span class="ui">版本</span>页<span class="ui">上传已签名版本</span>：选择清单、签名和安装包，输入你的密码，检查规则与 <code>release add</code> 相同。</li>
+</ol>
+
+<h3 id="upd-channel">7.4 渠道与灰度</h3>
+<pre><code>U release target &lt;设备ID&gt; test      # 这台设备收测试版
+U release target &lt;设备ID&gt; stable    # 回到正式渠道（默认）</code></pre>
+<p>网页管理台的<span class="ui">设备</span>页也可以“改为测试渠道 / 改回正式渠道”。</p>
+<div class="warn"><b>设备会记住渠道</b>设备第一次拿到验证过的检查结果时，会把服务器告诉它的渠道记进本机选项 <code>qrd-update-channel</code>，之后正式渠道的设备只接受正式版清单。所以：
+<ul>
+<li>新设备最好在第一次检查更新<b>之前</b>就 <code>release target … test</code>；</li>
+<li>已经检查过更新的设备从正式改到测试，除了服务器上 <code>release target</code>，还要在那台设备上设 <code>--option qrd-update-channel test</code>（macOS 用 <code>sudo -H</code>，Windows 用管理员命令行）；</li>
+<li>从测试改回正式只改服务器即可。</li>
+</ul></div>
+<p>服务器对“有没有新版本”的回答缓存 60 秒；设备在心跳时得知新版本，通常两三分钟内显示提示。</p>
+
+<h3 id="upd-promote">7.5 测试版转正式</h3>
+<p>渠道写在签名清单里，客户端会核对，所以<b>不能只改服务器上的记录</b>。做法是用<b>同一个安装包</b>重新签名为 stable，再用 <code>reissue</code> 替换清单：</p>
+<pre><code># 签名电脑上
+python3 release-tools/qrd-sign.py sign ~/qrdesk-release.key QRDesk-1.0.0-b100-macos.zip \
+        --platform macos-arm64 --version 1.0.0 --build 100 --channel stable \
+        --min-from 1 --notes-zh "…" --notes-en "…" --out out-mac-stable
+# 服务器上
+U release reissue /tmp/qrd-upload-stable/manifest.json /tmp/qrd-upload-stable/manifest.sig</code></pre>
+<ul>
+  <li><code>reissue</code> 验证签名，并要求新清单的文件名、大小、sha256、版本与原来完全相同（更新说明、<code>--min-from</code> 可以改），然后替换清单与签名，渠道跟随新清单。</li>
+  <li>新清单的签名时刻不能早于正在使用的那份（防止把旧签名换回去）。</li>
+  <li><code>qrd-sign.py</code> 签出的清单都带签名时刻，所以对测试版执行 <code>release promote</code> 或点管理台的“转正式”都会被拒绝，并提示改用重签 + <code>reissue</code>。</li>
+</ul>
+
+<h3 id="upd-renew">7.6 清单有效期与续期</h3>
+<p>客户端拒收签名超过 180 天的清单。也就是说，最新版发布后约 5 个月内如果没有新版本，就要给它<b>续期</b>：用同一个安装包、<b>渠道不变</b>重新签名，再 <code>release reissue</code>。续期后清单的签名时刻更新为新的时间。</p>
+<p>服务器的提醒（某平台某渠道正在分发的最新版签名超过 150 天时）：</p>
+<ul>
+  <li><code>release list</code> 在该行末尾标 <code>RENEW (N d)</code>，超过 180 天标 <code>EXPIRED (N d)</code>，并在 stderr 打印 <code>WARNING: …</code>；<code>release status</code> 同样打印警告（退出码仍为 0）；</li>
+  <li>网页管理台<span class="ui">版本</span>页在表格上方显示提示，“签名时间”列标“需续期”/“已过期”；</li>
+  <li>服务器日志在启动 1 分钟后及之后每天记一条 <code>release renewal: …</code> 警告（<code>QRD_UPDATE=N</code> 时不记）。</li>
+</ul>
+<div class="tip"><b>提示</b>把“检查 <code>U release list</code> 有无 RENEW”列入每月例行检查（见 <a href="#checklist">8.10 节</a>）。</div>
+
+<h3 id="upd-manage">7.7 撤回、状态与自动清理</h3>
+<pre><code>U release withdraw macos-arm64 42    # 撤回，不再分发（已装的设备不会自动降级）
+U release status                     # 每台设备的 build 与最近一次升级结果（rolled_back 表示已回滚）</code></pre>
+<ul>
+  <li>服务器对每个平台、每个渠道只保留最近 <b>3</b> 个有效版本；发布新版本时更早的自动标为 <code>pruned</code> 并删除其安装包文件。需要长期保存的安装包请另行归档。</li>
+  <li>build 号检查包括已撤回和已清理的版本：新版本必须比它们都大。</li>
+</ul>
+
+<h3 id="upd-client">7.8 设备什么时候升级</h3>
+<ul>
+  <li>发现新版本时，客户端首页显示“发现新版本 …”横幅和<span class="ui">查看并更新</span>按钮，导航栏底部显示<span class="ui">新版本 bN</span>（可在<span class="ui">设置 › 更新</span>里关掉<span class="ui">有新版本时在主界面提示</span>）。<span class="ui">设置 › 更新</span>的“软件更新”卡片显示当前版本与 build、本机渠道（还没检查过更新时显示“-”）；有新版本时还显示它的发布日期。没有内置发布公钥的客户端不显示这张卡片。</li>
+  <li>开了<span class="ui">无人值守时自动安装（每天 02:00–05:00，且没有远程会话时）</span>的设备会在这个时段自动安装；其他时间由用户点击，或由同账号的控制端在设备卡片菜单 / 会话菜单里推送（<span class="ui">升级此设备</span>）；管理员也可以在管理台<span class="ui">设备</span>页“推送升级”。</li>
+  <li>更新会关闭所有远程会话窗口并重启 QRDesk。便携方式运行的客户端不能自动更新；服务没有运行时也无法自动更新。</li>
+</ul>
+<figure><img src="../img/settings-update.png" alt="设置 › 更新 页面：版本与构建日期，软件更新卡片含当前版本、渠道、两个复选框和检查更新按钮"><figcaption>图 19　设置 › 更新。“软件更新”卡片：当前版本、渠道（尚未检查过更新，显示“-”）、“有新版本时在主界面提示”“无人值守时自动安装（每天 02:00–05:00，且没有远程会话时）”两个复选框和“检查更新”按钮</figcaption></figure>
+
+<!-- ============================================================ 8 -->
+<h2 id="maint">8. 日常维护</h2>
+
+<h3 id="svc">8.1 服务管理</h3>
+<table>
+<tr><th>操作</th><th>命令</th><th>说明</th></tr>
+<tr><td>状态</td><td><code>systemctl status QRDeskServer QRDeskRelay</code></td><td></td></tr>
+<tr><td>重新加载证书</td><td><code>systemctl reload QRDeskServer</code></td><td>发 SIGHUP，不断开连接</td></tr>
+<tr><td>刷新缓存</td><td><code>systemctl kill -s USR1 QRDeskServer</code></td><td>重新读取设备绑定、黑名单、版本；QRDesk-utils 改动后会自动发送</td></tr>
+<tr><td>重启信令</td><td><code>systemctl restart QRDeskServer</code></td><td>已建立的会话不受影响（会话走直连或中继）</td></tr>
+<tr><td>重启中继</td><td><code>systemctl restart QRDeskRelay</code></td><td><b>会断开所有中继会话</b>，先确认没有会话</td></tr>
+</table>
+<p>重启中继前确认没有中继会话：看 <code>QRDeskRelay.log</code> 最近的配对记录，或在管理台“访问记录”里看有没有“进行中”的连接。</p>
+
+<h3 id="logs">8.2 日志</h3>
+<table>
+<tr><th>文件</th><th>内容</th></tr>
+<tr><td><code>/home/QRDServer/logs/QRDeskServer.log</code></td><td>信令与 API 的标准输出日志</td></tr>
+<tr><td><code>/home/QRDServer/logs/QRDeskServer.error</code></td><td>QRDeskServer 的标准错误</td></tr>
+<tr><td><code>/home/QRDServer/logs/QRDeskRelay.log</code> / <code>.error</code></td><td>中继日志（配对记录等）</td></tr>
+</table>
+<p>logrotate 每天轮转一次，单个文件超过 200 MB 时提前轮转（每小时检查一次，见 3.3 节），保留 14 份、压缩旧文件（<code>copytruncate</code> 方式，服务无需重启）。常用查看方法：</p>
+<pre><code>tail -f /home/QRDServer/logs/QRDeskServer.log
+grep -iE 'error|warn' /home/QRDServer/logs/QRDeskServer.log | tail -50
+zgrep -h 'release renewal' /home/QRDServer/logs/QRDeskServer.log*
+journalctl -u QRDeskServer -n 50          # systemd 自身的启停记录</code></pre>
+<p>需要更详细的日志时，在 drop-in 里加 <code>Environment=RUST_LOG=debug</code> 并重启，排查完记得去掉。</p>
+
+<h3 id="backup">8.3 备份</h3>
+<p>备份由 <code>QRDesk-utils backup</code> 生成，用 <code>age</code> 加密：服务器上只有<b>公钥</b>，解密用的私钥离线保存，所以备份文件被拿走也无法读取。</p>
+<p><b>备份内容</b>：数据库的一致副本（<code>VACUUM INTO</code>，服务运行时也安全）、服务器密钥对、<code>release.pub</code>、<code>.env</code>、<code>secret.key</code>（解开 DDNS Secret 用）、TLS 文件、中继的 <code>blacklist.txt</code> / <code>blocklist.txt</code>（有时）、每个版本的清单与签名（<b>不含</b>安装包本身）和一个 <code>BACKUP-INFO.txt</code>。明文只存在于一个 0700 的临时目录里，任何情况下都会删除。</p>
+<ol class="steps">
+  <li>安装 age：<code>sudo apt install age</code>。</li>
+  <li>在你自己的电脑上生成密钥对，私钥离线保存（例如密码管理器），<b>不要放到服务器上</b>：
+<pre><code>age-keygen -o backup-identity.txt       # 输出里的 "public key: age1..." 是公钥</code></pre></li>
+  <li>把公钥放到服务器（文件里每个非注释行都必须是 <code>age1…</code> 公钥；含私钥时工具会拒绝）：
+<pre><code>echo 'age1...' | sudo -u qrdesk tee /home/QRDServer/data/backup-recipients.txt</code></pre></li>
+  <li>启用定时器并立即试一次。<code>install.sh</code> 运行时如果 <code>data/backup-recipients.txt</code> 已经存在、并且装了 age，会自动启用定时器（结束时的 “Backups:” 一行显示状态，否则明确写“not enabled”及原因）；先装服务、后放公钥时手工启用：
+<pre><code>sudo systemctl enable --now qrdesk-backup.timer
+sudo systemctl start qrdesk-backup.service &amp;&amp; ls -l /home/QRDServer/backup/</code></pre></li>
+</ol>
+<p>每天 03:30 备份一次（机器关机错过的会在下次开机补做），保留最近 14 份，文件名形如 <code>qrdesk-backup-20261202-033000.tar.gz.age</code>。备份文件默认权限 0640（属主 qrdesk、组 qrdesk），写入中的 <code>.part</code> 文件 0600，新建的备份目录 0750，备份单元 <code>UMask=0027</code>；要改文件权限时在 <code>qrdesk-backup.service</code> 的 drop-in 里设 <code>QRD_BACKUP_FILE_MODE</code>（只接受 <code>0600</code>、<code>0640</code>、<code>0644</code>）。手工命令的参数：<code>--out</code> 输出目录、<code>--keep</code> 保留份数、<code>--recipients</code> 收件人文件、<code>--tls</code> TLS 目录。</p>
+
+<h4>把备份拉到别处（可选）</h4>
+<p>备份只放在服务器上不够。<code>/usr/local/bin/qrdesk-backup-serve</code> 是一个 SSH 强制命令，可以配一个只读账号 <code>qrdesk-backup</code> 专门用来拉取：</p>
+<ol class="steps">
+  <li>建一个专用账号 <code>qrdesk-backup</code>，并让它能读取 <code>/home/QRDServer/backup/</code> 里的文件（该目录为 qrdesk:qrdesk 0750，文件 0640）。<b>不要</b>把它加进 qrdesk 组：那样它也能读 <code>data/</code> 里的服务器私钥和数据库。可以用 ACL 只放行备份目录（含以后的新文件）：
+<pre><code>sudo setfacl -R -m u:qrdesk-backup:rX /home/QRDServer/backup     # 目录本身和现有文件
+sudo setfacl -d -m u:qrdesk-backup:r /home/QRDServer/backup       # 以后新生成的文件</code></pre>
+    或者保持“其他人”可读的旧做法：给目录加 <code>o+rx</code>，并设 <code>QRD_BACKUP_FILE_MODE=0644</code>。</li>
+  <li>在它的 <code>~/.ssh/authorized_keys</code> 里写：
+<pre><code>restrict,command="/usr/local/bin/qrdesk-backup-serve" ssh-ed25519 AAAA... backup-pull</code></pre></li>
+  <li>在备份机上拉取：
+<pre><code>ssh qrdesk-backup@rd.example.com list
+ssh qrdesk-backup@rd.example.com get qrdesk-backup-20261202-033000.tar.gz.age &gt; qrdesk-backup-20261202-033000.tar.gz.age</code></pre></li>
+</ol>
+<p>这把密钥只能 <code>list</code> 和 <code>get &lt;文件名&gt;</code>，不能执行其他命令。</p>
+
+<h4>数据库迁移前的自动备份</h4>
+<p>升级后数据库结构需要迁移时，服务（或 <code>QRDesk-utils --migrate</code>）会先在旁边写一份一致副本 <code>db_v2.sqlite3.pre-v&lt;N&gt;-&lt;UTC 时间&gt;.bak</code>（0600，保留最新 3 份），并在日志里记下路径。写不出这份副本时迁移和启动都会中止。</p>
+
+<h3 id="restore">8.4 恢复</h3>
+<ol class="steps">
+  <li>按第 3 章在新机器上装好<b>同版本或更新版本</b>的服务端，<b>先不要启动</b>（用 <code>install.sh --no-start</code>）。如果已经启动过，先 <code>systemctl stop QRDeskServer QRDeskRelay</code>，下面的步骤会覆盖它生成的密钥和数据库。</li>
+  <li>在保存私钥的电脑上解密并解包：
+<pre><code>age -d -i backup-identity.txt qrdesk-backup-&lt;时间&gt;.tar.gz.age | tar xzf - -C &lt;临时目录&gt;</code></pre>
+    查看其中的 <code>BACKUP-INFO.txt</code>，把目录安全地拷到服务器上只有 root 能进的位置（例如 <code>/root/qrd-restore</code>）。不要放在 <code>/tmp</code> 这类人人可写的目录：别人可以预先放好同名目录，换掉要恢复的数据库和私钥。</li>
+  <li>在服务器上（root）：
+<pre><code>D=/home/QRDServer/data; R=/root/qrd-restore
+install -o qrdesk -g qrdesk -m 0640 $R/db_v2.sqlite3 $D/db_v2.sqlite3
+rm -f $D/db_v2.sqlite3-wal $D/db_v2.sqlite3-shm
+install -o qrdesk -g qrdesk -m 0600 $R/id_ed25519 $D/
+install -o qrdesk -g qrdesk -m 0644 $R/id_ed25519.pub $D/
+[ -f $R/release.pub ] &amp;&amp; install -o qrdesk -g qrdesk -m 0644 $R/release.pub $D/
+[ -f $R/.env ] &amp;&amp; install -o qrdesk -g qrdesk -m 0600 $R/.env $D/
+[ -f $R/secret.key ] &amp;&amp; install -o qrdesk -g qrdesk -m 0600 $R/secret.key $D/
+install -o root -g qrdesk -m 0640 $R/tls/key.pem /home/QRDServer/tls/
+install -o root -g qrdesk -m 0644 $R/tls/fullchain.pem /home/QRDServer/tls/
+[ -d $R/releases ] &amp;&amp; cp -r $R/releases $D/ &amp;&amp; chown -R qrdesk:qrdesk $D/releases</code></pre></li>
+  <li>放回安装包。数据库里仍记着备份时已发布的版本，但备份不含安装包：把你归档的每个安装包放进 <code>/home/QRDServer/data/releases/&lt;平台&gt;/&lt;build&gt;/</code>（文件名与该目录下 <code>manifest.json</code> 里的 <code>"file"</code> 相同），并 <code>chown qrdesk:qrdesk</code>。<b>不能用 <code>release add</code> 重新发布</b>：数据库里已有这些 build 号，它会以 build 不递增为由拒绝。找不到安装包的版本，启动后用 <code>U release withdraw &lt;平台&gt; &lt;build&gt;</code> 撤回，否则设备下载时会失败。</li>
+  <li>启动、检查，再删掉明文副本：
+<pre><code>systemctl enable --now QRDeskServer QRDeskRelay
+U doctor --host rd.example.com
+U release list
+shred -u $R/id_ed25519 $R/tls/key.pem; [ -f $R/secret.key ] &amp;&amp; shred -u $R/secret.key; rm -rf $R</code></pre></li>
+  <li>如果服务器地址变了，更新 DNS（用了服务端 DDNS 的，它会自己更新）；systemd drop-in 不在备份里，按记录重新创建。中继主机上的报到 drop-in 不受影响：令牌的哈希在数据库里。Key 绑定证书不在备份里，新机器上会自动生成一张，指纹与原来不同。</li>
+</ol>
+<div class="warn"><b>重要</b><code>id_ed25519</code> 必须恢复成原来那份：它对应所有客户端里填的 Key，换了就得逐台修改客户端配置。</div>
+<p>建议每季度做一次恢复演练：在一台临时机器上按上面步骤恢复，确认能登录、设备名单和访问记录完整。</p>
+
+<h3 id="upgrade">8.5 升级服务端</h3>
+<ol class="steps">
+  <li>编译新版本（3.1 节），最好先在测试机上跑 <code>cargo test</code>。</li>
+  <li>如果中继也有改动，先确认没有中继会话。</li>
+  <li>在 <code>server/</code> 下重新运行<b>与安装时相同</b>的命令：
+<pre><code>sudo ./install.sh --host rd.example.com --port 41116          # 中继要重启时加 --restart-relay</code></pre>
+    数据目录、证书、drop-in 不会被覆盖；旧程序留一份 <code>*.prev</code>；正在运行的中继默认不重启。</li>
+  <li>手工方式（从 v1.0.3 或更早版本升级时，还要执行 <code>chown root:qrdesk /home/QRDServer/logs &amp;&amp; chmod 750 /home/QRDServer/logs</code>，并把新的 <code>systemd/qrdeskserver.logrotate</code> 拷到 <code>/etc/logrotate.d/qrdeskserver</code>；从 v1.0.4 或更早版本升级时，还要执行 <code>chmod 600 /home/QRDServer/data/id_ed25519</code>，并照 3.4 节装上 logrotate 每小时检查的 drop-in，同时换上新的 logrotate 规则。替换程序要用 <code>install</code>，或先 <code>rm</code> 再拷贝：程序在运行时直接 <code>cp</code> 覆盖会失败（<code>Text file busy</code>））：
+<pre><code>cd /home/QRDServer/bin
+for b in QRDeskServer QRDeskRelay QRDesk-utils; do cp -p $b $b.prev; done
+install -o root -g root -m 0755 &lt;新目录&gt;/{QRDeskServer,QRDeskRelay,QRDesk-utils} /home/QRDServer/bin/
+systemctl restart QRDeskServer          # 中继有改动且确认无会话后：systemctl restart QRDeskRelay</code></pre></li>
+  <li>验证：<code>systemctl status</code>；<code>U doctor --host rd.example.com</code>；日志里没有新的 <code>ERROR</code>；客户端<span class="ui">测试连接</span>全部通过。</li>
+  <li>数据库结构有变化时，服务启动时自动迁移（先自动备份，见 8.3）。QRDesk-utils 遇到旧结构会拒绝操作，所以<b>先重启 QRDeskServer，再用新的 QRDesk-utils</b>。</li>
+</ol>
+<div class="note"><b>主备 ID 服务器</b>配置了备用 ID 服务器（<a href="#backup-id">4.9 节</a>）时，两台要一起升级到同一版本：集群请求的签名格式可能随版本变化，版本不一致时镜像会中断（告警 2012）。先升级备用服务器、再升级主服务器。</div>
+<div class="tip"><b>升级顺序</b>先升级服务端、后升级客户端最稳妥。客户端读取服务器签名的能力列表，自动隐藏服务器不支持的功能；新客户端连旧服务端只是缺少新功能。服务端与客户端尽量用同一版本的源码编译。</div>
+
+<h3 id="rollback">8.6 回滚</h3>
+<pre><code>systemctl stop QRDeskServer
+cd /home/QRDServer/bin &amp;&amp; cp -p QRDeskServer.prev QRDeskServer &amp;&amp; cp -p QRDesk-utils.prev QRDesk-utils
+systemctl start QRDeskServer
+# 中继同理：确认无会话后
+install -o root -g root -m 0755 QRDeskRelay.prev QRDeskRelay &amp;&amp; systemctl restart QRDeskRelay   # 中继在运行，不能用 cp 覆盖</code></pre>
+<ul>
+  <li>如果新版本已把数据库迁到更高的结构版本，而旧程序不能使用：停服务，把迁移前的自动备份 <code>db_v2.sqlite3.pre-v&lt;N&gt;-….bak</code> 放回为 <code>db_v2.sqlite3</code>（并删掉 <code>-wal</code>/<code>-shm</code>），再启动旧程序。注意这会丢失迁移之后写入的数据。</li>
+  <li><code>.prev</code> 只保留上一个版本；跨多个版本回滚请用你自己归档的程序。</li>
+</ul>
+
+<h3 id="cert-renew">8.7 证书续期</h3>
+<ul>
+  <li><b>公共 CA</b>：ACME 工具自动续期；reloadcmd 设为 <code>systemctl reload QRDeskServer</code>，或依赖服务每 10 分钟的文件变化检查。新证书加载失败时服务继续用旧证书，每 30 秒重试。</li>
+  <li><b>私有 CA</b>：在到期前按 2.4 节第 2–4 步重新生成 CSR、签发、拷回并 <code>systemctl reload QRDeskServer</code>。</li>
+  <li><b>核对</b>：<code>U doctor --host rd.example.com</code>；管理台“健康检查”页的证书剩余天数；日志里有重新加载的记录。</li>
+  <li>账号接口证书剩 30、14、7、3、1、0 天时，服务器各推送一次告警 2001。</li>
+</ul>
+<p>证书的路径不变、只是内容更新时，客户端无需任何操作。</p>
+
+<h3 id="key-change">8.8 更换服务器公钥的影响</h3>
+<p>服务器公钥（<code>id_ed25519.pub</code>）是客户端信任服务器的根据。一旦更换（例如误删数据目录后重新生成、或怀疑私钥泄露主动更换）：</p>
+<ul>
+  <li>所有客户端的连接请求都会因 Key 不匹配被拒绝，“测试连接”显示“Key 与该服务器不匹配。”；</li>
+  <li>所有 API 回答的签名都无法通过客户端验证，登录、我的设备、访问记录、自动更新全部失效；</li>
+  <li>中继也只接受新 Key 的配对请求；</li>
+  <li><b>唯一的恢复办法是逐台修改客户端里的 Key</b>（向导、设置 › 网络，或 <code>--option key &lt;新公钥&gt;</code>）。如果客户端开着“自动更新”，也无法靠推送更新来修复，因为更新检查本身依赖 API。</li>
+</ul>
+<p>所以：务必备份 <code>id_ed25519</code>；迁移服务器时连同它一起迁移；只在确认私钥泄露时才主动更换，并提前准备好逐台修改的方案（6.6 节的命令行方法）。</p>
+
+<h3 id="monitor">8.9 监控与健康检查</h3>
+<table>
+<tr><th>检查</th><th>方法</th><th>正常结果</th></tr>
+<tr><td>服务存活</td><td><code>systemctl is-active QRDeskServer QRDeskRelay</code></td><td>两行 <code>active</code></td></tr>
+<tr><td>HTTPS 接口</td><td><code>curl -fsS https://rd.example.com:41120/api/health</code>（私有 CA 加 <code>--cacert</code>）</td><td><code>ok</code></td></tr>
+<tr><td>端口可达（外部）</td><td><code>nc -vz rd.example.com 41115</code>、<code>41116</code>、<code>41117</code>、<code>41120</code>；UDP 用客户端“测试连接”</td><td>连接成功</td></tr>
+<tr><td>证书</td><td><code>U doctor --host rd.example.com</code>；或 <code>openssl s_client -connect rd.example.com:41120 -servername rd.example.com &lt;/dev/null | openssl x509 -noout -enddate</code></td><td>未过期，剩余 ≥ 30 天</td></tr>
+<tr><td>综合自检</td><td>管理台“健康检查”页</td><td>各项“正常”</td></tr>
+<tr><td>中继</td><td>管理台“中继”页；<code>U relay list</code></td><td>各中继“在线”、分配中；报到的中继“已报到”</td></tr>
+<tr><td>DDNS（若使用）</td><td>管理台“DDNS”页的状态卡片；<code>U ddns list</code>；<code>dig +short AAAA rd.example.com</code></td><td>解析值与本机地址一致，连续失败为 0</td></tr>
+<tr><td>备份</td><td><code>ls -lt /home/QRDServer/backup | head -3</code>；<code>systemctl list-timers qrdesk-backup.timer</code></td><td>最新备份不超过 1 天</td></tr>
+<tr><td>续期提醒</td><td><code>U release list</code></td><td>没有 <code>RENEW</code> / <code>EXPIRED</code></td></tr>
+<tr><td>资源</td><td><code>systemctl status QRDeskServer</code> 的 Memory 行</td><td>远低于 1 G</td></tr>
+</table>
+<p>可以把前两项放进你已有的监控系统（如每分钟探测一次 <code>/api/health</code>）。服务器自身的告警（证书到期、管理台登录与修改、DDNS 失败与更新）会推给配置了推送渠道的管理员账号，建议每位管理员都在客户端里配置一个渠道。</p>
+
+<h3 id="checklist">8.10 定期检查清单</h3>
+<table>
+<tr><th>频率</th><th>事项</th></tr>
+<tr><td>每天（自动）</td><td>备份定时器运行；logrotate 轮转；证书到期检查；续期检查</td></tr>
+<tr><td>每周</td><td>看一眼 <code>QRDeskServer.error</code> 与日志中的 <code>WARN</code>/<code>ERROR</code>；管理台首页的未处理告警</td></tr>
+<tr><td>每月</td><td><code>U release list</code> 有无 RENEW；<code>U token list</code> 清理离职人员与丢失设备的登录；确认备份已拉到服务器以外；系统安全更新</td></tr>
+<tr><td>每季度</td><td>恢复演练；核对管理员名单（<code>U user list</code>）；检查磁盘空间</td></tr>
+<tr><td>证书到期前</td><td>私有 CA 证书重签</td></tr>
+</table>
+
+<!-- ============================================================ 9 -->
+<h2 id="trouble">9. 故障排查</h2>
+<p>排查连接问题时，服务器日志和<b>两端</b>客户端的日志都要看（客户端日志位置见 6.8 节；控制端看主窗口日志，被控端看 <code>server</code> 子目录）。提问或记录问题时，可以附上客户端<span class="ui">设置 › 关于</span>里<span class="ui">复制诊断信息</span>的内容（版本、平台、设备 ID、服务器地址、连接状态和几项网络选项，不含 Key、密码和令牌）。</p>
+
+<h3 id="ts-cannot-connect">9.1 客户端连不上服务器 / 设备显示离线</h3>
+<ol class="steps">
+  <li>客户端里点<span class="ui">测试连接</span>，看哪一项失败。</li>
+  <li>服务器上确认服务和监听：
+<pre><code>systemctl status QRDeskServer QRDeskRelay
+sudo ss -lntup | grep QRDesk</code></pre></li>
+  <li>从外部检查 TCP 端口：<code>nc -vz rd.example.com 41116</code>（以及 41115、41117、41120）。不通时检查云厂商安全组、ufw、路由器端口转发。</li>
+  <li>注册走 UDP P：确认 <code>41116/udp</code> 已放行和转发。客户端所在网络屏蔽 UDP 时，在该客户端开<span class="ui">禁用 UDP</span>。</li>
+  <li>非默认端口时，确认客户端填的是 <code>rd.example.com:41116</code> 而不是只有域名。</li>
+  <li>“Key 与该服务器不匹配”：Key 是否就是 <code>id_ed25519.pub</code> 的完整内容；服务是否以 <code>-k _</code> 启动；服务器是否换过密钥（8.8 节）。</li>
+</ol>
+
+<h3 id="ts-relay-only">9.2 只能走中继 / 打洞失败</h3>
+<ul>
+  <li>先确认是否真的有问题：双方 NAT 都较严格（如运营商级 NAT）时，走中继是正常的结果。连接面板和“最近”里显示所用路径。</li>
+  <li>服务器是否关了打洞辅助：<code>systemctl show QRDeskServer -p Environment</code> 里有无 <code>UDP_PUNCH=N</code>、<code>QRD_IPV6_PUNCH=N</code>、<code>ALWAYS_USE_RELAY=Y</code>。</li>
+  <li>客户端<span class="ui">设置 › 网络 › 高级</span>：<span class="ui">连接方式</span>是否被设为“总是中继”；IPv4 网络经常只能走中继时可以试开<span class="ui">启用 UDP 打洞</span>。</li>
+  <li>两端都有 IPv6 却走中继：在两端日志里搜 <code>IPv6</code>。<code>not offered (option off)</code> 是选项关了；<code>always relay</code> 是连接方式设成了总是中继；<code>no global IPv6 address</code> 是本机没有公网 IPv6；<code>peer answered without an IPv6 address</code> 是对方没有或没开。双方都给了地址仍不通，多半是一端的防火墙挡了入站 UDP。</li>
+  <li>同一局域网却一直走中继：看控制端日志的 <code>path:</code> 行。没有 <code>path: migration on</code> 说明一端版本较旧或关了 <code>qrd-path-migrate</code>；<code>no usable candidates offered</code> / <code>none of … answered</code> 说明对方没有可用的私网地址或被防火墙挡住；<code>… switching back</code> 说明切过去后变差，24 小时内不再选这个地址。</li>
+</ul>
+<pre><code># macOS
+grep -h "IPv6\|path:\|used to establish" ~/Library/Logs/QRDesk/*.log | tail -40
+:: Windows（控制端）
+findstr /c:"IPv6" /c:"path:" /c:"used to establish" "%APPDATA%\QRDesk\log\*.log"</code></pre>
+
+<h3 id="ts-relay-udp">9.3 中继 UDP 不通、中继连不上</h3>
+<ul>
+  <li>“测试连接”里“中继服务器（UDP）”警告：防火墙 / 路由器是否放行 <code>41117/udp</code>。不通时自动退回 TCP 中继，只是更慢。</li>
+  <li>“连不上中继服务器”：<code>41117/tcp</code> 是否放行；QRDeskRelay 是否运行；<code>QRDeskServer</code> 单元里的 <code>-r</code> 是否是客户端能解析和访问的地址与端口。</li>
+  <li>“测试连接”的“中继服务器”列表里某台显示“不可达”：从这台客户端到该中继的 TCP 不通。“不可达（本机没有 IPv6）”说明该中继只有 IPv6 地址，而这台设备没有公网 IPv6，服务器不会给这台设备选它，属正常现象。</li>
+  <li>连接时报“Relay server not allowed by the ID server”：被控端设置里单独填的中继地址不在中继名单（<code>-r</code> 加管理台“中继”页）里。清空该设备的<span class="ui">中继服务器</span>，或把这台中继加进名单。</li>
+  <li>管理台“中继”页某台“连不上”或<span class="ui">分配中</span>为“否”：主服务器访问不到它的中继端口（检查中继主机的防火墙、中继是否运行、地址是否正确），点<span class="ui">测试</span>或 <code>U relay test &lt;名称&gt;</code> 复测。<span class="ui">UDP</span>为“不可用”时检查中继端口的 UDP 是否放行。</li>
+  <li>想知道某次连接用了哪台中继：在主服务器日志里搜 <code>relay pick for</code>（只有两端都有测量数据时才有这行，否则是轮流分配）。</li>
+  <li><b>中继报到失败</b>（管理台显示“未报到”，<code>auto</code> 中继显示“等待报到”）：在中继主机上看 <code>grep "relay registration" /home/QRDServer/logs/QRDeskRelay.log</code>。
+    <ul>
+      <li><code>relay registration disabled: …</code>：配置有误，例如 <code>QRD_RELAY_REGISTER must be https://host:port</code>、<code>QRD_RELAY_REGISTER is set but QRD_RELAY_TOKEN is not</code>、<code>QRD_RELAY_CA …</code>（文件读不到或没有证书）、<code>QRD_RELAY_SERVER_KEY must be the server's public key …</code>（不是 Key 的格式）。改好 drop-in 后 <code>daemon-reload</code> 并重启中继。</li>
+      <li><code>HTTP 401 …</code>：令牌不对（主服务器同时记告警 2013）。在管理台换新令牌并重新写进 drop-in。<code>HTTP 403 relay disabled</code>：这台中继在管理台被停用了。</li>
+      <li>连接或证书错误：主服务器地址、端口能否从中继主机访问；主服务器用私有 CA 时是否设了 <code>QRD_RELAY_CA</code>；按 IP 报到时是否设了 <code>QRD_RELAY_SERVER_KEY</code>，值是否与主服务器的 <code>id_ed25519.pub</code> 一致（不一致时证书校验以 <code>certificate is bound to a different server key</code> 失败；日志里可能只显示为一般的连接错误）。</li>
+    </ul></li>
+  <li>中继日志：<code>tail -f /home/QRDServer/logs/QRDeskRelay.log</code>。</li>
+</ul>
+
+<h3 id="ts-cert">9.4 证书错误</h3>
+<table>
+<tr><th>提示</th><th>原因与处理</th></tr>
+<tr><td>服务器证书绑定的是另一个 Key：Key 填错了，或者这不是你的服务器。</td><td>服务器地址填的是 IP（或 CA 证书不覆盖的名字），服务器给出了 Key 绑定证书，但它对应的 Key 与客户端填的不同：Key 填错了，或者连到的不是你的服务器（例如地址填错、同一 IP 上换了一台服务器）。重新从服务器复制 <code>id_ed25519.pub</code>，在<span class="ui">设置 › 网络 › ID/中继服务器</span>里改好 Key 后再测试。服务器换过密钥时（<a href="#key-change">8.8 节</a>），每台客户端都会出现这个提示。中继按 IP 报到时，<code>QRD_RELAY_SERVER_KEY</code> 不对也会让证书校验以 <code>certificate is bound to a different server key</code> 失败（中继日志里可能只显示为连接错误）：改正中继主机上的 <code>QRD_RELAY_SERVER_KEY</code></td></tr>
+<tr><td>服务器证书不包含这个域名</td><td>证书的 subjectAltName 不含客户端填写的域名。重新签发覆盖该域名的证书</td></tr>
+<tr><td>服务器证书不受信任</td><td>证书过期；证书链不完整（<code>fullchain.pem</code> 要含中间证书，叶证书在前）；用了私有 CA 但客户端没有用 <code>QRD_API_CA</code> 内置该 CA，或内置的是另一张 CA。用 IP 连接时：客户端没填 Key，或服务器设了 <code>QRD_TLS_PINNED=N</code></td></tr>
+<tr><td>连不上账号服务</td><td>41120/tcp 未放行；证书加载失败导致 HTTPS 监听没起来（看 <code>QRDeskServer.log</code> 和 <code>.error</code>，搜 TLS / certificate）</td></tr>
+</table>
+<pre><code>U doctor --host rd.example.com [--ca ca.crt]
+openssl s_client -connect rd.example.com:41120 -servername rd.example.com -showcerts &lt;/dev/null
+ls -l /home/QRDServer/tls/        # key.pem 应为 root:qrdesk 0640</code></pre>
+
+<h3 id="ts-login">9.5 登录失败</h3>
+<table>
+<tr><th>现象</th><th>检查与处理</th></tr>
+<tr><td>账号或密码错误</td><td><code>U user list</code> 确认账号存在且 enabled；必要时 <code>U user passwd</code> 重置</td></tr>
+<tr><td>失败次数过多 / 请求过于频繁</td><td>触发了限流或锁定（同一账号与 IP 失败 5 次锁 5 分钟）。等待后重试</td></tr>
+<tr><td><code>Encrypted login required</code></td><td>客户端过旧或不是 QRDesk。升级客户端（不建议放宽 <code>QRD_LOGIN_PLAIN</code>）</td></tr>
+<tr><td>本机时钟与服务器相差超过 5 分钟</td><td>校准客户端或服务器的时间（NTP）</td></tr>
+<tr><td>管理台：该账号不是管理员</td><td><code>U user admin &lt;名称&gt; on</code></td></tr>
+<tr><td>管理台打不开（404）</td><td><code>QRD_ADMIN_WEB=Y</code> 是否生效；访问来源是否在 <code>QRD_ADMIN_WEB_ALLOW</code> 或管理台白名单（<code>U admin-allow list</code>）内；有反向代理时是否设了 <code>TRUSTED_PROXIES</code>；必须用 HTTPS 端口</td></tr>
+<tr><td>管理台：页面已过期，请刷新后重试</td><td>CSRF 令牌失效（会话过期）。刷新页面重新登录</td></tr>
+</table>
+
+<h3 id="ts-same-account">9.6 同账号设备之间仍要密码</h3>
+<ul>
+  <li>两台设备是否都登录并绑定了同一账号：<code>U user devices &lt;账号&gt;</code>；账号是否启用。</li>
+  <li>发起连接的一端是否为当前版本（服务器默认只认新式证明）。</li>
+  <li>设备换过公钥会被解除绑定（告警 2005）：在那台设备上重新登录即可。</li>
+  <li>被控端日志里如果有设备签名校验失败，免密会被撤销，回到密码流程。</li>
+</ul>
+
+<h3 id="ts-update">9.7 更新不生效 / 设备不提示新版本</h3>
+<ol class="steps">
+  <li><code>U release list</code>：有没有该平台、该设备渠道下更高的 build；状态是否 <code>active</code>；是否标了 <code>EXPIRED</code>（超过 180 天，客户端拒收，需续期）。</li>
+  <li>设备渠道：服务器上的 <code>release target</code>，以及设备本机记住的 <code>qrd-update-channel</code>（stable 设备拒收 test 清单）。</li>
+  <li>设备的 build 是否低于清单的 <code>min_from_build</code>。</li>
+  <li>客户端是否带发布公钥编译（没有就不检查更新），是否以便携方式运行，服务是否在运行。</li>
+  <li><code>QRD_UPDATE</code>、<code>QRD_HEARTBEAT</code> 是否被设成 <code>N</code>。</li>
+  <li>客户端被控进程日志里搜 <code>qrd_update:</code>：发现新版本时有 <code>qrd_update: build N available</code>；清单被拒时写原因，如 <code>older than 180 days</code>（要续期）、<code>issued in the future</code>（设备时钟不对）、<code>release is for the "test" channel; this device follows "stable"</code>。
+<pre><code>grep -h "qrd_update:" ~/Library/Logs/QRDesk/server/*.log | tail      # macOS</code></pre></li>
+  <li>升级后又回到旧版本：<code>U release status</code> 显示 <code>rolled_back</code>，表示新版本 5 分钟内没能确认健康，看设备日志。</li>
+</ol>
+
+<h3 id="ts-port">9.8 端口被占用 / 服务起不来</h3>
+<pre><code>systemctl status QRDeskServer
+cat /home/QRDServer/logs/QRDeskServer.error
+sudo ss -lntup | grep -E ':4111[4-9]|:41120'     # 看是谁占了端口</code></pre>
+<ul>
+  <li>端口被别的程序（例如旧的 RustDesk 服务端 hbbs/hbbr）占用：停掉并禁用那个程序，或换一个基准端口重新 <code>install.sh --port</code>（客户端也要相应修改）。</li>
+  <li>报数据库缺失而拒绝启动：数据目录用过但数据库不见了。先从备份恢复（8.4 节）；确实要从空库开始才用 <code>--init</code> / <code>QRD_DB_INIT=Y</code> 启动一次。</li>
+  <li>数据库文件属主不对（例如以 root 运行过 QRDesk-utils）：<code>U doctor</code> 会标 <code>WRONG</code>，按提示 <code>chown qrdesk:qrdesk</code>。</li>
+  <li>被 systemd 因内存上限杀掉：<code>journalctl -u QRDeskServer</code> 里有 OOM 记录。排查原因，必要时在 drop-in 里调高 <code>MemoryMax</code>。</li>
+  <li><code>id_ed25519</code> 文件损坏时进程会直接退出：从备份恢复原来那份。</li>
+</ul>
+
+<h3 id="ts-wake">9.9 远程唤醒不可用</h3>
+<ul>
+  <li>设备卡片显示“不可唤醒”：服务器没有这台设备的网卡 MAC（设备在线时要上报过一次，或 <code>U peer nics</code> 手工登记），或者同账号里没有与它同网段的在线设备，本机也不在它的网段。在同一网段放一台常开、登录同账号的设备即可代发。</li>
+  <li>唤醒包已发出但设备没上线：检查目标机器 BIOS / 网卡的网络唤醒设置、网线和电源；有些机器完全断电后不响应唤醒。</li>
+</ul>
+
+<h3 id="ts-misc">9.10 其他</h3>
+<table>
+<tr><th>现象</th><th>处理</th></tr>
+<tr><td>QRDesk-utils 报 <code>cannot open db_v2.sqlite3</code></td><td>没有在数据目录下运行，或不是 qrdesk 身份。用 5.1 节的 <code>U</code> 函数</td></tr>
+<tr><td>QRDesk-utils 提示数据库结构较旧</td><td>先重启已升级的 QRDeskServer 让它迁移，再运行工具</td></tr>
+<tr><td><code>release add</code> 报 <code>signature does not match the release public key</code></td><td>公钥不对，或清单签名后被改动过（哪怕一个字节）</td></tr>
+<tr><td><code>release add</code> 报 <code>build … is not newer</code></td><td>build 号必须大于该平台发布过的所有版本（含已撤回、已清理的）</td></tr>
+<tr><td><code>release add</code> 报 <code>file name differs from the manifest</code></td><td>上传的安装包文件名必须与清单里的 <code>file</code> 完全相同，不要重命名</td></tr>
+<tr><td>告警推送收不到</td><td>推送目标不能解析到私网、回环或本服务器；内网接收端需在 <code>NOTIFY_ALLOW_HOSTS</code> 里列出主机名</td></tr>
+<tr><td>DDNS 不更新 / 告警 2010</td><td>管理台 DDNS 页看状态和日志，或 <code>U ddns show &lt;名称&gt;</code>；<code>U ddns test &lt;名称&gt;</code> 检查 AccessKey 和主域（“实验”服务商必须测试通过才能启用）；<code>U ddns ifaces</code> 看有没有可用的 IPv6 候选；IPv4 取到私网或 CGNAT 地址时不会发布，改用查询网址方式；服务器能否出站访问服务商和查询网址（HTTPS）</td></tr>
+<tr><td>DDNS 显示已更新，但客户端仍连旧地址</td><td>DNS 缓存最多保留一个 TTL；需要更快生效时把 TTL 改小。客户端经 IPv6 连接时确认 <code>API_BIND=::</code>（<a href="#ddns">4.6 节</a>）</td></tr>
+<tr><td>主备镜像不同步 / 告警 2012</td><td>两台各运行 <code>U cluster status</code>；检查 <code>QRD_CLUSTER_PEER</code> 能否从对方访问（P+4）、两台是否同一版本、时钟相差是否在 60 秒以内；对方日志里有 <code>cluster: refused …</code>（告警 2014）时，看来源地址是否不在 <code>QRD_CLUSTER_PEER</code> 的解析结果里（需要时加 <code>QRD_CLUSTER_ALLOW</code>）或两台密钥不同（比对 <code>id_ed25519.pub</code> 的 sha256）</td></tr>
+<tr><td>客户端看不到备用 ID 服务器</td><td>名单只在主服务器上维护（<code>U idsrv list</code>），随能力列表下发，最迟约 1 小时生效；较早的客户端不支持。手动添加时提示“测试未通过”：备用服务器的 Key 与主服务器不同</td></tr>
+<tr><td>告警 2016（中继 30 秒内连续连接失败）</td><td>管理台“中继”页看这台中继的状态，从主服务器 <code>U relay test &lt;名称&gt;</code>；检查中继主机的防火墙、服务是否在运行，以及被控端所在网络能否访问它</td></tr>
+<tr><td>恢复备份后 DDNS 报 Secret 打不开</td><td><code>secret.key</code> 没有和数据库一起恢复。恢复它，或在管理台重新填写 Secret</td></tr>
+<tr><td>Windows 上装了 VPN 或虚拟网卡后连接变慢</td><td>停用不用的虚拟网卡；确认两端都是最新版本</td></tr>
+</table>
+
+<!-- ============================================================ 10 -->
+<h2 id="appendix">10. 安全建议与附录</h2>
+
+<h3 id="security">10.1 安全建议</h3>
+<ul>
+  <li><b>保持默认的严格设置</b>：不要放宽 <code>QRD_LOGIN_PLAIN</code>、<code>QRD_RDV_*</code>、<code>QRD_LISTPEERS_TOKEN</code>、<code>QRD_SIG_NONCE</code>；明文 API 保持关闭。</li>
+  <li><b>只放行必要端口</b>：P−1、P、P+1、P+4；WebSocket 端口与明文 API 端口不对外。</li>
+  <li><b>管理台</b>：不需要时保持关闭；需要时只放行管理网段（管理台白名单只接受局域网地址，公网地址要写进服务文件，慎用），或只在本机经 SSH 转发使用。</li>
+  <li><b>DDNS 与中继</b>：DDNS 用只有 DNS 权限的子账号；中继主机只放服务器公钥，不放私钥；报到令牌只写在中继主机的 drop-in 里（0600），怀疑泄露时换新。</li>
+  <li><b>秘密分离</b>：发布私钥、备份解密私钥、私有 CA 私钥都不放在服务器上；服务器私钥和 TLS 私钥只在服务器上（加上加密备份）。</li>
+  <li><b>管理员账号</b>：首次启动后立即改掉初始密码；每人一个管理员账号；人员变动时 <code>user admin … off</code> / <code>user disable</code> 并 <code>token revoke</code>。</li>
+  <li><b>密码</b>：不在命令行上写密码；新密码至少 10 位。</li>
+  <li><b>备份</b>：启用加密备份，并定期拉到服务器以外；每季度做恢复演练。</li>
+  <li><b>告警</b>：每位管理员在客户端里配置推送渠道，及时看到证书到期、管理台登录与修改告警。</li>
+  <li><b>系统</b>：保持服务器系统更新；可试用更严格的 systemd 沙箱（4.5 节）。</li>
+  <li><b>分发</b>：预置了服务器地址和 Key 的安装包只在内部分发；自行分发客户端时保留随附的许可文件并提供源代码。</li>
+  <li><b>中继请求</b>：所有设备都升级到现行 1.0.0 后，设 <code>QRD_RELAY_REQUIRE_KEY=Y</code>（4.4 节）。</li>
+  <li><b>备用 ID 服务器</b>：它保存着服务器私钥的副本和全部账号数据，与主服务器同等保护；不用时删除私钥（4.9 节）。</li>
+  <li><b>客户端直连</b>：客户端的“IP 直接访问”（21118）是明文，保持默认关闭；需要不经服务器连接时，让用户改用加密的局域网连接（21121）。两者都不要在路由器上做端口映射，并注意它们也监听 IPv6。</li>
+  <li><b>客户端</b>：被控端提示窗不可关闭，同账号连接也显示；可在客户端开“进入密码”保护本机界面（它不是加密，只挡界面）。</li>
+</ul>
+
+<h3 id="app-ports">附录 A　端口速查</h3>
+<table>
+<tr><th>端口</th><th>P=21116</th><th>P=41116</th><th>协议</th><th>进程</th><th>用途</th><th>对外</th></tr>
+<tr><td>P−2</td><td>21114</td><td>41114</td><td>TCP</td><td>QRDeskServer</td><td>明文 API（默认关）</td><td>否</td></tr>
+<tr><td>P−1</td><td>21115</td><td>41115</td><td>TCP</td><td>QRDeskServer</td><td>NAT 探测</td><td>是</td></tr>
+<tr><td>P</td><td>21116</td><td>41116</td><td>TCP+UDP</td><td>QRDeskServer</td><td>注册、信令、打洞</td><td>是</td></tr>
+<tr><td>P+1</td><td>21117</td><td>41117</td><td>TCP+UDP</td><td>QRDeskRelay</td><td>中继（UDP 为 KCP）</td><td>是</td></tr>
+<tr><td>P+2</td><td>21118</td><td>41118</td><td>TCP</td><td>QRDeskServer</td><td>WebSocket 信令</td><td>否</td></tr>
+<tr><td>P+3</td><td>21119</td><td>41119</td><td>TCP</td><td>QRDeskRelay</td><td>WebSocket 中继（默认不监听）</td><td>否</td></tr>
+<tr><td>P+4</td><td>21120</td><td>41120</td><td>TCP</td><td>QRDeskServer</td><td>HTTPS API、管理台</td><td>是</td></tr>
+<tr><td>—</td><td colspan="2">21121（客户端，可改）</td><td>TCP</td><td>QRDesk 客户端</td><td>加密局域网连接（局域网模式下默认开）</td><td>否：只在局域网内</td></tr>
+<tr><td>—</td><td colspan="2">21118（客户端，可改）</td><td>TCP</td><td>QRDesk 客户端</td><td>IP 直接访问（明文，默认关）；与服务器的 P+2 无关</td><td>否：只在可信局域网内</td></tr>
+</table>
+
+<h3 id="app-files">附录 B　文件与目录速查</h3>
+<table>
+<tr><th>路径</th><th>说明</th></tr>
+<tr><td><code>/home/QRDServer/bin/</code></td><td>三个程序及 <code>.prev</code></td></tr>
+<tr><td><code>/home/QRDServer/data/db_v2.sqlite3</code></td><td>数据库（及 <code>-wal</code>、<code>-shm</code>、迁移前备份 <code>.pre-v*.bak</code>）</td></tr>
+<tr><td><code>/home/QRDServer/data/id_ed25519</code>、<code>.pub</code></td><td>服务器私钥 / 公钥（公钥即客户端的 Key）</td></tr>
+<tr><td><code>/home/QRDServer/data/initial-admin-password</code></td><td>初始管理员密码，改密后自动删除</td></tr>
+<tr><td><code>/home/QRDServer/data/.env</code></td><td>可选的配置文件</td></tr>
+<tr><td><code>/home/QRDServer/data/release.pub</code></td><td>发布公钥</td></tr>
+<tr><td><code>/home/QRDServer/data/backup-recipients.txt</code></td><td>备份收件人 age 公钥</td></tr>
+<tr><td><code>/home/QRDServer/data/releases/&lt;平台&gt;/&lt;build&gt;/</code></td><td>版本文件（安装包、清单、签名）</td></tr>
+<tr><td><code>/home/QRDServer/data/QRDeskServer.pid</code></td><td>服务 PID（QRDesk-utils 发信号用）</td></tr>
+<tr><td><code>/home/QRDServer/data/blacklist.txt</code>、<code>blocklist.txt</code></td><td>中继限速 / 拒绝的 IP 列表（可选）</td></tr>
+<tr><td><code>/home/QRDServer/data/qrd-tls-pinned.crt</code>、<code>qrd-tls-pinned.key</code></td><td>Key 绑定证书与私钥（服务启动时自动生成、续期；私钥 0600）</td></tr>
+<tr><td><code>/home/QRDServer/data/secret.key</code></td><td>加密 DDNS Secret 的密钥（首次保存 Secret 时生成，0600；在备份里）</td></tr>
+<tr><td><code>/home/QRDServer/tls/fullchain.pem</code>、<code>key.pem</code></td><td>TLS 证书链与私钥（CA 证书，可选）</td></tr>
+<tr><td><code>/home/QRDServer/logs/</code></td><td>服务日志</td></tr>
+<tr><td><code>/home/QRDServer/backup/</code></td><td>加密备份</td></tr>
+<tr><td><code>/etc/systemd/system/QRDeskServer.service</code>、<code>QRDeskRelay.service</code></td><td>systemd 单元（install.sh 生成，升级时重写）</td></tr>
+<tr><td><code>/etc/systemd/system/QRDeskServer.service.d/*.conf</code></td><td>你的 drop-in（升级时不覆盖）</td></tr>
+<tr><td><code>/etc/systemd/system/QRDeskRelay.service.d/qrd.conf</code></td><td>中继主机上的报到设置（含令牌，建议 0600）</td></tr>
+<tr><td><code>/etc/systemd/system/qrdesk-backup.service</code>、<code>.timer</code></td><td>每日备份</td></tr>
+<tr><td><code>/etc/logrotate.d/qrdeskserver</code></td><td>日志轮转规则</td></tr>
+<tr><td><code>/usr/local/bin/qrdesk-backup-serve</code></td><td>只读拉取备份用的 SSH 强制命令</td></tr>
+</table>
+
+<h3 id="app-env">附录 C　环境变量速查</h3>
+<table>
+<tr><th>变量</th><th>默认</th><th>一句话</th></tr>
+<tr><td><code>QRD_TLS_PORT</code></td><td>P+4</td><td>HTTPS 端口，0 关闭</td></tr>
+<tr><td><code>QRD_TLS_CERT</code> / <code>QRD_TLS_KEY</code></td><td><code>/home/QRDServer/tls/…</code></td><td>证书链 / 私钥路径</td></tr>
+<tr><td><code>QRD_TLS_PINNED</code></td><td>Y</td><td>Key 绑定证书（用 IP 访问账号 API），N 关闭</td></tr>
+<tr><td><code>QRD_PLAIN_API</code></td><td>off</td><td>明文 API：off / updates / full</td></tr>
+<tr><td><code>QRD_HTTP_MAX_CONN</code></td><td>2048</td><td>每个 HTTP 监听的并发上限</td></tr>
+<tr><td><code>API_BIND</code></td><td><code>0.0.0.0</code></td><td>API 监听地址；经 IPv6 访问时设 <code>::</code></td></tr>
+<tr><td><code>QRD_ADMIN_WEB</code></td><td>N</td><td>开启网页管理台</td></tr>
+<tr><td><code>QRD_ADMIN_WEB_ALLOW</code></td><td>回环</td><td>管理台允许的来源网段（与管理台白名单合并）</td></tr>
+<tr><td><code>QRD_RELEASE_PUBKEY</code></td><td>空</td><td>发布公钥（否则读 <code>release.pub</code>）</td></tr>
+<tr><td><code>QRD_BACKUP_DIR</code></td><td><code>/home/QRDServer/backup</code></td><td>管理台查找备份的目录</td></tr>
+<tr><td><code>QRD_LOGIN_PLAIN</code></td><td>N</td><td>接受明文登录</td></tr>
+<tr><td><code>QRD_RDV_ONLY</code></td><td>Y</td><td>信令只认专用凭据</td></tr>
+<tr><td><code>QRD_LISTPEERS_TOKEN</code></td><td>Y</td><td>设备名单必须登录</td></tr>
+<tr><td><code>QRD_RDV_RAW</code></td><td>N</td><td>信令接受原始令牌</td></tr>
+<tr><td><code>QRD_RDV_P1</code></td><td>N</td><td>接受旧式同账号证明</td></tr>
+<tr><td><code>QRD_SIG_NONCE</code></td><td>Y</td><td>设备签名必须带 nonce</td></tr>
+<tr><td><code>TRUSTED_PROXIES</code></td><td>空</td><td>可信反向代理</td></tr>
+<tr><td><code>NOTIFY_ALLOW_HOSTS</code></td><td>空</td><td>允许推送的内网主机</td></tr>
+<tr><td><code>QRD_SELF_HOSTS</code></td><td>空</td><td>本服务器的其他名字</td></tr>
+<tr><td><code>DB_URL</code></td><td><code>./db_v2.sqlite3</code></td><td>数据库文件</td></tr>
+<tr><td><code>MAX_DATABASE_CONNECTIONS</code></td><td>4</td><td>数据库连接池</td></tr>
+<tr><td><code>QRD_DB_INIT</code></td><td>N</td><td>允许新建缺失的数据库</td></tr>
+<tr><td><code>QRD_DATA</code></td><td><code>/home/QRDServer/data</code></td><td>QRDesk-utils 的数据目录</td></tr>
+<tr><td><code>QRD_HEARTBEAT</code></td><td>Y</td><td>心跳命令通道</td></tr>
+<tr><td><code>AUDIT_RETENTION_DAYS</code></td><td>180</td><td>访问记录保留天数</td></tr>
+<tr><td><code>QRD_UPDATE</code></td><td>Y</td><td>版本分发</td></tr>
+<tr><td><code>QRD_RELEASE_DIR</code></td><td><code>releases</code></td><td>版本目录</td></tr>
+<tr><td><code>UDP_PUNCH</code></td><td>Y</td><td>UDP 打洞辅助</td></tr>
+<tr><td><code>QRD_IPV6_PUNCH</code></td><td>Y</td><td>转发 IPv6 地址</td></tr>
+<tr><td><code>ALWAYS_USE_RELAY</code></td><td>N</td><td>强制中继</td></tr>
+<tr><td><code>QRD_RELAY_REQUIRE_KEY</code></td><td>N</td><td>拒绝不带 Key 的中继请求</td></tr>
+<tr><td><code>QRD_SIGNAL_MAX_CONN</code> / <code>QRD_SIGNAL_CONN_PER_MIN</code></td><td>8192 / 240</td><td>信令连接上限</td></tr>
+<tr><td><code>QRD_RELAY_MAX_CONN</code> / <code>QRD_RELAY_CONN_PER_MIN</code></td><td>4096 / 120</td><td>中继连接上限</td></tr>
+<tr><td><code>QRD_SIGNAL_MAX_PER_SOURCE</code> / <code>QRD_RELAY_MAX_PER_SOURCE</code></td><td>256 / 256</td><td>每个来源的连接上限</td></tr>
+<tr><td><code>QRD_RELAY_WS</code></td><td>N</td><td>开启 WebSocket 中继（P+3）</td></tr>
+<tr><td><code>QRD_RELAY_WS_MAX_CONN</code> / <code>QRD_RELAY_WS_MAX_PER_SOURCE</code></td><td>8 / 2</td><td>WebSocket 中继连接上限（总数 / 每个来源）</td></tr>
+<tr><td><code>QRD_NEW_ID_PER_MIN</code></td><td>600</td><td>每分钟新登记设备 ID 上限</td></tr>
+<tr><td><code>QRD_MAX_PEERS</code></td><td>100000</td><td>设备表记录数上限</td></tr>
+<tr><td><code>QRD_RUNTIME_CONSOLE</code></td><td>N</td><td>回环运行时控制台</td></tr>
+<tr><td><code>QRD_ROLE</code></td><td>primary</td><td>主 / 备角色</td></tr>
+<tr><td><code>QRD_CLUSTER_PEER</code></td><td>空</td><td>另一台服务器的 <code>https://主机:P+4</code></td></tr>
+<tr><td><code>QRD_CLUSTER_CA</code></td><td>本机证书链里的 CA</td><td>校验对端证书的 CA</td></tr>
+<tr><td><code>QRD_CLUSTER_ALLOW</code></td><td>空</td><td>集群请求额外允许的来源网段</td></tr>
+<tr><td><code>QRD_CLUSTER_PUBLIC_CA</code></td><td>N</td><td>对端证书也接受公共 CA</td></tr>
+<tr><td><code>QRD_BACKUP_FILE_MODE</code></td><td>0640</td><td>备份文件权限（写在 qrdesk-backup.service 的 drop-in 里）</td></tr>
+<tr><td><code>RELAY-SERVERS</code>（<code>-r</code>）</td><td>空</td><td>命令行来源的中继（与管理台中继合成名单）</td></tr>
+<tr><td><code>BIND</code>（<code>-b</code>）</td><td>全部</td><td>监听地址</td></tr>
+<tr><td><code>RMEM</code>（<code>-M</code>）</td><td>0</td><td>UDP 接收缓冲</td></tr>
+<tr><td><code>TEST_HBBS</code></td><td>自动</td><td>启动 UDP 自检</td></tr>
+<tr><td><code>QRD_RELAY_UDP</code></td><td>Y</td><td>UDP（KCP）中继</td></tr>
+<tr><td><code>QRD_RELAY_UDP_FEC</code></td><td>Y</td><td>UDP 中继前向纠错</td></tr>
+<tr><td><code>SINGLE_BANDWIDTH</code> / <code>TOTAL_BANDWIDTH</code></td><td>128 / 1024 Mb/s</td><td>中继带宽上限</td></tr>
+<tr><td><code>LIMIT_SPEED</code></td><td>32 Mb/s</td><td>降级后上限</td></tr>
+<tr><td><code>DOWNGRADE_THRESHOLD</code> / <code>DOWNGRADE_START_CHECK</code></td><td>0.66 / 1800 s</td><td>降级条件</td></tr>
+<tr><td><code>QRD_RELAY_REGISTER</code></td><td>空</td><td>中继报到的地址 <code>https://主机:P+4</code>，可逗号分隔多个</td></tr>
+<tr><td><code>QRD_RELAY_TOKEN</code></td><td>空</td><td>报到令牌</td></tr>
+<tr><td><code>QRD_RELAY_CA</code></td><td>空</td><td>中继额外信任的 CA 证书（PEM）</td></tr>
+<tr><td><code>QRD_RELAY_SERVER_KEY</code></td><td>空</td><td>主服务器公钥，按 IP 报到时必填（仅 Linux）</td></tr>
+<tr><td><code>RUST_LOG</code></td><td>info</td><td>日志级别（只能在进程环境里设）</td></tr>
+</table>
+
+<h3 id="app-cmd">附录 D　命令速查</h3>
+<pre><code># 便捷函数
+U() { sudo -u qrdesk bash -c 'cd /home/QRDServer/data &amp;&amp; exec /home/QRDServer/bin/QRDesk-utils "$@"' QRDesk-utils "$@"; }
+
+# 安装 / 升级
+sudo ./install.sh --host rd.example.com --port 41116 --cert fullchain.pem --key key.pem
+sudo ./install.sh --host rd.example.com --port 41116 [--restart-relay]
+
+# 首次启动后
+sudo cat /home/QRDServer/data/id_ed25519.pub; echo
+sudo cat /home/QRDServer/data/initial-admin-password; echo
+U user passwd admin
+U doctor --host rd.example.com [--ca ca.crt]
+
+# 服务
+systemctl status QRDeskServer QRDeskRelay
+systemctl reload QRDeskServer             # 重新加载证书
+systemctl restart QRDeskServer            # 会话不受影响
+systemctl restart QRDeskRelay             # 断开中继会话！先确认
+systemctl daemon-reload                   # 改 drop-in 后
+
+# 账号与令牌
+U user list | add &lt;名&gt; | passwd &lt;名&gt; | disable &lt;名&gt; | enable &lt;名&gt; | delete &lt;名&gt;
+U user admin &lt;名&gt; on|off
+U user devices &lt;名&gt; ; U user bind &lt;名&gt; &lt;ID&gt; ; U user unbind &lt;ID&gt;
+U token list [名] ; U token revoke &lt;前缀&gt;|--user &lt;名&gt;|--device &lt;ID&gt;
+
+# 记录与设备
+U audit list [--device ID] [--kind conn|file|alarm] [--limit N]
+U audit purge --days N
+U peer nics &lt;ID&gt; &lt;mac,mac&gt;
+
+# 版本
+U release add &lt;manifest.json&gt; &lt;manifest.sig&gt; &lt;安装包&gt; [--pubkey B64]
+U release list ; U release status
+U release target &lt;ID&gt; stable|test
+U release reissue &lt;manifest.json&gt; &lt;manifest.sig&gt;
+U release withdraw &lt;平台&gt; &lt;build&gt;
+
+# 签名（签名电脑上）
+python3 release-tools/qrd-sign.py keygen|pubkey &lt;私钥文件&gt;
+python3 release-tools/qrd-sign.py sign &lt;私钥文件&gt; &lt;安装包&gt; --platform … --version … --build N --channel test|stable --min-from M
+python3 release-tools/qrd-sign.py verify &lt;发布公钥&gt; manifest.json manifest.sig [安装包]
+
+# 备份
+sudo systemctl start qrdesk-backup.service
+age -d -i backup-identity.txt qrdesk-backup-&lt;时间&gt;.tar.gz.age | tar xzf - -C &lt;目录&gt;
+
+# DDNS、中继、管理台白名单
+U ddns list ; U ddns show &lt;名&gt; ; U ddns ifaces
+U ddns test &lt;名&gt; ; U ddns update-now &lt;名&gt; ; U ddns secret &lt;名&gt;
+U relay list ; U relay add &lt;名&gt; &lt;主机:端口&gt; ; U relay test &lt;名|主机:端口&gt;
+U admin-allow list ; U admin-allow add &lt;网段&gt; [备注] ; U admin-allow rm &lt;网段&gt;
+
+# 主备 ID 服务器
+U cluster status ; U cluster resync
+U idsrv list ; U idsrv add &lt;名&gt; &lt;主机:端口&gt; [https://API] ; U idsrv rm &lt;名&gt;
+
+# 健康检查
+curl -fsS https://rd.example.com:41120/api/health
+
+# 客户端（已安装，管理员 / sudo -H）
+QRDesk --option custom-rendezvous-server rd.example.com:41116
+QRDesk --option key &lt;服务器公钥&gt;
+QRDesk --option qrd-update-channel test
+QRDesk --get-id</code></pre>
+
+<footer>
+QuickRemoteDesk 系统安装与维护指南 · 版本 1.0.0（build 70，即 GitHub 发布版 v1.0.6）· 2026-12<br>
+QuickRemoteDesk 基于 RustDesk 开源版修改，按 GNU AGPL-3.0 发布；与 RustDesk 官方无关联。
+</footer>
+
+</main>
+</body>
+</html>

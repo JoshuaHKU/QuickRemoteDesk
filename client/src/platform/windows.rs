@@ -47,7 +47,8 @@ use winapi::{
         minwinbase::STILL_ACTIVE,
         processthreadsapi::{
             GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, OpenProcess,
-            OpenProcessToken, ProcessIdToSessionId, PROCESS_INFORMATION, STARTUPINFOW,
+            OpenProcessToken, ProcessIdToSessionId, TerminateProcess, PROCESS_INFORMATION,
+            STARTUPINFOW,
         },
         securitybaseapi::{
             AllocateAndInitializeSid, DuplicateToken, EqualSid, FreeSid, GetTokenInformation,
@@ -695,6 +696,10 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     let mut session_id = unsafe { get_current_session(share_rdp()) };
     log::info!("session id {}", session_id);
     let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+    // The session the running `--server` was started in, and how many ticks
+    // it has stayed in another session than `session_id` (see below).
+    let mut server_sid = session_id;
+    let mut stale_ticks: u32 = 0;
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
     let mut stored_usid = None;
     loop {
@@ -710,6 +715,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                 let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
                 if count == 0 {
                     h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+                    server_sid = session_id;
                 }
             }
         }
@@ -748,6 +754,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                                         stored_usid = Some(session_id);
                                         h_process =
                                             launch_server(session_id, true).await.unwrap_or(NULL);
+                                        server_sid = session_id;
                                     }
                                 }
                             }
@@ -774,6 +781,39 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                             close_sent = true;
                         }
                     }
+                    // A session that flips and flips back within a second
+                    // (an RDP reconnect: 1 -> console 3 -> 1) can leave the
+                    // `--server` started for the first change running after
+                    // the second: the close for it was sent before its pipe
+                    // was listening, and nothing below relaunches a live
+                    // process. It then serves the wrong session, and the
+                    // window's IPC is refused ("background service not
+                    // responding"). Keep asking it to close; after about
+                    // 10 s, end it. Either way the next tick starts one in
+                    // `session_id`. Not while port forwarding is in use (as
+                    // above).
+                    if !close_sent && !h_process.is_null() && server_sid != session_id {
+                        let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
+                        if count == 0 {
+                            stale_ticks += 1;
+                            if stale_ticks == 1 {
+                                log::info!(
+                                    "server runs in session {}, not {}: closing it",
+                                    server_sid,
+                                    session_id
+                                );
+                            }
+                            if stale_ticks > 33 {
+                                log::warn!("server did not close; ending it");
+                                TerminateProcess(h_process, 0);
+                            } else {
+                                send_close_async("").await.ok();
+                            }
+                            close_sent = true;
+                        }
+                    } else {
+                        stale_ticks = 0;
+                    }
                     let mut exit_code: DWORD = 0;
                     if h_process.is_null()
                         || (GetExitCodeProcess(h_process, &mut exit_code) == TRUE
@@ -783,9 +823,16 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                         match launch_server(session_id, !close_sent).await {
                             Ok(ptr) => {
                                 h_process = ptr;
+                                server_sid = session_id;
+                                stale_ticks = 0;
                             }
                             Err(err) => {
                                 log::error!("Failed to launch server: {}", err);
+                                // Doc 55 L-5: the old handle was closed above;
+                                // a stale value would make the stale-session
+                                // block below end whatever reuses it, and
+                                // block the retry on the next tick.
+                                h_process = NULL;
                             }
                         }
                     }

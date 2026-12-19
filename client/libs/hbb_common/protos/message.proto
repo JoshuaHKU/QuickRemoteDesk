@@ -106,6 +106,14 @@ message LoginRequest {
   // told the requester's key (PunchHole.qrd_requester_pk) skips the password
   // for a same-account session only when this verifies.
   bytes qrd_same_sig = 1004;
+  // QRDesk 1.0 b63 (doc 52): the hand-over ticket a host gave this controller
+  // in QrdSessionSwitch when its login-window session ended at a login. The
+  // host's desktop side lets the reconnect in without asking again. Old peers
+  // ignore it.
+  bytes qrd_handover = 1005;
+  // QRDesk doc 53: what this controller supports; bit 0 = a session the
+  // host's broker moves to another GUI session (Misc.qrd_session_resumed).
+  uint32 qrd_caps = 1006;
 }
 
 // QRDesk extension (see LoginRequest.qrd_client_display).
@@ -992,7 +1000,31 @@ message Misc {
     // D4: log out the user session on the host (qrd_logout.rs); restart permission.
     bool qrd_logout = 1005;
     QrdInputEcho qrd_input_echo = 1006;
+    QrdSessionSwitch qrd_session_switch = 1007;
+    // QRDesk doc 53: the session goes on in another GUI session of the host.
+    QrdSessionResumed qrd_session_resumed = 1008;
   }
+}
+
+// QRDesk 1.0 b63 (doc 52), host -> controller: this side is going away because
+// a user is logging in (macOS ends every login-window process); the user's
+// desktop side takes over in about `wait_secs`. Keep the window and reconnect,
+// presenting `handover` in LoginRequest.qrd_handover. Old controllers ignore
+// it and see an ordinary disconnect.
+message QrdSessionSwitch {
+  uint32 wait_secs = 1;
+  bytes handover = 2;
+  // QRDesk doc 53, set by a host's session broker for a controller with
+  // qrd_caps bit 0: 1 = leaving (the GUI session is ending), 2 = waiting
+  // (still switching; also a keep-alive), 3 = failed (the session ends).
+  // 0 (b63/b64): the host is going away; reconnect with `handover`.
+  uint32 phase = 3;
+}
+
+message QrdSessionResumed {
+  // The new GUI session's displays and features; the session's path
+  // migration and encryption carry on.
+  PeerInfo peer_info = 1;
 }
 
 message VoiceCallRequest {

@@ -122,7 +122,9 @@ fn macos_service_ipc_allows_gui_and_service_binaries(
     current_exe: &Path,
     postfix: &str,
 ) -> bool {
-    if postfix != crate::POSTFIX_SERVICE {
+    // `_broker` (doc 53): the session broker runs in the `service` binary and
+    // the per-session agents (`--server`) connect from the app executable.
+    if postfix != crate::POSTFIX_SERVICE && postfix != crate::qrd_broker::IPC_POSTFIX {
         return false;
     }
     let Some(peer_dir) = peer_exe.parent() else {
@@ -1240,5 +1242,47 @@ mod tests {
             .trim()
             .parse::<u32>()
             .unwrap_or_else(|_| panic!("failed to parse get_active_userid() output: '{raw_uid}'"));
+    }
+
+    /// Doc 53 / b65: the broker listens in `service`, the agents connect from
+    /// the app executable of the same bundle. b65 refused them (`_broker` was
+    /// not in the exception), so no session could reach an agent.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_broker_ipc_allows_the_app_and_service_binaries_of_one_bundle() {
+        use std::path::Path;
+        let dir = "/Applications/QRDesk.app/Contents/MacOS";
+        let app = format!("{dir}/{}", crate::get_app_name());
+        let service = format!("{dir}/service");
+        let broker = crate::qrd_broker::IPC_POSTFIX;
+        assert!(super::macos_service_ipc_allows_gui_and_service_binaries(
+            Path::new(&app),
+            Path::new(&service),
+            broker
+        ));
+        assert!(super::macos_service_ipc_allows_gui_and_service_binaries(
+            Path::new(&service),
+            Path::new(&app),
+            broker
+        ));
+        // Another bundle, another binary, another channel: still refused.
+        assert!(!super::macos_service_ipc_allows_gui_and_service_binaries(
+            Path::new(&format!(
+                "/tmp/x.app/Contents/MacOS/{}",
+                crate::get_app_name()
+            )),
+            Path::new(&service),
+            broker
+        ));
+        assert!(!super::macos_service_ipc_allows_gui_and_service_binaries(
+            Path::new(&format!("{dir}/other")),
+            Path::new(&service),
+            broker
+        ));
+        assert!(!super::macos_service_ipc_allows_gui_and_service_binaries(
+            Path::new(&app),
+            Path::new(&service),
+            "_mcp"
+        ));
     }
 }

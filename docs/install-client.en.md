@@ -58,7 +58,29 @@ sudo -H /Applications/QRDesk.app/Contents/MacOS/QRDesk --option custom-rendezvou
 
 ### 2.2 FileVault
 
-A Mac with FileVault enabled stops at the pre-boot unlock screen after a restart, when no program can access the network yet. To restart such a Mac remotely, choose "Restart..." in the session menu: QRDesk performs an authenticated restart (`fdesetup authrestart`, requires the service to be installed), and after the restart the Mac goes straight to the login window and comes online.
+A Mac with FileVault enabled stops at the pre-boot unlock screen after a restart. Its data volume is still locked and QRDesk is not running, so nobody can connect to it.
+
+- **Planned restarts**: choose "Restart remote device" in the session menu. QRDesk performs an authenticated restart (`fdesetup authrestart`, requires the service to be installed), and after the restart the Mac goes straight to the login window and comes online. Restarted from the Apple menu or any other way, it stops at the pre-boot screen; the controller says so once, the first time it connects to each FileVault Mac that supports the authenticated restart.
+- **Remote unlock after an unplanned restart** (power cut, crash, a restart by the system): macOS lets one SSH login at the pre-boot screen unlock the Mac. The QRDesk controller uses this by itself:
+  1. Requirements: Remote Login is on for that Mac (System Settings › General › Sharing); the controller making the connection has been connected to it within the last 90 days and is on the same local network (it can reach the Mac's LAN address).
+  2. When the server answers that the device is offline, the controller connects to port 22 on the LAN addresses it remembered and runs the SSH key exchange only. It checks that the host key equals the one the Mac reported earlier over the encrypted session, and sends no password of any kind.
+  3. On a match the "Unlock FileVault" dialog opens: type the login password of a FileVault-enabled user on that Mac and click "Unlock". The controller then waits for the Mac to come online (up to 2 minutes) and connects.
+  4. The password goes to that one SSH connection only and is never stored or logged; 5 failures within 10 minutes for the same device block further attempts for 20 minutes. An attempt without an explicit success (a dropped connection or no answer, which is also what a successful unlock often looks like) counts as a failure until the Mac comes online, which clears the count. If the host key does not match, the password is not sent and the dialog says the identity does not match.
+  5. To turn the detection off, untick "Unlock FileVault Macs waiting at their startup screen when connecting" under Settings › Remote control › Session windows on the controller (local option `qrd-fv-auto`, on by default).
+
+  When a FileVault Mac the controller has recorded does not answer (Remote Login off, not on the same network), the "offline" message gets an extra note, and someone has to type the password at the Mac. For a Mac never connected to (or not within 90 days) the controller does not know it uses FileVault, and there is no extra note.
+
+### 2.3 Sessions at login
+
+When you are connected to a Mac at its login window and log in remotely, macOS ends every process of the login-window session. QRDesk handles this as follows: as soon as the login starts, the host tells the controller it is "switching to the user's desktop" and gives it a hand-over ticket signed with the device key, valid for 90 seconds and usable once. The controller keeps the window and the last frame, shows "Connecting..." and reconnects every 2 seconds; once QRDesk is up on the user's desktop, the ticket lets it in without the password ("Accept sessions via click" still asks for a click). It reconnects within a few seconds of the desktop starting.
+
+There is also an **experimental** switch, `qrd-broker` (off by default). With it on, the connection is held by the root service that runs all the time, so a login, log-out or fast user switch no longer drops it: the picture freezes for a few seconds with "The remote computer is switching to the user's desktop. The connection stays; please wait…". A moved session **needs neither the password nor a click to accept**, even with "Accept sessions via click" and even when it moves to another user's desktop; make sure this suits you before turning it on. The controller must be a version that supports it; older controllers fall back to the ticket reconnect above. To turn it on (to turn it off, use `N` instead of `Y` and run the other two lines again):
+
+```bash
+sudo -H /Applications/QRDesk.app/Contents/MacOS/QRDesk --option qrd-broker Y
+sudo launchctl kickstart -k system/com.quickremotedesk.QRDesk_service
+launchctl kickstart -k gui/$(id -u)/com.quickremotedesk.QRDesk_server
+```
 
 ## 3. Linux (Ubuntu 24.04 / 26.04)
 
@@ -111,10 +133,11 @@ Afterwards you can change the server and re-run the tests in Settings › Networ
 | AI assistant (MCP) | Settings › Remote control › AI assistant (MCP), off by default. Turn it on, click "Copy configuration" and paste it into the MCP configuration of the AI program. The pictures the AI sees are sent to the AI service you use |
 | Controlled-side permissions and disconnecting | The controlled-side prompt window; it cannot be closed while there is a connection, but can be collapsed into a small edge-docked strip or minimized. A few seconds after a connection is authorized it gets out of the way by itself: while the tray icon can be seen it hides completely, and the icon's menu lets you change permissions, send a message, disconnect or show the window again; otherwise it is minimized to the Dock on macOS and collapsed into the strip on Windows and Linux. A new connection, an incoming call or a new message restores it. Windows 11 puts new icons behind the "^" on the taskbar by default; drag the icon onto the taskbar to make it count as visible. On devices that support a privacy screen, "Privacy screen now" hides this screen from the other side at once |
 | Permanent password, permission defaults, privacy screen, virtual display | Settings › Incoming access. Privacy mode offers "Black screen" and "Show a notice" on both macOS and Windows (the text is set in the privacy-screen notice field, which now applies to Windows too); a Windows controlled side with the virtual display driver installed and running also offers "Virtual display". Linux has no privacy screen or virtual display settings yet |
+| Enable remote configuration modification | Settings › Incoming access › Permissions. **On by default**: while this computer is being controlled, an authorized controller can use its Settings page and change QRDesk settings (not with view-only access; locked security and network settings still need this computer's administrator password or PIN). Turn it off if nobody should change settings remotely; then the Settings page is dimmed during a session (except with full access) |
 | LAN mode, direct IP access, LAN devices with confirmed fingerprints | Settings › Network, Settings › Incoming access › Security, Settings › Remote control › LAN devices (see 5.3 below) |
 | Connection path (Automatic / Prefer direct (private network) / Always relay), Enable IPv6 P2P connection, Enable UDP hole punching, Disable UDP | Settings › Network › Advanced (see 5.1 below) |
 | Share the clipboard between remote devices of your account only | Settings › Remote control › Session windows. On by default: with several devices of your account open at once, text or an image copied on one can be pasted into another (this computer must be signed in; at most 8 MB per item); turned off, the clipboard is only synchronized between this computer and each device |
-| Updates | When a new version is available, "New version bN" appears in the navigation bar; automatic updates can be enabled in Settings › Updates (installed only between 2 and 5 am when there is no session), which also shows this device's update channel and the release date. At its first update check the device remembers the channel the server assigns (stable / test); from then on a stable device accepts only stable releases |
+| Updates | When a new version is available, "New version bN" appears in the navigation bar; automatic updates can be enabled in Settings › Updates (installed only between 2 and 5 am, with no session, and at least 15 minutes after the computer started; an install you start yourself is not held back), which also shows this device's update channel and the release date. At its first update check the device remembers the channel the server assigns (stable / test); from then on a stable device accepts only stable releases |
 | App password | Settings › Account & security (see 5.2 below) |
 | Diagnostics | Settings › About › Copy diagnostic information (contains no keys or passwords) |
 
@@ -168,7 +191,7 @@ Without a server, or while it cannot be reached, devices on the same local netwo
 |---|---|---|---|
 | Program | `/Applications/QRDesk.app` | `C:\Program Files\QRDesk` | `/usr/share/qrdesk/`, command `/usr/bin/qrdesk` |
 | User configuration | `~/Library/Preferences/com.quickremotedesk.QRDesk/` | `%APPDATA%\QRDesk\config\` | `~/.config/qrdesk/` (service: `/root/.config/qrdesk/`) |
-| App password, path memory, LAN device fingerprints | `QRDesk_applock.json`, `qrd_pathmem.json`, `qrd_lan_pins.json` in the user configuration directory | Same | Same |
+| App password, path memory, LAN device fingerprints, FileVault Mac records | `QRDesk_applock.json`, `qrd_pathmem.json`, `qrd_lan_pins.json`, `qrd_fv_peers.json` (what a controller remembers about FileVault Macs: LAN addresses, SSH host public keys and the last user name; no password) in the user configuration directory | Same | Same |
 | Logs: main window and outgoing sessions (controlling side) | `~/Library/Logs/QRDesk/` | `%APPDATA%\QRDesk\log\` | `~/.local/share/logs/QRDesk/` |
 | Logs: controlled process (controlled side) | `~/Library/Logs/QRDesk/server/` | `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\log\server\` (runs as SYSTEM; read it from an elevated Command Prompt) | `~/.local/share/logs/QRDesk/server/` |
 | Logs: service | `/var/root/Library/Logs/QRDesk/service/` | `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\log\service\` | `/root/.local/share/logs/QRDesk/service/` |

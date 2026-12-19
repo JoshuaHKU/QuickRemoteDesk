@@ -2907,3 +2907,175 @@ Widget trustedDevicesTable(
         )),
   );
 }
+
+/// QRDesk doc 54: the device is offline, but its SSH answers on a LAN
+/// address it reported, with the host key it reported: it probably waits at
+/// its FileVault pre-boot screen. Ask for the password once and unlock it; the
+/// Rust side sends it to that SSH connection only and wipes it. [onOnline]
+/// runs when the device shows up online again.
+void showQrdFvUnlockDialog(String id, String addr, String user,
+    OverlayDialogManager dialogManager, void Function() onOnline) {
+  final userCtl = TextEditingController(text: user);
+  final pwCtl = TextEditingController();
+  var hidePw = true;
+  String? userErr;
+  String? pwErr;
+  // '' | 'unlocking' | 'waiting' | 'bad_password' | 'locked_out' |
+  // 'unreachable' | 'key_mismatch' | 'online_timeout' | 'error'
+  var phase = '';
+  Timer? poll;
+  dialogManager.show((setState, close, context) {
+    closeDialog() {
+      poll?.cancel();
+      pwCtl.clear();
+      bind.mainSetCommon(key: 'qrd-fv-clear', value: id);
+      close();
+    }
+
+    startPolling() {
+      poll?.cancel();
+      poll = Timer.periodic(const Duration(milliseconds: 500), (t) async {
+        final raw = await bind.mainGetCommon(key: 'qrd-fv-state:$id');
+        String st = '';
+        try {
+          st = (jsonDecode(raw) as Map)['state'] ?? '';
+        } catch (_) {}
+        if (st == 'online') {
+          t.cancel();
+          close();
+          bind.mainSetCommon(key: 'qrd-fv-clear', value: id);
+          onOnline();
+          return;
+        }
+        if (st == 'bad_password') {
+          t.cancel();
+          setState(() {
+            phase = '';
+            pwErr = translate('qrd_fv_bad_password');
+          });
+          return;
+        }
+        if (st == 'unlocking' || st == 'waiting') {
+          if (phase != st) setState(() => phase = st);
+          return;
+        }
+        if (st.isNotEmpty) {
+          t.cancel();
+          setState(() => phase = st);
+        }
+      });
+    }
+
+    submit() {
+      if (phase == 'unlocking' || phase == 'waiting') return;
+      if (phase.isNotEmpty) {
+        closeDialog();
+        return;
+      }
+      final u = userCtl.text.trim();
+      setState(() {
+        userErr = u.isEmpty ? translate('qrd_restart_empty_user') : null;
+        pwErr =
+            pwCtl.text.isEmpty ? translate('qrd_restart_empty_password') : null;
+      });
+      if (userErr != null || pwErr != null) return;
+      bind.mainSetCommon(
+          key: 'qrd-fv-unlock',
+          value: jsonEncode({'id': id, 'user': u, 'password': pwCtl.text}));
+      // Doc 54 §5.6: the password is handed over once and not kept here.
+      pwCtl.clear();
+      setState(() => phase = 'unlocking');
+      startPolling();
+    }
+
+    Widget status() {
+      Widget row(Widget icon, String text) => Row(children: [
+            icon,
+            const SizedBox(width: 10),
+            Flexible(child: Text(translate(text))),
+          ]);
+      const spin = SizedBox(
+          width: 18,
+          height: 18,
+          child: CircularProgressIndicator(strokeWidth: 2));
+      switch (phase) {
+        case 'unlocking':
+          return row(spin, 'qrd_fv_unlocking');
+        case 'waiting':
+          return row(spin, 'qrd_fv_waiting');
+        default:
+          final text = {
+                'locked_out': 'qrd_fv_locked_out',
+                'unreachable': 'qrd_fv_unreachable',
+                'key_mismatch': 'qrd_fv_key_mismatch',
+                'online_timeout': 'qrd_fv_online_timeout',
+              }[phase] ??
+              'qrd_fv_error';
+          return row(const Icon(Icons.error, color: Colors.redAccent), text);
+      }
+    }
+
+    return CustomAlertDialog(
+      title: Row(children: [
+        const Icon(Icons.lock_outline, color: MyTheme.accent, size: 28),
+        Flexible(child: Text(translate('qrd_fv_title')).paddingOnly(left: 10)),
+      ]),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 460),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('$id ($addr)'),
+            const SizedBox(height: 8),
+            Text(translate('qrd_fv_text')),
+            if (phase.isNotEmpty) ...[const SizedBox(height: 12), status()],
+            if (phase.isEmpty) ...[
+              const SizedBox(height: 16),
+              TextField(
+                controller: userCtl,
+                decoration: InputDecoration(
+                    labelText: translate('qrd_restart_mac_user'),
+                    errorText: userErr),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: pwCtl,
+                obscureText: hidePw,
+                autofocus: true,
+                onSubmitted: (_) => submit(),
+                decoration: InputDecoration(
+                  labelText: translate('qrd_restart_mac_password'),
+                  errorText: pwErr,
+                  suffixIcon: IconButton(
+                    icon:
+                        Icon(hidePw ? Icons.visibility_off : Icons.visibility),
+                    onPressed: () => setState(() => hidePw = !hidePw),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(translate('qrd_fv_pw_note'),
+                  style: const TextStyle(fontSize: 12, color: Colors.grey)),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        if (phase.isEmpty || phase == 'unlocking' || phase == 'waiting')
+          dialogButton("Cancel",
+              icon: const Icon(Icons.close_rounded),
+              onPressed: closeDialog,
+              isOutline: true),
+        if (phase.isEmpty)
+          dialogButton('qrd_fv_unlock',
+              icon: const Icon(Icons.lock_open_rounded), onPressed: submit),
+        if (phase.isNotEmpty && phase != 'unlocking' && phase != 'waiting')
+          dialogButton("OK",
+              icon: const Icon(Icons.done_rounded), onPressed: submit),
+      ],
+      onCancel: closeDialog,
+      onSubmit: submit,
+    );
+  });
+}

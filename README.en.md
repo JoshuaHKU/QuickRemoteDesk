@@ -54,6 +54,8 @@ QRDesk has **no built-in public server**: deploy your own before using it. The s
 - **Every direction:** Windows, Mac and Linux control each other, and same-platform control works too. Packages are a Windows installer, a macOS zip and a `.deb` for Ubuntu.
 - **Mac hosts:**
   - a FileVault-encrypted Mac can be restarted remotely with an authenticated restart, which reboots with the unlock credentials so nobody has to type the password on site;
+  - a Mac left at the FileVault startup screen by an unplanned restart (power cut, crash) is recognised by a controller on the same local network when it connects: type the password once to unlock it remotely and the session connects by itself (Remote Login must be on for that Mac; the SSH host key is checked before the password is sent, and the password is never stored);
+  - when you are connected at the login window and someone logs in, the controller moves on to the user's desktop by itself, without asking for the password again;
   - remote log-out;
   - the first launch walks you through granting Screen Recording and Accessibility permissions.
 - **Windows hosts:** run as a system service, so the lock screen, the sign-in screen and UAC prompts can all be controlled.
@@ -252,7 +254,11 @@ An AI program that supports MCP can see and operate remote sessions you have alr
 | [docs/install-client.en.md](docs/install-client.en.md) | Client installation: Windows, macOS, Linux, first-run wizard, installers with a preset server |
 | [docs/operations.en.md](docs/operations.en.md) | Operations: accounts, devices, access records, alerts, release distribution, backup and restore, upgrades, version compatibility, logs and troubleshooting |
 | [docs/build.en.md](docs/build.en.md) | Building the client and server from source |
+| [docs/manual/en/user-manual.html](docs/manual/en/user-manual.html) | User manual (illustrated): installation, connecting, remote control, file transfer, settings, AI assistant (MCP), troubleshooting |
+| [docs/manual/en/install-guide.html](docs/manual/en/install-guide.html) | Installation and maintenance guide (illustrated): server deployment, ports and certificates, client distribution, admin console, publishing releases, backup and troubleshooting |
 | [server/docs/environment-variables.md](server/docs/environment-variables.md) | Every server option and environment variable |
+
+The two illustrated manuals are HTML files, which GitHub shows only as source: download the whole `docs/manual/` folder and open them in a browser, or get the PDF versions (Chinese and English) from the assets of a [release](https://github.com/JoshuaHKU/QuickRemoteDesk/releases).
 
 ## License
 

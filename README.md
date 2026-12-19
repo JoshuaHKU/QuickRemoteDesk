@@ -54,6 +54,8 @@ QRDesk **不内置任何公共服务器**，使用前需要先部署自己的服
 - **双向控制**：Windows、Mac、Linux 之间任意互控，同平台互控也支持。安装包分别是 Windows 安装程序、macOS 压缩包和 Ubuntu 的 `.deb`。
 - **Mac 被控端**：
   - 远程打开 FileVault 加密的 Mac，可以做“安全重启”：带着解锁凭据重启，不用到现场输入密码；
+  - 意外重启（停电、死机）后停在 FileVault 开机解锁界面的 Mac，同一局域网里的控制端连接时会自动识别，输入一次密码即可远程解锁并自动连上（要求这台 Mac 开启“远程登录”；先核对 SSH 主机密钥再发密码，密码不保存）；
+  - 在登录界面连上后，对方登录时控制端自动接到用户桌面，不用再输密码；
   - 可以远程注销；
   - 首次启动会引导授予“屏幕录制”和“辅助功能”权限。
 - **Windows 被控端**：以系统服务运行，锁屏、登录界面和 UAC 弹窗都能控制。
@@ -252,7 +254,11 @@ RustDesk 在 macOS 上没有虚拟显示屏。QRDesk 用系统自带的 CGVirtua
 | [docs/install-client.md](docs/install-client.md) | 客户端安装：Windows、macOS、Linux、首次向导、预置服务器的安装包 |
 | [docs/operations.md](docs/operations.md) | 运维：账号、设备、访问记录、告警、版本分发、备份与恢复、升级、版本兼容、日志与排障 |
 | [docs/build.md](docs/build.md) | 从源码编译客户端和服务端 |
+| [docs/manual/zh/user-manual.html](docs/manual/zh/user-manual.html) | 用户手册（图文版）：安装、连接、远程控制、文件传输、设置、AI 助手（MCP）、常见问题 |
+| [docs/manual/zh/install-guide.html](docs/manual/zh/install-guide.html) | 系统安装与维护指南（图文版）：服务端部署、端口与证书、客户端分发、管理台、版本发布、备份与排障 |
 | [server/docs/environment-variables.md](server/docs/environment-variables.md) | 服务端全部配置项与环境变量 |
+
+两份图文手册是 HTML 文件，GitHub 网页上只显示源码：请下载 `docs/manual/` 整个目录后用浏览器打开，或在 [Releases](https://github.com/JoshuaHKU/QuickRemoteDesk/releases) 的附件里下载 PDF 版（中英文各两份）。
 
 ## 许可
 

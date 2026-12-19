@@ -202,7 +202,8 @@ pub fn is_service_ipc_postfix(postfix: &str) -> bool {
     // On Linux Wayland, input injection is implemented via uinput in the root service process.
     // The user `--server` process must be able to connect to these uinput IPC channels, so they
     // must share the same IPC parent directory as `_service`.
-    postfix == "_service" || postfix.starts_with("_uinput_")
+    // QRDesk doc 53: the session broker (root service) and its agents.
+    postfix == "_service" || postfix == "_broker" || postfix.starts_with("_uinput_")
 }
 
 // Keep Linux/macOS IPC parent directory rules in one place to avoid drift between
@@ -1327,7 +1328,11 @@ impl Config {
     }
 
     pub fn get_options() -> HashMap<String, String> {
-        let mut res = DEFAULT_SETTINGS.read().unwrap().clone();
+        let mut res: HashMap<String, String> = QRD_DEFAULT_OPTIONS
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        res.extend(DEFAULT_SETTINGS.read().unwrap().clone());
         res.extend(CONFIG2.read().unwrap().options.clone());
         res.extend(OVERWRITE_SETTINGS.read().unwrap().clone());
         res
@@ -1355,6 +1360,7 @@ impl Config {
             &DEFAULT_SETTINGS,
             k,
         )
+        .or_else(|| qrd_default_option(k).map(str::to_owned))
         .unwrap_or_default()
     }
 
@@ -2886,6 +2892,28 @@ fn get_or(
         .cloned()
 }
 
+/// 1.0 b60: QRDesk's own defaults for options the user has not set, below
+/// everything else (an override, a stored value, a custom client's default).
+/// A user who turns one of these off stores "N", which `option2bool` reads as
+/// off; an empty value would fall back to the default here.
+const QRD_DEFAULT_OPTIONS: &[(&str, &str)] = &[
+    // Settings › This computer › "Enable remote configuration modification":
+    // on, so the person controlling this computer can change its settings
+    // during a session (user's decision, 2026-12-18). Security trade-off: the
+    // settings pages then stop ignoring clicks that come from the remote side
+    // (Dart `shouldBeBlocked`), so a controller with mouse control can change
+    // this computer's password and permissions. Access mode "view" or a
+    // stored "N" still blocks it.
+    (keys::OPTION_ALLOW_REMOTE_CONFIG_MODIFICATION, "Y"),
+];
+
+fn qrd_default_option(k: &str) -> Option<&'static str> {
+    QRD_DEFAULT_OPTIONS
+        .iter()
+        .find(|(key, _)| *key == k)
+        .map(|(_, v)| *v)
+}
+
 #[inline]
 fn is_option_can_save(
     overwrite: &RwLock<HashMap<String, String>>,
@@ -3454,6 +3482,17 @@ mod qrd_id_server_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// 1.0 b60: "allow remote config modification" is on until the user
+    /// stores "N"; other options keep the upstream default (none).
+    #[test]
+    fn qrd_remote_config_modification_defaults_on() {
+        let k = keys::OPTION_ALLOW_REMOTE_CONFIG_MODIFICATION;
+        assert_eq!(qrd_default_option(k), Some("Y"));
+        assert!(option2bool(k, qrd_default_option(k).unwrap()));
+        assert!(!option2bool(k, "N"));
+        assert_eq!(qrd_default_option(keys::OPTION_ENABLE_LAN_DISCOVERY), None);
+    }
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
     static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());

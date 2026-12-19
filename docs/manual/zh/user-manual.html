@@ -1,0 +1,1626 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QRDesk 用户手册</title>
+<link rel="stylesheet" href="../manual.css">
+</head>
+<body>
+<main>
+
+<header class="cover">
+  <div class="brand">
+    <div class="logo">QR</div>
+    <div>
+      <h1>QRDesk 用户手册</h1>
+      <p class="sub">版本 1.0.0（build 70，即 GitHub 发布版 v1.0.6）· 2026-12</p>
+    </div>
+  </div>
+  <p class="muted">QRDesk 是 QuickRemoteDesk 远程桌面系统的客户端，适用于 macOS、Windows 和 Linux（Ubuntu）。本手册写给日常使用 QRDesk 的人：怎么装、怎么连别人、别人连你时怎么办，以及每个设置项是做什么的。服务器的安装与维护见《安装与维护指南》（<a href="install-guide.html">install-guide.html</a>）。</p>
+</header>
+
+<nav class="toc">
+<b>目录</b>
+<ol>
+  <li><a href="#s1">认识 QRDesk</a>
+    <ol>
+      <li><a href="#s1-1">它能做什么</a></li>
+      <li><a href="#s1-2">主控端与被控端</a></li>
+      <li><a href="#s1-3">设备 ID 与密码</a></li>
+      <li><a href="#s1-4">主窗口各区域</a></li>
+      <li><a href="#s1-5">支持的系统</a></li>
+    </ol></li>
+  <li><a href="#s2">安装与首次启动</a>
+    <ol>
+      <li><a href="#s2-1">开始前向管理员要什么</a></li>
+      <li><a href="#s2-2">在 macOS 上安装</a></li>
+      <li><a href="#s2-3">macOS 系统权限（必须授予）</a></li>
+      <li><a href="#s2-4">在 Windows 上安装</a></li>
+      <li><a href="#s2-5">首次向导：设置服务器</a></li>
+      <li><a href="#s2-6">关闭窗口、托盘与退出</a></li>
+      <li><a href="#s2-7">在 Linux 上安装（Ubuntu）</a></li>
+    </ol></li>
+  <li><a href="#s3">账号</a>
+    <ol>
+      <li><a href="#s3-1">登录与退出</a></li>
+      <li><a href="#s3-2">修改账号密码</a></li>
+      <li><a href="#s3-3">我的设备：本账号与其他设备</a></li>
+      <li><a href="#s3-4">设备名称</a></li>
+      <li><a href="#s3-5">访问记录、提醒与黑名单</a></li>
+    </ol></li>
+  <li><a href="#s4">远程控制别人</a>
+    <ol>
+      <li><a href="#s4-1">用连接框连接</a></li>
+      <li><a href="#s4-2">对方怎么放你进去：密码、点击接受、同账号免密</a></li>
+      <li><a href="#s4-3">从“我的设备”连接</a></li>
+      <li><a href="#s4-4">最近访问过、收藏、局域网</a></li>
+      <li><a href="#s4-5">远程唤醒</a></li>
+      <li><a href="#s4-6">观看与作为副屏连接</a></li>
+      <li><a href="#s4-7">对方有多块显示器时</a></li>
+      <li><a href="#s4-8">局域网模式：不用服务器的加密连接</a></li>
+      <li><a href="#s4-9">IP 直接访问（明文直连）</a></li>
+    </ol></li>
+  <li><a href="#s5">远程会话中</a>
+    <ol>
+      <li><a href="#s5-1">会话窗口与标签页</a></li>
+      <li><a href="#s5-2">工具栏总览</a></li>
+      <li><a href="#s5-3">“显示”菜单</a></li>
+      <li><a href="#s5-4">“画质”菜单</a></li>
+      <li><a href="#s5-5">“输入”菜单</a></li>
+      <li><a href="#s5-6">“会话”菜单</a></li>
+      <li><a href="#s5-7">连接状态、连接面板与降级提示</a></li>
+      <li><a href="#s5-8">全屏、收起与固定工具栏</a></li>
+      <li><a href="#s5-9">剪贴板</a></li>
+      <li><a href="#s5-10">重启、注销与锁定远程电脑</a></li>
+      <li><a href="#s5-11">结束会话</a></li>
+    </ol></li>
+  <li><a href="#s6">其他会话类型</a>
+    <ol>
+      <li><a href="#s6-1">传输文件</a></li>
+      <li><a href="#s6-2">查看摄像头</a></li>
+      <li><a href="#s6-3">终端</a></li>
+      <li><a href="#s6-4">TCP 隧道（端口转发）</a></li>
+    </ol></li>
+  <li><a href="#s7">被别人控制</a>
+    <ol>
+      <li><a href="#s7-1">被控端提示窗</a></li>
+      <li><a href="#s7-2">接受、拒绝与断开</a></li>
+      <li><a href="#s7-3">会话中的权限开关与隐私屏</a></li>
+      <li><a href="#s7-4">收起、最小化与自动让开</a></li>
+      <li><a href="#s7-5">无人值守访问</a></li>
+    </ol></li>
+  <li><a href="#s8">设置</a>
+    <ol>
+      <li><a href="#s8-0">打开设置与“解锁”</a></li>
+      <li><a href="#s8-1">常规</a></li>
+      <li><a href="#s8-2">本机被控</a></li>
+      <li><a href="#s8-3">远程控制</a></li>
+      <li><a href="#s8-4">网络</a></li>
+      <li><a href="#s8-5">账号与安全</a></li>
+      <li><a href="#s8-6">更新</a></li>
+      <li><a href="#s8-7">关于</a></li>
+      <li><a href="#s8-8">AI 助手（MCP）</a></li>
+    </ol></li>
+  <li><a href="#s9">网络与连接质量</a>
+    <ol>
+      <li><a href="#s9-1">直连与中继</a></li>
+      <li><a href="#s9-2">连接路径自适应</a></li>
+      <li><a href="#s9-3">怎么看当前走的是哪条路</a></li>
+      <li><a href="#s9-4">慢的时候怎么办</a></li>
+    </ol></li>
+  <li><a href="#s10">自动更新</a></li>
+  <li><a href="#s11">常见问题与故障排除</a></li>
+  <li><a href="#s12">附录</a>
+    <ol>
+      <li><a href="#s12-1">快捷键与鼠标操作</a></li>
+      <li><a href="#s12-2">术语表</a></li>
+      <li><a href="#s12-3">文件与日志位置</a></li>
+    </ol></li>
+</ol>
+</nav>
+
+<!-- ================================================================ 1 -->
+<h2 id="s1">1. 认识 QRDesk</h2>
+
+<h3 id="s1-1">1.1 它能做什么</h3>
+<p>QRDesk 让你在自己的电脑上看到并操作另一台电脑的屏幕，就像坐在它面前一样。主要用途：</p>
+<ul>
+  <li><b>远程控制</b>：看到对方屏幕，用自己的键盘鼠标操作；</li>
+  <li><b>观看</b>：只看不操作，适合演示或协助时旁观；</li>
+  <li><b>传输文件</b>：在两台电脑之间复制文件和文件夹；</li>
+  <li><b>其他会话</b>：查看对方摄像头、打开对方的终端（命令行）、建立 TCP 隧道；</li>
+  <li><b>管理自己的设备</b>：登录账号后，本账号的所有电脑自动列在“我的设备”里，彼此之间连接不用输密码；离线的电脑在条件满足时还能远程唤醒；</li>
+  <li><b>给 Mac 当副屏</b>：把本机屏幕变成另一台 Mac 的第二块显示器。</li>
+</ul>
+<p>QRDesk 不使用任何公共服务器。所有电脑都连到你们单位（或你自己）部署的服务器上，由管理员提供服务器地址和公钥。</p>
+
+<h3 id="s1-2">1.2 主控端与被控端</h3>
+<p>同一个 QRDesk 程序既能控制别人，也能被别人控制：</p>
+<table>
+  <tr><th>角色</th><th>是谁</th><th>看到什么</th></tr>
+  <tr><td><b>主控端</b>（控制方）</td><td>发起连接、操作对方电脑的人</td><td>一个“远程窗口”，里面是对方的屏幕，顶部有工具栏</td></tr>
+  <tr><td><b>被控端</b>（被控制方）</td><td>被连接的那台电脑</td><td>屏幕角落弹出“远程连接”提示窗，显示谁连了进来、能做什么，可随时断开</td></tr>
+</table>
+
+<figure>
+<svg viewBox="0 0 760 260" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="14">
+  <rect x="20" y="150" width="190" height="80" rx="10" fill="#E8F0FE" stroke="#1A66E0" stroke-width="2"/>
+  <text x="115" y="183" text-anchor="middle" font-weight="700" fill="#1d2330">主控端</text>
+  <text x="115" y="206" text-anchor="middle" fill="#5d6676">你的电脑（QRDesk）</text>
+  <rect x="550" y="150" width="190" height="80" rx="10" fill="#E8F0FE" stroke="#1A66E0" stroke-width="2"/>
+  <text x="645" y="183" text-anchor="middle" font-weight="700" fill="#1d2330">被控端</text>
+  <text x="645" y="206" text-anchor="middle" fill="#5d6676">对方电脑（QRDesk）</text>
+  <rect x="270" y="20" width="220" height="80" rx="10" fill="#fff" stroke="#1A66E0" stroke-width="2"/>
+  <text x="380" y="52" text-anchor="middle" font-weight="700" fill="#1d2330">你们自己的服务器</text>
+  <text x="380" y="76" text-anchor="middle" fill="#5d6676">信令（找人）＋ 中继（转发）</text>
+  <line x1="150" y1="150" x2="300" y2="100" stroke="#9aa3b2" stroke-width="2" stroke-dasharray="6 5"/>
+  <line x1="610" y1="150" x2="460" y2="100" stroke="#9aa3b2" stroke-width="2" stroke-dasharray="6 5"/>
+  <text x="170" y="118" fill="#5d6676" font-size="12">登记在线、交换地址</text>
+  <text x="500" y="118" fill="#5d6676" font-size="12">登记在线、交换地址</text>
+  <line x1="210" y1="190" x2="550" y2="190" stroke="#1A66E0" stroke-width="3"/>
+  <polygon points="550,190 538,184 538,196" fill="#1A66E0"/>
+  <text x="380" y="180" text-anchor="middle" fill="#1A66E0" font-weight="600">画面与操作（加密）</text>
+  <text x="380" y="214" text-anchor="middle" fill="#5d6676" font-size="12">能直连就直连，连不通时经服务器的中继转发</text>
+</svg>
+<figcaption>图 1　主控端、被控端与服务器的关系</figcaption>
+</figure>
+
+<h3 id="s1-3">1.3 设备 ID 与密码</h3>
+<ul>
+  <li><b>ID</b>：每台装了 QRDesk 的电脑都有一个数字 ID（在首页“本机”卡片里），相当于这台电脑的“门牌号”。要连别人，就输入对方的 ID。</li>
+  <li><b>一次性密码</b>：首页 ID 下方显示的随机密码，可以随时点旁边的 <span class="ui">刷新密码</span> 图标换一个。把 ID 和这个密码告诉对方，对方就能连进来。每次有人连进来、会话结束后，一次性密码会自动换一个新的；有人连续输错 10 次时也会自动更换。</li>
+  <li><b>固定密码</b>：在设置里设定、长期不变的密码，适合无人值守的电脑（见 <a href="#s7-5">7.5</a>）。</li>
+  <li><b>同账号免密</b>：两台电脑都登录了同一个账号时，互相连接不用输密码（见 <a href="#s4-2">4.2</a>）。</li>
+  <li><b>进入密码</b>：和上面几种都不同，它只保护“打开本机的 QRDesk 窗口”这件事，不影响别人连你（见 <a href="#s8-5">8.5</a>）。</li>
+</ul>
+<div class="warn"><b>注意</b>ID 加密码等于这台电脑的钥匙。只把它们告诉你信任的人。会话结束后一次性密码会自动更换；如果把密码告诉了对方、最后又没有连接，也可以手动点一下刷新，让旧密码作废。</div>
+
+<h3 id="s1-4">1.4 主窗口各区域</h3>
+<figure>
+<img src="../img/main-window-home.png" alt="QRDesk 主窗口首页，已登录状态：左侧导航栏，右侧本机卡片、控制远程桌面连接框、最近连接两行，底部状态栏显示“就绪”">
+<figcaption>图 2　主窗口（首页，已登录、没有待处理事项）</figcaption>
+</figure>
+<table>
+  <tr><th>区域</th><th>位置</th><th>内容</th></tr>
+  <tr><td>导航栏</td><td>左侧</td><td>从上到下：<span class="ui">首页</span>、<span class="ui">我的设备</span>、<span class="ui">最近访问过</span>、<span class="ui">收藏</span>、<span class="ui">局域网</span>、<span class="ui">设置</span>。有新版本时，下方出现蓝色的 <span class="ui">新版本 b…</span> 按钮。最底部是当前账号名（未登录时显示 <span class="ui">未登录 · 登录</span>，点击即可登录）和所连服务器的地址（未设置时显示 <span class="ui">未配置服务器</span>）。</td></tr>
+  <tr><td>横幅区</td><td>右侧最上方</td><td>需要你处理的事项：macOS 缺权限、需要安装系统服务、Windows 未安装、有新版本等。没有待办时不显示（图 2 就没有横幅）。</td></tr>
+  <tr><td>本机卡片</td><td>左上</td><td>标题 <span class="ui">本机</span>，下面是本机的设备名称（旁边的 ✎ 可直接修改）、<span class="ui">ID</span>、<span class="ui">一次性密码</span>。密码右侧有两个图标：<span class="ui">刷新密码</span>（换一个一次性密码）和 <span class="ui">更改密码</span>（打开 <span class="ui">设置 › 本机被控</span>）。双击 ID 或密码可复制。</td></tr>
+  <tr><td>连接框</td><td>右上</td><td>标题 <span class="ui">控制远程桌面</span>，输入框提示“输入对方 ID 或 IP 地址”，下方是 <span class="ui">连接</span>、<span class="ui">观看</span> 两个按钮和右边的 ∨ 小按钮（更多连接方式）。</td></tr>
+  <tr><td>最近连接</td><td>中部</td><td>最近连过的 3 台设备，每行有 <span class="ui">连接</span> 按钮；右侧 <span class="ui">查看全部</span> 跳到“最近访问过”页面。没有连过任何设备时不显示。</td></tr>
+  <tr><td>状态栏</td><td>底部</td><td>圆点加一句话，说明本机与服务器的连接状态（见下表）。</td></tr>
+</table>
+<p>状态栏可能显示：</p>
+<table>
+  <tr><th>文字</th><th>含义</th><th>怎么办</th></tr>
+  <tr><td>就绪</td><td>已连上服务器，可以连别人，别人也能连你</td><td>—</td></tr>
+  <tr><td>正在接入 QRDesk 网络...</td><td>正在连服务器</td><td>稍等几秒</td></tr>
+  <tr><td>未就绪，请检查网络连接</td><td>连不上服务器</td><td>检查网络；到 <span class="ui">设置 › 网络</span> 点 <span class="ui">测试连接</span>（见 <a href="#s11">第 11 章</a>）</td></tr>
+  <tr><td>服务未运行</td><td>被控服务被停止，别人连不进来</td><td>点旁边的 <span class="ui">启动服务</span></td></tr>
+  <tr><td>未配置服务器</td><td>还没填服务器</td><td>点旁边的 <span class="ui">未配置服务器，点此设置</span> 打开向导</td></tr>
+</table>
+<p>导航栏里的 <span class="ui">设置</span> 会在主窗口顶部新开一个 <span class="ui">设置</span> 标签页（原来的页面在 <span class="ui">主页</span> 标签里），不会离开当前页面。</p>
+<p>登录了账号时，QRDesk 打开后默认显示 <span class="ui">我的设备</span>；未登录时显示 <span class="ui">首页</span>。</p>
+
+<h3 id="s1-5">1.5 支持的系统</h3>
+<table>
+  <tr><th>系统</th><th>状态</th></tr>
+  <tr><td>macOS 12.3 及以上（Apple Silicon，即 M 系列芯片）</td><td>支持。Intel Mac 未经测试</td></tr>
+  <tr><td>Windows 10 / 11（64 位）</td><td>支持</td></tr>
+  <tr><td>Ubuntu 24.04 / 26.04 桌面版（64 位，GNOME Wayland）</td><td>支持，限制见 <a href="#s2-7">2.7</a></td></tr>
+  <tr><td>Android、iOS</td><td>暂不提供</td></tr>
+</table>
+
+<!-- ================================================================ 2 -->
+<h2 id="s2">2. 安装与首次启动</h2>
+
+<h3 id="s2-1">2.1 开始前向管理员要什么</h3>
+<ul>
+  <li><b>安装包</b>：macOS 是一个 <code>.zip</code>（如 <code>QRDesk-&lt;版本&gt;-macos.zip</code>）；Windows 是安装版 <code>QRDesk-&lt;版本&gt;-install.exe</code> 或便携版 <code>…-portable.zip</code>；Ubuntu 是一个 <code>.deb</code>。具体文件名以管理员给的为准。</li>
+  <li><b>服务器地址</b>：域名或 IP 地址，例如 <code>rd.example.com</code> 或 <code>192.168.1.10</code>。地址不带端口时按默认端口 21116 连接；如果服务器用的是别的端口，地址后面要带端口，例如 <code>rd.example.com:41116</code>。</li>
+  <li><b>服务器公钥（Key）</b>：一串 44 个字符左右的文字，形如 <code>&lt;服务器公钥&gt;</code>。管理员也可能直接给你一段“配置字符串”，向导里可以一键粘贴。服务器地址是 IP 地址时，Key <b>必须</b>要到。</li>
+  <li><b>账号和密码</b>（可选）：账号由管理员创建，客户端里不能自己注册。</li>
+</ul>
+<div class="tip"><b>提示</b>有的管理员会给你一个“预置服务器”的 Windows 安装包（文件名里带 <code>host=…,key=…</code>），装好后服务器已经填好，向导会跳过设置服务器这一步。</div>
+
+<h3 id="s2-2">2.2 在 macOS 上安装</h3>
+<ol class="steps">
+  <li>双击 <code>QRDesk-&lt;版本&gt;-macos.zip</code> 解压，把 <code>QRDesk.app</code> 拖进“应用程序”文件夹。</li>
+  <li>从“应用程序”里打开 QRDesk。第一次打开如果被系统拦下（提示无法验证开发者），在 Finder 里右键点 QRDesk ›“打开”，再点“打开”。</li>
+  <li>第一次打开会弹出 <span class="ui">设置服务器</span> 向导，按 <a href="#s2-5">2.5</a> 完成。</li>
+  <li>按 <a href="#s2-3">2.3</a> 授予系统权限。</li>
+  <li>权限齐全后，首页横幅区出现 <span class="ui">为了开机启动，请安装系统服务。</span> 时，点 <span class="ui">安装</span>，按提示输入本机管理员密码。
+    <br><span class="muted">服务让这台 Mac 在登录窗口、没人登录时也能被连接，并负责自动更新、远程注销和安全重启。只用来控制别人、从不被别人控制的 Mac 可以不装，但装上更省事。缺权限时首页先显示权限横幅，安装服务的横幅要等权限齐全后才出现。</span></li>
+</ol>
+
+<h3 id="s2-3">2.3 macOS 系统权限（必须授予）</h3>
+<p>macOS 要求你明确允许，QRDesk 才能把屏幕给对方看、让对方操作鼠标键盘。缺权限时首页最上方出现一条横幅，标题 <span class="ui">macOS 权限</span>，正文“还缺少系统权限，这台 Mac 无法被完整控制。”，下面是 <span class="ui">检查权限</span> 按钮。点它打开 <span class="ui">macOS 权限</span> 清单：每项权限一行，左边是名称和说明，右边是 <span class="ui">去设置</span> 按钮，已授予的显示为绿色的 <span class="ui">已授权</span>；清单底部是提示“部分权限要在 QRDesk 重启后才生效。”和 <span class="ui">关闭</span> 按钮。</p>
+<table>
+  <tr><th>权限</th><th>作用（清单里的说明）</th><th>不给会怎样</th></tr>
+  <tr><td><span class="ui">屏幕录制</span></td><td>让对方看到本机画面。</td><td>别人连进来只能看到黑屏或桌面背景</td></tr>
+  <tr><td><span class="ui">辅助功能</span></td><td>让对方操作本机的鼠标和键盘。</td><td>别人能看不能动</td></tr>
+  <tr><td><span class="ui">输入监控</span></td><td>让你在会话中的快捷键传到远程电脑。</td><td>你控制别人时，部分快捷键（如 ⌘Tab）会被本机拦下</td></tr>
+</table>
+<p>逐项授予的方法：</p>
+<ol class="steps">
+  <li>在清单里点某一项右侧的 <span class="ui">去设置</span>。系统会弹出提示或直接打开“系统设置 › 隐私与安全性”里对应的页面（“屏幕与系统音频录制”，较新的系统里叫“录屏与系统录音”；“辅助功能”；“输入监控”）。</li>
+  <li>在列表里找到 <b>QRDesk</b>，打开它右侧的开关（列表里没有时，点“+”从“应用程序”里选 QRDesk）。系统会要求输入本机密码或用触控 ID 确认。</li>
+  <li>系统可能提示“需要退出并重新打开”，按提示操作。清单每 2 秒刷新一次，授予成功后该行变成绿色的 <span class="ui">已授权</span>。</li>
+  <li>三项都授予后点 <span class="ui">关闭</span>，首页横幅随之消失。</li>
+</ol>
+<figure>
+<img src="../img/mac-system-settings-screen-recording.png" alt="macOS 系统设置 › 隐私与安全性 › 录屏与系统录音页面，列表中 QRDesk.app 的开关已打开">
+<figcaption>图 3　在“系统设置”里打开 QRDesk 的开关（以屏幕录制为例）</figcaption>
+</figure>
+<div class="note"><b>注意</b>清单底部写着“部分权限要在 QRDesk 重启后才生效。”如果开关已打开但仍不生效，完全退出 QRDesk（菜单栏 QRDesk ›“退出”，或 <kbd>⌘</kbd><kbd>Q</kbd>）再打开。</div>
+<div class="tip"><b>提示</b>只用来控制别人的 Mac 至少要给 <span class="ui">输入监控</span>；要被别人控制的 Mac 三项都要给。</div>
+
+<h3 id="s2-4">2.4 在 Windows 上安装</h3>
+<h4>安装版与便携版</h4>
+<table>
+  <tr><th></th><th>安装版（<code>-install.exe</code>）</th><th>便携版（<code>-portable.zip</code>）</th></tr>
+  <tr><td>需要安装</td><td>是，默认装到 <code>C:\Program Files\QRDesk</code></td><td>否，解压后直接运行 <code>QRDesk.exe</code></td></tr>
+  <tr><td>Windows 服务</td><td>自动注册，开机即可被连接，包括登录界面</td><td>无，只在你登录并打开 QRDesk 时能被连接</td></tr>
+  <tr><td>被控时的限制</td><td>无</td><td>受 UAC 限制，遇到管理员权限窗口时对方可能无法操作鼠标键盘或看到画面</td></tr>
+  <tr><td>自动更新</td><td>支持</td><td>不支持（需要手动换新版本）</td></tr>
+  <tr><td>适合</td><td>自己的电脑、需要被远程维护的电脑</td><td>临时用一下、没有管理员权限的电脑</td></tr>
+</table>
+<h4>安装步骤（安装版）</h4>
+<ol class="steps">
+  <li>双击 <code>QRDesk-&lt;版本&gt;-install.exe</code>，出现 <span class="ui">安装</span> 页面。</li>
+  <li>需要时点 <span class="ui">更改路径</span> 换安装位置；按需勾选 <span class="ui">创建启动菜单快捷方式</span>、<span class="ui">创建桌面图标</span>、<span class="ui">安装 QRDesk 打印机</span>。</li>
+  <li>页面上写着“开始安装即表示接受许可协议。”，可点 <span class="ui">用户协议</span> 查看。点 <span class="ui">同意并安装</span>，在 Windows 弹出的用户账户控制窗口里点“是”。</li>
+  <li>装好后 QRDesk 自动打开，进入首次向导（<a href="#s2-5">2.5</a>）。</li>
+</ol>
+<figure>
+<svg viewBox="0 0 640 330" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13" role="img" aria-label="Windows 安装页面示意：安装路径、更改路径、三个复选框、许可说明、取消和同意并安装按钮">
+  <rect x="1" y="1" width="638" height="328" rx="8" fill="#fff" stroke="#c9d1dc"/>
+  <text x="40" y="52" font-size="24" fill="#1d2330">安装</text>
+  <text x="40" y="96" fill="#1d2330">安装路径:</text>
+  <rect x="110" y="78" width="340" height="28" rx="4" fill="#fff" stroke="#9aa3b2"/>
+  <text x="120" y="97" fill="#5d6676">C:\Program Files\QRDesk</text>
+  <rect x="462" y="78" width="110" height="28" rx="14" fill="#fff" stroke="#1A66E0"/>
+  <text x="517" y="97" text-anchor="middle" fill="#1A66E0">更改路径</text>
+  <rect x="40" y="128" width="14" height="14" rx="2" fill="#1A66E0"/><path d="M43 135 l3 3 l6 -6" stroke="#fff" stroke-width="2" fill="none"/>
+  <text x="64" y="140" fill="#1d2330">创建启动菜单快捷方式</text>
+  <rect x="40" y="154" width="14" height="14" rx="2" fill="#1A66E0"/><path d="M43 161 l3 3 l6 -6" stroke="#fff" stroke-width="2" fill="none"/>
+  <text x="64" y="166" fill="#1d2330">创建桌面图标</text>
+  <rect x="40" y="180" width="14" height="14" rx="2" fill="#fff" stroke="#5d6676"/>
+  <text x="64" y="192" fill="#1d2330">安装 QRDesk 打印机</text>
+  <rect x="40" y="210" width="532" height="58" rx="8" fill="#f4f6f9" stroke="#9aa3b2"/>
+  <circle cx="68" cy="239" r="12" fill="none" stroke="#5d6676" stroke-width="2"/><text x="68" y="244" text-anchor="middle" fill="#5d6676" font-weight="700">i</text>
+  <text x="96" y="232" fill="#1d2330">开始安装即表示接受许可协议。</text>
+  <text x="96" y="255" fill="#1d2330" text-decoration="underline">用户协议</text>
+  <rect x="356" y="284" width="90" height="30" rx="15" fill="#fff" stroke="#1A66E0"/>
+  <text x="401" y="304" text-anchor="middle" fill="#1A66E0">取消</text>
+  <rect x="456" y="284" width="116" height="30" rx="15" fill="#1A66E0"/>
+  <text x="514" y="304" text-anchor="middle" fill="#fff">同意并安装</text>
+</svg>
+<figcaption>图 4　Windows 安装页面（示意）</figcaption>
+</figure>
+<p>不想安装时用便携版。便携方式运行时，首页顶部会出现一条提示：“你正在运行未安装版本，由于 UAC 限制，作为被控端，会在某些情况下无法控制鼠标键盘，或者录制屏幕，请点击下面的按钮将 QRDesk 安装到系统，从而规避上述问题。”，下面的 <span class="ui">安装</span> 按钮可以随时转为安装版。已安装的电脑上如果运行了比安装版更新的程序，首页会提示“你安装的版本比当前运行的低。”，点 <span class="ui">点击这里升级</span> 即可。</p>
+<h4>Windows 服务</h4>
+<p>安装版会注册一个名为 <code>QRDesk</code> 的 Windows 服务，开机后自动运行，让这台电脑随时可以被连接。服务的启停在 <span class="ui">设置 › 常规 › 服务</span>（<span class="ui">启动</span> / <span class="ui">停止</span> 按钮），也可以用托盘图标菜单里的 <span class="ui">停止服务</span>。在安装版上，<span class="ui">停止</span> 会把服务从系统里删除，<span class="ui">启动</span> 再重新注册，两者都可能弹出用户账户控制窗口。服务停止后首页状态栏显示“服务未运行”，别人连不进来，自动更新也无法进行。</p>
+
+<h3 id="s2-5">2.5 首次向导：设置服务器</h3>
+<p>QRDesk 不内置任何服务器。第一次打开（或服务器设置为空）时会自动弹出 <span class="ui">设置服务器</span> 向导。向导说明：“QRDesk 通过你自己的服务器连接。请填写服务器地址（域名或 IP 地址）和 Key，或者粘贴管理员分享的配置。用 IP 地址时 Key 必填：它用来确认服务器是你的。”</p>
+<figure>
+<svg viewBox="0 0 760 360" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13" role="img" aria-label="首次向导示意：左边第一步设置服务器，已测试通过；右边第二步登录">
+  <rect x="16" y="10" width="440" height="340" rx="10" fill="#fff" stroke="#c9d1dc"/>
+  <text x="36" y="42" font-size="17" font-weight="700" fill="#1d2330">设置服务器</text>
+  <text x="36" y="62" fill="#1d2330" font-size="12">QRDesk 通过你自己的服务器连接。请填写服务器地址（域名或</text>
+  <text x="36" y="78" fill="#1d2330" font-size="12">IP 地址）和 Key，或者粘贴管理员分享的配置。用 IP 地址时</text>
+  <text x="36" y="94" fill="#1d2330" font-size="12">Key 必填：它用来确认服务器是你的。</text>
+  <text x="36" y="110" fill="#1A66E0" font-size="11">服务器地址</text>
+  <text x="36" y="128" fill="#1d2330">rd.example.com</text>
+  <line x1="36" y1="135" x2="436" y2="135" stroke="#1A66E0" stroke-width="2"/>
+  <text x="36" y="154" fill="#5d6676" font-size="11">Key</text>
+  <text x="36" y="170" fill="#1d2330">AbCdEf0123456789…（示例）</text>
+  <line x1="36" y1="177" x2="436" y2="177" stroke="#9aa3b2"/>
+  <text x="36" y="196" fill="#1A66E0" font-size="12">⎘ 粘贴配置</text>
+  <text x="436" y="196" text-anchor="end" fill="#1A66E0" font-size="12">高级 ⌄</text>
+  <circle cx="42" cy="214" r="7" fill="#2e9d4f"/><path d="M39 214 l2 2.5 l4 -4.5" stroke="#fff" stroke-width="1.8" fill="none"/><text x="56" y="219" fill="#1d2330" font-weight="500">ID 服务器</text>
+  <circle cx="42" cy="236" r="7" fill="#2e9d4f"/><path d="M39 236 l2 2.5 l4 -4.5" stroke="#fff" stroke-width="1.8" fill="none"/><text x="56" y="241" fill="#1d2330" font-weight="500">中继服务器（TCP）</text>
+  <circle cx="42" cy="258" r="7" fill="#2e9d4f"/><path d="M39 258 l2 2.5 l4 -4.5" stroke="#fff" stroke-width="1.8" fill="none"/><text x="56" y="263" fill="#1d2330" font-weight="500">中继服务器（UDP）</text>
+  <circle cx="42" cy="280" r="7" fill="#2e9d4f"/><path d="M39 280 l2 2.5 l4 -4.5" stroke="#fff" stroke-width="1.8" fill="none"/><text x="56" y="285" fill="#1d2330" font-weight="500">账号服务（HTTPS）</text>
+  <text x="36" y="305" fill="#2e9d4f" font-weight="500">全部检查通过。</text>
+  <rect x="148" y="316" width="84" height="26" rx="13" fill="#fff" stroke="#1A66E0"/><text x="190" y="334" text-anchor="middle" fill="#1A66E0">稍后设置</text>
+  <rect x="240" y="316" width="96" height="26" rx="13" fill="#fff" stroke="#1A66E0"/><text x="288" y="334" text-anchor="middle" fill="#1A66E0">测试连接</text>
+  <rect x="344" y="316" width="92" height="26" rx="13" fill="#1A66E0"/><text x="390" y="334" text-anchor="middle" fill="#fff">下一步</text>
+  <line x1="466" y1="120" x2="492" y2="120" stroke="#1A66E0" stroke-width="2"/><polygon points="496,120 486,114 486,126" fill="#1A66E0"/>
+  <rect x="504" y="10" width="240" height="200" rx="10" fill="#fff" stroke="#c9d1dc"/>
+  <text x="524" y="42" font-size="17" font-weight="700" fill="#1d2330">登录</text>
+  <text x="524" y="70" fill="#1d2330" font-size="12">服务器已设置。登录后可以看到</text>
+  <text x="524" y="88" fill="#1d2330" font-size="12">本账号的设备，并免密连接。也可</text>
+  <text x="524" y="106" fill="#1d2330" font-size="12">以稍后在设置里登录。</text>
+  <rect x="580" y="166" width="70" height="26" rx="13" fill="#fff" stroke="#1A66E0"/><text x="615" y="184" text-anchor="middle" fill="#1A66E0">跳过</text>
+  <rect x="658" y="166" width="70" height="26" rx="13" fill="#1A66E0"/><text x="693" y="184" text-anchor="middle" fill="#fff">登录</text>
+</svg>
+<figcaption>图 5　首次向导：第一步“设置服务器”（已测试通过）与第二步“登录”（示意）</figcaption>
+</figure>
+<ol class="steps">
+  <li>在 <span class="ui">服务器地址</span> 里填管理员给的地址，可以是域名，也可以是 IP 地址（输入框提示“域名或 IP，如 rd.example.com 或 192.168.1.10”）；非默认端口时带上端口，例如 <code>rd.example.com:41116</code> 或 <code>192.168.1.10:41116</code>。</li>
+  <li>在 <span class="ui">Key</span> 里粘贴服务器公钥。用 IP 地址时 Key 必填：账号服务的证书要靠它核验，确认连到的是你们自己的服务器；不填时测试连接的“账号服务（HTTPS）”一项会失败。
+    <br>如果管理员给的是一段配置字符串：先复制它，再点 <span class="ui">粘贴配置</span>，地址和 Key 会自动填好。</li>
+  <li>一般不用打开 <span class="ui">高级</span>。只有管理员特别说明时，才在里面单独填 <span class="ui">中继服务器</span> 和 <span class="ui">API 服务器</span>。</li>
+  <li>点 <span class="ui">测试连接</span>。QRDesk 依次检查四项，每项显示 ✓（通过）、⚠（警告）或 ✗（失败）及原因：
+    <table>
+      <tr><th>检查项</th><th>检查什么</th></tr>
+      <tr><td>ID 服务器</td><td>能否连上服务器、Key 是否匹配</td></tr>
+      <tr><td>中继服务器（TCP）</td><td>中继能否连上</td></tr>
+      <tr><td>中继服务器（UDP）</td><td>到中继的 UDP 是否畅通。不通只是警告：会话仍可经 TCP 进行，但可能较慢</td></tr>
+      <tr><td>账号服务（HTTPS）</td><td>账号接口能否连上、证书是否可信、时钟是否准确。通过时还显示服务端版本和证书剩余天数（如“QRDeskServer 1.0.0 · 证书剩余 68 天”），不足 30 天时显示为橙色，请提醒管理员续期。用 IP 地址连接时证书是用 Key 核验的，这一行显示为“QRDeskServer 1.0.0 · 证书已用 Key 核验”；Key 不对时这一项失败，并提示“服务器证书绑定的是另一个 Key：Key 填错了，或者这不是你的服务器。”</td></tr>
+    </table>
+    账号服务一项通过后，如果服务器有中继名单，结果下面还会列出 <span class="ui">中继服务器</span>：每台中继一行，写着名称、地址和本机测得的结果，例如“23 ms · UDP · 最快”。“UDP”表示到这台中继的 UDP 畅通，“最快”标出延迟最低的一台；连不上的显示“不可达”，中继只有 IPv6 地址而本机没有 IPv6 时显示“不可达（本机没有 IPv6）”。这一组只是参考，不影响测试是否通过；会话用哪台中继是自动选的（<a href="#s9-1">9.1</a>）。<br>
+    全部通过时显示“全部检查通过。”，否则显示“部分检查未通过，原因见上。”</li>
+  <li>点 <span class="ui">下一步</span> 保存。没点过 <span class="ui">测试连接</span> 时，<span class="ui">下一步</span> 会先自动测试一次；测试没通过时会再问一次“连接测试未通过，仍然保存这些设置吗？”，点 <span class="ui">确认</span> 仍然保存，点 <span class="ui">取消</span> 回去修改。</li>
+  <li>第二步 <span class="ui">登录</span>：“服务器已设置。登录后可以看到本账号的设备，并免密连接。也可以稍后在设置里登录。”有账号就点 <span class="ui">登录</span>，没有就点 <span class="ui">跳过</span>。</li>
+</ol>
+<p>向导第一步的 <span class="ui">稍后设置</span> 可以先关闭向导；之后随时可以点状态栏的 <span class="ui">未配置服务器，点此设置</span>，或到 <span class="ui">设置 › 网络 › ID/中继服务器</span> 修改。</p>
+<p>没有服务器、只在同一个局域网里使用时，点向导第一步最下面的 <span class="ui">仅在局域网内使用（不需要服务器）</span>：先弹出 <span class="ui">局域网模式</span> 说明，点 <span class="ui">确定</span> 后本机进入局域网模式，以后启动不再弹出向导。局域网模式的用法见 <a href="#s4-8">4.8</a>。早先版本里选过“不使用服务器，只用 IP 直连”的电脑，升级后自动进入局域网模式。</p>
+<p>测试失败时常见的原因文字及处理：</p>
+<table>
+  <tr><th>提示</th><th>处理</th></tr>
+  <tr><td>请填写服务器地址。</td><td>服务器地址不能为空</td></tr>
+  <tr><td>连不上 ID 服务器，请检查地址和端口。</td><td>检查拼写、端口；确认本机能上网；问管理员服务器是否在运行</td></tr>
+  <tr><td>Key 与该服务器不匹配。 / Key 格式不对，请从服务器重新复制。</td><td>重新向管理员要 Key，完整复制，不要多空格</td></tr>
+  <tr><td>这不是 QRDeskServer，或者版本过旧。</td><td>地址填错了，或服务器版本太旧，联系管理员</td></tr>
+  <tr><td>连不上中继服务器。</td><td>防火墙可能挡住了中继端口，联系管理员</td></tr>
+  <tr><td>服务器证书绑定的是另一个 Key：Key 填错了，或者这不是你的服务器。</td><td>Key 和服务器对不上：向管理员重新要 Key，完整复制后再测试；同时确认服务器地址（IP 地址）没有填错</td></tr>
+  <tr><td>服务器证书不包含这个域名。 / 服务器证书不受信任。</td><td>联系管理员检查证书</td></tr>
+  <tr><td>本机时钟与服务器相差超过 5 分钟。</td><td>校准本机的日期和时间（打开系统的“自动设置时间”）</td></tr>
+</table>
+<h3 id="s2-6">2.6 关闭窗口、托盘与退出</h3>
+<ul>
+  <li>关闭主窗口并不会退出 QRDesk，只是把窗口隐藏起来：在 macOS 上点 Dock 图标可再打开；在 Windows 上从任务栏右下角的托盘图标重新打开。别人照样能连进来（前提是服务在运行）。</li>
+  <li>托盘图标只在服务运行时出现。它的菜单有 <span class="ui">打开</span>（重新显示主窗口）和 <span class="ui">停止服务</span>；Windows 上还有 <span class="ui">退出</span>（见下）；macOS 上还有 <span class="ui">虚拟显示屏</span> 子菜单（见 <a href="#s8-2">8.2</a>）。鼠标悬停在托盘图标上显示“QRDesk 服务正在运行”，有会话时显示当前会话数。有连接时菜单里还会列出各个连接（见 <a href="#s7-4">7.4</a>）；AI 助手操作期间有 <span class="ui">停止所有 AI 操作</span>。</li>
+  <li>在 macOS 上退出主程序：菜单栏 QRDesk ›“退出”或 <kbd>⌘</kbd><kbd>Q</kbd>。已安装的系统服务不受影响，这台 Mac 仍然可以被连接。</li>
+  <li>在 Windows 上，托盘菜单的 <span class="ui">退出</span> 关掉主窗口进程（包括正在进行的远程控制窗口）；服务、托盘和被控端提示窗照常运行，别人仍能连进来。托盘图标只在服务运行时出现。不想再被连接时，用托盘菜单的 <span class="ui">停止服务</span> 或 <span class="ui">设置 › 常规 › 服务</span> 的 <span class="ui">停止</span>：在安装版上这会删除 Windows 服务，之后点 <span class="ui">启动</span> 重新注册。</li>
+  <li>在 macOS 上，<span class="ui">设置 › 常规 › 服务</span> 的 <span class="ui">停止</span> 和托盘菜单的 <span class="ui">停止服务</span> 会<b>卸载</b>系统服务（需要输入管理员密码）；之后要再被连接，需在同一位置点 <span class="ui">启动</span>，或按首页横幅重新安装服务。</li>
+</ul>
+
+<h3 id="s2-7">2.7 在 Linux 上安装（Ubuntu）</h3>
+<p>支持 Ubuntu 24.04 和 26.04 桌面版（64 位，默认的 GNOME 桌面、Wayland 会话）。其他发行版、桌面环境和 X11 会话未经测试。</p>
+<ol class="steps">
+  <li>打开终端，进入安装包所在的文件夹，执行 <code>sudo apt install ./&lt;安装包文件名&gt;.deb</code>（文件名前的 <code>./</code> 不能省），输入本机密码。所需的依赖会一起装好，系统服务随即启动。</li>
+  <li>从应用列表打开 QRDesk，按 <a href="#s2-5">2.5</a> 完成首次向导。</li>
+</ol>
+<p>Linux 上不需要另外授予屏幕录制之类的权限。作为被控端时：</p>
+<ul>
+  <li><b>没接显示器</b>：自动建一块临时虚拟屏，大小和缩放跟随对方的显示器，会话结束后收回。</li>
+  <li><b>接了显示器</b>：对方可以在 <span class="ui">显示</span> 菜单里切换分辨率，所有连接断开后恢复原样。</li>
+  <li><b>停在登录界面</b>：也能连接，对方输入密码后进入桌面。这样登录的桌面不会显示在接着的显示器上。</li>
+  <li><b>锁着屏</b>：通过验证的连接会解锁，全部断开后重新锁上。</li>
+</ul>
+<div class="note"><b>注意</b>Linux 上暂时没有隐私屏，也没有可以在设置里管理的虚拟显示屏。远程操作时，接着的显示器上看得到画面（在登录界面远程登录的情况除外）。</div>
+<p>升级：在应用里更新（<a href="#s10">第 10 章</a>），或下载新的安装包再执行一次上面的命令。重新安装会重新启用停止过的服务。</p>
+
+<!-- ================================================================ 3 -->
+<h2 id="s3">3. 账号</h2>
+<p>账号不是必需的：不登录也能用 ID 加密码连接别人。登录后多出这些功能：本账号设备自动列在“我的设备”里、彼此免密连接、远程唤醒、查看访问记录、设置提醒和黑名单、给自己的设备推送升级、在多台本账号设备之间共享剪贴板。</p>
+
+<h3 id="s3-1">3.1 登录与退出</h3>
+<ol class="steps">
+  <li>点导航栏底部的 <span class="ui">未登录 · 登录</span>，或 <span class="ui">设置 › 账号与安全 › 账户</span> 里的 <span class="ui">登录</span> 按钮。</li>
+  <li>在登录框里填 <span class="ui">用户名</span> 和 <span class="ui">密码</span>，点 <span class="ui">登录</span>。</li>
+  <li>登录成功后，本机自动绑定到这个账号，几秒后出现在本账号所有设备的“我的设备”里。</li>
+</ol>
+<p>退出登录：<span class="ui">设置 › 账号与安全</span> 里的按钮会显示为 <span class="ui">登出 (账号名)</span>，点击后确认“确定要退出登录吗？”。退出后本机不再免密连接其他本账号设备，“我的设备”也看不到了。</p>
+<div class="note"><b>注意</b>登录被拒绝并提示“登录被拒绝：本机时间不准。请校准系统日期和时间后重试。”时，打开系统的自动校时即可。</div>
+
+<h3 id="s3-2">3.2 修改账号密码</h3>
+<p>登录后，<span class="ui">设置 › 账号与安全 › 账户</span> 里有 <span class="ui">修改密码</span> 按钮。填 <span class="ui">当前密码</span>、<span class="ui">新密码</span>、<span class="ui">确认新密码</span>，新密码至少 10 个字符，且不能与当前密码相同。</p>
+<div class="warn"><b>注意</b>修改成功后，这个账号在<b>所有设备</b>上的登录都会失效（“密码已修改。此账号在所有设备上的登录都已失效，请用新密码重新登录。”）。本机也会随之退出登录，弹出的对话框里可以点 <span class="ui">登录</span> 立即用新密码重新登录，或点 <span class="ui">关闭</span>。其他电脑上也需要用新密码重新登录，否则它们之间不再免密。忘记账号密码时请找管理员重置。</div>
+
+<h3 id="s3-3">3.3 我的设备：本账号与其他设备</h3>
+<p>点导航栏 <span class="ui">我的设备</span>。顶部是一个两段的切换按钮：</p>
+<ul>
+  <li><span class="ui">本账号 N</span>：服务器列出的、登录了你这个账号的设备。这份名单由服务器维护，不用手动添加。</li>
+  <li><span class="ui">其他设备 N</span>：你自己记录的、不属于本账号的设备（原来的“地址簿”）。这里可以手动增加 ID、加标签。</li>
+</ul>
+<figure>
+<img src="../img/my-devices-cards.png" alt="“我的设备”页，本账号段，卡片视图，分为在线和离线两组，每张卡片有连接、观看、传文件按钮和“⋯”菜单">
+<figcaption>图 6　我的设备（本账号，卡片视图）</figcaption>
+</figure>
+<h4>本账号设备的显示</h4>
+<ul>
+  <li>顶部右侧有搜索框“搜索名称、ID 或 IP”、视图切换（<span class="ui">卡片</span> / <span class="ui">列表</span>）和刷新按钮。设备超过 6 台时默认用列表视图，你选过一次之后会记住。</li>
+  <li>卡片视图分 <span class="ui">在线 · N</span> 和 <span class="ui">离线 · N</span> 两组。每张卡片显示：系统图标、在线圆点（绿色在线、灰色离线）、名称，以及一行小字——系统、离线多久（离线设备，如“19 分钟前”）、上次连接的路径与延迟（在线设备，如“上次中继 · 9 ms”）、build 号（如“build 39”）；版本落后于服务器最新版时再加一个橙色的 <span class="ui">可升级</span>。鼠标停在名称上可看到该设备上报的网卡 MAC 地址。</li>
+  <li>列表视图的列：<span class="ui">名称</span>、<span class="ui">ID</span>、<span class="ui">系统</span>、<span class="ui">状态</span>、<span class="ui">上次连接</span>、<span class="ui">版本</span>（显示 build 号）。</li>
+</ul>
+<figure>
+<img src="../img/my-devices-list.png" alt="“我的设备”页，列表视图，列标题为名称、ID、系统、状态、上次连接、版本">
+<figcaption>图 7　我的设备（列表视图）</figcaption>
+</figure>
+<h4>设备卡片上的按钮</h4>
+<table>
+  <tr><th>设备状态</th><th>按钮</th><th>作用</th></tr>
+  <tr><td rowspan="3">在线</td><td><span class="ui">连接</span></td><td>远程控制（同账号免密）</td></tr>
+  <tr><td><span class="ui">观看</span></td><td>只看不操作（见 <a href="#s4-6">4.6</a>）</td></tr>
+  <tr><td><span class="ui">传文件</span></td><td>打开文件传输窗口</td></tr>
+  <tr><td rowspan="3">离线</td><td><span class="ui">远程唤醒</span></td><td>发送网络唤醒包（见 <a href="#s4-5">4.5</a>）</td></tr>
+  <tr><td><span class="ui">不可唤醒</span>（灰字）</td><td>没有可用的唤醒途径，鼠标悬停可看原因</td></tr>
+  <tr><td><span class="ui">访问记录</span></td><td>打开访问记录，并已按这台设备的 ID 筛选</td></tr>
+</table>
+<p>列表视图里每行只显示最主要的按钮（<span class="ui">连接</span> 或 <span class="ui">远程唤醒</span>），其余在“⋯”菜单里。</p>
+<h4>“⋯”菜单</h4>
+<figure>
+<img src="../img/device-menu.png" alt="在线 Mac 设备卡片的“⋯”菜单展开：作为副屏连接…、查看摄像头、终端、TCP 隧道、访问记录、重启…、重命名、加入到收藏、复制 ID">
+<figcaption>图 8　设备卡片的“⋯”菜单（在线的 Mac，版本已是最新，所以没有“升级此设备”）</figcaption>
+</figure>
+<table>
+  <tr><th>菜单项</th><th>何时出现</th><th>作用</th></tr>
+  <tr><td><span class="ui">作为副屏连接…</span></td><td>在线的 Mac</td><td>见 <a href="#s4-6">4.6</a></td></tr>
+  <tr><td><span class="ui">查看摄像头</span></td><td>在线</td><td>见 <a href="#s6-2">6.2</a></td></tr>
+  <tr><td><span class="ui">终端</span></td><td>在线</td><td>见 <a href="#s6-3">6.3</a></td></tr>
+  <tr><td><span class="ui">TCP 隧道</span></td><td>在线</td><td>见 <a href="#s6-4">6.4</a></td></tr>
+  <tr><td><span class="ui">访问记录</span></td><td>已登录</td><td>打开访问记录，已按这台设备的 ID 筛选（见 <a href="#s3-5">3.5</a>）</td></tr>
+  <tr><td><span class="ui">升级此设备（旧 → 新）</span></td><td>已登录、在线、版本落后</td><td>让这台设备在空闲时升级到服务器上的最新版（见 <a href="#s10">第 10 章</a>）</td></tr>
+  <tr><td><span class="ui">重启…</span></td><td>在线的 Windows / Mac / Linux</td><td>连上后直接弹出重启确认（见 <a href="#s5-10">5.10</a>）</td></tr>
+  <tr><td><span class="ui">重命名</span></td><td>总是</td><td>给这台设备起个只在你这里显示的别名</td></tr>
+  <tr><td><span class="ui">加入到收藏</span></td><td>总是</td><td>加到“收藏”页</td></tr>
+  <tr><td><span class="ui">复制 ID</span></td><td>总是</td><td>复制设备 ID</td></tr>
+</table>
+<p>本机出现在名单里时标有 <span class="ui">本机</span> 标签，没有连接类按钮，“⋯”菜单只有一项 <span class="ui">修改本机名称</span>。</p>
+<p>未登录时，“本账号”一栏显示“登录账号后可查看本账号设备”和 <span class="ui">登录</span> 按钮；服务器暂时连不上时显示“获取设备列表失败”和具体原因，下面有 <span class="ui">再试</span> 按钮。</p>
+<h4>其他设备</h4>
+<figure>
+<img src="../img/other-devices.png" alt="“我的设备”页切到“其他设备”段，左侧是空的标签栏，右侧提示“似乎目前地址簿内无被控端”">
+<figcaption>图 9　我的设备 › 其他设备（还没有添加任何设备）</figcaption>
+</figure>
+<p>“其他设备”里只显示不属于本账号的条目（属于本账号的会自动归到“本账号”）。还没有添加设备时，右侧显示“似乎目前地址簿内无被控端”，左侧标签栏显示“无标签”。左侧 <span class="ui">标签</span> 栏右上角的“⋮”菜单里有：<span class="ui">增加 ID</span>（手动添加一台设备，可填别名、标签、备注、密码）、<span class="ui">增加标签</span>、<span class="ui">取消选择所有标签</span>、<span class="ui">同步最近会话</span>、<span class="ui">按交集过滤</span>。点某个标签只显示带该标签的设备。设备卡片的菜单里可以连接、改别名、编辑标签和备注、删除等。</p>
+
+<h3 id="s3-4">3.4 设备名称</h3>
+<p>设备名称是本机在本账号“我的设备”里显示的名字，也会显示在对方的被控端提示窗里。留空时使用电脑的主机名。最长 32 个字符。修改方法任选其一：</p>
+<ul>
+  <li>首页本机卡片名称旁的 ✎（提示“修改设备名称”）：点击后就地编辑，<kbd>Enter</kbd> 保存，<kbd>Esc</kbd> 取消；</li>
+  <li><span class="ui">设置 › 常规 › 设备名称</span>：输入后按 <kbd>Enter</kbd> 或点到别处即保存；</li>
+  <li>“我的设备”里本机卡片（如果显示）的 <span class="ui">⋯ › 修改本机名称</span>。</li>
+</ul>
+<p>别的设备的 <span class="ui">重命名</span> 只改你这边的显示名（别名），不改对方的设备名称。“最近访问过”“收藏”“局域网”里的卡片按“别名 → 本账号名单里的设备名 → ID”的顺序取名字。</p>
+
+<h3 id="s3-5">3.5 访问记录、提醒与黑名单</h3>
+<p>登录后，<span class="ui">设置 › 账号与安全</span> 多出一张 <span class="ui">访问记录与提醒</span> 卡片，有三个按钮。这些功能作用于本账号下的所有设备。</p>
+<h4>访问记录</h4>
+<figure>
+<img src="../img/access-records.png" alt="访问记录对话框：标题右侧提醒设置、黑名单、刷新三个图标，下面会话/文件/告警三个筛选和设备 ID 筛选框，会话记录列表，进行中的会话右侧有“断开”按钮，底部“关闭”">
+<figcaption>图 10　访问记录（从设备卡片打开后清空了设备筛选，显示全部会话）</figcaption>
+</figure>
+<ul>
+  <li>顶部切换 <span class="ui">会话</span> / <span class="ui">文件</span> / <span class="ui">告警</span>，可以 <span class="ui">按设备 ID 筛选</span>，底部 <span class="ui">加载更多</span>。</li>
+  <li>每条会话记录第一行是“时间　被访问的设备　←　访问者的名字和 ID”，第二行是访问者的 IP 地址、认证方式（如“同账号免密”）和会话时长。没通过认证的记录，访问者显示为“未认证”，第二行写着“仅尝试连接，未通过认证”，表示有人试了但没进来。</li>
+  <li>还在进行的会话右侧有 <span class="ui">断开</span>：确认后约 3 秒内生效（“已发出断开指令，约 3 秒内生效”）。</li>
+  <li>标题右侧三个图标依次是 <span class="ui">提醒设置</span>（铃铛）、<span class="ui">黑名单</span>（⊘）、<span class="ui">刷新</span>；底部 <span class="ui">关闭</span> 关闭对话框。</li>
+  <li>从“我的设备”里某台设备的 <span class="ui">访问记录</span> 打开时，设备 ID 筛选框里已经填好这台设备的 ID；清空它就能看到全部设备的记录。</li>
+</ul>
+<h4>提醒设置</h4>
+<p>可以把事件推送到手机或群里。点 <span class="ui">添加渠道</span>，选择 <span class="ui">企业微信群机器人</span>、<span class="ui">Bark</span> 或 <span class="ui">通用 Webhook</span> 并填地址；再勾选要提醒的事件：</p>
+<ul>
+  <li><span class="ui">有人连接成功时提醒</span></li>
+  <li><span class="ui">安全告警时提醒（如连续输错密码）</span></li>
+  <li><span class="ui">会话结束时提醒</span></li>
+  <li><span class="ui">传输文件时提醒</span></li>
+  <li><span class="ui">本账号设备之间的连接不提醒</span></li>
+</ul>
+<p>点 <span class="ui">发送测试消息</span> 检查渠道是否可用。提醒地址只允许公网 http/https 地址。</p>
+<p><b>通用 Webhook 的签名</b>：保存后，每个通用 Webhook 渠道下面会出现 <span class="ui">签名密钥</span>（<code>whsec_</code> 开头），可以显示、复制或更换。把它交给接收方，接收方就能确认通知确实来自你的服务器，并且没有被改动。地址改动后会生成新的密钥。以前添加的渠道在下次保存时得到密钥，在那之前发出的通知不带签名。</p>
+<p>格式遵循 <a href="https://www.standardwebhooks.com/">Standard Webhooks</a>，多数语言有现成的验证库。请求头：<code>webhook-id</code>（同一条通知重试时不变，可用来去重）、<code>webhook-timestamp</code>（Unix 秒）、<code>webhook-signature</code>。自己验证的写法：</p>
+<pre><code># Python, no extra packages. raw_body is the request body exactly as received (bytes).
+import base64, hashlib, hmac, time
+
+def verify(secret, headers, raw_body):
+    msg_id, ts = headers["webhook-id"], headers["webhook-timestamp"]
+    if abs(time.time() - int(ts)) &gt; 300:
+        return False
+    key = base64.b64decode(secret.removeprefix("whsec_"))
+    mac = hmac.new(key, f"{msg_id}.{ts}.".encode() + raw_body, hashlib.sha256)
+    want = "v1," + base64.b64encode(mac.digest()).decode()
+    return any(hmac.compare_digest(want, s) for s in headers["webhook-signature"].split())</code></pre>
+<h4>黑名单</h4>
+<p>“作用于本账号下的所有设备。IP 黑名单在服务器和被控端两处拦截；ID 由主控端自报，可以伪造，只能挡住如实上报的客户端。”在 <span class="ui">IP 或网段</span> 框里每行写一个（如 <code>203.0.113.9</code> 或 <code>198.51.100.0/24</code>），在 <span class="ui">设备 ID</span> 框里每行写一个 ID，保存后几秒内下发到各设备。</p>
+
+<!-- ================================================================ 4 -->
+<h2 id="s4">4. 远程控制别人</h2>
+
+<h3 id="s4-1">4.1 用连接框连接</h3>
+<ol class="steps">
+  <li>在首页连接框里输入对方的 ID（空格可有可无）。输入时下方会列出匹配的设备供选择——候选来自最近访问、局域网、本账号设备和其他设备，可按 ID、用户名、主机名或别名匹配。</li>
+  <li>点 <span class="ui">连接</span>。只想看不想操作时点 <span class="ui">观看</span>（见 <a href="#s4-6">4.6</a>）。</li>
+  <li>如果需要密码，会弹出 <span class="ui">需要密码</span> 对话框：填对方告诉你的一次性密码或固定密码。勾选 <span class="ui">记住密码</span> 后，下次连这台设备不再询问。</li>
+  <li>如果对方设置为需要点击接受，你会看到“请等待对方接受你的连接...”，等对方在提示窗里点 <span class="ui">接受</span>。</li>
+  <li>连上后打开远程窗口（第 5 章）。</li>
+</ol>
+<p><span class="ui">连接</span> 旁的 ∨ 小按钮里还有：<span class="ui">传输文件</span>、<span class="ui">查看摄像头</span>、<span class="ui">终端 (beta)</span>，以同样方式连接，但打开的是相应类型的窗口。</p>
+<p>标题 <span class="ui">控制远程桌面</span> 旁的 ⓘ 提示还说明了几种写法：可以直接输入对方的 IP 地址，不经服务器连接（对方须接受加密的局域网连接，见 <a href="#s4-8">4.8</a>；或开了 <span class="ui">允许 IP 直接访问</span>，见 <a href="#s4-9">4.9</a>）；在 ID 后加 <code>/r</code>（如 <code>123456789/r</code>）表示首次连接强制走中继；要连另一台服务器上的设备，写成 <code>&lt;ID&gt;@&lt;服务器地址&gt;?key=&lt;密钥&gt;</code>。提示里提到的“公共服务器”（<code>&lt;ID&gt;@public</code>）对 QRDesk 不适用：QRDesk 不内置公共服务器。</p>
+<div class="note"><b>注意</b>不能连接本机自己（会提示“不能连接本机自己”）。</div>
+<p>按 ID 经服务器连接失败（例如服务器停机或本机断了外网）、而对方就在本地网络里并接受加密的局域网连接时，会弹出“通过服务器连接失败（…）。这台设备在本地网络里，并接受加密的局域网连接。要改为通过局域网直接连接吗？”点 <span class="ui">通过局域网连接</span> 才会改走局域网（<a href="#s4-8">4.8</a>），QRDesk 不会自动切换。</p>
+
+<h3 id="s4-2">4.2 对方怎么放你进去：密码、点击接受、同账号免密</h3>
+<p>被控端在 <span class="ui">设置 › 本机被控 › 密码</span> 里决定接受连接的方式（详见 <a href="#s8-2">8.2</a>）：</p>
+<table>
+  <tr><th>被控端的设置</th><th>你需要做什么</th></tr>
+  <tr><td><span class="ui">允许密码或点击访问</span>（默认）</td><td>输入正确密码即可直接进入；不输密码时，对方点 <span class="ui">接受</span> 也能进入</td></tr>
+  <tr><td><span class="ui">只允许密码访问</span></td><td>必须输入正确的一次性密码或固定密码</td></tr>
+  <tr><td><span class="ui">只允许点击访问</span></td><td>必须由对方在提示窗里点 <span class="ui">接受</span>，同账号也不例外</td></tr>
+</table>
+<h4>同账号免密</h4>
+<p>你和对方的电脑都登录了同一个账号时，连接无需密码，直接进入。被控端的提示窗依然会弹出，并标明认证方式 <span class="ui">同账号</span>。条件：</p>
+<ul>
+  <li>两台电脑都已登录并绑定到同一个账号；</li>
+  <li>被控端没有设成 <span class="ui">只允许点击访问</span>（这种情况下仍需对方点接受）。</li>
+</ul>
+<p>如果明明同账号却仍被要求输入密码，见 <a href="#s11">第 11 章</a>。</p>
+
+<h3 id="s4-3">4.3 从“我的设备”连接</h3>
+<p>本账号设备最方便的连接方式是 <span class="ui">我的设备</span> 里的卡片：在线设备点 <span class="ui">连接</span>（或 <span class="ui">观看</span>、<span class="ui">传文件</span>）。按钮、菜单和搜索见 <a href="#s3-3">3.3</a>。</p>
+
+<h3 id="s4-4">4.4 最近访问过、收藏、局域网</h3>
+<p>导航栏的这三项是三个设备列表页：</p>
+<ul>
+  <li><span class="ui">最近访问过</span>：你连过的设备，按时间排列；</li>
+  <li><span class="ui">收藏</span>：你加入收藏的设备；</li>
+  <li><span class="ui">局域网</span>：自动发现的同一局域网里的 QRDesk 设备（页面标题显示为 <span class="ui">已发现</span>）。被控端在设置里勾了 <span class="ui">拒绝局域网发现</span> 时不会出现在这里。本机配置了关闭局域网发现面板的选项时，导航栏里没有这一项。</li>
+</ul>
+<p>“局域网”页的卡片上有一个小标签，说明对方能怎样被直接连接：<span class="ui">加密局域网</span>（对方接受加密的局域网连接，见 <a href="#s4-8">4.8</a>）、<span class="ui">仅明文</span>（对方只开了 IP 直接访问，见 <a href="#s4-9">4.9</a>）、<span class="ui">指纹已核对</span>（以前连过并核对过指纹）。自动发现只能找到同一网段的设备；其他网段（另一个 VLAN、经 VPN）的设备点页面右上的 <span class="ui">+</span>（<span class="ui">添加局域网设备</span>）手动添加：填 <span class="ui">地址（IP 或 IP:端口）</span> 和 <span class="ui">名称（可不填）</span>，添加的设备一直保留，直到你删除。</p>
+<figure>
+<img src="../img/recent-page.png" alt="“最近访问过”页，设备磁贴网格，第二张磁贴的 ⋮ 菜单展开：连接、传输文件、查看摄像头、终端、终端（以管理员身份运行）、TCP 隧道、访问记录、升级此设备、强制走中继连接、重命名、加入到收藏、添加到地址簿、删除">
+<figcaption>图 11　“最近访问过”页，第二张磁贴的 ⋮ 菜单（对方为 Windows）</figcaption>
+</figure>
+<p>页面右上角有搜索图标（点开后是 <span class="ui">查找 ID</span> 输入框）和 <span class="ui">更改视图</span>（<span class="ui">大磁贴</span> / <span class="ui">小磁贴</span> / <span class="ui">列表</span>）；“收藏”和“已发现”页还有 <span class="ui">排序方式</span>。列表里有设备时，还有 <span class="ui">选择</span> 按钮，用来多选后批量操作。</p>
+<p><b>双击</b>卡片直接连接；点卡片上的 ⋮ 打开菜单。菜单项（视设备与情况而定）：</p>
+<table>
+  <tr><th>菜单项</th><th>说明</th></tr>
+  <tr><td><span class="ui">连接</span>、<span class="ui">传输文件</span>、<span class="ui">查看摄像头</span>、<span class="ui">终端 (beta)</span></td><td>各种会话类型。设备有名字时，第一项写作“连接 ID”，方便核对 ID</td></tr>
+  <tr><td><span class="ui">终端（以管理员身份运行） (beta)</span></td><td>对方是 Windows 时出现</td></tr>
+  <tr><td><span class="ui">TCP 隧道</span></td><td>见 <a href="#s6-4">6.4</a></td></tr>
+  <tr><td><span class="ui">作为副屏连接…</span></td><td>对方是 Mac 时出现</td></tr>
+  <tr><td><span class="ui">远程唤醒</span></td><td>已登录、对方是离线的本账号设备且可唤醒时；“已发现”（局域网）页总有此项</td></tr>
+  <tr><td><span class="ui">访问记录</span>、<span class="ui">升级此设备</span></td><td>已登录时出现</td></tr>
+  <tr><td><span class="ui">强制走中继连接</span></td><td>勾选后连这台设备时总是经服务器中继</td></tr>
+  <tr><td><span class="ui">RDP</span>、<span class="ui">创建桌面快捷方式</span></td><td>仅 Windows 本机：前者用 Windows 远程桌面经隧道连对方（对方也须是 Windows），后者在桌面放一个直接连接这台设备的快捷方式</td></tr>
+  <tr><td><span class="ui">重命名</span></td><td>改别名（“已发现”页没有此项）</td></tr>
+  <tr><td><span class="ui">忘记密码</span></td><td>为这台设备记住了密码时出现，删除记住的密码（“已发现”页没有此项）</td></tr>
+  <tr><td><span class="ui">加入到收藏</span> / <span class="ui">从收藏中删除</span></td><td>—</td></tr>
+  <tr><td><span class="ui">添加到地址簿</span></td><td>已登录时出现，加到“其他设备”</td></tr>
+  <tr><td><span class="ui">删除</span></td><td>从当前列表中删除</td></tr>
+</table>
+
+<h3 id="s4-5">4.5 远程唤醒</h3>
+<p>本账号里离线的电脑，如果支持网络唤醒（Wake-on-LAN），可以从 QRDesk 把它开起来。</p>
+<ol class="steps">
+  <li>在 <span class="ui">我的设备</span> 里找到离线设备，点 <span class="ui">远程唤醒</span>。</li>
+  <li>本机能直接把唤醒包发到目标所在网段时，只会弹出一句提示“已由 本机 发出唤醒包”。</li>
+  <li>否则弹出标题为“远程唤醒 设备名”的对话框，依次显示三步：<span class="ui">已排队</span> → <span class="ui">已由 某台设备 发出唤醒包</span> → <span class="ui">设备已上线</span>（每 3 秒刷新一次）。</li>
+  <li>3 分钟内没有上线会提示“3 分钟内没有上线。请确认目标插着网线、已开启网络唤醒，且没有完全断电。”；代发的设备发送失败时提示“代理设备发送唤醒包失败”。</li>
+</ol>
+<p>唤醒包从哪里发：本机与目标在同一网段时由本机直接发出；否则由服务器在本账号里挑一台与目标同网段的在线设备代发。卡片显示 <span class="ui">不可唤醒</span> 的原因是：服务器没有这台设备的网卡信息（它需要先上线过一次），或同账号里没有与它同网段的在线设备、本机也不在它的网段内。在同一网段放一台常开、登录同账号、并勾选了 <span class="ui">允许本机为同账号设备代发唤醒包</span> 的电脑即可解决。目标电脑还需在 BIOS / 网卡设置里开启网络唤醒，并插着网线。</p>
+
+<h3 id="s4-6">4.6 观看与作为副屏连接</h3>
+<h4>观看</h4>
+<p>设备卡片和首页连接框上的 <span class="ui">观看</span> 以“只看不操作”的方式连接：这个窗口不发送键盘和鼠标操作。连上时提示“仅观看：本窗口不发送键盘和鼠标操作。要操作对方，在“输入”菜单里取消“浏览模式”。”——在工具栏的 <span class="ui">输入</span> 菜单里取消勾选 <span class="ui">浏览模式</span> 即可。这一设置只对本次会话有效。</p>
+<h4>作为副屏连接（对方是 Mac）</h4>
+<p>“对方 Mac 会新建一块与本机屏幕同样大小的虚拟屏，本机全屏显示它，就像给那台 Mac 接了一块显示器。断开后虚拟屏自动消失。”</p>
+<ol class="steps">
+  <li>在 Mac 设备的菜单里点 <span class="ui">作为副屏连接…</span>。</li>
+  <li>在 <span class="ui">放在对方主屏的</span> 下选择 <span class="ui">右边</span> / <span class="ui">左边</span> / <span class="ui">上边</span> / <span class="ui">下边</span>（会记住上次的选择）。</li>
+  <li>默认只看不控；要用本机键盘鼠标操作，勾选 <span class="ui">允许用本机键盘鼠标操作（默认只看不控）</span>。</li>
+  <li>点 <span class="ui">连接</span>。对方版本不支持时会提示“对方版本不支持副屏模式，已按普通连接处理”。</li>
+</ol>
+<figure>
+<img src="../img/second-screen-dialog.png" alt="“作为副屏连接”对话框：说明、位置单选（右边/左边/上边/下边）、允许操作复选框、取消和连接按钮">
+<figcaption>图 12　作为副屏连接</figcaption>
+</figure>
+
+<h3 id="s4-7">4.7 对方有多块显示器时</h3>
+<p>第一次连接有多块显示器的电脑时，会问“对方有 N 块显示器”：</p>
+<ul>
+  <li><span class="ui">只看主显示器</span>——可在工具栏切换其他显示器；</li>
+  <li><span class="ui">所有显示器合并在一个窗口</span>——并排显示，缩放适应窗口；</li>
+  <li><span class="ui">每块显示器一个窗口</span>——适合本机也有多块屏幕。</li>
+</ul>
+<p>选好后点 <span class="ui">确认</span>。对话框里写着：选择“会为此设备记住，可在“显示 &gt; 多屏显示方式”中修改。”</p>
+
+<h3 id="s4-8">4.8 局域网模式：不用服务器的加密连接</h3>
+<p>在同一个办公室或家里使用、又没有（或暂时连不上）服务器时，可以不经服务器、按 IP 地址直接连接同一局域网里的电脑。QRDesk 有两种做法，<b>优先用本节的加密做法</b>；<a href="#s4-9">4.9</a> 的“IP 直接访问”不加密，只作兼容旧版本的后备。</p>
+<table>
+  <tr><th></th><th>加密的局域网连接（本节）</th><th>IP 直接访问（4.9）</th></tr>
+  <tr><td>被控端开关</td><td>局域网模式下自动开启；服务器模式下在 <span class="ui">设置 › 本机被控 › 安全</span> 勾选 <span class="ui">允许加密的局域网连接</span></td><td><span class="ui">设置 › 本机被控 › 安全 › 允许 IP 直接访问</span>，默认关</td></tr>
+  <tr><td>端口（被控端，TCP）</td><td>21121</td><td>21118</td></tr>
+  <tr><td>加密</td><td>加密；首次连接核对对方指纹，之后对方的密钥变了会拒绝连接</td><td><b>不加密</b>，也不核对对方身份</td></tr>
+  <tr><td>需要密码</td><td>是（与经服务器连接相同的规则）</td><td>是</td></tr>
+</table>
+
+<h4>两种用法</h4>
+<ul>
+  <li><b>整台电脑只在局域网里用（局域网模式）</b>：在首次向导点 <span class="ui">仅在局域网内使用（不需要服务器）</span>（<a href="#s2-5">2.5</a>），或在 <span class="ui">设置 › 网络</span> 打开 <span class="ui">局域网模式（不使用服务器）</span> 开关。已经配置了服务器时会先问“切换到局域网模式吗？本机的服务器设置将被清空，以后可以重新填写；登录状态保留，但不再使用。”。进入局域网模式后：
+    <ul>
+      <li>状态栏显示 <span class="ui">局域网模式（无服务器）</span>，打开后默认显示 <span class="ui">局域网</span> 页；</li>
+      <li>导航栏没有 <span class="ui">我的设备</span>，账号、自动更新、访问记录都不可用，新版本需要手动安装；</li>
+      <li>本机自动接受加密的局域网连接（端口 21121）。</li>
+    </ul>
+    要回到服务器模式，在 <span class="ui">设置 › 网络</span> 关掉这个开关，或在 <span class="ui">ID/中继服务器</span> 里保存一个服务器（保存服务器会自动退出局域网模式）。</li>
+  <li><b>平时用服务器，局域网里多一条加密直连</b>：保持服务器模式，在被控端的 <span class="ui">设置 › 本机被控 › 安全</span> 勾选 <span class="ui">允许加密的局域网连接</span>。这样服务器停机时，同一局域网里的人仍能按 IP 加密连接这台电脑。</li>
+</ul>
+
+<h4>被控端：开启与端口</h4>
+<ol class="steps">
+  <li>打开 <span class="ui">设置 › 本机被控</span>，先点顶部的 <span class="ui">解锁安全设置</span>（<a href="#s8-0">8.0</a>）。</li>
+  <li>在 <span class="ui">安全</span> 卡片里勾选 <span class="ui">允许加密的局域网连接</span>（局域网模式下默认已勾选，也可以在这里关掉）。下面出现 <span class="ui">局域网端口</span>（默认 21121）和本机的 <span class="ui">指纹</span>。</li>
+  <li>需要改端口时填 1024–65535 之间的数字（不能用 21114–21120），点 <span class="ui">应用</span>。改了端口，控制端连接时要写成 <code>IP:端口</code>。</li>
+  <li>首次开启时系统可能询问是否允许 QRDesk 接受传入的网络连接：macOS 选 <span class="ui">允许</span>；Windows 防火墙只勾 <span class="ui">专用网络</span>（不要勾公用网络）。</li>
+</ol>
+
+<h4>控制端：连接与首次核对指纹</h4>
+<ol class="steps">
+  <li>在 <span class="ui">局域网</span> 页双击带 <span class="ui">加密局域网</span> 标签的卡片；或在首页连接框输入对方的 IP 地址（端口改过时写 <code>IP:端口</code>，IPv6 写 <code>[地址]:端口</code>），点 <span class="ui">连接</span>。不在同一网段、自动发现不到的设备，用“局域网”页右上的 <span class="ui">+</span> 添加（<a href="#s4-4">4.4</a>）。</li>
+  <li>第一次连接某台设备时弹出 <span class="ui">首次连接 &lt;ID&gt;</span>：“以前没有连接过这台设备。它的指纹是：……请与那台设备“设置 › 关于”里显示的指纹核对，一致才继续；不一致说明可能有其他电脑在冒充它。”到对方电脑的 <span class="ui">设置 › 关于</span>（或 <span class="ui">设置 › 本机被控 › 安全</span> 的端口下面）看指纹，逐字核对。一致才点 <span class="ui">继续</span>；默认按钮（回车、关闭窗口）是 <span class="ui">断开连接</span>。</li>
+  <li>核对后输入对方的密码（与经服务器连接相同：一次性密码或固定密码，对方设成“只允许点击访问”时等对方点接受）。</li>
+  <li>以后再连这台设备不再询问指纹，卡片上显示 <span class="ui">指纹已核对</span>。</li>
+</ol>
+<p>连接框里不写端口时，QRDesk 先试加密端口 21121，3 秒内没有应答再试 IP 直接访问的 21118（对方开了 <span class="ui">允许 IP 直接访问</span> 时），这时会先弹出“不加密”的提示（<a href="#s4-9">4.9</a>）。写了端口（且不是 21118）时只连那个端口。</p>
+
+<h4>对方的密钥变了</h4>
+<p>同一个设备 ID 出示了和第一次不同的密钥时，连接被拒绝，提示“ID 为 … 的设备出示的密钥与第一次连接时不同，已拒绝连接。……”。</p>
+<ul>
+  <li>如果对方确实重装过 QRDesk（或换了电脑沿用同一 ID）：在 <span class="ui">设置 › 远程控制 › 局域网设备</span> 找到它，点 <span class="ui">忘记</span>（“忘记这台设备吗？下次连接时需要重新核对它的指纹。”），再连接并核对新指纹。</li>
+  <li>如果对方没有重装：可能有人在这个网络里拦截连接，不要继续，告诉管理员。</li>
+</ul>
+
+<h4>连不上时</h4>
+<p>提示“无法连接 &lt;地址&gt;。请确认地址无误、对方已开机，并且对方接受局域网连接（使用局域网模式，或在“设置 › 本机被控 › 安全”中打开了“允许加密的局域网连接”）；对方若开着防火墙，还需放行端口 21121。”时，按下面顺序查：地址是否写对（先 <code>ping</code> 一下对方）；对方是否开机、QRDesk 服务是否在运行；对方是否接受加密局域网连接、端口是否改过；对方的防火墙是否放行了 21121（TCP）；两台是否在能互通的网络里（不同路由器、VLAN 或访客网络之间常常不通）。</p>
+
+<h4>注意事项</h4>
+<ul>
+  <li>加密局域网端口监听本机的所有地址，<b>包括 IPv6</b>。很多家用路由器对 IPv6 入站不设防，所以不要只靠“这是局域网”：被控端用强的固定密码或一次性密码，需要时在系统或路由器防火墙里只放行局域网。不要在路由器上为 21121 做端口映射。</li>
+  <li>首次连接一定要核对指纹；对方的指纹在它的 <span class="ui">设置 › 关于</span> 里，可以当面看，或用电话等另一条渠道核对。</li>
+  <li>局域网模式没有服务器，所以没有访问记录、告警推送和同账号免密。</li>
+  <li>对方是较早的版本、不支持加密局域网连接时，只能用 <a href="#s4-9">4.9</a> 的 IP 直接访问（明文），或经服务器连接。</li>
+</ul>
+
+<h3 id="s4-9">4.9 IP 直接访问（明文直连）</h3>
+<p>“IP 直接访问”是从上游继承的直连方式：控制端在连接框里输入被控端的 IP 地址，直接连到被控端的 21118 端口，不经服务器。它<b>不加密</b>，对方也不证明自己的身份，所以<b>默认关闭</b>。能用 <a href="#s4-8">4.8</a> 的加密局域网连接时，请改用那一种；只有对方的版本较早、不支持加密局域网连接时，才考虑临时打开它。</p>
+
+<h4>什么时候用</h4>
+<ul>
+  <li>服务器连不上或根本没有服务器，而两台电脑在同一个可信的局域网里；</li>
+  <li>平时请按 ID 经服务器连接，或用加密的局域网连接，都比 IP 直接访问安全。</li>
+</ul>
+
+<h4>被控端：开启</h4>
+<ol class="steps">
+  <li>打开 <span class="ui">设置 › 本机被控</span>，点顶部的 <span class="ui">解锁安全设置</span>。</li>
+  <li>在 <span class="ui">安全</span> 卡片里勾选 <span class="ui">允许 IP 直接访问</span>。勾选框下面的小字是“不加密，仅限可信网络”。</li>
+  <li>下面出现 <span class="ui">端口</span>，默认 21118。需要改时填新端口，点 <span class="ui">应用</span>（改了端口，控制端要写成 <code>IP:端口</code>）。</li>
+  <li>首次开启时：macOS 可能询问是否允许 QRDesk 接受传入的网络连接，选 <span class="ui">允许</span>；Windows 防火墙可能弹出提示，<b>只勾“专用网络”</b>。</li>
+  <li>把本机 IP 地址告诉控制端。查本机 IP：Windows 在命令提示符里运行 <code>ipconfig</code>，看当前网卡的“IPv4 地址”；macOS 在 <span class="ui">系统设置 › 网络</span> 里点当前连接的 <span class="ui">详细信息</span>，或在终端运行 <code>ifconfig</code>（看 <code>en0</code> 等网卡的 <code>inet</code> 一行）。局域网地址通常形如 <code>192.168.1.10</code>。</li>
+</ol>
+
+<h4>控制端：连接</h4>
+<ol class="steps">
+  <li>在首页连接框输入对方的 IP 地址，例如 <code>192.168.1.10</code>；对方改过端口时写 <code>192.168.1.10:21200</code>；IPv6 地址写成 <code>[地址]:端口</code>，例如 <code>[2001:db8::10]:21118</code>。点 <span class="ui">连接</span>。</li>
+  <li>连接前会弹出 <span class="ui">非安全连接</span> 提示：“按 IP 直接连接不经过服务器，连接内容不加密，只应在可信网络中使用。仍要继续吗？”默认按钮（回车、关闭窗口）是 <span class="ui">断开连接</span>；确认网络可信时才点 <span class="ui">继续</span>。</li>
+  <li>输入对方的密码（一次性密码或固定密码）；对方设成“只允许点击访问”时等对方点 <span class="ui">接受</span>。</li>
+</ol>
+<p>不写端口时，QRDesk 会先试加密局域网端口 21121，3 秒没有应答再连 21118（<a href="#s4-8">4.8</a>）。</p>
+
+<h4>连不上怎么查</h4>
+<p>连不上时提示“无法连接 &lt;地址&gt;。请确认地址无误、对方已开机，并在对方的“设置 › 本机被控 › 安全”中勾选了“允许 IP 直接访问”；对方若开着防火墙，还需放行这个端口。”逐条对应：</p>
+<table>
+  <tr><th>可能的原因</th><th>怎么查</th></tr>
+  <tr><td>地址写错</td><td>核对对方的 IP（见上面“查本机 IP”）；先 <code>ping</code> 对方地址，ping 不通就先解决网络问题</td></tr>
+  <tr><td>对方没开机，或没开“允许 IP 直接访问”</td><td>到对方电脑上确认 QRDesk 服务在运行、勾选框已勾上、端口与你写的一致</td></tr>
+  <tr><td>防火墙拦了端口</td><td>对方的系统防火墙要放行 21118（或改过的端口）的 TCP 入站；Windows 首次提示时选错了可在“Windows 安全中心 › 防火墙和网络保护 › 允许应用通过防火墙”里改</td></tr>
+  <tr><td>不在同一网段</td><td>不同路由器、VLAN、访客网络之间往往不通；换到同一网络，或经 VPN 后再试</td></tr>
+</table>
+
+<h4>注意事项（重要）</h4>
+<div class="warn"><b>注意</b>IP 直接访问<b>不加密</b>，对方也不证明身份：画面、键盘输入（包括你在远程电脑上输入的密码）、剪贴板都以明文传输，同一网络里的人可以窃听，也可以冒充对方。只在你自己可信的局域网里用。</div>
+<ul>
+  <li><b>监听的是本机所有地址，包括 IPv6</b>：很多家用路由器对 IPv6 入站不设防，开启后可能<b>从互联网也能连到这个端口</b>。不需要时关掉，或在路由器 / 系统防火墙里只放行局域网。</li>
+  <li><b>不要</b>在路由器上为 21118 做端口映射。</li>
+  <li>被控端仍然需要密码：用强的固定密码或一次性密码，配合 <span class="ui">只允许点击访问</span> 更安全；连续输错密码会被暂时拒绝。还可以配合 <span class="ui">只允许白名单上的 IP 访问</span>（<a href="#s8-2">8.2</a>）。</li>
+  <li><b>用完即关</b>；在公共网络（咖啡店、酒店、公司访客网络）上不要开。</li>
+  <li><b>访问记录与告警</b>：IP 直连的会话和经服务器的会话一样，由被控端上报到服务器，但只有<b>已登录账号（绑定到账号）的设备</b>的记录会被服务器接收；没有登录账号的设备，无论怎样连接都不会留下访问记录。没有服务器（局域网模式）时也没有访问记录。</li>
+  <li>能用加密的局域网连接（<a href="#s4-8">4.8</a>，端口 21121）时，请用它代替 IP 直接访问。</li>
+</ul>
+
+<!-- ================================================================ 5 -->
+<h2 id="s5">5. 远程会话中</h2>
+
+<h3 id="s5-1">5.1 会话窗口与标签页</h3>
+<p>每个远程会话显示在一个远程窗口里。默认每次连接打开一个新窗口；在 <span class="ui">设置 › 远程控制 › 会话窗口</span> 勾选 <span class="ui">在选项卡中打开新连接</span> 后，新连接改为同一窗口里的新标签页。</p>
+<p>标签页上有一个连接类型小图标，悬停显示“加密直连”“加密中继连接”等以及连接指纹。<b>右键</b>点标签页可打开菜单：<span class="ui">隐藏工具栏</span> / <span class="ui">显示工具栏</span>、<span class="ui">将标签页移至新窗口</span>（有多个标签时）、<span class="ui">重启远程电脑</span>、<span class="ui">锁定远程电脑</span>、<span class="ui">插入 Ctrl + Alt + Del</span>（对方支持时）、<span class="ui">复制指纹</span>、<span class="ui">关闭</span>。</p>
+<p>勾选了 <span class="ui">关闭多个标签页时向您确认</span> 时，一次关闭多个会话会先询问“断开所有远程连接？”。</p>
+
+<h3 id="s5-2">5.2 工具栏总览</h3>
+<p>远程窗口顶部正中是工具栏。从左到右：</p>
+<figure>
+<img src="../img/remote-toolbar.png" alt="远程窗口顶部展开的工具栏：图钉、显示、画质、输入、会话、连接状态按钮（状态点、延迟和路径）、红色关闭按钮，下方的小把手上有拖动、全屏和收起按钮">
+<figcaption>图 13　会话工具栏（展开状态，对方只有一块显示器、没有通话和录屏）</figcaption>
+</figure>
+<table>
+  <tr><th>按钮</th><th>悬停提示</th><th>作用</th></tr>
+  <tr><td>图钉</td><td>固定工具栏 / 取消固定工具栏</td><td>固定后工具栏不会自动收起</td></tr>
+  <tr><td>显示器切换（数字）</td><td>切换显示器 (当前/总数)</td><td>对方有多块显示器、且开启了 <span class="ui">在主工具栏上显示显示器切换按钮</span> 时出现，点一下切到下一块</td></tr>
+  <tr><td>显示器列表</td><td>选择监视器</td><td>对方有多块显示器时出现，逐块选择或选“所有显示器”</td></tr>
+  <tr><td>显示</td><td>显示</td><td><a href="#s5-3">5.3</a></td></tr>
+  <tr><td>画质</td><td>画质</td><td><a href="#s5-4">5.4</a></td></tr>
+  <tr><td>输入</td><td>输入</td><td><a href="#s5-5">5.5</a>；对方没有给你键盘鼠标权限时不出现</td></tr>
+  <tr><td>会话</td><td>会话</td><td><a href="#s5-6">5.6</a></td></tr>
+  <tr><td>语音通话</td><td>语音通话</td><td>正在通话或等待对方接听时出现，点开可结束通话</td></tr>
+  <tr><td>录屏（红色）</td><td>结束录屏</td><td>正在录屏时出现，点击停止</td></tr>
+  <tr><td>连接状态</td><td>状态和当前数值，如“连接良好 · 42 ms · 内网”</td><td>“● 42 ms 内网 ▾”样式；点击打开 / 关闭连接面板（<a href="#s5-7">5.7</a>）</td></tr>
+  <tr><td>关闭（红色）</td><td>关闭</td><td>断开本会话</td></tr>
+</table>
+<p>工具栏下方的小把手：按住最左边的拖动柄可左右移动工具栏位置；工具栏收起后，柄的右边多一个<b>状态点</b>，颜色与连接状态按钮相同，点它也能打开连接面板；后面的按钮依次是 <span class="ui">全屏</span> / <span class="ui">退出全屏</span>、（Windows 全屏时）<span class="ui">最小化</span>、<span class="ui">隐藏工具栏</span> / <span class="ui">显示工具栏</span>（∧ / ∨）。见 <a href="#s5-8">5.8</a>。</p>
+
+<h3 id="s5-3">5.3 “显示”菜单</h3>
+<figure>
+<img src="../img/menu-display.png" alt="工具栏“显示”菜单展开：原始尺寸/适应窗口/自定义缩放、分辨率、虚拟显示器、显示远程光标、缩放光标">
+<figcaption>图 14　“显示”菜单（对方只有一块显示器，所以没有多显示器相关的项）</figcaption>
+</figure>
+<table>
+  <tr><th>菜单项</th><th>作用</th></tr>
+  <tr><td><span class="ui">调节窗口</span></td><td>把窗口大小调到正好容纳远程画面（窗口可以调整时才出现）</td></tr>
+  <tr><td><span class="ui">原始尺寸</span> / <span class="ui">适应窗口</span> / <span class="ui">自定义缩放</span></td><td>画面按 1:1 显示、缩放到窗口大小，或用滑块（<span class="ui">缩小</span> / <span class="ui">放大</span>）自定百分比</td></tr>
+  <tr><td><span class="ui">自动滚动</span> / <span class="ui">滚动条</span> / <span class="ui">边缘滚动</span></td><td>画面比窗口大时怎样移动视野；只在选了原始尺寸或自定义缩放时出现</td></tr>
+  <tr><td><span class="ui">分辨率</span> ›</td><td>改对方显示器的分辨率：<span class="ui">原始分辨率</span>、<span class="ui">适应本地分辨率</span>、<span class="ui">自定义分辨率</span>，以及对方支持的分辨率列表。带宽不足、对方正发送较小画面时，顶部会多一行“当前传输：…（带宽不足，自动降低）”或“当前传输：…（按窗口大小）”</td></tr>
+  <tr><td><span class="ui">虚拟显示器</span> ›</td><td>对方支持时，给对方增删虚拟显示器（Mac 对方还会标出“常驻”的虚拟显示屏）；<span class="ui">拔出所有</span></td></tr>
+  <tr><td><span class="ui">多屏显示方式</span> ›</td><td>对方多屏时：<span class="ui">只看主显示器</span> / <span class="ui">所有显示器合并在一个窗口</span> / <span class="ui">每块显示器一个窗口</span> / <span class="ui">每次询问</span></td></tr>
+  <tr><td><span class="ui">显示远程光标</span>、<span class="ui">跟随远程光标</span>、<span class="ui">跟随远程窗口焦点</span>、<span class="ui">缩放光标</span></td><td>光标相关的开关</td></tr>
+  <tr><td><span class="ui">每个显示器用单独的窗口显示</span>、<span class="ui">将我的所有显示器用于远程会话</span></td><td>多显示器相关的开关，对方有多块显示器时出现</td></tr>
+</table>
+
+<h3 id="s5-4">5.4 “画质”菜单</h3>
+<figure>
+<img src="../img/menu-quality.png" alt="工具栏“画质”菜单展开：画质最优化/平衡/速度最优化/自定义，编解码子菜单入口，允许自动降低分辨率、真彩模式（4:4:4）、显示降级提示">
+<figcaption>图 15　“画质”菜单</figcaption>
+</figure>
+<table>
+  <tr><th>菜单项</th><th>作用与建议</th></tr>
+  <tr><td><span class="ui">画质最优化</span></td><td>画面最清晰，占用带宽多。局域网或宽带好时用</td></tr>
+  <tr><td><span class="ui">平衡</span></td><td>清晰度与流畅度折中，一般情况推荐</td></tr>
+  <tr><td><span class="ui">速度最优化</span></td><td>优先流畅、降低延迟，网络差时用</td></tr>
+  <tr><td><span class="ui">自定义</span></td><td>自己设定画质与帧率</td></tr>
+  <tr><td><span class="ui">编解码</span> ›</td><td><span class="ui">自动</span>（括号里显示当前实际使用的编码）、VP8、VP9、AV1、H264、H265（只列出双方都支持的）。一般保持自动</td></tr>
+  <tr><td><span class="ui">允许自动降低分辨率</span></td><td>带宽不足时让对方降低传输分辨率以保持流畅</td></tr>
+  <tr><td><span class="ui">真彩模式（4:4:4）</span></td><td>文字边缘更锐利，带宽占用更高；编解码为 AV1 或 VP9 且对方版本支持时才出现</td></tr>
+  <tr><td><span class="ui">显示降级提示</span></td><td>画面因带宽被降级、或连接路径切换时，在画面上弹出提示（见 <a href="#s5-7">5.7</a>）。默认开</td></tr>
+</table>
+
+<h3 id="s5-5">5.5 “输入”菜单</h3>
+<figure>
+<img src="../img/menu-input.png" alt="工具栏“输入”菜单展开：插入 Ctrl + Alt + Del、发送剪贴板按键、操作系统密码、阻止用户输入、禁用剪贴板、三种键盘模式、输入源 1/2、浏览模式与显示我的光标、交换 Control 键和 Command 键、相对鼠标模式、鼠标滚轮反向、交换鼠标左右键、触控板速度">
+<figcaption>图 16　“输入”菜单（对方为 Windows）</figcaption>
+</figure>
+<table>
+  <tr><th>菜单项</th><th>作用</th></tr>
+  <tr><td><span class="ui">插入 Ctrl + Alt + Del</span></td><td>向对方发送 Ctrl+Alt+Del（如 Windows 登录界面需要）；对方支持时出现</td></tr>
+  <tr><td><span class="ui">发送剪贴板按键</span></td><td>把本机剪贴板里的文字逐字“打”到对方，适合对方不能粘贴的场合（如登录框）</td></tr>
+  <tr><td><span class="ui">操作系统密码</span>（✎）</td><td>保存对方系统的登录密码，点击即自动输入到对方的锁屏界面；对方处于无人登录状态时显示为 <span class="ui">系统账户</span></td></tr>
+  <tr><td><span class="ui">阻止用户输入</span> / <span class="ui">取消阻止用户输入</span></td><td>对方是 Windows 时：临时禁止对方本地的键盘鼠标</td></tr>
+  <tr><td><span class="ui">禁用剪贴板</span></td><td>本会话不同步剪贴板</td></tr>
+  <tr><td><span class="ui">允许复制粘贴文件</span></td><td>可以在两边之间复制粘贴文件；双方都支持时出现</td></tr>
+  <tr><td><span class="ui">传统模式</span> / <span class="ui">1:1 传输</span> / <span class="ui">翻译模式 beta</span></td><td>键盘模式。1:1 传输按物理按键传送，适合游戏和快捷键；翻译模式按字符传送，适合两边键盘布局不同。只列出当前可用的模式</td></tr>
+  <tr><td><span class="ui">本地键盘类型</span></td><td>告诉 QRDesk 本机键盘的布局（部分情况下出现）</td></tr>
+  <tr><td><span class="ui">输入源 1</span> / <span class="ui">输入源 2</span></td><td>两种键盘捕获方式；某个快捷键传不过去时可以换一种试试</td></tr>
+  <tr><td><span class="ui">浏览模式</span></td><td>勾选后只看不操作</td></tr>
+  <tr><td><span class="ui">显示我的光标</span></td><td>缩进在 <span class="ui">浏览模式</span> 下面：在对方屏幕上显示你的光标位置（会同时进入浏览模式）</td></tr>
+  <tr><td><span class="ui">交换 Control 键和 Command 键</span></td><td>Mac 控制 Windows（或反过来）时出现</td></tr>
+  <tr><td><span class="ui">相对鼠标模式</span></td><td>游戏用：鼠标被锁在窗口里，只发送移动量。退出方法：Windows 按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>，macOS 按 <kbd>⌘</kbd>+<kbd>G</kbd></td></tr>
+  <tr><td><span class="ui">鼠标滚轮反向</span>、<span class="ui">交换鼠标左右键</span></td><td>—</td></tr>
+  <tr><td><span class="ui">触控板速度</span></td><td>调本会话的触控板滚动速度</td></tr>
+</table>
+
+<h3 id="s5-6">5.6 “会话”菜单</h3>
+<figure>
+<img src="../img/menu-session.png" alt="工具栏“会话”菜单展开：文字聊天、语音通话、传输文件、查看摄像头、终端、TCP 隧道、隐私模式（子菜单）、开始录屏、截屏、锁定远程电脑、重启远程电脑、反转访问方向、刷新画面、静音、断开后锁定对方屏幕（由我决定）">
+<figcaption>图 17　“会话”菜单</figcaption>
+</figure>
+<table>
+  <tr><th>菜单项</th><th>作用</th></tr>
+  <tr><td><span class="ui">文字聊天</span></td><td>在画面上打开聊天框，与对方互发文字</td></tr>
+  <tr><td><span class="ui">语音通话</span></td><td>请求与对方语音通话，对方接受后开始</td></tr>
+  <tr><td><span class="ui">传输文件</span>、<span class="ui">查看摄像头</span>、<span class="ui">终端 (beta)</span>、<span class="ui">TCP 隧道</span></td><td>不用再输密码，直接对同一台设备打开其他类型的会话（第 6 章）</td></tr>
+  <tr><td><span class="ui">隐私模式</span></td><td>让对方屏幕变黑（或显示提示文字），对方身边的人看不到你在做什么，对方本地的键盘鼠标也暂时无效；对方须允许隐私模式。对方有多种实现方式时显示为子菜单，从中选一种：<span class="ui">黑屏</span>、<span class="ui">显示提示文字</span>（Mac 对方，以及 Windows 10 2004 及以上的对方），Windows 对方装了虚拟显示驱动并在运行时还有 <span class="ui">虚拟显示器</span>。对方是较早的 Windows 版本时，菜单仍是“模式 1 / 模式 2”</td></tr>
+  <tr><td><span class="ui">开始录屏</span> / <span class="ui">结束录屏</span></td><td>把会话录成视频，保存到 <span class="ui">设置 › 远程控制 › 录屏</span> 里的目录</td></tr>
+  <tr><td><span class="ui">截屏</span></td><td>截取对方当前显示器的画面（“所有显示器”合并显示时不支持）</td></tr>
+  <tr><td><span class="ui">锁定远程电脑</span></td><td>立即锁定对方屏幕</td></tr>
+  <tr><td><span class="ui">重启远程电脑</span></td><td>见 <a href="#s5-10">5.10</a>；对方须允许远程重启</td></tr>
+  <tr><td><span class="ui">注销</span></td><td>注销对方当前登录的用户（对方支持时才出现，图 17 中没有），见 <a href="#s5-10">5.10</a></td></tr>
+  <tr><td><span class="ui">反转访问方向</span></td><td>改为对方控制你的电脑（需确认）</td></tr>
+  <tr><td><span class="ui">请求提权</span></td><td>对方 Windows 遇到管理员权限窗口而你操作不了时出现，请求以管理员权限控制</td></tr>
+  <tr><td><span class="ui">刷新画面</span></td><td>画面花屏或卡住时重新获取一帧完整画面</td></tr>
+  <tr><td><span class="ui">升级此设备（旧 → 新）</span></td><td>对方是本账号设备且版本较旧时出现，见 <a href="#s10">第 10 章</a></td></tr>
+  <tr><td><span class="ui">静音</span></td><td>不播放对方的声音</td></tr>
+  <tr><td><span class="ui">断开后锁定对方屏幕（由我决定）</span></td><td>勾选后，本会话结束时自动锁定对方屏幕</td></tr>
+</table>
+
+<h3 id="s5-7">5.7 连接状态、连接面板与降级提示</h3>
+<p>工具栏右侧的连接状态按钮显示 <b>延迟</b>和<b>路径</b>，前面的圆点颜色表示连接状态。工具栏收起后，小把手上仍保留这个圆点：</p>
+<table>
+  <tr><th>颜色</th><th>状态</th><th>含义</th></tr>
+  <tr><td>绿色</td><td><span class="ui">连接良好</span></td><td>延迟低于 60 ms，且没有降低画质。画面静止时帧率低是正常的，不影响状态</td></tr>
+  <tr><td>黄色</td><td><span class="ui">连接一般</span></td><td>延迟 60–150 ms、帧率低于目标、因带宽降低了分辨率，或延迟暂时测不到</td></tr>
+  <tr><td>红色</td><td><span class="ui">连接较差</span></td><td>延迟超过 150 ms，或画面在动时帧率低于 5 fps</td></tr>
+  <tr><td>红色</td><td><span class="ui">无响应</span></td><td>4 秒以上没有收到对方的任何数据，可能正在断线</td></tr>
+  <tr><td>灰色</td><td><span class="ui">正在连接...</span></td><td>刚连上，还没有数据</td></tr>
+</table>
+<p>点击按钮或圆点打开<b>连接面板</b>。状态不正常时，面板顶部会写明原因：</p>
+<figure>
+<img src="../img/quality-bar.png" alt="工具栏下方的连接面板：标题“连接良好”，右侧是固定和关闭按钮；下面是延迟、帧率、接收速率、路径、传输分辨率、编解码，最下面是折叠的“会话诊断”">
+<figcaption>图 18　连接面板</figcaption>
+</figure>
+<table>
+  <tr><th>项</th><th>含义</th></tr>
+  <tr><td>延迟</td><td>往返延迟（毫秒）</td></tr>
+  <tr><td>帧率</td><td>每秒收到的画面数和目标帧率；画面不动时写“画面静止”</td></tr>
+  <tr><td>接收速率</td><td>实际接收速度和目标码率，单位都是 Mbps</td></tr>
+  <tr><td>路径</td><td><span class="ui">内网</span> / <span class="ui">直连</span> / <span class="ui">IPv6 直连</span> / <span class="ui">中继</span>（见 <a href="#s9">第 9 章</a>）</td></tr>
+  <tr><td>传输分辨率</td><td>实际传过来的画面大小</td></tr>
+  <tr><td>编解码</td><td>编码格式和色度（如 4:2:0）；展开会话诊断后还会显示对方用硬件还是软件编码</td></tr>
+</table>
+<p>面板显示“使用旧的加密方式”时，会话仍然加密；升级对方设备上的 QRDesk 可得到更强的保护。</p>
+<p>面板有两种用法：</p>
+<ul>
+  <li><b>弹出</b>：点面板外的任何地方就关闭，这次点击照常送到对方电脑。面板开着时，鼠标回到画面上就能照常用键盘（包括 <kbd>Esc</kbd>）操作对方电脑，工具栏也不会自动收起。</li>
+  <li><b>固定</b>：点图钉，或直接拖动面板的标题，面板就留在画面上，可以边操作边看。再点图钉或 × 关闭。面板的位置会记住，但每次新会话开始时面板都是关闭的。</li>
+</ul>
+<p><b>会话诊断</b>：点面板底部的 <span class="ui">会话诊断</span> 展开，用来判断“慢在哪里”，内容每秒更新：</p>
+<table>
+  <tr><th>部分</th><th>含义</th></tr>
+  <tr><td>一帧画面的耗时</td><td>按顺序分为采集等待、格式转换、编码、发送排队、网络（往返的一半）、接收排队、解码。偏高的一项显示为橙色。合计是估算值，不含最后显示到屏幕上的时间</td></tr>
+  <tr><td>输入往返</td><td>鼠标移动从本机发出到对方执行完的时间。“排队”高说明对方处理输入的程序忙，“注入”高说明对方桌面反应慢。在画面上移动鼠标才有数据，所以要先固定面板</td></tr>
+  <tr><td>最后一帧</td><td>画面静止时对方不发新画面，这是正常的。怀疑画面停住时，点 <span class="ui">刷新画面</span>：能收到新画面就说明对方采集正常</td></tr>
+  <tr><td>路径</td><td>当前路径和备用路径的地址、往返时间和带宽，以及本会话里换路、中断、恢复的记录和原因</td></tr>
+</table>
+<p>显示“—”的项表示对方版本较旧，或它的采集方式不提供这个数据。需要别人帮忙分析时，点 <span class="ui">复制诊断文本</span>，其中的 IP 地址只保留前一半；<span class="ui">复制（含完整地址）</span> 只发给你信任的人。</p>
+<p><b>降级提示</b>：开启 <span class="ui">显示降级提示</span> 时，遇到下列情况会在画面上短暂提示（同一类提示每分钟最多一次）：</p>
+<ul>
+  <li>“带宽不足，已降低帧率”“带宽不足，已降低分辨率”“按窗口大小编码”；</li>
+  <li>对方报告的原因：“对方带宽不足，帧率已限制到 … fps”“对方带宽不足，分辨率已降到 …”“对方检测到带宽不足，码率已限制到 … kbps”；</li>
+  <li>会话中连接路径变化：“已切换到内网”“已切换到直连”“已切换到中继”。</li>
+</ul>
+<p>对方暂时无法采集屏幕时（锁屏、休眠、正在切换用户），画面会提示“暂时无法显示画面”，恢复后自动出画面，不用重连。</p>
+
+<h3 id="s5-8">5.8 全屏、收起与固定工具栏</h3>
+<ul>
+  <li><b>全屏</b>：把手上的 <span class="ui">全屏</span> 按钮；再点一次 <span class="ui">退出全屏</span>。</li>
+  <li><b>收起工具栏</b>：鼠标在远程画面上停留约 5 秒后，未固定的工具栏会自动收起，只剩小把手；点把手上的 <span class="ui">显示工具栏</span> 展开。快捷键 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd>（macOS：<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd>）随时收起 / 展开，这个组合键不会发给对方。</li>
+  <li><b>固定</b>：点工具栏最左边的图钉，工具栏不再自动收起。</li>
+  <li><b>完全隐藏</b>：标签页右键菜单 › <span class="ui">隐藏工具栏</span>，连把手也不显示；同一菜单可再显示。</li>
+  <li><b>停靠到其他边</b>：在 <span class="ui">设置 › 远程控制 › 会话窗口</span> 勾选 <span class="ui">允许将远程工具栏停靠到任意窗口边缘</span> 后，拖动把手可把工具栏放到窗口的左、右、下边。</li>
+</ul>
+<figure>
+<img src="../img/toolbar-collapsed.png" alt="收起后只剩一个小把手的工具栏，把手上有拖动柄、连接状态点、全屏按钮和展开按钮（∨）">
+<figcaption>图 19　收起后的工具栏把手</figcaption>
+</figure>
+
+<h3 id="s5-9">5.9 剪贴板</h3>
+<ul>
+  <li>默认两边的剪贴板自动同步：在一边复制文字或图片，到另一边可直接粘贴。对方须允许剪贴板；本会话可在 <span class="ui">输入</span> 菜单里勾 <span class="ui">禁用剪贴板</span>。</li>
+  <li>复制粘贴文件需勾选 <span class="ui">允许复制粘贴文件</span>。</li>
+  <li><b>本账号设备之间共享剪贴板</b>：同时连着几台本账号的设备时，在其中一台复制的文本或图片可以粘贴到另一台。需要本机已登录，单项不超过 8 MB，不含文件。由 <span class="ui">设置 › 远程控制 › 会话窗口</span> 的 <span class="ui">仅在本账号的远程设备之间共享剪贴板（一台复制的内容可在另一台粘贴）</span> 控制，默认开；关掉后只在本机与各台设备之间同步。</li>
+</ul>
+
+<h3 id="s5-10">5.10 重启、注销与锁定远程电脑</h3>
+<h4>重启</h4>
+<p><span class="ui">会话 › 重启远程电脑</span>，确认“确定要重启 用户@主机名(ID) ?”后对方重启，重启完成后 QRDesk 会自动重连（对方须装有服务）。</p>
+<p>对方是开启了 FileVault 的 Mac 时，确认对话框里会多出两个选项：</p>
+<ul>
+  <li><span class="ui">安全重启（推荐）</span>：“重启后自动解锁 FileVault 一次，设备直接回到在线状态”。需要填 <span class="ui">这台 Mac 的登录用户名</span> 和 <span class="ui">该用户的登录密码</span>——“密码只用于这一次重启：经加密会话传给对方，不保存，也不写日志。”成功时提示“已接受，主机将在 1 分钟内重启，随后自动重连。”</li>
+  <li><span class="ui">普通重启</span>：“重启后停在 FileVault 解锁界面，需要有人在本地输入密码，或用 SSH 登录一次解锁”。</li>
+</ul>
+<div class="warn"><b>注意</b>不要对 FileVault Mac 随意选“普通重启”：重启后它停在开机解锁界面，任何程序都无法联网，要有人到现场输入密码，或者按下面的方法从同一局域网远程解锁。从苹果菜单等其他地方重启也一样；支持安全重启的 FileVault Mac 第一次连上时，QRDesk 会提示一次：“这台 Mac 开了 FileVault。要重启它，请用会话菜单里的“重启远程电脑”；用其他方式重启的话，它会停在开机解锁界面，解锁后才能连上。”</div>
+<h4>FileVault Mac 意外重启后远程解锁</h4>
+<p>停电、死机等意外重启后，开了 FileVault 的 Mac 会停在开机解锁界面。只要满足下面两个条件，连接它时 QRDesk 会自动识别并请你远程解锁：</p>
+<ul>
+  <li>这台 Mac 在 macOS 的“系统设置 › 通用 › 共享”里开启了 <b>远程登录</b>（Remote Login）；</li>
+  <li>你这台电脑在 90 天内连上过它，并且和它在同一局域网里（能连到它的内网地址）。</li>
+</ul>
+<ol class="steps">
+  <li>照常连接这台 Mac。服务器回答它不在线时，QRDesk 在后台核对它的身份（只核对，不发送任何密码）。</li>
+  <li>核对无误时弹出 <span class="ui">解锁 FileVault</span>：“这台 Mac 没有上线，但能在局域网里连上它的 SSH，它可能停在 FileVault 开机解锁界面。输入这台 Mac 上开了 FileVault 的用户的登录密码即可解锁。”填好用户名和密码，点 <span class="ui">解锁</span>。</li>
+  <li>显示“已解锁，正在等待这台 Mac 上线…”，它上线后会自动连上（最多等 2 分钟）。</li>
+</ol>
+<p>密码“只经 SSH 发给这台 Mac（已核对它的身份），只用这一次，不保存，也不写日志。”可能看到的其他提示：</p>
+<ul>
+  <li>“用户名或密码不对。”：可以重输；同一台设备 10 分钟内失败 5 次后，提示“失败次数太多，请 20 分钟后再试。”没有得到明确成功回应的尝试（连接断开或没有回应）也先算一次失败，这台 Mac 上线后才清零。</li>
+  <li>“对方 SSH 的身份与它上报的不一致，密码没有发送。”：不要继续，告诉管理员。</li>
+  <li>“密码已被接受，但这台 Mac 没有上线。它的系统可能已在运行，只是 QRDesk 没有启动。”</li>
+</ul>
+<p>条件不满足时不会弹窗；对以前连过的 FileVault Mac，“对方不在线”之外会多一条说明（例如提示在那台 Mac 上开启“远程登录”）。从没连过（或 90 天内没连过）的 Mac，QRDesk 不知道它开了 FileVault，不会有额外提示。不想让 QRDesk 自动识别时，在 <span class="ui">设置 › 远程控制 › 会话窗口</span> 取消 <span class="ui">连接时自动识别并解锁停在开机界面的 FileVault Mac</span>（<a href="#s8-3">8.3</a>）。</p>
+<h4>注销</h4>
+<p><span class="ui">会话 › 注销</span> 会确认“确定注销 … 吗？对方的程序会被关闭，未保存的内容会丢失，之后对方显示登录界面。”</p>
+<h4>对方在登录界面时登录</h4>
+<p>在 Mac 的登录界面连上后，远程输入密码登录时，macOS 会关闭登录界面里的所有程序。QRDesk 会保留会话窗口和最后一帧画面，显示“正在连接...”，桌面出现后自动重连，不用再输入对方的密码（对方设为 <span class="ui">只允许点击访问</span> 时仍要对方点接受）。两边都要是较新的版本；旧版本会直接断开，需要手动重连。</p>
+<p>对方的管理员打开了实验性的会话代理时，连接不断开：画面冻结几秒，显示“对方电脑正在进入用户桌面，连接保持不断，请稍候…”，随后接上；这时既不要密码，也不要对方点接受（注销、快速切换用户时也一样）。</p>
+<h4>锁定</h4>
+<p><span class="ui">会话 › 锁定远程电脑</span> 立即锁屏；勾选 <span class="ui">断开后锁定对方屏幕（由我决定）</span> 则在你断开时自动锁屏。</p>
+
+<h3 id="s5-11">5.11 结束会话</h3>
+<p>点工具栏最右边红色的 <span class="ui">关闭</span>，或关闭远程窗口 / 标签页。被控端也可以随时在提示窗里点 <span class="ui">断开连接</span> 把你断开。</p>
+<p>会话中本机网络变化（换 Wi-Fi、VPN 连上或断开）时，QRDesk 会尽量续接；画面停住几秒后会自动重连，通常不需要手动操作。</p>
+
+<!-- ================================================================ 6 -->
+<h2 id="s6">6. 其他会话类型</h2>
+
+<h3 id="s6-1">6.1 传输文件</h3>
+<p>打开方式：设备卡片的 <span class="ui">传文件</span>、连接框旁的 ∨ › <span class="ui">传输文件</span>、设备菜单 <span class="ui">传输文件</span>，或在远程控制中 <span class="ui">会话 › 传输文件</span>。</p>
+<figure>
+<img src="../img/file-transfer.png" alt="文件传输窗口：左栏本地电脑、中栏远程电脑两栏文件列表，各自有工具按钮和发送按钮，最右边是传输列表，显示“无进行中的传输”">
+<figcaption>图 20　文件传输窗口</figcaption>
+</figure>
+<ul>
+  <li>左栏是 <span class="ui">本地电脑</span>，中间一栏是 <span class="ui">远程电脑</span>。每栏第一行是 <span class="ui">回退</span>、<span class="ui">父目录</span>、路径栏、<span class="ui">搜索</span> 和 <span class="ui">刷新文件</span>；第二行是 <span class="ui">主页</span>、<span class="ui">创建文件夹</span>、<span class="ui">删除</span> 和 ⋮ 菜单（<span class="ui">显示隐藏文件</span>、<span class="ui">全选</span> / <span class="ui">取消全选</span> 等）。列表列为 <span class="ui">名称</span>、<span class="ui">修改时间</span>、<span class="ui">大小</span>；右键文件可 <span class="ui">重命名</span>。</li>
+  <li>传文件：在一栏里选中文件或文件夹，点该栏的按钮——两栏的按钮都是 <span class="ui">发送</span>，把本栏选中的内容传到另一栏：本地栏的 <span class="ui">发送 &gt;</span> 传到远程，远程栏的 <span class="ui">&lt; 发送</span> 传到本地，箭头指向目的地。也可以直接把文件从一栏拖到另一栏，或从桌面拖进窗口。</li>
+  <li>窗口最右边是传输列表，没有任务时显示“无进行中的传输”。每个任务显示进度和速度，中断的任务可以点 <span class="ui">继续</span>，不要的点 <span class="ui">删除</span>。</li>
+  <li>对方须允许 <span class="ui">允许传输文件</span>。被控端的提示窗会显示文件传输记录。</li>
+</ul>
+
+<h3 id="s6-2">6.2 查看摄像头</h3>
+<p>在设备菜单或连接框旁的 ∨ 里选 <span class="ui">查看摄像头</span>，可以看到对方电脑摄像头的画面（对方须允许 <span class="ui">允许查看摄像头</span>）。被控端提示窗会标明“查看摄像头”。</p>
+
+<h3 id="s6-3">6.3 终端</h3>
+<p><span class="ui">终端 (beta)</span> 打开对方电脑的命令行窗口（Windows 上另有 <span class="ui">终端（以管理员身份运行） (beta)</span>，需要输入对方的管理员账号密码）。窗口里可以 <span class="ui">新建选项卡</span> 开多个终端。对方须开启 <span class="ui">启用终端</span>。勾选 <span class="ui">断开连接时保持终端会话</span> 后，断开再连回来时之前的终端还在。</p>
+
+<h3 id="s6-4">6.4 TCP 隧道（端口转发）</h3>
+<p>TCP 隧道把本机的一个端口经远程连接转发到对方电脑（或对方能访问的另一台主机）的某个端口，例如访问对方内网里的网页管理界面。</p>
+<div class="warn"><b>注意</b>两台电脑都是 build 55 或更新的版本（GitHub 发布版 v1.0.4 起）时，隧道内容全程加密。对方版本较旧，或者用不加密的 IP 直连时，隧道内容不加密，隧道窗口会提示；这时请只转发自身带加密的服务（HTTPS、SSH、RDP）。</div>
+<ol class="steps">
+  <li>在设备菜单里选 <span class="ui">TCP 隧道</span>。</li>
+  <li>在表格里填 <span class="ui">本地端口</span>、<span class="ui">远程主机</span>（默认 <code>localhost</code>，即对方电脑本身）、<span class="ui">远程端口</span>，点 <span class="ui">添加</span>。</li>
+  <li>窗口顶部的绿色横条显示“正在等待隧道连接...”，此时在本机用 <code>localhost:本地端口</code> 访问即可。每条转发右侧的 ✕ 可以删除它。</li>
+</ol>
+<p>“请在使用隧道的时候，不要关闭本窗口”。对方须允许 <span class="ui">允许建立 TCP 隧道</span>。</p>
+<figure>
+<img src="../img/port-forward.png" alt="TCP 隧道窗口：顶部绿色横条“正在等待隧道连接… 请在使用隧道的时候，不要关闭本窗口”，表格列为本地端口、远程主机、远程端口、动作，第一行是输入框和添加按钮，下面一条 8080 → localhost:80 的转发">
+<figcaption>图 21　TCP 隧道窗口（已添加 8080 → localhost:80）</figcaption>
+</figure>
+
+<!-- ================================================================ 7 -->
+<h2 id="s7">7. 被别人控制</h2>
+
+<h3 id="s7-1">7.1 被控端提示窗</h3>
+<p>有人连接本机时，屏幕右上角弹出标题为 <span class="ui">远程连接</span> 的提示窗。它让坐在电脑前的人始终知道有人连着：</p>
+<ul>
+  <li><b>不可关闭</b>：只要还有连接，提示窗就没有关闭按钮（macOS 的红色关闭按钮置灰），同账号的连接也一样。可以最小化或收起（<a href="#s7-4">7.4</a>）；用系统方式关闭它（如 Windows 上按 <kbd>Alt</kbd>+<kbd>F4</kbd>）时，提示窗只会收起，不会断开连接。</li>
+  <li>显示对方的名字、ID、设备名称，连接类型（传输文件、查看摄像头、终端等），状态和已连接时长；</li>
+  <li>认证方式标签：<span class="ui">同账号</span>、<span class="ui">固定密码</span>、<span class="ui">临时密码</span>、<span class="ui">本机已接受</span> 或 <span class="ui">切换控制方向</span>；</li>
+  <li>“正在使用”指示：<span class="ui">鼠标</span>、<span class="ui">键盘</span>、<span class="ui">剪贴板</span>、<span class="ui">文件</span> 四个小图标，对方正在用哪种就亮起（悬停显示“鼠标: 正在使用”或“空闲”）；</li>
+  <li>对方通过认证后，右上角出现聊天图标，点它打开与对方的文字聊天（文件传输连接时显示传输记录）。</li>
+</ul>
+<figure>
+<svg viewBox="0 0 760 350" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13" role="img" aria-label="被控端提示窗示意：左边是有人请求连接、等待你接受；右边是已连接，带认证方式标签、正在使用图标、聊天图标和断开连接按钮">
+  <g transform="translate(20,0)">
+  <rect x="0" y="10" width="340" height="330" rx="10" fill="#fff" stroke="#c9d1dc"/>
+  <circle cx="18" cy="26" r="5" fill="#d0d4da"/><circle cx="34" cy="26" r="5" fill="#f5c04a"/><circle cx="50" cy="26" r="5" fill="#d0d4da"/>
+  <text x="72" y="31" font-weight="600" fill="#1d2330">远程连接</text>
+  <rect x="134" y="19" width="20" height="16" rx="8" fill="#E8F0FE"/><text x="144" y="31" text-anchor="middle" font-size="11" fill="#1A66E0">1</text>
+  <text x="318" y="32" text-anchor="middle" fill="#1A66E0" font-size="14">⤡</text>
+  <defs><linearGradient id="g1" x1="1" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4c95ff"/><stop offset="1" stop-color="#1450c8"/></linearGradient></defs>
+  <rect x="12" y="46" width="316" height="110" rx="10" fill="url(#g1)"/>
+  <rect x="22" y="56" width="60" height="60" rx="13" fill="#7aa7f0"/><text x="52" y="95" text-anchor="middle" fill="#fff" font-size="28" font-weight="700">D</text>
+  <text x="92" y="76" fill="#fff" font-size="18" font-weight="700">DesignPC</text>
+  <text x="92" y="96" fill="#fff">(123456789)</text>
+  <text x="92" y="113" fill="#ffffffcc" font-size="12">设计部电脑</text>
+  <text x="92" y="138" fill="#fff">请求访问你的设备...</text>
+  
+  <text x="14" y="184" fill="#1d2330" font-weight="600">权限</text>
+  <rect x="14" y="194" width="38" height="30" rx="6" fill="#1A66E0"/><text x="33" y="213" text-anchor="middle" fill="#fff" font-size="10">键鼠</text>
+  <rect x="58" y="194" width="38" height="30" rx="6" fill="#1A66E0"/><text x="77" y="213" text-anchor="middle" fill="#fff" font-size="10">剪贴板</text>
+  <rect x="102" y="194" width="38" height="30" rx="6" fill="#1A66E0"/><text x="121" y="213" text-anchor="middle" fill="#fff" font-size="10">音频</text>
+  <rect x="146" y="194" width="38" height="30" rx="6" fill="#1A66E0"/><text x="165" y="213" text-anchor="middle" fill="#fff" font-size="10">文件</text>
+  <rect x="190" y="194" width="38" height="30" rx="6" fill="#1A66E0"/><text x="209" y="213" text-anchor="middle" fill="#fff" font-size="10">重启</text>
+  <rect x="234" y="194" width="38" height="30" rx="6" fill="#1A66E0"/><text x="253" y="213" text-anchor="middle" fill="#fff" font-size="10">录制</text>
+  <rect x="278" y="194" width="38" height="30" rx="6" fill="#1A66E0"/><text x="297" y="213" text-anchor="middle" fill="#fff" font-size="10">隐私</text>
+  <rect x="14" y="296" width="100" height="30" rx="6" fill="#2e7d32"/><text x="64" y="316" text-anchor="middle" fill="#fff">接受</text>
+  <rect x="122" y="296" width="100" height="30" rx="6" fill="#fff" stroke="#1A66E0"/><text x="172" y="316" text-anchor="middle" fill="#1A66E0">取消</text>
+</g>
+  <g transform="translate(400,0)">
+  <rect x="0" y="10" width="340" height="330" rx="10" fill="#fff" stroke="#c9d1dc"/>
+  <circle cx="18" cy="26" r="5" fill="#d0d4da"/><circle cx="34" cy="26" r="5" fill="#f5c04a"/><circle cx="50" cy="26" r="5" fill="#d0d4da"/>
+  <text x="72" y="31" font-weight="600" fill="#1d2330">远程连接</text>
+  <rect x="134" y="19" width="20" height="16" rx="8" fill="#E8F0FE"/><text x="144" y="31" text-anchor="middle" font-size="11" fill="#1A66E0">1</text>
+  <text x="318" y="32" text-anchor="middle" fill="#1A66E0" font-size="14">⤡</text>
+  <defs><linearGradient id="g0" x1="1" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4c95ff"/><stop offset="1" stop-color="#1450c8"/></linearGradient></defs>
+  <rect x="12" y="46" width="316" height="128" rx="10" fill="url(#g0)"/>
+  <rect x="22" y="56" width="60" height="60" rx="13" fill="#7aa7f0"/><text x="52" y="95" text-anchor="middle" fill="#fff" font-size="28" font-weight="700">D</text>
+  <text x="92" y="76" fill="#fff" font-size="18" font-weight="700">DesignPC</text>
+  <text x="92" y="96" fill="#fff">(123456789)</text>
+  <text x="92" y="113" fill="#ffffffcc" font-size="12">设计部电脑</text>
+  <text x="92" y="138" fill="#fff">已连接　00:12:34</text>
+  <rect x="92" y="148" width="44" height="16" rx="8" fill="#ffffff" fill-opacity="0.25"/><text x="114" y="160" text-anchor="middle" font-size="11" fill="#fff">同账号</text>
+  <rect x="144" y="149" width="14" height="14" rx="3" fill="none" stroke="#fff" stroke-width="1.5"/><text x="151" y="160" text-anchor="middle" fill="#fff" font-size="9">鼠</text><rect x="162" y="149" width="14" height="14" rx="3" fill="none" stroke="#fff" stroke-width="1.5"/><text x="169" y="160" text-anchor="middle" fill="#fff" font-size="9">键</text><rect x="180" y="149" width="14" height="14" rx="3" fill="none" stroke="#ffffff80" stroke-width="1.5"/><text x="187" y="160" text-anchor="middle" fill="#ffffff80" font-size="9">剪</text><rect x="198" y="149" width="14" height="14" rx="3" fill="none" stroke="#ffffff80" stroke-width="1.5"/><text x="205" y="160" text-anchor="middle" fill="#ffffff80" font-size="9">文</text>
+  <path d="M296 64 h22 a3 3 0 0 1 3 3 v12 a3 3 0 0 1 -3 3 h-14 l-6 5 v-5 h-2 a3 3 0 0 1 -3 -3 v-12 a3 3 0 0 1 3 -3z" fill="none" stroke="#fff" stroke-width="1.6"/>
+  <text x="14" y="200" fill="#1d2330" font-weight="600">权限</text>
+  <rect x="14" y="210" width="38" height="30" rx="6" fill="#1A66E0"/><text x="33" y="229" text-anchor="middle" fill="#fff" font-size="10">键鼠</text>
+  <rect x="58" y="210" width="38" height="30" rx="6" fill="#1A66E0"/><text x="77" y="229" text-anchor="middle" fill="#fff" font-size="10">剪贴板</text>
+  <rect x="102" y="210" width="38" height="30" rx="6" fill="#1A66E0"/><text x="121" y="229" text-anchor="middle" fill="#fff" font-size="10">音频</text>
+  <rect x="146" y="210" width="38" height="30" rx="6" fill="#1A66E0"/><text x="165" y="229" text-anchor="middle" fill="#fff" font-size="10">文件</text>
+  <rect x="190" y="210" width="38" height="30" rx="6" fill="#1A66E0"/><text x="209" y="229" text-anchor="middle" fill="#fff" font-size="10">重启</text>
+  <rect x="234" y="210" width="38" height="30" rx="6" fill="#1A66E0"/><text x="253" y="229" text-anchor="middle" fill="#fff" font-size="10">录制</text>
+  <rect x="278" y="210" width="38" height="30" rx="6" fill="#1A66E0"/><text x="297" y="229" text-anchor="middle" fill="#fff" font-size="10">隐私</text>
+  <rect x="14" y="296" width="312" height="30" rx="6" fill="#e5484d"/><text x="170" y="316" text-anchor="middle" fill="#fff">断开连接</text>
+</g>
+  <text x="190" y="349" text-anchor="middle" fill="#5d6676" font-size="12">等待你接受</text>
+  <text x="570" y="349" text-anchor="middle" fill="#5d6676" font-size="12">已连接</text>
+</svg>
+<figcaption>图 22　被控端提示窗：等待你接受（左）与已连接（右）（示意，macOS 样式；名称与 ID 为虚构）</figcaption>
+</figure>
+<p>同时有多个连接时，提示窗改为列表：每人一行（名字、认证方式、设备名 · ID · 状态），点一行展开它的权限和按钮；底部有 <span class="ui">全部断开</span>。标题旁的数字是当前连接数。</p>
+<figure>
+<svg viewBox="0 0 380 350" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13" style="max-width:400px" role="img" aria-label="多个连接时的提示窗示意：两行连接，第一行展开显示权限和断开连接按钮，底部红色全部断开按钮">
+  <g transform="translate(20,0)">
+  <rect x="0" y="10" width="340" height="330" rx="10" fill="#fff" stroke="#c9d1dc"/>
+  <circle cx="18" cy="26" r="5" fill="#d0d4da"/><circle cx="34" cy="26" r="5" fill="#f5c04a"/><circle cx="50" cy="26" r="5" fill="#d0d4da"/>
+  <text x="72" y="31" font-weight="600" fill="#1d2330">远程连接</text>
+  <rect x="134" y="19" width="20" height="16" rx="8" fill="#E8F0FE"/><text x="144" y="31" text-anchor="middle" font-size="11" fill="#1A66E0">2</text>
+  <text x="318" y="32" text-anchor="middle" fill="#1A66E0" font-size="14">⤡</text>
+  <rect x="12" y="50" width="316" height="150" rx="10" fill="#fff" stroke="#8cb2ef"/>
+  <rect x="20" y="59" width="32" height="32" rx="8" fill="#5b8def"/><text x="36" y="80" text-anchor="middle" fill="#fff" font-weight="700">D</text>
+  <text x="60" y="73" fill="#1d2330" font-weight="600">DesignPC</text>
+  <rect x="130" y="61" width="48" height="16" rx="8" fill="#E8F0FE"/><text x="154" y="73" text-anchor="middle" font-size="11" fill="#1A66E0">同账号</text>
+  <text x="60" y="90" fill="#5d6676" font-size="12">设计部电脑 · 123456789 · 00:12:34</text>
+  <rect x="232" y="67" width="14" height="14" rx="3" fill="none" stroke="#1A66E0" stroke-width="1.5"/><text x="239" y="78" text-anchor="middle" fill="#1A66E0" font-size="9">鼠</text><rect x="250" y="67" width="14" height="14" rx="3" fill="none" stroke="#1A66E0" stroke-width="1.5"/><text x="257" y="78" text-anchor="middle" fill="#1A66E0" font-size="9">键</text><rect x="268" y="67" width="14" height="14" rx="3" fill="none" stroke="#c3c8cf" stroke-width="1.5"/><text x="275" y="78" text-anchor="middle" fill="#c3c8cf" font-size="9">剪</text><rect x="286" y="67" width="14" height="14" rx="3" fill="none" stroke="#c3c8cf" stroke-width="1.5"/><text x="293" y="78" text-anchor="middle" fill="#c3c8cf" font-size="9">文</text>
+  <text x="312" y="80" text-anchor="middle" fill="#1d2330">⌃</text>
+  <text x="22" y="120" fill="#1d2330" font-weight="600" font-size="12">权限</text>
+  <rect x="22" y="128" width="38" height="30" rx="6" fill="#1A66E0"/><text x="41" y="147" text-anchor="middle" fill="#fff" font-size="10">键鼠</text>
+  <rect x="66" y="128" width="38" height="30" rx="6" fill="#1A66E0"/><text x="85" y="147" text-anchor="middle" fill="#fff" font-size="10">剪贴板</text>
+  <rect x="110" y="128" width="38" height="30" rx="6" fill="#1A66E0"/><text x="129" y="147" text-anchor="middle" fill="#fff" font-size="10">音频</text>
+  <rect x="154" y="128" width="38" height="30" rx="6" fill="#1A66E0"/><text x="173" y="147" text-anchor="middle" fill="#fff" font-size="10">文件</text>
+  <rect x="198" y="128" width="38" height="30" rx="6" fill="#1A66E0"/><text x="217" y="147" text-anchor="middle" fill="#fff" font-size="10">重启</text>
+  <rect x="242" y="128" width="38" height="30" rx="6" fill="#1A66E0"/><text x="261" y="147" text-anchor="middle" fill="#fff" font-size="10">录制</text>
+  <rect x="286" y="128" width="38" height="30" rx="6" fill="#1A66E0"/><text x="305" y="147" text-anchor="middle" fill="#fff" font-size="10">隐私</text>
+  <rect x="22" y="166" width="296" height="26" rx="6" fill="#e5484d"/><text x="170" y="184" text-anchor="middle" fill="#fff" font-size="12">断开连接</text><rect x="12" y="208" width="316" height="50" rx="10" fill="#fff" stroke="#dde2e8"/>
+  <rect x="20" y="217" width="32" height="32" rx="8" fill="#e0884a"/><text x="36" y="238" text-anchor="middle" fill="#fff" font-weight="700">L</text>
+  <text x="60" y="231" fill="#1d2330" font-weight="600">Laptop-07</text>
+  <rect x="138" y="219" width="60" height="16" rx="8" fill="#E8F0FE"/><text x="168" y="231" text-anchor="middle" font-size="11" fill="#1A66E0">临时密码</text>
+  <text x="60" y="248" fill="#5d6676" font-size="12">研发笔记本 · 987654321 · 00:03:10</text>
+  <rect x="232" y="225" width="14" height="14" rx="3" fill="none" stroke="#1A66E0" stroke-width="1.5"/><text x="239" y="236" text-anchor="middle" fill="#1A66E0" font-size="9">鼠</text><rect x="250" y="225" width="14" height="14" rx="3" fill="none" stroke="#c3c8cf" stroke-width="1.5"/><text x="257" y="236" text-anchor="middle" fill="#c3c8cf" font-size="9">键</text><rect x="268" y="225" width="14" height="14" rx="3" fill="none" stroke="#c3c8cf" stroke-width="1.5"/><text x="275" y="236" text-anchor="middle" fill="#c3c8cf" font-size="9">剪</text><rect x="286" y="225" width="14" height="14" rx="3" fill="none" stroke="#c3c8cf" stroke-width="1.5"/><text x="293" y="236" text-anchor="middle" fill="#c3c8cf" font-size="9">文</text>
+  <text x="312" y="238" text-anchor="middle" fill="#1d2330">⌄</text>
+  <rect x="12" y="300" width="316" height="30" rx="8" fill="#fff" stroke="#e5484d"/><text x="170" y="320" text-anchor="middle" fill="#e5484d">⛓ 全部断开</text>
+</g>
+</svg>
+<figcaption>图 23　同时有两个连接时的提示窗（示意；名称与 ID 为虚构）</figcaption>
+</figure>
+
+<h3 id="s7-2">7.2 接受、拒绝与断开</h3>
+<table>
+  <tr><th>情况</th><th>提示窗上的按钮</th></tr>
+  <tr><td>对方需要你接受（“请求访问你的设备...”）</td><td><span class="ui">接受</span>：放对方进来；<span class="ui">取消</span>：拒绝。Windows 安装版上还可能有 <span class="ui">接受并提权</span>（“接受连接并提升 UAC 权限”）</td></tr>
+  <tr><td>已连接</td><td><span class="ui">断开连接</span>：立即断开；Windows 上可能有 <span class="ui">提权</span></td></tr>
+  <tr><td>对方请求语音通话</td><td><span class="ui">接受</span> / <span class="ui">拒绝</span>；通话中可选音频输入设备、<span class="ui">停止语音通话</span></td></tr>
+  <tr><td>对方通过“反转访问方向”而来</td><td><span class="ui">反转访问方向</span>：切回由你控制对方</td></tr>
+  <tr><td>会话已结束</td><td><span class="ui">关闭</span></td></tr>
+</table>
+<div class="tip"><b>提示</b>不认识的连接请求，直接点 <span class="ui">取消</span>。如果有人反复尝试，可以把对方加入黑名单（<a href="#s3-5">3.5</a>）或在设置里收紧访问方式（<a href="#s8-2">8.2</a>）。</div>
+
+<h3 id="s7-3">7.3 会话中的权限开关与隐私屏</h3>
+<p>提示窗的 <span class="ui">权限</span> 区域是一组图标开关，可以在会话进行中随时收回或放开某项权限（悬停显示“名称: ON/OFF”）：<span class="ui">允许控制键盘/鼠标</span>、<span class="ui">允许同步剪贴板</span>、<span class="ui">允许传输音频</span>、<span class="ui">允许复制粘贴文件</span>、<span class="ui">允许远程重启</span>、<span class="ui">允许录制会话</span>、（Windows）<span class="ui">允许阻止用户输入</span>、<span class="ui">允许隐私模式</span>。查看摄像头的连接只有声音和录制两项。</p>
+<p>支持隐私屏的电脑上还有 <span class="ui">立即开启隐私屏（对方看不到本机屏幕）</span>：点一下，对方马上看不到本机屏幕。</p>
+<p>这里的改动只影响当前这次连接；默认值在 <span class="ui">设置 › 本机被控 › 权限</span> 里设定。</p>
+
+<h3 id="s7-4">7.4 收起、最小化与自动让开</h3>
+<ul>
+  <li><b>收起</b>：托盘图标看得见时，点标题栏的 <span class="ui">收起</span> 会完全隐藏提示窗，从托盘菜单的 <span class="ui">显示连接窗口</span> 叫回；看不见时，提示窗缩成贴在屏幕边上的一条小窗，显示对方名字（多人时“N 个连接”）和“正在使用”图标。小条可以拖到任意位置（会记住），点一下或点 <span class="ui">展开</span> 图标恢复。</li>
+  <li><b>最小化</b>：Windows 上点标题栏的 <span class="ui">最小化</span>，macOS 上点黄色按钮，提示窗缩到任务栏 / Dock。</li>
+  <li><b>自动让开</b>：连接被授权约 3 秒后（或你点了 <span class="ui">接受</span> / <span class="ui">提权</span> 之后），提示窗自动让开。QRDesk 的托盘图标看得见时，它完全隐藏，图标变成“连接中”样式；看不见时，macOS 上最小化到 Dock，Windows 和 Linux 上收成小条。</li>
+  <li><b>从托盘图标操作</b>：有连接时，点图标打开的菜单里有对方名字、已连接时长、<span class="ui">权限</span>、<span class="ui">发消息…</span>、<span class="ui">断开连接</span> 和 <span class="ui">显示连接窗口</span>；多人时每人一个子菜单，另有 <span class="ui">全部断开</span>。对方正在操作鼠标或键盘时，不能从菜单打开权限，提示窗会弹出来让你在里面打开。</li>
+  <li><b>Windows 11 的折叠区</b>：新装程序的图标默认收在任务栏的“^”里，这时仍显示小条。把 QRDesk 图标拖到任务栏上，以后就只留图标。</li>
+  <li><b>Ubuntu 的“停止共享”</b>：点顶栏橙色标志上的停止按钮，会断开所有连接，对方不会自动重连。</li>
+  <li><b>自动还原</b>：有新连接、对方来电或发来消息时，提示窗自动恢复成完整窗口，确保你看得到。全部断开时，小条也会恢复成完整窗口；已隐藏到托盘图标的不再弹出。</li>
+</ul>
+<figure>
+<svg viewBox="0 0 760 330" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13" role="img" aria-label="提示窗的几种状态：完整提示窗、贴边小条、最小化，以及贴边小条的放大示意">
+  <rect x="290" y="20" width="180" height="56" rx="10" fill="#E8F0FE" stroke="#1A66E0" stroke-width="2"/>
+  <text x="380" y="45" text-anchor="middle" font-weight="700" fill="#1d2330">完整提示窗</text>
+  <text x="380" y="64" text-anchor="middle" fill="#5d6676" font-size="12">屏幕右上角</text>
+  <rect x="40" y="150" width="200" height="56" rx="10" fill="#fff" stroke="#1A66E0" stroke-width="2"/>
+  <text x="140" y="175" text-anchor="middle" font-weight="700" fill="#1d2330">贴边小条</text>
+  <text x="140" y="194" text-anchor="middle" fill="#5d6676" font-size="12">可拖动，点一下展开</text>
+  <rect x="520" y="150" width="200" height="56" rx="10" fill="#fff" stroke="#1A66E0" stroke-width="2"/>
+  <text x="620" y="175" text-anchor="middle" font-weight="700" fill="#1d2330">最小化</text>
+  <text x="620" y="194" text-anchor="middle" fill="#5d6676" font-size="12">任务栏 / Dock</text>
+  <line x1="320" y1="76" x2="190" y2="150" stroke="#1A66E0" stroke-width="2"/>
+  <polygon points="190,150 196,138 203,146" fill="#1A66E0"/>
+  <text x="140" y="110" fill="#1d2330" font-size="12">点“收起”；授权 3 秒后（Windows）</text>
+  <line x1="440" y1="76" x2="570" y2="150" stroke="#1A66E0" stroke-width="2"/>
+  <polygon points="570,150 557,146 564,138" fill="#1A66E0"/>
+  <text x="470" y="110" fill="#1d2330" font-size="12">点最小化；授权 3 秒后（macOS）</text>
+  <line x1="240" y1="185" x2="520" y2="185" stroke="#9aa3b2" stroke-width="2" stroke-dasharray="6 5"/>
+  <text x="380" y="176" text-anchor="middle" fill="#5d6676" font-size="12">新连接 / 来电 / 全部断开 → 自动回到完整提示窗</text>
+  <text x="40" y="244" fill="#1d2330" font-weight="600" font-size="12">贴边小条放大：</text>
+  <rect x="40" y="254" width="330" height="36" rx="4" fill="#fff" stroke="#c9d1dc"/>
+  <rect x="40" y="254" width="4" height="36" fill="#1A66E0"/>
+  <rect x="52" y="262" width="20" height="20" rx="5" fill="#1A66E0"/><text x="62" y="276" text-anchor="middle" fill="#fff" font-size="9" font-weight="700">QR</text>
+  <circle cx="82" cy="272" r="4" fill="#2e9d4f"/>
+  <text x="92" y="277" fill="#1d2330" font-weight="600">DesignPC</text>
+  <g font-size="9"><rect x="250" y="265" width="14" height="14" rx="3" fill="none" stroke="#1A66E0" stroke-width="1.5"/><text x="257" y="276" text-anchor="middle" fill="#1A66E0">鼠</text>
+  <rect x="268" y="265" width="14" height="14" rx="3" fill="none" stroke="#1A66E0" stroke-width="1.5"/><text x="275" y="276" text-anchor="middle" fill="#1A66E0">键</text>
+  <rect x="286" y="265" width="14" height="14" rx="3" fill="none" stroke="#c3c8cf" stroke-width="1.5"/><text x="293" y="276" text-anchor="middle" fill="#c3c8cf">剪</text>
+  <rect x="304" y="265" width="14" height="14" rx="3" fill="none" stroke="#c3c8cf" stroke-width="1.5"/><text x="311" y="276" text-anchor="middle" fill="#c3c8cf">文</text></g>
+  <text x="352" y="278" text-anchor="middle" fill="#1A66E0" font-size="14">⤢</text>
+  <g fill="#5d6676" font-size="11">
+  <text x="400" y="250">① 蓝色左边框、QRDesk 图标</text>
+  <text x="400" y="266">② 绿点：有连接（全部断开后变灰）</text>
+  <text x="400" y="282">③ 对方名字；多人时“N 个连接”</text>
+  <text x="400" y="298">④ 正在使用：鼠标 键盘 剪贴板 文件</text>
+  <text x="400" y="314">⑤ 展开；点小条任意处也能展开</text></g>
+</svg>
+<figcaption>图 24　提示窗的几种状态，以及收起后的贴边小条（示意）</figcaption>
+</figure>
+
+<h3 id="s7-5">7.5 无人值守访问</h3>
+<p>要让一台没人看着的电脑（如办公室电脑、服务器）随时可以被你连接，建议：</p>
+<ol class="steps">
+  <li><b>装服务</b>：Windows 用安装版；Ubuntu 安装时自动装好；macOS 在首页横幅里安装系统服务（<a href="#s2-2">2.2</a>），并授予三项权限（<a href="#s2-3">2.3</a>）。</li>
+  <li><b>首选同账号</b>：在这台电脑和你自己的电脑上登录同一个账号，之后从“我的设备”直接连接，不用记密码。</li>
+  <li><b>或设置固定密码</b>：<span class="ui">设置 › 本机被控 › 密码</span>，接受方式选 <span class="ui">只允许密码访问</span> 或 <span class="ui">允许密码或点击访问</span>，再选 <span class="ui">使用固定密码</span> 或 <span class="ui">同时使用两种密码</span>，点 <span class="ui">设置固定密码</span>。固定密码至少 8 位，须包含数字、大写字母和小写字母。</li>
+  <li><b>不要选</b> <span class="ui">只允许点击访问</span>：没人点接受就连不进去。</li>
+  <li>如需远程开机，参考 <a href="#s4-5">4.5</a> 准备好网络唤醒；FileVault Mac 远程重启时用“安全重启”，并在它上面开启“远程登录”，这样意外重启后也能从同一局域网远程解锁（<a href="#s5-10">5.10</a>）。</li>
+  <li>macOS 上若希望没接显示器时也能远程使用，参考 <a href="#s8-2">8.2</a> 的“本机虚拟显示屏”。</li>
+</ol>
+<div class="warn"><b>注意</b>固定密码要足够强，并且只告诉需要的人。可以同时开启 <span class="ui">只允许白名单上的 IP 访问</span>、<span class="ui">启用双重认证</span> 等（<a href="#s8-2">8.2</a>、<a href="#s8-5">8.5</a>）。</div>
+
+<!-- ================================================================ 8 -->
+<h2 id="s8">8. 设置</h2>
+
+<h3 id="s8-0">8.0 打开设置与“解锁”</h3>
+<p>点导航栏的 <span class="ui">设置</span>，主窗口里会打开“设置”标签页，左侧是分页：<span class="ui">常规</span>、<span class="ui">本机被控</span>、<span class="ui">远程控制</span>、<span class="ui">网络</span>、<span class="ui">账号与安全</span>、<span class="ui">更新</span>、<span class="ui">关于</span>。</p>
+<p>在已安装的 QRDesk 上，<span class="ui">本机被控</span>、<span class="ui">网络</span> 和 <span class="ui">账号与安全</span> 里的部分设置默认是锁住的（灰色）。点页面顶部的 <span class="ui">解锁安全设置</span> / <span class="ui">解锁网络设置</span>，按系统提示输入本机管理员密码（Windows 是用户账户控制确认）后才能修改；设置了 <span class="ui">使用 PIN 码解锁设置</span> 时改为输入 PIN。这样即使别人远程控制着你的电脑，也不能随意改这些设置。</p>
+<p>本机正被别人远程控制时，对方能否在设置页里修改本机设置，由 <span class="ui">设置 › 本机被控 › 权限</span> 里的 <span class="ui">允许远程修改配置</span> 决定，它<b>默认开启</b>（较早的版本默认关闭）。关闭它后，被控期间整个设置页会变暗、无法操作，访问权限设为完全访问时除外；访问权限为仅查看时，设置页总是锁住。</p>
+
+<h3 id="s8-1">8.1 常规</h3>
+<figure>
+<img src="../img/settings-general.png" alt="设置 › 常规页：设备名称、服务、主题、语言、其他">
+<figcaption>图 25　设置 › 常规</figcaption>
+</figure>
+<table>
+  <tr><th>设置项</th><th>作用</th><th>建议</th></tr>
+  <tr><td><span class="ui">设备名称</span></td><td>本机在“我的设备”和对方提示窗里显示的名字，留空用主机名（<a href="#s3-4">3.4</a>）</td><td>起一个好认的名字，如“办公室-财务”</td></tr>
+  <tr><td><span class="ui">服务</span> › <span class="ui">停止</span> / <span class="ui">启动</span></td><td>停止或启动被控服务。停止后别人连不进来</td><td>保持运行</td></tr>
+  <tr><td><span class="ui">主题</span></td><td><span class="ui">明亮</span> / <span class="ui">黑暗</span> / <span class="ui">跟随系统</span></td><td>按喜好</td></tr>
+  <tr><td><span class="ui">语言</span></td><td>界面语言，<span class="ui">默认</span> 跟随系统</td><td>—</td></tr>
+  <tr><td><span class="ui">其他</span> › <span class="ui">使用纹理渲染</span></td><td>“使用纹理渲染，使图片更加流畅。如果您遭遇渲染问题，可尝试关闭此选项。”</td><td>保持默认；远程画面异常时可试着关闭</td></tr>
+  <tr><td><span class="ui">其他</span> › <span class="ui">使用 D3D 渲染</span>（Windows）</td><td>用 D3D 显示远程画面。“当启用 D3D 渲染时，某些机器可能无法显示远程画面。”</td><td>保持默认</td></tr>
+</table>
+
+<h3 id="s8-2">8.2 本机被控</h3>
+<p>这一页决定别人怎样连接本机、连进来后能做什么。顶部是 <span class="ui">解锁安全设置</span>（见 <a href="#s8-0">8.0</a>）。</p>
+<figure>
+<img src="../img/settings-host.png" alt="设置 › 本机被控页上部，未解锁状态：顶部解锁安全设置按钮，密码卡片（允许密码或点击访问、使用一次性密码、一次性密码长度、一次性密码为数字、使用固定密码、设置固定密码、同时使用两种密码），权限卡片（自定义，输入、数据两组）">
+<figcaption>图 26　设置 › 本机被控（密码与权限，未解锁时选项是灰色的）</figcaption>
+</figure>
+<h4>密码</h4>
+<table>
+  <tr><th>设置项</th><th>作用</th><th>建议</th></tr>
+  <tr><td>接受方式（下拉框）</td><td><span class="ui">只允许密码访问</span> / <span class="ui">只允许点击访问</span> / <span class="ui">允许密码或点击访问</span>（默认）。选“只允许点击访问”时下面的密码选项全部隐藏</td><td>有人值守用默认；无人值守用“只允许密码访问”</td></tr>
+  <tr><td><span class="ui">使用一次性密码</span></td><td>只接受首页显示的一次性密码</td><td>临时协助</td></tr>
+  <tr><td>　<span class="ui">一次性密码长度</span></td><td>6 / 8 / 10 位</td><td>6 位足够临时用；更安全选 8 或 10</td></tr>
+  <tr><td>　<span class="ui">一次性密码为数字</span></td><td>一次性密码只用数字，方便口头告诉对方</td><td>按需</td></tr>
+  <tr><td><span class="ui">使用固定密码</span></td><td>只接受固定密码，首页不再显示一次性密码</td><td>无人值守</td></tr>
+  <tr><td>　<span class="ui">设置固定密码</span></td><td>设置或修改固定密码（至少 8 位，含数字、大写和小写字母）。已经设置过时，打开的对话框里会写着“永久密码已设置（已隐藏）”</td><td>—</td></tr>
+  <tr><td><span class="ui">同时使用两种密码</span>（默认）</td><td>一次性密码和固定密码都可以</td><td>—</td></tr>
+</table>
+<h4>权限</h4>
+<p>顶部下拉框：<span class="ui">自定义</span>（按下面逐项勾选）/ <span class="ui">完全访问</span>（全部允许）/ <span class="ui">仅共享屏幕</span>（全部禁止，只能看）。各项分三组：</p>
+<table>
+  <tr><th>组</th><th>设置项</th><th>作用</th></tr>
+  <tr><td rowspan="3">输入</td><td><span class="ui">允许控制键盘/鼠标</span></td><td>对方能否操作</td></tr>
+  <tr><td><span class="ui">允许同步剪贴板</span></td><td>剪贴板同步</td></tr>
+  <tr><td><span class="ui">允许阻止用户输入</span>（Windows）</td><td>对方能否临时禁止本机的键盘鼠标</td></tr>
+  <tr><td rowspan="6">数据</td><td><span class="ui">允许传输文件</span></td><td>文件传输</td></tr>
+  <tr><td><span class="ui">允许传输音频</span></td><td>把本机声音传给对方</td></tr>
+  <tr><td><span class="ui">允许查看摄像头</span></td><td>查看摄像头</td></tr>
+  <tr><td><span class="ui">启用远程打印机</span>（Windows）</td><td>对方可以把文档打印到本机打印机</td></tr>
+  <tr><td><span class="ui">允许录制会话</span></td><td>对方能否录屏</td></tr>
+  <tr><td><span class="ui">允许建立 TCP 隧道</span></td><td>TCP 隧道</td></tr>
+  <tr><td rowspan="4">系统</td><td><span class="ui">启用终端</span></td><td>对方能否打开本机终端</td></tr>
+  <tr><td><span class="ui">允许远程重启</span></td><td>重启、注销</td></tr>
+  <tr><td><span class="ui">允许隐私模式</span></td><td>对方能否让本机屏幕变黑</td></tr>
+  <tr><td><span class="ui">允许远程修改配置</span></td><td>对方能否修改本机 QRDesk 的设置；默认开启</td></tr>
+</table>
+<h4>隐私屏与唤醒</h4>
+<table>
+  <tr><th>设置项</th><th>作用</th><th>建议</th></tr>
+  <tr><td><span class="ui">允许本机为同账号设备代发唤醒包</span></td><td>本机可替同账号、同网段的离线设备发送唤醒包</td><td>常开的电脑开启</td></tr>
+  <tr><td><span class="ui">允许对方用 AI 助手操作本机</span></td><td>取消后，对方的 AI 助手不能操作本机（见 <a href="#s8-8">8.8</a>）</td><td>默认开启；不需要时关闭</td></tr>
+  <tr><td><span class="ui">会话结束后锁定本机（隐私屏）</span>（macOS）</td><td>远程会话结束后自动锁定本机</td><td>按需</td></tr>
+  <tr><td><span class="ui">隐私屏提示文字</span>（macOS、Windows）</td><td>隐私模式选“显示提示文字”时屏幕上显示的文字，留空使用默认：“此电脑正在远程维护中，请勿操作”</td><td>—</td></tr>
+</table>
+<h4>隐私模式</h4>
+<p>本机支持多种隐私屏实现时出现，选择其中一种。macOS 上是 <span class="ui">黑屏</span> 和 <span class="ui">显示提示文字</span>；Windows 10 2004 及以上同样是 <span class="ui">黑屏</span> 和 <span class="ui">显示提示文字</span>（每块显示器都盖上，控制端照常看到画面并操作，本机键盘鼠标暂时无效），装了虚拟显示驱动并在运行时还有 <span class="ui">虚拟显示器</span>；更早的 Windows 只有 <span class="ui">虚拟显示器</span>。控制端没有指定时默认用黑屏。</p>
+<h4>被控时的画面与声音</h4>
+<table>
+  <tr><th>设置项</th><th>作用</th><th>建议</th></tr>
+  <tr><td><span class="ui">自适应码率</span></td><td>根据网络情况自动调整码率</td><td>开启</td></tr>
+  <tr><td><span class="ui">使用 DirectX 捕获屏幕</span>（Windows）</td><td>改用 DirectX 方式采集屏幕</td><td>保持默认，画面异常时再试</td></tr>
+  <tr><td><span class="ui">接受会话时移除桌面壁纸</span>（系统支持时，macOS 上没有）</td><td>被控时隐藏壁纸以节省带宽；旁边的 <span class="ui">测试</span> 可预览 5 秒</td><td>网络差时开启</td></tr>
+</table>
+<p>在 macOS 上这张卡片只有 <span class="ui">自适应码率</span> 一项。</p>
+<h4>音频输入设备</h4>
+<p>单独一张卡片，选择传给对方的声音来源。</p>
+<h4>本机虚拟显示屏（macOS）</h4>
+<p>给这台 Mac 创建虚拟显示屏，适合没有接显示器的 Mac mini 等。</p>
+<figure>
+<img src="../img/settings-mac-vd.png" alt="设置 › 本机被控页中部（macOS）：隐私模式卡片（黑屏/显示提示文字），被控时的画面与声音卡片（只有自适应码率），本机虚拟显示屏卡片（三个复选框、回收时间“30 秒后”、一块常驻的 3840×2160 虚拟显示屏，以及新建虚拟显示屏按钮）">
+<figcaption>图 27　设置 › 本机被控（macOS）：隐私模式、被控时的画面与声音、本机虚拟显示屏</figcaption>
+</figure>
+<ul>
+  <li><span class="ui">未接显示器时，远程连接自动创建虚拟显示屏（常驻）</span></li>
+  <li><span class="ui">允许远程控制端增删虚拟显示屏</span></li>
+  <li><span class="ui">新建虚拟显示屏默认使用 HiDPI（Retina）</span></li>
+  <li><span class="ui">远程添加的虚拟显示屏在会话结束后回收：</span> <span class="ui">立即</span> / <span class="ui">30 秒后</span> / <span class="ui">5 分钟后</span> / <span class="ui">不回收</span></li>
+  <li><span class="ui">新建虚拟显示屏</span>：填 <span class="ui">名称</span>、<span class="ui">分辨率</span>（640×480 到 6144×3840）、<span class="ui">HiDPI（Retina，像素加倍，更清晰，带宽更高）</span>、<span class="ui">刷新率</span>、<span class="ui">常驻（服务启动即创建，不随会话回收）</span>、<span class="ui">连接时跟随控制端屏幕分辨率</span>。列表里每项可 <span class="ui">开启</span> / <span class="ui">关闭</span>、<span class="ui">编辑</span>、<span class="ui">删除</span>。“常驻虚拟显示屏需在被控端本机关闭”。</li>
+</ul>
+<p>托盘（菜单栏）图标的 <span class="ui">虚拟显示屏</span> 子菜单也可以快速开关、<span class="ui">全部关闭</span> 或 <span class="ui">管理…</span>。卡片显示“虚拟显示器服务不可用”时，说明后台服务没有运行。</p>
+<h4>安全</h4>
+<table>
+  <tr><th>设置项</th><th>作用</th><th>建议</th></tr>
+  <tr><td><span class="ui">允许 RDP 会话共享</span>（Windows 安装版）</td><td>允许连接到本机的 Windows 远程桌面会话</td><td>一般不用</td></tr>
+  <tr><td><span class="ui">拒绝局域网发现</span></td><td>本机不出现在别人的“局域网”页里</td><td>公共网络里开启</td></tr>
+  <tr><td><span class="ui">允许 IP 直接访问</span> + <span class="ui">端口</span></td><td>允许别人在连接框里直接输入本机 IP 连接（不经服务器，默认端口 21118），可改监听端口后点 <span class="ui">应用</span>。下面的小字“不加密，仅限可信网络”：这种连接是明文的，详见 <a href="#s4-9">4.9</a>。默认关</td><td>保持关闭；需要时优先用下一项</td></tr>
+  <tr><td><span class="ui">允许加密的局域网连接</span> + <span class="ui">局域网端口</span></td><td>局域网里的其他设备可以不经服务器、按 IP 地址加密连接本机（默认端口 21121，可改为 1024–65535 中不在 21114–21120 内的端口，点 <span class="ui">应用</span>）；勾选后下面显示本机 <span class="ui">指纹</span>。局域网模式下默认打开，服务器模式下默认关。详见 <a href="#s4-8">4.8</a></td><td>需要在服务器停机时也能在局域网里连这台电脑时开启</td></tr>
+  <tr><td><span class="ui">只允许白名单上的 IP 访问</span></td><td>“只有白名单里的 IP 才能访问本机”，支持 CIDR 写法，例如 <code>192.168.1.0/24</code>。启用后旁边显示黄色警告图标</td><td>无人值守电脑可考虑</td></tr>
+  <tr><td><span class="ui">只允许白名单上的 ID 访问</span></td><td>“只有白名单里的 ID 才能访问本机”，支持通配符 <code>*</code> 和 <code>?</code>。“ID 由对端客户端上报，白名单用于减少暴露面，不能替代密码或 2FA”</td><td>按需</td></tr>
+  <tr><td><span class="ui">自动关闭不活跃的会话</span> + <span class="ui">超时（分钟）</span></td><td>对方长时间不操作时自动断开；改了分钟数后点旁边的 <span class="ui">应用</span></td><td>无人值守电脑建议开启，如 30 分钟</td></tr>
+  <tr><td><span class="ui">传入会话期间保持屏幕常亮</span></td><td>被控时不让本机熄屏休眠</td><td>开启</td></tr>
+  <tr><td><span class="ui">仅当 QRDesk 窗口打开时允许连接</span>（安装版）</td><td>主窗口关着时拒绝别人连接</td><td>不希望被随时连接的电脑开启</td></tr>
+</table>
+<h4>ID</h4>
+<p><span class="ui">更改 ID</span>：修改本机的 ID（已连上服务器时才能改）。新 ID 长度 6–16 个字符，以字母开头，只能用字母 a–z、A–Z、数字 0–9、连字符 <code>-</code> 和下划线 <code>_</code>。改了之后，别人记住的旧 ID 就连不上了，一般不需要改。</p>
+<h4>打印（Windows）</h4>
+<p><span class="ui">传出的打印任务</span>：安装 QRDesk 打印机后，控制别人时可以把对方的文档打印到本机。<span class="ui">传入的打印任务</span>：别人把文档打印到本机时，选择 <span class="ui">拒绝</span>、使用默认打印机或使用选定的打印机。</p>
+
+<h3 id="s8-3">8.3 远程控制</h3>
+<p>这一页设置<b>你控制别人时</b>的默认行为。会话中在工具栏里的改动只影响那台设备，这里的是默认值。</p>
+<figure>
+<img src="../img/settings-control.png" alt="设置 › 远程控制页：默认显示方式、默认图像质量、默认编解码、硬件编解码、默认滚动方式、录屏、会话窗口、其它默认选项">
+<figcaption>图 28　设置 › 远程控制（上部；图中默认显示方式选的是“原始尺寸”）</figcaption>
+</figure>
+<table>
+  <tr><th>卡片</th><th>设置项</th><th>作用与建议</th></tr>
+  <tr><td><span class="ui">默认显示方式</span></td><td><span class="ui">原始尺寸</span> / <span class="ui">适应窗口</span></td><td>建议“适应窗口”</td></tr>
+  <tr><td><span class="ui">默认图像质量</span></td><td><span class="ui">画质最优化</span> / <span class="ui">平衡</span> / <span class="ui">速度最优化</span> / <span class="ui">自定义</span></td><td>建议“平衡”（<a href="#s5-4">5.4</a>）</td></tr>
+  <tr><td><span class="ui">默认编解码</span></td><td><span class="ui">自动</span>、VP8、VP9、AV1，以及本机支持硬解时的 H264、H265</td><td>建议“自动”</td></tr>
+  <tr><td><span class="ui">硬件编解码</span></td><td><span class="ui">启用硬件编解码</span></td><td>开启，省 CPU</td></tr>
+  <tr><td><span class="ui">默认滚动方式</span></td><td><span class="ui">自动滚动</span> / <span class="ui">滚动条</span> / <span class="ui">边缘滚动</span>（可调边缘宽度）</td><td>—</td></tr>
+  <tr><td><span class="ui">默认触控板速度</span></td><td>滑块</td><td>—</td></tr>
+  <tr><td rowspan="2"><span class="ui">录屏</span></td><td><span class="ui">自动录制传入会话</span> / <span class="ui">自动录制传出会话</span></td><td>需要留档时开启</td></tr>
+  <tr><td><span class="ui">目录</span>（Windows 安装版分 <span class="ui">被控</span> / <span class="ui">主控</span>）+ <span class="ui">更改</span></td><td>录像保存位置，点路径可打开文件夹</td></tr>
+  <tr><td rowspan="8"><span class="ui">会话窗口</span></td><td><span class="ui">关闭多个标签页时向您确认</span></td><td>开启</td></tr>
+  <tr><td><span class="ui">允许将远程工具栏停靠到任意窗口边缘</span></td><td>见 <a href="#s5-8">5.8</a></td></tr>
+  <tr><td><span class="ui">在选项卡中打开新连接</span></td><td>新连接开在同一窗口的标签页里</td></tr>
+  <tr><td><span class="ui">传出会话期间保持屏幕常亮</span></td><td>控制别人时本机不熄屏</td></tr>
+  <tr><td><span class="ui">仅在本账号的远程设备之间共享剪贴板（一台复制的内容可在另一台粘贴）</span></td><td>默认开（<a href="#s5-9">5.9</a>）</td></tr>
+  <tr><td><span class="ui">连接时自动识别并解锁停在开机界面的 FileVault Mac</span></td><td>默认开（<a href="#s5-10">5.10</a>）</td></tr>
+  <tr><td><span class="ui">在主工具栏上显示显示器切换按钮</span></td><td>对方多屏时在工具栏上显示一键切换按钮</td></tr>
+  <tr><td>　<span class="ui">在最小化工具栏上显示</span></td><td>上一项开启后出现：收起的把手上也显示切换按钮</td></tr>
+  <tr><td><span class="ui">AI 助手（MCP）</span></td><td><span class="ui">允许本机的 AI 助手接入 QRDesk</span> 等</td><td>默认关闭，见 <a href="#s8-8">8.8</a></td></tr>
+  <tr><td><span class="ui">其它默认选项</span></td><td colspan="2"><span class="ui">浏览模式</span>、<span class="ui">在工具栏上显示监视器</span>、<span class="ui">折叠工具栏</span>、<span class="ui">显示远程光标</span>、<span class="ui">跟随远程光标</span>、<span class="ui">跟随远程窗口焦点</span>、<span class="ui">缩放光标</span>、<span class="ui">静音</span>、<span class="ui">允许复制粘贴文件</span>、<span class="ui">禁用剪贴板</span>、<span class="ui">会话结束后锁定远程电脑</span>、<span class="ui">隐私模式</span>、<span class="ui">真彩模式（4:4:4）</span>、<span class="ui">鼠标滚轮反向</span>、<span class="ui">交换鼠标左右键</span>、<span class="ui">每个显示器用单独的窗口显示</span>、<span class="ui">将我的所有显示器用于远程会话</span>、<span class="ui">断开连接时保持终端会话</span>。勾选的项会作为每次新连接的初始状态，含义同第 5 章的同名菜单项</td></tr>
+</table>
+
+<h4>局域网设备</h4>
+<p><span class="ui">局域网设备</span> 卡片列出“已核对指纹、用于加密局域网连接的设备”（<a href="#s4-8">4.8</a>）。对方重装过 QRDesk 后，在这里点它旁边的 <span class="ui">忘记</span>，下次连接时重新核对指纹。还没有时显示“还没有局域网设备。”</p>
+
+<h3 id="s8-4">8.4 网络</h3>
+<p>顶部是 <span class="ui">解锁网络设置</span>（安装版）。</p>
+<figure>
+<img src="../img/settings-network.png" alt="设置 › 网络页，未解锁状态：顶部解锁网络设置按钮，网络卡片（ID/中继服务器、测试连接、Socks5/Http(s) 代理）与高级卡片（连接方式、使用 WebSocket、禁用 UDP、启用 UDP 打洞、启用 IPv6 P2P 连接、允许回退到不安全的 TLS 连接）">
+<figcaption>图 29　设置 › 网络（未解锁）</figcaption>
+</figure>
+<h4>网络</h4>
+<table>
+  <tr><th>设置项</th><th>作用</th></tr>
+  <tr><td><span class="ui">ID/中继服务器</span></td><td>打开服务器设置对话框：<span class="ui">ID 服务器</span>、<span class="ui">中继服务器</span>、<span class="ui">API 服务器</span>、<span class="ui">Key</span>。标题右侧两个图标是 <span class="ui">导入服务器配置</span>（从剪贴板）和 <span class="ui">导出服务器配置</span>（复制到剪贴板，方便发给同事）。一般只填 ID 服务器和 Key，中继和 API 留空即可自动推导。ID 服务器可以填域名，也可以填 IP 地址；填 IP 地址时必须填 Key。<br>
+    <span class="ui">中继服务器</span> 输入框下面是只读的 <span class="ui">服务端提供的中继（只读）</span> 列表：服务器名单里每台中继一行，写着名称、地址和本机最近测得的延迟、UDP 是否可用、哪台最快，还没测到时显示“正在测量…”；说明是“中继服务器留空即使用这些中继，每次连接由服务端挑选一台。”服务器没有名单时不显示。<br>
+    <span class="ui">Key</span> 下面是 <span class="ui">备用 ID 服务器</span> 列表（“主服务器连不上时自动改用；Key 与主服务器相同。”）：管理员在服务器上登记的备用服务器自动出现，标“来自服务器”，不能删；也可以点 <span class="ui">+</span>（<span class="ui">添加备用 ID 服务器</span>）手动添加，填 <span class="ui">地址（主机:端口）</span> 和可选的 <span class="ui">API（可不填，https://…）</span>，QRDesk 用当前 Key 测试一遍，备用服务器必须用与主服务器相同的 Key 应答才能保存（否则提示“测试未通过：备用服务器必须用与主服务器相同的 Key 应答。”）。每行显示“可连通 · N ms”或“连不上”；主服务器连不上、账号功能正改用某台备用服务器时，那一行标“账号接口正在使用（主服务器连不上）”。导出的服务器配置会带上备用服务器</td></tr>
+  <tr><td><span class="ui">测试连接</span></td><td>用已保存的设置做一遍向导里的四项检查，并列出本机到服务器各台中继的延迟（<a href="#s2-5">2.5</a>）</td></tr>
+  <tr><td><span class="ui">Socks5/Http(s) 代理</span></td><td>需要经代理上网时填写 <span class="ui">服务器</span>、<span class="ui">用户名</span>、<span class="ui">密码</span>（“默认代理协议及端口为 Socks5 和 1080”）</td></tr>
+</table>
+<h4>局域网模式</h4>
+<p><span class="ui">局域网模式（不使用服务器）</span> 开关：“只在局域网内使用。按 IP 地址连接，连接是加密的；账号、我的设备和自动更新不可用。”打开时会清空本机的服务器设置（先确认），关掉或重新保存一个服务器即回到服务器模式。详见 <a href="#s4-8">4.8</a>。局域网模式下 <span class="ui">高级</span> 卡片不显示。</p>
+<h4>高级</h4>
+<table>
+  <tr><th>设置项</th><th>作用</th><th>建议</th></tr>
+  <tr><td><span class="ui">连接方式</span></td><td>本机发起的会话如何选路：<span class="ui">自动</span>（自动选更快的路径，并在会话中择优切换）/ <span class="ui">优先直连（私网）</span> / <span class="ui">总是中继</span></td><td>保持“自动”。直连总出问题时可临时选“总是中继”</td></tr>
+  <tr><td><span class="ui">使用 WebSocket</span></td><td>“通过 WebSocket 连接服务器（ID 服务器端口 +2、中继端口 +2）。适合只放行网页流量的网络；启用后连接一律经过中继。”</td><td>仅在普通方式连不上、且管理员开放了 WebSocket 时使用</td></tr>
+  <tr><td><span class="ui">禁用 UDP</span></td><td>“本机改用 TCP 而不是 UDP 向 ID 服务器注册并保持在线。适合屏蔽或限制 UDP 的网络。”</td><td>保持关闭；状态栏总是“未就绪”而网络正常时可试</td></tr>
+  <tr><td><span class="ui">启用 UDP 打洞</span></td><td>尝试 IPv4 UDP 打洞直连。使用自建服务器时默认关</td><td>经常只能走中继时可以试着打开</td></tr>
+  <tr><td><span class="ui">启用 IPv6 P2P 连接</span></td><td>双方都有公网 IPv6 时经 IPv6 直连。没手动设置时跟随服务器：服务器支持 IPv6 时默认开</td><td>保持默认</td></tr>
+  <tr><td><span class="ui">允许回退到不安全的 TLS 连接</span></td><td>服务器证书验证失败时仍继续连接</td><td><b>保持关闭</b></td></tr>
+</table>
+
+<h3 id="s8-5">8.5 账号与安全</h3>
+<figure>
+<img src="../img/settings-account.png" alt="设置 › 账号与安全页：账户卡片（登出按钮、修改密码、头像与用户名）、访问记录与提醒、进入密码、解锁安全设置、两步验证与 PIN">
+<figcaption>图 30　设置 › 账号与安全（已登录）</figcaption>
+</figure>
+<table>
+  <tr><th>卡片</th><th>内容</th></tr>
+  <tr><td><span class="ui">账户</span></td><td><span class="ui">登录</span> 或 <span class="ui">登出 (账号名)</span>；登录后有 <span class="ui">修改密码</span>（<a href="#s3-2">3.2</a>）和账号信息</td></tr>
+  <tr><td><span class="ui">访问记录与提醒</span></td><td>登录后出现：<span class="ui">访问记录</span>、<span class="ui">提醒设置</span>、<span class="ui">黑名单</span>（<a href="#s3-5">3.5</a>）</td></tr>
+  <tr><td><span class="ui">进入密码</span></td><td>见下文</td></tr>
+  <tr><td><span class="ui">两步验证与 PIN</span></td><td>在 <span class="ui">解锁安全设置</span> 之后。<span class="ui">启用双重认证</span>：别人连本机时除了密码还要输入验证器 App 里的验证码；开启后还可设 <span class="ui">Telegram 机器人</span>、<span class="ui">启用信任设备</span>（“允许受信任的设备跳过 2FA 验证”）和 <span class="ui">管理信任设备</span>。<span class="ui">使用 PIN 码解锁设置</span>（安装版）：解锁设置时改用 PIN 而不是系统管理员密码</td></tr>
+</table>
+<h4>进入密码</h4>
+<p>进入密码保护的是“打开本机的 QRDesk”：设置后，每次打开 QRDesk 都要先输入这个密码，才能看到主窗口、发起连接。它防的是别人坐到你已登录、未锁屏的电脑前，用 QRDesk 去连别的机器或看设备列表。</p>
+<ol class="steps">
+  <li><span class="ui">设置 › 账号与安全 › 进入密码</span>，勾选 <span class="ui">打开应用时要求输入进入密码</span>。</li>
+  <li>在 <span class="ui">设置进入密码</span> 对话框里输入 <span class="ui">新密码</span> 和 <span class="ui">确认新密码</span>（至少 4 个字符），点 <span class="ui">确认</span>。提示“已开启进入密码”。</li>
+  <li>之后打开 QRDesk 时显示解锁页“请输入进入密码”，输入后点 <span class="ui">解锁</span>（或按 <kbd>Enter</kbd>）。</li>
+</ol>
+<ul>
+  <li><b>只保护本机的 QRDesk 界面</b>：别人照样可以按原有规则连进本机，被控端提示窗照常弹出。</li>
+  <li><b>解锁一直有效，直到完全退出 QRDesk</b>：关闭主窗口只是隐藏，不算退出，再打开不用重新输入。macOS 上用 <kbd>⌘</kbd><kbd>Q</kbd> 退出后才需要重新输入；Windows 上用托盘菜单的 <span class="ui">退出</span>（<a href="#s2-6">2.6</a>）。离开电脑时请锁屏。</li>
+  <li>输错会提示“密码错误，还可尝试 N 次”；<b>连续输错 5 次锁定 10 分钟</b>（“连续输错次数过多，请在 … 后重试”），重启应用也不会解除。</li>
+  <li>未解锁时点开的 <code>qrdesk://</code> 连接链接，会等解锁后自动打开。</li>
+  <li>点开 <code>qrdesk://</code> 链接时，QRDesk 会先显示对方的 ID 和服务器并询问是否连接。只有信任链接的来源时才点“连接”。</li>
+  <li><span class="ui">修改进入密码</span> 和关闭（取消勾选）都要先输入 <span class="ui">当前进入密码</span>，输错同样计入锁定次数。</li>
+  <li>“进入密码只以加盐哈希的形式保存在本机，不会发送到服务器。忘记后无法找回，只能删除本机的本地配置。”方法见 <a href="#s11">第 11 章</a>。</li>
+  <li>它不是加密：设备列表、登录状态等配置照旧保存在本机，能修改本用户配置文件的人可以去掉它。</li>
+</ul>
+
+<h3 id="s8-6">8.6 更新</h3>
+<figure>
+<img src="../img/settings-update.png" alt="设置 › 更新页：版本 1.0.0 (build 39)、构建日期、项目主页链接；软件更新卡片：当前版本、渠道“-”、两个复选框、检查更新按钮">
+<figcaption>图 31　设置 › 更新</figcaption>
+</figure>
+<p>上方显示 <span class="ui">版本</span>、<span class="ui">构建日期</span> 和项目主页链接。下方 <span class="ui">软件更新</span> 卡片：</p>
+<table>
+  <tr><th>项</th><th>作用</th><th>建议</th></tr>
+  <tr><td><span class="ui">当前版本</span>、<span class="ui">渠道</span>（<span class="ui">正式</span> / <span class="ui">测试</span>）、<span class="ui">发布日期</span></td><td>本机所在的更新渠道由管理员在服务器上指定。还不知道本机渠道时显示为“-”；发布日期只在有新版本时显示</td><td>—</td></tr>
+  <tr><td><span class="ui">有新版本时在主界面提示</span></td><td>有新版本时在首页和导航栏提示。默认开</td><td>开启</td></tr>
+  <tr><td><span class="ui">无人值守时自动安装（每天 02:00–05:00，且没有远程会话时）</span></td><td>只在这个时间窗口内安装；窗口内一直有会话时推迟到下一晚。默认关</td><td>无人值守的电脑建议开启</td></tr>
+  <tr><td><span class="ui">检查更新</span></td><td>立即向服务器询问并打开更新对话框</td><td>—</td></tr>
+</table>
+<p>更新不可用时，卡片会说明原因并提供 <span class="ui">重试</span>，详见 <a href="#s10">第 10 章</a>。</p>
+
+<h3 id="s8-7">8.7 关于</h3>
+<p><span class="ui">关于 QRDesk</span> 卡片显示 <span class="ui">版本</span>、<span class="ui">构建日期</span>、<span class="ui">指纹</span>（本机的连接指纹，对方可在标签页提示里核对）、<span class="ui">ID</span>、<span class="ui">配套服务端</span>（服务端版本和服务器地址，如“QRDeskServer 1.0.0 · rd.example.com”；版本要等连上服务器后才显示），以及：</p>
+<ul>
+  <li><span class="ui">网站</span>：项目主页；</li>
+  <li><span class="ui">复制诊断信息</span>：把版本、系统、ID、服务器地址、连接状态和网络选项复制到剪贴板，发给管理员排查问题用。<b>不含 Key、密码和登录令牌</b>；</li>
+  <li>底部蓝色横幅是许可说明：本软件基于 RustDesk 开源版，按 AGPL-3.0 发布。</li>
+</ul>
+<figure>
+<img src="../img/settings-about.png" alt="设置 › 关于页：关于 QRDesk 卡片（版本、构建日期、指纹、ID、网站、复制诊断信息），底部蓝色许可说明横幅">
+<figcaption>图 32　设置 › 关于</figcaption>
+</figure>
+
+<!-- ================================================================ 9 -->
+<h3 id="s8-8">8.8 AI 助手（MCP）</h3>
+<p>本机的 AI 助手（支持 MCP 的程序，如桌面 AI 助手、编程助手）可以通过 QRDesk 查看和操作<b>你已经打开的</b>远程会话。功能默认关闭，所有通信只在本机进行，不开网络端口。</p>
+<div class="warn"><b>先了解</b>　AI 看到的画面会发送给你使用的 AI 服务。AI 可能误操作，建议先在测试机上使用，重要操作时留在旁边。远程画面上的文字也可能诱导 AI 做你没有要求的事。</div>
+<ol class="steps">
+  <li>在 <span class="ui">设置</span> › <span class="ui">远程控制</span> › <span class="ui">AI 助手（MCP）</span> 里勾选 <span class="ui">允许本机的 AI 助手接入 QRDesk</span>，点 <span class="ui">复制配置</span>，粘贴到 AI 程序的 MCP 配置里，然后重新启动那个程序。</li>
+  <li>照常连接远程电脑，让会话窗口开着，再请 AI 操作它。</li>
+  <li>主窗口会问是否允许这个程序接入：<span class="ui">拒绝</span>、<span class="ui">允许本次</span>；能确认来源的程序还有 <span class="ui">允许到退出 QRDesk 为止</span>。显示的程序名称仅供参考。</li>
+  <li>会话窗口会再问是否允许它操作这台电脑。点 <span class="ui">允许</span> 后，窗口上方出现橙色的“AI 正在操作”条。这个批准只对询问里写的那个 AI 程序有效，不会顺带放行另一个程序。回答之前，你在会话窗口里按的键不会发给对方。</li>
+</ol>
+<figure><img src="../img/mcp-screenshot.png" alt="AI 用 screenshot 工具取得的远程画面"><figcaption>图 33　AI 通过 <code>screenshot</code> 工具看到的远程画面（对方为 Windows，图片按要求缩到 1920 像素宽）</figcaption></figure>
+<table>
+  <tr><th>情况</th><th>说明</th></tr>
+  <tr><td>停止</td><td>点橙色条上的 <span class="ui">停止</span>；或在会话窗口里按住 <kbd>Esc</kbd> 一秒；或用托盘菜单、设置里的 <span class="ui">停止所有 AI 操作</span>。关闭会话窗口也会停止。</td></tr>
+  <tr><td>QRDesk 被进入密码锁住</td><td>不弹接入询问，也不把窗口提到最前；你解锁后马上会看到询问。锁住期间无法批准。</td></tr>
+  <tr><td>你自己动手时</td><td>你在会话窗口里移动鼠标或按键，AI 会让开，等你停手约 2 秒后才能继续。</td></tr>
+  <tr><td>断线</td><td>60 秒内自动连回同一台电脑，批准继续有效；超时，或你自己点了重新连接，需要重新批准。用“IP 直接访问”的明文连接无法确认是不是同一台电脑，断线后总要重新批准。</td></tr>
+  <tr><td>对方在登录界面</td><td>AI 看不到画面，也不能操作。请你登录，之后 AI 会继续。<b>锁屏</b>界面没有这个保护：需要输入密码时请先停止 AI，自己输入。</td></tr>
+  <tr><td>查看做了什么</td><td>点橙色条上的箭头，显示最近 20 个动作。输入的文字只记字数，不记内容。</td></tr>
+  <tr><td>结束以后</td><td>AI 断开不会结束远程会话，也不会锁定对方电脑。用完请关闭会话窗口。</td></tr>
+</table>
+<p><b>对方能看到什么</b>：对方的连接提示窗里会显示“对方的 AI 助手正在操作”，开始和结束记入服务器的安全告警。对方可以在 <span class="ui">设置</span> › <span class="ui">本机被控</span> 里取消勾选 <span class="ui">允许对方用 AI 助手操作本机</span>。这个标记由控制方的 QRDesk 如实上报，是提示，不是防护手段；对方是旧版时不显示、不记录，批准时会提醒你。</p>
+<p><b>连不上时</b>：确认 QRDesk 主窗口开着、开关已打开；QRDesk 升级后，重新打开主窗口，并在 AI 程序里重启这个 MCP 连接。在 Linux 上，以 snap 或 Flatpak 方式安装的 AI 程序与系统隔离，无法接入，请改用 deb 等普通方式安装的版本。</p>
+
+<h2 id="s9">9. 网络与连接质量</h2>
+
+<h3 id="s9-1">9.1 直连与中继</h3>
+<p>画面数据有两种走法：</p>
+<ul>
+  <li><b>直连</b>：两台电脑之间直接传输，延迟低，不占服务器带宽。同一局域网、同一 VPN 里，或网络条件允许打洞时可以直连。</li>
+  <li><b>中继</b>：经服务器的中继转发。任何网络环境下都能连上，但多绕一段路，速度受服务器带宽限制。</li>
+</ul>
+<p>经服务器建立的直连和中继，画面都是端到端加密的（局域网模式的加密连接也是）；只有 <a href="#s4-9">4.9</a> 的 IP 直接访问不加密。QRDesk 界面里用四个词描述路径：</p>
+<table>
+  <tr><th>路径</th><th>含义</th></tr>
+  <tr><td><span class="ui">内网</span></td><td>经私网地址直连：同一局域网，或经 VPN 等可路由的内网</td></tr>
+  <tr><td><span class="ui">直连</span></td><td>经公网地址直连（打洞成功）</td></tr>
+  <tr><td><span class="ui">IPv6 直连</span></td><td>双方都有公网 IPv6 时经 IPv6 直连，即使 IPv4 只能走中继</td></tr>
+  <tr><td><span class="ui">中继</span></td><td>经服务器中继转发</td></tr>
+</table>
+<figure>
+<svg viewBox="0 0 760 250" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13">
+  <rect x="20" y="95" width="140" height="60" rx="10" fill="#E8F0FE" stroke="#1A66E0" stroke-width="2"/>
+  <text x="90" y="130" text-anchor="middle" font-weight="700" fill="#1d2330">主控端</text>
+  <rect x="600" y="95" width="140" height="60" rx="10" fill="#E8F0FE" stroke="#1A66E0" stroke-width="2"/>
+  <text x="670" y="130" text-anchor="middle" font-weight="700" fill="#1d2330">被控端</text>
+  <rect x="310" y="185" width="140" height="50" rx="10" fill="#fff" stroke="#9aa3b2" stroke-width="2"/>
+  <text x="380" y="215" text-anchor="middle" fill="#1d2330">服务器的中继</text>
+  <path d="M160 105 Q380 20 600 105" fill="none" stroke="#1A66E0" stroke-width="3"/>
+  <text x="380" y="52" text-anchor="middle" fill="#1A66E0" font-weight="600">内网 / 直连 / IPv6 直连（优先）</text>
+  <line x1="160" y1="145" x2="310" y2="205" stroke="#9aa3b2" stroke-width="3" stroke-dasharray="7 5"/>
+  <line x1="450" y1="205" x2="600" y2="145" stroke="#9aa3b2" stroke-width="3" stroke-dasharray="7 5"/>
+  <text x="200" y="196" fill="#5d6676">中继（直连不通时）</text>
+  <text x="380" y="120" text-anchor="middle" fill="#5d6676" font-size="12">会话中发现更好的路径，会无缝切过去</text>
+</svg>
+<figcaption>图 34　直连与中继</figcaption>
+</figure>
+<p>服务器可能有不止一台中继。需要走中继时用哪一台是自动决定的：QRDesk 在后台定期测量本机到每台中继的速度，服务器挑两台电脑加起来最快的一台；这台连不上、或 30 秒内没能和对方配上对时，自动换下一台。你不需要手动选择。想看本机到各台中继的情况，在 <span class="ui">设置 › 网络</span> 点 <span class="ui">测试连接</span>（<a href="#s2-5">2.5</a>）。</p>
+
+<h4>备用 ID 服务器</h4>
+<p>管理员配置了备用 ID 服务器时（<a href="#s8-4">8.4</a>），QRDesk 同时向主服务器和备用服务器登记本机。按 ID 连接时先试主服务器，3 秒内连不上就改试备用服务器；登录、我的设备等账号功能在主服务器连不上时也自动改用备用服务器，不需要重新登录，主服务器恢复后约 1 分钟内自动切回。主服务器停机期间，在备用服务器上不能修改账号密码（会提示到主服务器上改），也不会收到新版本。对方的 QRDesk 版本较早、不认识备用服务器时，主服务器停机期间连不到它。</p>
+
+<h3 id="s9-2">9.2 连接路径自适应</h3>
+<p>连接方式为 <span class="ui">自动</span> 时，QRDesk 这样选路：</p>
+<ol class="steps">
+  <li><b>先连上</b>：用最快能连通的路径开始会话，通常不到一秒就出画面，不会为了测速而让你等。</li>
+  <li><b>后台择优</b>：会话开始后，QRDesk 在后台测量对方的其他地址（例如同一局域网或 VPN 里的私网地址）。会话走中继时，或本机网络变化后，还会在会话中重新尝试打洞直连（经公网 IPv4，或两端都有公网 IPv6 时经 IPv6），能通就切过去；<span class="ui">设置 › 网络 › 高级</span> 里的打洞选项照样生效。</li>
+  <li><b>无缝切换</b>：发现明显更好的路径，就在会话中途切过去，不断线、不重新登录。各方面打平时优先直连。切换时画面上可能提示“已切换到内网”等。</li>
+  <li><b>变差就切回</b>：切过去后 15 秒内如果明显变差，自动切回原路径，并在 24 小时内不再选那个地址。</li>
+  <li><b>记住结论</b>：下次在同一网络环境下连同一台设备时，参考上次的结论。</li>
+</ol>
+<p>本机网络变化（换 Wi-Fi、VPN 连上或断开）时，会话有备用路径就直接续接；没有时，画面停住几秒（2.5 秒，启用了路径切换的会话为 6 秒）后自动重连并重新选路。这些都需要两端都是支持此功能的版本；与较旧版本连接时按普通方式工作。</p>
+
+<h3 id="s9-3">9.3 怎么看当前走的是哪条路</h3>
+<ul>
+  <li><b>会话中</b>：看工具栏连接状态按钮上的路径（如“直连”“中继”），或点它打开连接面板看 <span class="ui">路径</span>。</li>
+  <li><b>标签页</b>：悬停在标签页的小图标上，显示“加密直连”或“加密中继连接”等。</li>
+  <li><b>连接之前</b>：在“我的设备”卡片上看“上次直连 · 12 ms”这样的小字，或列表视图的 <span class="ui">上次连接</span> 列。</li>
+</ul>
+
+<h3 id="s9-4">9.4 慢的时候怎么办</h3>
+<ol class="steps">
+  <li><b>看连接状态</b>：点开连接面板，看标题下面写的原因、延迟多少、走的是不是中继。</li>
+  <li><b>降低画质</b>：<span class="ui">画质</span> 菜单选 <span class="ui">速度最优化</span>，确认 <span class="ui">允许自动降低分辨率</span> 已勾选；关闭 <span class="ui">真彩模式（4:4:4）</span>。</li>
+  <li><b>缩小画面</b>：<span class="ui">显示 › 适应窗口</span> 并把窗口缩小，或在 <span class="ui">分辨率</span> 里给对方选较低的分辨率；对方多屏时只看一块。</li>
+  <li><b>让被控端省带宽</b>：被控端开启 <span class="ui">接受会话时移除桌面壁纸</span>、<span class="ui">自适应码率</span>。</li>
+  <li><b>换编码</b>：<span class="ui">画质 › 编解码</span> 换一种试试（如 H264 / H265 硬件编码通常更省资源）。</li>
+  <li><b>走中继时</b>：同一局域网或 VPN 里却显示“中继”，等几秒看是否自动切到内网；仍不行可试 <span class="ui">设置 › 网络 › 高级</span> 里的 <span class="ui">启用 UDP 打洞</span>，或请管理员检查防火墙。</li>
+  <li><b>画面卡住</b>：<span class="ui">会话 › 刷新画面</span>；还不行就断开重连。</li>
+  <li><b>反馈问题</b>：<span class="ui">设置 › 关于 › 复制诊断信息</span>，连同问题发生的时间一起发给管理员。</li>
+</ol>
+
+<!-- ================================================================ 10 -->
+<h2 id="s10">10. 自动更新</h2>
+<p>QRDesk 的新版本由你们的服务器分发，安装包经过签名校验，被篡改的安装包不会被安装。</p>
+<h4>怎么知道有新版本</h4>
+<ul>
+  <li>QRDesk 打开时会检查一次；之后服务器发布了新版本，会在与本机保持联系时通知它（通常几分钟内出现提示）。</li>
+  <li>有新版本时：导航栏出现蓝色的 <span class="ui">新版本 b…</span> 按钮；首页出现横幅“发现新版本 1.0.0 (40)”之类的文字和 <span class="ui">查看并更新</span> 按钮。（需开启 <span class="ui">有新版本时在主界面提示</span>。）</li>
+  <li>也可以随时到 <span class="ui">设置 › 更新</span> 点 <span class="ui">检查更新</span>。</li>
+</ul>
+<h4>更新对话框</h4>
+<p>对话框显示 <span class="ui">当前版本</span>、<span class="ui">新版本</span>、渠道和发布日期、更新说明，以及提醒：“更新会关闭所有远程会话窗口，并重启 QRDesk。新版本若无法连上服务器，会在 5 分钟内自动恢复旧版本。”按钮：</p>
+<table>
+  <tr><th>按钮</th><th>作用</th></tr>
+  <tr><td><span class="ui">立即更新</span></td><td>开始下载并安装，进度依次显示“正在下载… N%”“已下载，等待当前远程会话结束后安装”“正在安装，QRDesk 即将重启…”</td></tr>
+  <tr><td><span class="ui">稍后</span>（没有新版本时是 <span class="ui">关闭</span>）</td><td>关闭对话框，下次再说</td></tr>
+  <tr><td><span class="ui">跳过此版本</span></td><td>有新版本时出现：不再提示这个版本</td></tr>
+  <tr><td><span class="ui">启动服务并更新</span></td><td>Windows 上服务被停止时出现：启动服务后自动继续更新</td></tr>
+  <tr><td><span class="ui">检查更新</span></td><td>没有新版本时出现</td></tr>
+</table>
+<div class="note"><b>注意</b>有远程会话（别人连着你）时，下载完成后会等会话结束才安装。</div>
+<h4>自动安装</h4>
+<p>勾选 <span class="ui">无人值守时自动安装（每天 02:00–05:00，且没有远程会话时）</span> 后，电脑会在本地时间凌晨 2 点到 5 点之间、没有会话时自动安装，适合无人值守的电脑。到 5 点仍有会话时不算失败，推迟到下一晚再装。</p>
+<h4>给自己的其他设备升级</h4>
+<p>登录后，本账号设备版本落后时，卡片上显示 <span class="ui">可升级</span>。在设备卡片“⋯”菜单（或远程会话的 <span class="ui">会话</span> 菜单）里点 <span class="ui">升级此设备（旧 → 新）</span>，对话框显示 <span class="ui">当前运行</span>、<span class="ui">服务器最新</span>、<span class="ui">上次升级</span>，点 <span class="ui">立即升级</span> 并确认后：“已下发。设备会在空闲（没有远程会话）时下载并安装，期间会断开一次。”</p>
+<h4>渠道</h4>
+<p>更新渠道分 <span class="ui">正式</span> 和 <span class="ui">测试</span>，由管理员在服务器上为每台设备指定。设备第一次检查更新时记住服务器给的渠道：正式渠道的设备只接受正式版，测试渠道的设备正式版和测试版都接受。记住之后，服务器那边再改也不会生效，只能在这台电脑上本地修改。想参加测试请联系管理员。</p>
+<h4>更新不可用或失败</h4>
+<table>
+  <tr><th>提示</th><th>原因与处理</th></tr>
+  <tr><td>这是便携版，不能自动更新，请下载安装包。</td><td>便携版不支持自动更新。改用安装版，或手动下载新的便携版</td></tr>
+  <tr><td>服务未运行，本机无法自动更新。启动服务后会自动继续更新，也可以手动安装更新包。</td><td>点 <span class="ui">启动服务并更新</span>，或到 <span class="ui">设置 › 常规 › 服务</span> 启动</td></tr>
+  <tr><td>软件更新不可用：没有配置自建服务器</td><td>先完成服务器设置（<a href="#s2-5">2.5</a>）</td></tr>
+  <tr><td>软件更新不可用：服务器不是 QRDeskServer，或暂时连不上</td><td>检查网络后点 <span class="ui">重试</span></td></tr>
+  <tr><td>软件更新不可用：服务器未开启版本分发</td><td>联系管理员</td></tr>
+  <tr><td>软件更新不可用：QRDesk 后台服务没有响应</td><td>重启 QRDesk 或电脑后点 <span class="ui">重试</span></td></tr>
+  <tr><td>更新失败</td><td>失败后一天内不会自动重试。可以在 <span class="ui">设置 › 更新</span> 手动点 <span class="ui">检查更新</span> 再试；仍失败时把诊断信息发给管理员</td></tr>
+  <tr><td>更新后又回到了旧版本</td><td>新版本 5 分钟内没能正常连上服务器，已自动回滚。请联系管理员</td></tr>
+</table>
+
+<!-- ================================================================ 11 -->
+<h2 id="s11">11. 常见问题与故障排除</h2>
+<table>
+  <tr><th>现象</th><th>检查与处理</th></tr>
+  <tr><td>状态栏一直“未就绪，请检查网络连接”</td><td>确认本机能上网；<span class="ui">设置 › 网络 › 测试连接</span> 看哪一项失败（<a href="#s2-5">2.5</a> 的原因表）；所在网络屏蔽 UDP 时试 <span class="ui">禁用 UDP</span>；校准本机时间</td></tr>
+  <tr><td>状态栏“服务未运行”</td><td>点 <span class="ui">启动服务</span>，或 <span class="ui">设置 › 常规 › 服务 › 启动</span></td></tr>
+  <tr><td>对方显示离线，连不上</td><td>对方电脑是否开机、联网、QRDesk 服务是否在运行；可以试 <span class="ui">远程唤醒</span></td></tr>
+  <tr><td>同账号却仍要密码</td><td>两台电脑是否都登录了同一个账号（看导航栏底部的账号名）；对方是否设成了 <span class="ui">只允许点击访问</span>；在对方电脑上退出再重新登录一次；仍不行联系管理员</td></tr>
+  <tr><td>提示密码错误</td><td>一次性密码可能已刷新，请对方再看一次首页；固定密码区分大小写</td></tr>
+  <tr><td>连上了但是黑屏</td><td>被控端是 Mac：检查 <span class="ui">屏幕录制</span> 权限（<a href="#s2-3">2.3</a>）；对方处于锁屏或休眠时会提示“暂时无法显示画面”，稍等自动恢复；被控端 Windows 正被别人用系统自带远程桌面登录时会提示“对方正通过远程桌面登录，画面可能无法采集”</td></tr>
+  <tr><td>能看不能操作</td><td>被控端是 Mac：检查 <span class="ui">辅助功能</span> 权限；被控端提示窗里 <span class="ui">允许控制键盘/鼠标</span> 是否开着；你是否处于 <span class="ui">浏览模式</span>（<span class="ui">输入</span> 菜单）；对方 Windows 弹出管理员权限窗口时用 <span class="ui">请求提权</span></td></tr>
+  <tr><td>我的快捷键传不到对方</td><td>本机是 Mac：授予 <span class="ui">输入监控</span> 权限后重启 QRDesk；在 <span class="ui">输入</span> 菜单换一种键盘模式或输入源</td></tr>
+  <tr><td>同一局域网却一直走中继</td><td>等几秒看是否自动切到内网；对方防火墙可能挡住了直连；<span class="ui">连接方式</span> 是否被设成了 <span class="ui">总是中继</span></td></tr>
+  <tr><td>换了 Wi-Fi 或 VPN 后会话卡住</td><td>通常几秒内会自动续接或重连；没有恢复时手动断开重连</td></tr>
+  <tr><td>在一台远程设备上复制的内容粘贴不到另一台</td><td><span class="ui">仅在本账号的远程设备之间共享剪贴板</span> 是否开着；本机是否已登录、两台是否都属于本账号；内容是否超过 8 MB；是否勾了 <span class="ui">禁用剪贴板</span> 或处于浏览模式；被控端是否允许剪贴板。文件不在此列</td></tr>
+  <tr><td>设备卡片显示“不可唤醒”</td><td>见 <a href="#s4-5">4.5</a></td></tr>
+  <tr><td>唤醒后“3 分钟内没有上线”</td><td>唤醒包已发出：检查目标电脑的网络唤醒设置、网线和电源；有些电脑完全断电后不响应唤醒</td></tr>
+  <tr><td>被控端提示窗不见了</td><td>授权后它会自动让开：托盘图标看得见时隐藏到图标，否则 macOS 最小化到 Dock，Windows 和 Linux 收成贴边小条（<a href="#s7-4">7.4</a>）</td></tr>
+  <tr><td>忘记进入密码</td><td>完全退出 QRDesk（macOS 用 <kbd>⌘</kbd><kbd>Q</kbd>；Windows 用托盘菜单的 <span class="ui">退出</span>；没有托盘图标时注销再登录或重启电脑，且先不要打开主窗口），删除用户配置目录（<a href="#s12-3">12.3</a>）下的 <code>QRDesk_applock.json</code> 这一个文件，再打开 QRDesk 即可，其他设置保留。服务器上没有任何记录，管理员也无法重置</td></tr>
+  <tr><td>连续输错进入密码被锁</td><td>等 10 分钟；重启应用不会解除</td></tr>
+  <tr><td>忘记账号密码</td><td>请管理员重置</td></tr>
+  <tr><td>测试连接提示“服务器证书绑定的是另一个 Key”</td><td>Key 填错了，或服务器地址填错了。向管理员重新要 Key，完整复制后在 <span class="ui">设置 › 网络 › ID/中继服务器</span> 里改好再测试（<a href="#s2-5">2.5</a>）</td></tr>
+  <tr><td>登录提示“本机时间不准”</td><td>打开系统的自动校时</td></tr>
+  <tr><td>连接时提示“未配置服务端 Key，请在 ID/中继服务器设置中填写服务器的 Key。”</td><td>经服务器连接必须有 Key：向管理员要 Key，填进 <span class="ui">设置 › 网络 › ID/中继服务器</span></td></tr>
+  <tr><td>经服务器连接时提示“无法验证远程设备的密钥，此连接不会端到端加密……”</td><td>默认按钮是断开，建议断开。对方刚重装时稍等片刻再试；反复出现请告诉管理员</td></tr>
+  <tr><td>按 IP 连接时提示“非安全连接 …… 连接内容不加密”</td><td>这是 IP 直接访问（明文）的正常提示，见 <a href="#s4-9">4.9</a>；能用加密的局域网连接时请改用它（<a href="#s4-8">4.8</a>）</td></tr>
+  <tr><td>按 IP 连接提示“无法连接 &lt;地址&gt;……”</td><td>提示里提到“允许 IP 直接访问”时按 <a href="#s4-9">4.9</a> 的表格排查；提到“局域网连接”和端口 21121 时按 <a href="#s4-8">4.8</a> 排查</td></tr>
+  <tr><td>提示“ID 为 … 的设备出示的密钥与第一次连接时不同，已拒绝连接”</td><td>对方重装过：在 <span class="ui">设置 › 远程控制 › 局域网设备</span> 里 <span class="ui">忘记</span> 它，再连接并核对新指纹；对方没重装：不要继续，告诉管理员（<a href="#s4-8">4.8</a>）</td></tr>
+  <tr><td>服务器停机，按 ID 连不上同一办公室的电脑</td><td>出现“要改为通过局域网直接连接吗？”时点 <span class="ui">通过局域网连接</span>；或在“局域网”页直接连接带 <span class="ui">加密局域网</span> 标签的设备（对方须接受加密局域网连接）。管理员配置了备用 ID 服务器时，QRDesk 会自动改用备用服务器（<a href="#s9-1">9.1</a>）</td></tr>
+  <tr><td>不提示新版本</td><td>是否开启了 <span class="ui">有新版本时在主界面提示</span>；是否便携版；本机渠道（<span class="ui">设置 › 更新</span>）；点 <span class="ui">检查更新</span>；仍没有请联系管理员</td></tr>
+  <tr><td>Mac 远程重启后再也连不上</td><td>开了 FileVault 的 Mac 普通重启后停在开机解锁界面：它开了“远程登录”、你又在同一局域网时，连接它会弹出 <span class="ui">解锁 FileVault</span>（<a href="#s5-10">5.10</a>）；否则需要有人到现场输入密码。以后请用 <span class="ui">安全重启（推荐）</span></td></tr>
+  <tr><td>要把问题报给管理员</td><td><span class="ui">设置 › 关于 › 复制诊断信息</span>，加上发生时间、对方 ID；管理员可能还会要两端的日志（<a href="#s12-3">12.3</a>）</td></tr>
+</table>
+
+<!-- ================================================================ 12 -->
+<h2 id="s12">12. 附录</h2>
+
+<h3 id="s12-1">12.1 快捷键与鼠标操作</h3>
+<table>
+  <tr><th>操作</th><th>Windows</th><th>macOS</th></tr>
+  <tr><td>远程会话中收起 / 展开工具栏（不会发给对方）</td><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd></td><td><kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd></td></tr>
+  <tr><td>退出相对鼠标模式</td><td><kbd>Ctrl</kbd>+<kbd>Alt</kbd></td><td><kbd>⌘</kbd>+<kbd>G</kbd></td></tr>
+  <tr><td>向对方发送 Ctrl+Alt+Del</td><td colspan="2"><span class="ui">输入 › 插入 Ctrl + Alt + Del</span></td></tr>
+  <tr><td>退出 QRDesk 主程序</td><td>托盘菜单 › <span class="ui">退出</span>（<a href="#s2-6">2.6</a>）</td><td><kbd>⌘</kbd>+<kbd>Q</kbd></td></tr>
+  <tr><td>修改设备名称时保存 / 取消</td><td colspan="2"><kbd>Enter</kbd> / <kbd>Esc</kbd></td></tr>
+  <tr><td>进入密码解锁</td><td colspan="2">输入密码后 <kbd>Enter</kbd></td></tr>
+  <tr><td>复制本机 ID 或一次性密码</td><td colspan="2">在首页双击 ID 或密码</td></tr>
+  <tr><td>连接“最近访问过 / 收藏 / 局域网”里的设备</td><td colspan="2">双击设备卡片</td></tr>
+  <tr><td>标签页菜单</td><td colspan="2">右键点远程窗口的标签页</td></tr>
+</table>
+
+<h3 id="s12-2">12.2 术语表</h3>
+<table>
+  <tr><th>术语</th><th>解释</th></tr>
+  <tr><td>主控端</td><td>发起连接、控制别人的一方</td></tr>
+  <tr><td>被控端</td><td>被连接、被控制的一方</td></tr>
+  <tr><td>ID</td><td>每台设备的编号（通常是一串数字），连接时输入</td></tr>
+  <tr><td>一次性密码</td><td>首页显示的随机密码，可随时刷新</td></tr>
+  <tr><td>固定密码</td><td>在设置里设定的长期密码，用于无人值守</td></tr>
+  <tr><td>进入密码</td><td>打开本机 QRDesk 时要输入的本地密码，不影响别人连你</td></tr>
+  <tr><td>同账号免密</td><td>登录同一账号的设备之间连接无需密码</td></tr>
+  <tr><td>服务器 / ID 服务器</td><td>帮助设备互相找到对方的服务器（QRDeskServer）</td></tr>
+  <tr><td>中继</td><td>直连不通时转发画面数据的服务器组件（QRDeskRelay）；可以有多台，自动选用（<a href="#s9-1">9.1</a>）</td></tr>
+  <tr><td>Key（服务器公钥）</td><td>用来确认连的是真正的服务器，由管理员提供；服务器地址填 IP 地址时必须填</td></tr>
+  <tr><td>直连 / 内网 / IPv6 直连</td><td>不经服务器、两台设备直接传输的路径（<a href="#s9-1">9.1</a>）</td></tr>
+  <tr><td>打洞</td><td>让两台处在不同路由器后面的电脑建立直连的技术</td></tr>
+  <tr><td>被控端提示窗</td><td>被控端屏幕上显示连接情况的“远程连接”窗口，有连接时不能关闭</td></tr>
+  <tr><td>隐私模式 / 隐私屏</td><td>让被控端屏幕变黑或显示提示文字，旁人看不到远程操作</td></tr>
+  <tr><td>浏览模式 / 观看</td><td>只看不操作</td></tr>
+  <tr><td>服务</td><td>在后台运行、让电脑随时可被连接的系统服务</td></tr>
+  <tr><td>安装版 / 便携版</td><td>Windows 上装进系统的版本 / 解压即用的版本（<a href="#s2-4">2.4</a>）</td></tr>
+  <tr><td>渠道</td><td>更新的分组：正式、测试</td></tr>
+  <tr><td>网络唤醒（Wake-on-LAN）</td><td>通过网络发送“魔术包”让关机的电脑开机</td></tr>
+  <tr><td>FileVault</td><td>macOS 的磁盘加密；开启后重启要先在开机界面输入密码</td></tr>
+  <tr><td>指纹</td><td>本机连接密钥的指纹，显示在 <span class="ui">设置 › 关于</span>；首次加密局域网连接时用来核对对方没有被冒充</td></tr>
+  <tr><td>局域网模式</td><td>不使用服务器、只在局域网里按 IP 加密连接的工作方式（<a href="#s4-8">4.8</a>）</td></tr>
+  <tr><td>IP 直接访问</td><td>按 IP 直接连到对方 21118 端口的明文连接，默认关闭（<a href="#s4-9">4.9</a>）</td></tr>
+  <tr><td>备用 ID 服务器</td><td>主服务器连不上时自动改用的第二台服务器，Key 与主服务器相同（<a href="#s9-1">9.1</a>）</td></tr>
+  <tr><td>编解码</td><td>压缩画面的方式，如 VP9、H264、AV1</td></tr>
+  <tr><td>帧率（fps）</td><td>每秒画面数，越高越流畅</td></tr>
+</table>
+
+<h3 id="s12-3">12.3 文件与日志位置</h3>
+<p>排查问题时管理员可能会要这些文件。</p>
+<table>
+  <tr><th>项</th><th>macOS</th><th>Windows</th><th>Linux</th></tr>
+  <tr><td>程序</td><td><code>/Applications/QRDesk.app</code></td><td><code>C:\Program Files\QRDesk</code></td><td><code>/usr/share/qrdesk/</code></td></tr>
+  <tr><td>用户配置目录</td><td><code>~/Library/Preferences/com.quickremotedesk.QRDesk/</code></td><td><code>%APPDATA%\QRDesk\config\</code></td><td><code>~/.config/qrdesk/</code></td></tr>
+  <tr><td>进入密码文件</td><td colspan="3">用户配置目录下的 <code>QRDesk_applock.json</code></td></tr>
+  <tr><td>已核对指纹的局域网设备</td><td colspan="3">用户配置目录下的 <code>qrd_lan_pins.json</code>（用 <span class="ui">设置 › 远程控制 › 局域网设备 › 忘记</span> 管理，不要手工修改）</td></tr>
+  <tr><td>日志：主窗口与发起的会话（主控端）</td><td><code>~/Library/Logs/QRDesk/</code></td><td><code>%APPDATA%\QRDesk\log\</code></td><td><code>~/.local/share/logs/QRDesk/</code></td></tr>
+  <tr><td>日志：被控进程（被控端）</td><td><code>~/Library/Logs/QRDesk/server/</code></td><td><code>C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\QRDesk\log\server\</code>（需管理员权限读取）</td><td><code>~/.local/share/logs/QRDesk/server/</code></td></tr>
+</table>
+<p>macOS 上 <code>~</code> 指你的用户文件夹，可在 Finder 里用“前往 › 前往文件夹…”打开上述路径；Windows 上把路径粘贴到资源管理器地址栏即可。日志每天一个文件，保留 31 份。</p>
+<p>卸载：Windows 在“设置 › 应用”里卸载 QRDesk；macOS 先在 <span class="ui">设置 › 常规 › 服务</span> 点 <span class="ui">停止</span>（输入管理员密码，卸载系统服务），再退出 QRDesk，把 <code>QRDesk.app</code> 移到废纸篓（需要时再删除上表的配置与日志目录）；Ubuntu 执行 <code>sudo apt remove qrdesk</code>。</p>
+
+<footer>
+QRDesk 用户手册 · 版本 1.0.0（build 70，即 GitHub 发布版 v1.0.6）· 2026-12<br>
+QuickRemoteDesk 基于 RustDesk 开源版修改，按 AGPL-3.0 发布；与 RustDesk 官方无关联。服务器的安装、配置与维护见《安装与维护指南》。
+</footer>
+
+</main>
+</body>
+</html>

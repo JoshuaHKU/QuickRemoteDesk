@@ -900,8 +900,18 @@ pub fn lock_screen() {
 /// silent auto-update thread.
 pub fn start_os_service() {
     log::info!("Username: {}", crate::username());
+    if let Err(e) = std::thread::Builder::new()
+        .name("qrd-login-handover".into())
+        .spawn(start_desktop_agent_on_login)
+    {
+        log::error!("login hand-over: cannot start the watcher: {e}");
+    }
     // Silent auto-update — runs as root via LaunchDaemon, no osascript dialog needed
     crate::updater::start_auto_update_macos();
+    // Doc 53: the session broker owns the network side of remote sessions.
+    if crate::qrd_broker::enabled() {
+        crate::qrd_broker::start();
+    }
     if let Err(err) = crate::ipc::start("_service") {
         log::error!("Failed to start ipc_service: {}", err);
     }
@@ -963,6 +973,170 @@ pub fn start_os_service() {
         }
         log::info!("Exit");
     */
+}
+
+// ---------------------------------------------------------------------------
+// 1.0 b61 (doc 52): no gap in remote access when someone logs in.
+//
+// At the login window `--server` runs as root from the LaunchAgent's
+// LoginWindow session. When a user logs in, launchd ends it at once, but it
+// may hold back the same agent in the user's Aqua session for about a minute
+// ("pending spawn, domain in on-demand-only mode", seen 2026-12-18 after a
+// power cut): the computer could not be reached right after logging in, and a
+// session that typed the password at the login window dropped with no
+// QRDesk to reconnect to. Two halves close the gap:
+//   * the root service watches the console user and starts the user's agent
+//     with `launchctl kickstart` as soon as somebody logs in;
+//   * the login-window `--server` answers SIGTERM by telling its controllers
+//     (QrdSessionSwitch, b63) to keep the window and reconnect with a
+//     hand-over ticket, then leaves. Waiting for the desktop side is no use:
+//     launchd ends it about 5 s after the SIGTERM, and the user's agent
+//     cannot start before the desktop shows (measured 2026-12-18: SIGTERM at
+//     +0.3 s, desktop at +7.1 s, agent at +8.7 s).
+// ---------------------------------------------------------------------------
+
+/// How long the controller should expect to wait, for its message.
+const LOGIN_HANDOVER_WAIT_SECS: u32 = 10;
+/// Time for the notices to leave before this process exits.
+const LOGIN_HANDOVER_FLUSH: std::time::Duration = std::time::Duration::from_millis(600);
+/// How often the login-window side looks for a login starting.
+const LOGIN_NOTICE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+/// How often the root service retries the user's agent after a login.
+const DESKTOP_AGENT_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+const DESKTOP_AGENT_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn server_agent_label() -> String {
+    format!("{}_server", crate::get_full_name())
+}
+
+/// Whether `launchctl print` output says the service is running (its
+/// top-level `state`; nested sections say `active`).
+fn launchctl_print_running(out: &str) -> bool {
+    out.lines().any(|l| l.trim() == "state = running")
+}
+
+/// Whether the per-user `--server` agent of `uid` is running.
+fn desktop_agent_running(uid: u32) -> bool {
+    std::process::Command::new("/bin/launchctl")
+        .args(["print", &format!("gui/{uid}/{}", server_agent_label())])
+        .output()
+        .map(|o| o.status.success() && launchctl_print_running(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(false)
+}
+
+/// The uid of the logged-in console user; `None` at the login window.
+/// QRDesk doc 53: the console user's uid (None at the login window).
+pub fn qrd_console_uid() -> Option<u32> {
+    console_uid()
+}
+
+fn console_uid() -> Option<u32> {
+    console_user_from_dynamic_store()
+        .map(|(_, uid)| uid)
+        .filter(|uid| *uid != 0)
+}
+
+/// Root service thread: on every change of console user, make sure that
+/// user's agent runs (a kickstart does not restart one that already does).
+fn start_desktop_agent_on_login() {
+    let mut last: Option<u32> = None;
+    loop {
+        let now = console_uid();
+        if now != last {
+            if let Some(uid) = now {
+                bring_up_desktop_agent(uid);
+            }
+            last = now;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+fn bring_up_desktop_agent(uid: u32) {
+    let target = format!("gui/{uid}/{}", server_agent_label());
+    let started = std::time::Instant::now();
+    let mut kicked = 0u32;
+    while started.elapsed() < DESKTOP_AGENT_START_TIMEOUT {
+        if desktop_agent_running(uid) {
+            if kicked > 0 {
+                log::info!(
+                    "login hand-over: {target} running {:.1} s after login ({kicked} kickstart(s))",
+                    started.elapsed().as_secs_f32()
+                );
+            }
+            return;
+        }
+        match std::process::Command::new("/bin/launchctl")
+            .args(["kickstart", &target])
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) if kicked == 0 => log::info!(
+                "login hand-over: kickstart {target}: {} {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Ok(_) => {}
+            Err(e) => log::warn!("login hand-over: cannot run launchctl: {e}"),
+        }
+        kicked += 1;
+        std::thread::sleep(DESKTOP_AGENT_RETRY);
+    }
+    log::warn!("login hand-over: {target} still not running after {DESKTOP_AGENT_START_TIMEOUT:?}");
+}
+
+/// For the login-window `--server` (root, nobody logged in): on a SIGTERM
+/// because somebody logged in, hand the controllers over to the desktop side
+/// (see above) before exiting. A SIGTERM while nobody is logged in (shutdown,
+/// restart of the agent) exits at once. Must be called within a tokio runtime
+/// that lives as long as the process.
+pub fn hand_over_at_login() {
+    if !is_root() || console_uid().is_some() {
+        return;
+    }
+    // b64: tell the controllers as soon as a user is logging in. Waiting for
+    // the SIGTERM was too late in the b63 test (2026-12-19): the session's TCP
+    // connection was already gone 0.16 s after the notice was queued, and the
+    // controller never saw it. The SIGTERM handler below repeats the notice
+    // for anyone it missed; a second ticket only replaces the first.
+    std::thread::Builder::new()
+        .name("qrd-login-notice".into())
+        .spawn(|| loop {
+            if let Some(uid) = console_uid() {
+                let told = crate::server::notify_session_switch(LOGIN_HANDOVER_WAIT_SECS);
+                log::info!("login of uid {uid} began: {told} controller(s) handed over to the desktop side");
+                break;
+            }
+            std::thread::sleep(LOGIN_NOTICE_POLL);
+        })
+        .ok();
+    use hbb_common::tokio::signal::unix::{signal, SignalKind};
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            hbb_common::tokio::spawn(async move {
+                term.recv().await;
+                let _ = hbb_common::tokio::task::spawn_blocking(|| {
+                    if let Some(uid) = console_uid() {
+                        let told = crate::server::notify_session_switch(
+                            LOGIN_HANDOVER_WAIT_SECS,
+                        );
+                        log::info!(
+                            "SIGTERM at login of uid {uid}: {told} controller(s) handed over to the desktop side"
+                        );
+                        if told > 0 {
+                            std::thread::sleep(LOGIN_HANDOVER_FLUSH);
+                        }
+                    } else {
+                        log::info!("SIGTERM at the login window");
+                    }
+                    crate::server::input_service::fix_key_down_timeout_at_exit();
+                })
+                .await;
+                std::process::exit(0);
+            });
+        }
+        Err(e) => log::error!("cannot handle SIGTERM: {e}"),
+    }
 }
 
 pub fn toggle_blank_screen(_v: bool) {
@@ -2288,6 +2462,15 @@ fn get_bundle_id() -> Option<String> {
 #[cfg(test)]
 mod console_user_tests {
     use super::*;
+
+    #[test]
+    fn launchctl_print_state_is_read_at_top_level() {
+        let running = "gui/501/com.quickremotedesk.QRDesk_server = {\n\tactive count = 1\n\tstate = running\n\n\tendpoints = {\n\t\tstate = active\n\t}\n}";
+        assert!(launchctl_print_running(running));
+        let waiting = "gui/501/com.quickremotedesk.QRDesk_server = {\n\tstate = not running\n\tsockets = {\n\t\tstate = active\n\t}\n}";
+        assert!(!launchctl_print_running(waiting));
+        assert!(!launchctl_print_running(""));
+    }
 
     /// Ask `scutil` the same question, through a completely separate path, and
     /// require the answers to agree.

@@ -233,6 +233,8 @@ const String kOptionKeepAwakeDuringOutgoingSessions =
 /// Forward one remote device's clipboard to the other sessions of this
 /// controller. Local option, default on ("" = on).
 const String kOptionQrdClipboardRelay = 'qrd-clipboard-relay';
+// Doc 54: unlock FileVault Macs waiting at their pre-boot screen (default on).
+const String kOptionQrdFvAuto = 'qrd-fv-auto';
 
 const String kOptionShowMobileAction = "showMobileActions";
 

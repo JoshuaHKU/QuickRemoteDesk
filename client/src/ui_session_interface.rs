@@ -1840,6 +1840,11 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 
     fn handle_peer_info(&self, mut pi: PeerInfo) {
+        // Doc 54: remember what unlocks this Mac at its FileVault screen later.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if pi.platform == crate::common::PLATFORM_MACOS {
+            crate::qrd_fv_unlock::remember(&self.get_id(), &pi.platform_additions, &pi.username);
+        }
         log::debug!("handle_peer_info :{:?}", pi);
         {
             let mut lc = self.lc.write().unwrap();

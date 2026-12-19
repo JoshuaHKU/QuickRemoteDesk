@@ -174,6 +174,8 @@ foreign-types = "0.3"
 tray-icon = { git = "https://github.com/tauri-apps/tray-icon", rev = "0a5835b0e6828e37a1f781de9c2d671ae7a939e6", version = "0.21.3" }
 tao = { git = "https://github.com/rustdesk-org/tao", branch = "dev" }
 image = "0.24"
+# QRDesk doc 54: SSH client that unlocks a FileVault Mac at its pre-boot screen (ring backend only).
+russh = { version = "0.54", default-features = false, features = ["ring"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 keepawake = { git = "https://github.com/rustdesk-org/keepawake-rs", rev = "64d568586dd16551d02120e19668d2b0fec8e3c9" }
