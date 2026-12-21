@@ -3,6 +3,10 @@
 //! Everything except `probe` is sent over IPC to the login user's `--server`,
 //! which owns the displays. Run it as the login user (an SSH login as that user
 //! works); not with sudo, which would rewrite the user's config as root.
+//!
+//! 命令行 `QRDesk --vdisplay ...`，管理虚拟显示器。除 `probe` 外都经 IPC 交给登录用户的
+//! `--server` 进程，显示器归它所有。必须以登录用户身份运行（该用户的 SSH 登录也行），不要用
+//! sudo：那会以 root 身份改写用户的配置。
 
 const USAGE: &str = "usage:
   QRDesk --vdisplay status [--json]

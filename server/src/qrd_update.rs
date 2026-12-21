@@ -1,6 +1,9 @@
-//! LOCAL FORK (legacy server 1.7.0): hand out new QRDesk builds.
+//! Hand out new QRDesk builds.
 //!
-//! The server is only a **store**: every release carries a manifest signed with an
+//! Since legacy server 1.7.0 (before 1.0); current as of 1.0 b71.
+//!
+//! As far as trust goes the server is only a **store** (it also tells devices
+//! when to update: `push`, `check`, `report`): every release carries a manifest signed with an
 //! offline *release key* that never touches this machine. Clients check that
 //! signature against a public key compiled into them, so a compromised server can
 //! withhold updates but cannot install anything.
@@ -12,6 +15,10 @@
 //!
 //! Device endpoints are signed with the device key (same scheme as the legacy 1.6.0
 //! heartbeat); the answers to them are signed with the server key on top.
+//!
+//! 分发客户端新版本。从信任的角度看，服务器只负责存放：每个版本的清单都由
+//! 离线的发布私钥签名，私钥从不接触这台机器；客户端用内置公钥核对。
+//! 所以服务器被攻破最多能扣住更新，不能给设备装上任何东西。
 
 use crate::api::{DEVICE_LIMIT, JSON_LIMIT};
 use crate::database::Database;
@@ -95,6 +102,8 @@ pub async fn migrate(db: &Database) -> hbb_common::ResultType<()> {
 /// The release key signs `"QRD1U\n" + hex(sha256(manifest bytes))`. The prefix
 /// differs from the heartbeat's QRD1Q / QRD1R so no signature can be replayed as
 /// another kind.
+///
+/// 发布密钥签 `"QRD1U\n" + hex(sha256(清单))`；前缀与心跳的 QRD1Q/QRD1R 不同，签名不能挪作他用。
 pub fn release_message(manifest: &[u8]) -> Vec<u8> {
     format!("QRD1U\n{}", qrd::hex(&sha256::hash(manifest).0)).into_bytes()
 }
@@ -109,6 +118,8 @@ pub fn valid_platform(p: &str) -> bool {
 
 /// Plain file names only. Rejects anything with `=` or `,`, which is how an
 /// installer named `...host=...,key=...` (an installer that must stay private) would look.
+///
+/// 只收普通文件名；含 `=` 或 `,` 的拒绝，那是带 host/key 的私有安装包的命名方式。
 pub fn valid_file_name(f: &str) -> bool {
     !f.is_empty()
         && f.len() <= 128
@@ -185,6 +196,8 @@ pub fn parse_manifest(raw: &[u8]) -> Result<Manifest, String> {
 
 /// Whether clients would accept `m`'s `issued_at` at `now`: publishing (or
 /// reissuing) a manifest they refuse would only make every check fail.
+///
+/// 客户端会拒收签发超过 180 天或时间超前的清单，这里先行拒绝，免得发布一个没人能装的版本。
 pub fn check_issued(m: &Manifest, now: i64) -> Result<(), String> {
     match m.issued_at {
         None => Ok(()),
@@ -214,6 +227,8 @@ pub fn parse_pubkey(b64: &str) -> Result<sign::PublicKey, String> {
 }
 
 /// Whether `sig_b64` (prefix `QRD1U`) is a valid release-key signature of `manifest`.
+///
+/// 核对的是带前缀 `QRD1U` 的清单原始字节，别处的签名不能拿来冒充发布签名。
 pub fn verify_release(pk: &sign::PublicKey, manifest: &[u8], sig_b64: &str) -> bool {
     let Ok(sig) = base64::decode(sig_b64.trim()) else {
         return false;
@@ -479,6 +494,8 @@ pub fn parse_range(h: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
 /// `device_id` may have it. The device's channel applies here too -- a
 /// stable device cannot fetch a test build by guessing its number (same rule
 /// as `latest_for`).
+///
+/// 该设备能否下载此版本：渠道同样在这里检查，正式渠道的设备猜到号也取不到测试版。
 pub async fn release_file_for(
     db: &Database,
     platform: &str,
@@ -761,6 +778,8 @@ pub enum PushError {
 
 /// Queue "update now" for device `id` (no ownership check: callers do it).
 /// Shared by `/api/qrd/update/push` and the console.
+///
+/// 只负责排队更新命令，不核对归属——调用者必须先核对。设备收到后仍会自己验签。
 pub async fn push_to(state: &QrdState, id: &str) -> Result<Pushed, PushError> {
     if !enabled() {
         return Err(PushError::Refused("disabled"));
@@ -834,6 +853,8 @@ pub async fn cli_add(
 }
 
 /// The manifest, if `sig` is the release key's signature of it and it parses.
+///
+/// 签名确为发布密钥所签且能解析时才返回清单。
 pub fn verified_manifest(pk: &sign::PublicKey, raw: &[u8], sig: &str) -> Result<Manifest, String> {
     if !verify_release(pk, raw, sig) {
         return Err("signature does not match the release public key".into());
@@ -845,6 +866,8 @@ pub fn verified_manifest(pk: &sign::PublicKey, raw: &[u8], sig: &str) -> Result<
 
 /// `Err` unless `build` is newer than every release of `platform` on record
 /// (withdrawn and pruned ones included): builds must strictly increase.
+///
+/// 版本号必须严格递增，已撤回和已清理的号也算用过，防止用旧包冒充新版本。
 pub async fn check_build_increases(
     db: &Database,
     platform: &str,
@@ -868,6 +891,9 @@ pub async fn check_build_increases(
 /// The release public key the server itself knows, for console uploads:
 /// `QRD_RELEASE_PUBKEY`, else `./release.pub` in the working (data)
 /// directory. `Err("no_pubkey" | "bad_pubkey")` when there is none usable.
+///
+/// 服务端自己知道的发布公钥（管理台上传用）：`QRD_RELEASE_PUBKEY`，否则数据目录的
+/// `./release.pub`。
 pub fn server_release_pubkey() -> Result<sign::PublicKey, &'static str> {
     let v = crate::common::get_arg("QRD_RELEASE_PUBKEY");
     let v = if v.trim().is_empty() {
@@ -894,6 +920,9 @@ pub fn server_release_pubkey() -> Result<sign::PublicKey, &'static str> {
 /// The common part of `release add` and the console upload: verify the
 /// signature, the file against the manifest and the build order, put the file
 /// in place (copied, or moved when `take`), record it, prune.
+///
+/// `release add` 与管理台上传共用：验签名、核对文件与清单、检查 build 递增，再落盘、登记、清理
+/// 旧版。
 pub async fn publish(
     db: &Database,
     pk: &sign::PublicKey,
@@ -913,6 +942,9 @@ pub async fn publish(
 /// to `<build>`, and the transaction commits after that. Any failure removes
 /// the staging directory (and, should the commit itself fail, the renamed one),
 /// so neither an orphan directory nor a row without files is left behind.
+///
+/// 先放进临时目录，在同一个事务里核对版本号、写库、改名；任何一步失败都清理
+/// 干净，不会留下“有记录没文件”或“有文件没记录”。
 pub async fn publish_in(
     db: &Database,
     root: &std::path::Path,
@@ -988,6 +1020,8 @@ fn stage_release(
 /// In one `BEGIN IMMEDIATE` transaction: check the build order, insert the
 /// row, move `stage` to `dir`, commit. On error nothing is recorded and `dir`
 /// does not exist (unless it did before as a leftover, which is replaced).
+///
+/// 一个立即事务内：检查 build 顺序、写记录、把暂存目录改名到位再提交；出错则什么都不留。
 async fn record_release(
     db: &Database,
     m: &Manifest,
@@ -1329,6 +1363,8 @@ pub async fn cli_set(
 /// database-only promote would not reach them. Legacy manifests (no
 /// `issued_at`) promote as before; no active release is `Ok(false)` (the
 /// promote then reports that there is none).
+///
+/// 该版本的清单是否为 `test` 签名、b35 起的正式设备会拒收；是则只改数据库的转正无效，须重签。
 pub async fn promote_needs_resign(
     db: &Database,
     platform: &str,
@@ -1353,6 +1389,8 @@ pub async fn promote_needs_resign(
 /// manifest of an active release by a newly signed one for the same installer
 /// -- to promote a b35+ build to stable, or to renew its `issued_at`. The
 /// channel follows the new manifest.
+///
+/// 用同一安装包重新签名的清单替换原清单（转正式或续期），渠道以新清单为准。
 pub async fn cli_reissue(
     db: &Database,
     pubkey: &str,
@@ -1374,6 +1412,9 @@ pub async fn cli_reissue(
 /// ones first and renamed into place inside it. Should a rename or the commit
 /// fail, the transaction rolls back and the old files are written back, so
 /// the database and the store keep the old, matching pair.
+///
+/// 只换清单和签名：必须是同一个安装包，且签发时间不能早于现有的，
+/// 防止把旧的（例如测试渠道的）签名换回来。失败时数据库和文件一起恢复原状。
 pub async fn reissue_in(
     db: &Database,
     root: &std::path::Path,

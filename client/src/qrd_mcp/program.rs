@@ -1,5 +1,8 @@
 //! Which program asks, for the question to the user (doc 38 B.9). A hint only: another
 //! program of this user could pretend to be it.
+//!
+//! 是哪个程序在请求，用来写进给用户的询问。只是提示，不是证明：同一用户的别的程序可以
+//! 冒充它。
 
 use hbb_common::sysinfo::{Pid, System};
 use std::path::{Path, PathBuf};
@@ -101,6 +104,8 @@ const INTERPRETERS: &[&str] = &[
 ];
 
 /// The file is a script host: remembering it would let in every script it runs.
+///
+/// 脚本解释器不能被“记住”：记住它等于放行它运行的任何脚本。
 fn is_interpreter(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -123,6 +128,8 @@ fn exe_of(pid: u32) -> Option<(PathBuf, Option<u32>)> {
 }
 
 /// The program that started process `pid`.
+///
+/// 启动进程 `pid` 的程序。取不到签名信息或是解释器时 `key` 为空，只能逐次同意。
 pub fn parent_of(pid: u32) -> Option<Program> {
     let parent = exe_of(pid)?.1?;
     let (path, _) = exe_of(parent)?;
@@ -138,6 +145,11 @@ pub fn parent_of(pid: u32) -> Option<Program> {
     })
 }
 
+/// What "remember" is bound to: team, identifier and path of a program whose signature is
+/// valid. An ad-hoc signed one cannot be remembered.
+///
+/// “记住”所依据的身份：签名有效的程序的团队、标识和路径。临时（ad-hoc）签名不能证明
+/// 作者是谁，不能记住。
 #[cfg(target_os = "macos")]
 fn trust_key(path: &Path) -> Option<String> {
     let run = |args: &[&str]| {
@@ -161,6 +173,10 @@ fn trust_key(path: &Path) -> Option<String> {
     ))
 }
 
+/// What "remember" is bound to: signer and path of a program with a valid Authenticode
+/// signature.
+///
+/// “记住”所依据的身份：Authenticode 签名有效的程序的签名证书指纹和路径。
 #[cfg(windows)]
 fn trust_key(path: &Path) -> Option<String> {
     use std::os::windows::process::CommandExt;
@@ -184,6 +200,10 @@ fn trust_key(path: &Path) -> Option<String> {
 }
 
 /// A program that only root can have put there.
+///
+/// The file and every directory above it belong to root and only root can write there.
+///
+/// 只认 root 才能放置的程序：文件和它上面的每一级目录都属于 root，且组和其他用户不可写。
 #[cfg(target_os = "linux")]
 fn trust_key(path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
@@ -200,6 +220,8 @@ fn trust_key(_: &Path) -> Option<String> {
 
 /// Linux: the package was upgraded while this process ran; the other side, started from the
 /// new file, would not recognise it (doc 38 B.8).
+///
+/// Linux：本进程运行期间软件包升级了。对方是新文件启动的，认不出旧进程，需要重启连接。
 pub fn self_replaced() -> bool {
     #[cfg(target_os = "linux")]
     return replaced(std::process::id());

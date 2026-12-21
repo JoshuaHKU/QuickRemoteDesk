@@ -726,14 +726,9 @@ fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
             if desktop.is_login_wayland() {
                 envs.push(("XDG_SESSION_TYPE", "wayland".to_owned()));
             }
-            if let Ok(forced_display_server) =
-                std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER")
-            {
+            if let Ok(forced_display_server) = std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER") {
                 if !forced_display_server.is_empty() {
-                    envs.push((
-                        "RUSTDESK_FORCED_DISPLAY_SERVER",
-                        forced_display_server,
-                    ));
+                    envs.push(("RUSTDESK_FORCED_DISPLAY_SERVER", forced_display_server));
                 }
             }
             envs.push((
@@ -796,6 +791,8 @@ fn server_survived_grace(server: &mut Option<Child>) -> bool {
 /// Doc 36 A.17: lets running `--server`s tell their connections the host is restarting, so
 /// the controller reconnects at once (to the session served next) instead of waiting out a
 /// dead path. Only when one runs; a no-op otherwise.
+///
+/// 重启前先让各个 `--server` 告诉控制端，控制端可以马上重连，不用等旧连接超时。
 fn close_servers_for_restart(server: &Option<Child>) {
     if server.is_some() {
         let n = crate::ipc::qrd_close_servers_for_restart();
@@ -1464,7 +1461,11 @@ pub fn qrd_status_json() -> String {
 /// picks (seat0's, or GNOME Remote Login's seatless one), if it belongs to this process's user.
 /// A `--server` started by the root service is in no session of its own, so a bare
 /// `loginctl lock-session` from it would not lock the screen it shows.
+///
+/// 本进程所服务的登录会话。根服务启动的 `--server` 自己不属于任何会话，锁屏、解锁都必须
+/// 指明这个编号。
 pub fn served_session_id() -> Option<String> {
+    // SAFETY: `getuid` takes no arguments and cannot fail.
     let uid = unsafe { hbb_common::libc::getuid() }.to_string();
     let seat0 = get_values_of_seat0_with_gdm_wayland(&[0, 1]);
     if !seat0[0].is_empty() && seat0[1] == uid {
@@ -1487,13 +1488,20 @@ lazy_static::lazy_static! {
 
 /// `RELOCK_SESSION` on disk, in the user's own runtime directory: a `--server` that was
 /// killed leaves it to the next one (`adopt_relock_session`).
+///
+/// 把“结束后要重新锁屏”的会话写到用户自己的运行时目录：`--server` 被强行结束时，由下一个
+/// 进程接着处理，不会一直停在解锁状态。
 fn relock_marker() -> std::path::PathBuf {
+    // SAFETY: `getuid` takes no arguments and cannot fail.
     let uid = unsafe { hbb_common::libc::getuid() };
     std::path::PathBuf::from(format!("/run/user/{uid}/qrdesk-relock"))
 }
 
 /// At the start of `--server`: a session the previous one unlocked and could not lock again.
 /// It is locked when the next remote session ends, or soon when nobody reconnects.
+///
+/// 接管上一个进程解了锁却没来得及锁回去的会话：下一个远程会话结束时锁上；60 秒内没有人
+/// 连回来就直接锁上。
 pub fn adopt_relock_session() {
     let Ok(sid) = std::fs::read_to_string(relock_marker()) else {
         return;
@@ -1515,6 +1523,8 @@ pub fn adopt_relock_session() {
 /// `--server` is about to exit (restart, upgrade, service stopped): lock again what was
 /// unlocked and put the monitor modes back. The connections come back to a locked session
 /// and unlock it again. Bounded, the caller exits right after.
+///
+/// 退出前把解过锁的会话重新锁上，并恢复显示器分辨率。最多等 1 秒，调用方随后就会退出。
 pub fn end_remote_sessions_before_exit() {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1532,6 +1542,8 @@ pub fn end_remote_sessions_before_exit() {
 
 /// systemd ends the whole control group with SIGTERM, `--server` included. Must be called
 /// within a tokio runtime that lives as long as the process.
+///
+/// 收到 SIGTERM 时先收尾再退出。必须在与进程同寿命的 tokio 运行时里调用。
 pub fn exit_cleanly_on_sigterm() {
     use hbb_common::tokio::signal::unix::{signal, SignalKind};
     match signal(SignalKind::terminate()) {
@@ -1556,6 +1568,12 @@ pub fn exit_cleanly_on_sigterm() {
 /// so that capture (Mutter refuses sessions while locked) and input work, and remember to lock
 /// it again when the last remote session ends. The host's prompt window stays as always.
 /// Blocking (up to ~3.5 s); returns whether it unlocked.
+///
+/// Only to be called once the connection is authenticated.
+///
+/// 远程会话通过认证后，如果本机会话锁着就解锁（用户 2026-12-14 决定），否则采集和输入都
+/// 用不了；最后一个远程会话结束时再锁回去。只能在认证成功之后调用，否则等于替陌生人
+/// 解锁。会阻塞，最长约 3.5 秒；返回是否真的解了锁。
 pub fn unlock_for_remote_session() -> bool {
     let _change = LOCK_CHANGE.lock().unwrap();
     let Some(sid) = served_session_id() else {
@@ -1605,6 +1623,8 @@ pub fn unlock_for_remote_session() -> bool {
 }
 
 /// Lock again a session `unlock_for_remote_session` unlocked (the last remote session ended).
+///
+/// 最后一个远程会话结束后，把由我们解锁的会话重新锁上；期间又有人连上时留给那个会话。
 pub fn relock_after_remote_sessions() {
     let _change = LOCK_CHANGE.lock().unwrap();
     // Somebody connected meanwhile: the end of that session locks it.
@@ -1669,6 +1689,9 @@ pub fn toggle_blank_screen(_v: bool) {
 /// keyboard and mouse were blocked while nothing was blocked at all. Report the
 /// truth instead: turning blocking on fails, turning it off (nothing held)
 /// succeeds.
+///
+/// Linux 上还不能拦截本地输入，如实报告失败。上游在这里报告成功，控制端会误以为本地
+/// 键鼠已被锁住。
 pub fn block_input(v: bool) -> (bool, String) {
     block_input_result(v)
 }
@@ -1879,6 +1902,9 @@ pub fn quit_gui() {
 /// "check(fUnicode)" or "Couldn't find current GLX or EGL context".
 pub fn exit_gui(code: i32) -> ! {
     log::logger().flush();
+    // SAFETY: only a number is passed and it does not return. No exit handler or destructor runs;
+    // the log was flushed above.
+    // SAFETY：只传一个数值，且不会返回。不执行任何退出处理和析构；日志已在上面写完。
     unsafe { hbb_common::libc::_exit(code) }
 }
 
@@ -2429,6 +2455,9 @@ mod desktop {
         /// except that when seat0 only shows a greeter (or nothing) and a logged-in user has a
         /// seatless graphical session -- GNOME Remote Login's headless session for an RDP
         /// client -- that session is served instead.
+        ///
+        /// 要服务的会话：与上游一样取 seat0 的活动会话；seat0 只有登录界面、而已登录用户有远程登录
+        /// 产生的无座位图形会话时，改为服务那个会话。
         fn pick_session() -> Vec<String> {
             let seat0 = get_values_of_seat0_with_gdm_wayland(&[0, 1, 2]);
             if seat0[0].is_empty() || is_gdm_user(&seat0[2]) {
@@ -2613,11 +2642,8 @@ impl SessionIdleInhibit {
         let mut refused = Vec::new();
         for target in SESSION_INHIBIT_TARGETS {
             let res: Result<(u32,), dbus::Error> = {
-                let proxy = conn.with_proxy(
-                    target.dest,
-                    target.path,
-                    std::time::Duration::from_secs(3),
-                );
+                let proxy =
+                    conn.with_proxy(target.dest, target.path, std::time::Duration::from_secs(3));
                 if target.gnome_shape {
                     // Inhibit(s app_id, u xid, s reason, u flags) -> u cookie; xid 0 = no window.
                     proxy.method_call(

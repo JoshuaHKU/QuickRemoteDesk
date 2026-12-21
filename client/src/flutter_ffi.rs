@@ -1834,10 +1834,18 @@ pub fn session_get_conn_token(session_id: SessionID) -> SyncReturn<Option<String
 }
 
 pub fn cm_handle_incoming_voice_call(id: i32, accept: bool) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::qrd_cm_split::forward(crate::qrd_cm_split::Cmd::VoiceAnswer { id, accept }) {
+        return;
+    }
     crate::ui_cm_interface::handle_incoming_voice_call(id, accept);
 }
 
 pub fn cm_close_voice_call(id: i32) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::qrd_cm_split::forward(crate::qrd_cm_split::Cmd::VoiceClose { id }) {
+        return;
+    }
     crate::ui_cm_interface::close_voice_call(id);
 }
 
@@ -1893,18 +1901,26 @@ pub fn main_get_fingerprint() -> String {
 }
 
 pub fn cm_get_clients_state() -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(v) = crate::qrd_cm_split::clients() {
+        return serde_json::Value::Array(v).to_string();
+    }
     crate::ui_cm_interface::get_clients_state()
 }
 
 pub fn cm_check_clients_length(length: usize) -> Option<String> {
-    if length != crate::ui_cm_interface::get_clients_length() {
-        Some(crate::ui_cm_interface::get_clients_state())
+    if length != cm_get_clients_length() {
+        Some(cm_get_clients_state())
     } else {
         None
     }
 }
 
 pub fn cm_get_clients_length() -> usize {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(v) = crate::qrd_cm_split::clients() {
+        return v.len();
+    }
     crate::ui_cm_interface::get_clients_length()
 }
 
@@ -2274,11 +2290,25 @@ pub fn main_create_shortcut(_id: String) {
 }
 
 pub fn cm_send_chat(conn_id: i32, msg: String) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::qrd_cm_split::forward(crate::qrd_cm_split::Cmd::Chat {
+        id: conn_id,
+        text: msg.clone(),
+    }) {
+        return;
+    }
     #[cfg(not(any(target_os = "ios")))]
     crate::ui_cm_interface::send_chat(conn_id, msg);
 }
 
 pub fn cm_login_res(conn_id: i32, res: bool) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::qrd_cm_split::forward(crate::qrd_cm_split::Cmd::Login {
+        id: conn_id,
+        ok: res,
+    }) {
+        return;
+    }
     #[cfg(not(any(target_os = "ios")))]
     if res {
         crate::ui_cm_interface::authorize(conn_id);
@@ -2288,21 +2318,37 @@ pub fn cm_login_res(conn_id: i32, res: bool) {
 }
 
 pub fn cm_close_connection(conn_id: i32) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::qrd_cm_split::forward(crate::qrd_cm_split::Cmd::Close { id: conn_id }) {
+        return;
+    }
     #[cfg(not(any(target_os = "ios")))]
     crate::ui_cm_interface::close(conn_id);
 }
 
 pub fn cm_remove_disconnected_connection(conn_id: i32) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::qrd_cm_split::forward(crate::qrd_cm_split::Cmd::Remove { id: conn_id }) {
+        return;
+    }
     #[cfg(not(any(target_os = "ios")))]
     crate::ui_cm_interface::remove(conn_id);
 }
 
 pub fn cm_check_click_time(conn_id: i32) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::qrd_cm_split::forward(crate::qrd_cm_split::Cmd::Click { id: conn_id }) {
+        return;
+    }
     #[cfg(not(any(target_os = "ios")))]
     crate::ui_cm_interface::check_click_time(conn_id)
 }
 
 pub fn cm_get_click_time() -> f64 {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(ms) = crate::qrd_cm_split::click_time() {
+        return ms as _;
+    }
     #[cfg(not(any(target_os = "ios")))]
     return crate::ui_cm_interface::get_click_time() as _;
     #[cfg(any(target_os = "ios"))]
@@ -2310,6 +2356,14 @@ pub fn cm_get_click_time() -> f64 {
 }
 
 pub fn cm_switch_permission(conn_id: i32, name: String, enabled: bool) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::qrd_cm_split::forward(crate::qrd_cm_split::Cmd::Permission {
+        id: conn_id,
+        name: name.clone(),
+        on: enabled,
+    }) {
+        return;
+    }
     #[cfg(not(any(target_os = "ios")))]
     crate::ui_cm_interface::switch_permission(conn_id, name, enabled)
 }
@@ -2319,11 +2373,19 @@ pub fn cm_can_elevate() -> SyncReturn<bool> {
 }
 
 pub fn cm_elevate_portable(conn_id: i32) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::qrd_cm_split::forward(crate::qrd_cm_split::Cmd::Elevate { id: conn_id }) {
+        return;
+    }
     #[cfg(not(any(target_os = "ios")))]
     crate::ui_cm_interface::elevate_portable(conn_id);
 }
 
 pub fn cm_switch_back(conn_id: i32) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::qrd_cm_split::forward(crate::qrd_cm_split::Cmd::SwitchBack { id: conn_id }) {
+        return;
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     crate::ui_cm_interface::switch_back(conn_id);
 }
@@ -2922,7 +2984,18 @@ pub fn main_get_common(key: String) -> String {
     // Doc 45: whether the tray icon can stand in for the connection window.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if key == "qrd-cm-tray" {
-        return crate::qrd_cm_tray::tray_status().to_owned();
+        return crate::qrd_cm_split::tray_status()
+            .unwrap_or_else(|| crate::qrd_cm_tray::tray_status().to_owned());
+    }
+    // Doc 58: the window started on demand, and what it takes over from the backend.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if key == "qrd-cm-split" {
+        let split = crate::qrd_cm_split::is_window();
+        return if split { "Y" } else { "" }.to_owned();
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if key == "qrd-cm-start" {
+        return crate::qrd_cm_split::take_start();
     }
     // Doc 38 B: AI assistants; "qrd-agent:<command>" answers with the state.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -3069,7 +3142,10 @@ pub fn main_get_common(key: String) -> String {
         #[cfg(not(target_os = "ios"))]
         return crate::hbbs_http::qrd_api::local_wake(id, &v, dry).to_string();
         #[cfg(target_os = "ios")]
-        return { let _ = (id, dry); "0".to_owned() };
+        return {
+            let _ = (id, dry);
+            "0".to_owned()
+        };
     } else if key == "qrd-hostname" {
         // 110: the hostname, shown as the placeholder (and fallback) for the
         // device name in Settings -> General.
@@ -3232,6 +3308,17 @@ pub fn main_set_common(_key: String, _value: String) {
         }
         return;
     }
+    // Doc 58: this window ends ("bye"), or is "open" or not ("bar").
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if _key == "qrd-cm-window" {
+        if _value == "bye" {
+            crate::qrd_cm_split::bye();
+        } else {
+            let open = _value == "open";
+            crate::qrd_cm_split::forward(crate::qrd_cm_split::Cmd::State { open });
+        }
+        return;
+    }
     // Doc 38 V2, A.4: the connection window has nothing left to show.
     #[cfg(target_os = "linux")]
     if _key == "qrd-quit-cm" {
@@ -3370,6 +3457,11 @@ pub fn session_set_common(session_id: SessionID, key: String, value: String) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
         if key == "continue-insecure-connection" {
             s.continue_insecure_connection(value == "Y");
+            return;
+        }
+        // Doc 58: the host's connection window.
+        if key == "qrd-show-cm" {
+            s.qrd_show_cm();
             return;
         }
         // legacy 1.6.0: {"username","password"} for a secure restart. Goes

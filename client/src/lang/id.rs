@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk tidak mengenkripsi tunnel ini: perangkat lain memakai versi lama, atau Anda terhubung lewat alamat IP tanpa enkripsi."),
         ("qrd_cm_send_message", "Kirim pesan…"),
         ("qrd_cm_show_window", "Tampilkan jendela koneksi"),
-        ("qrd_cm_grant_refused", "Pihak lain sedang memakai mouse atau keyboard, jadi izin tidak diaktifkan. Aktifkan di sini."),
         ("Sharing was stopped manually on the remote device", "Berbagi dihentikan secara manual di perangkat jarak jauh"),
         ("Remote terminal is not supported by the remote side", "Perangkat jarak jauh tidak mendukung terminal jarak jauh"),
         ("Updated successfully!", "Berhasil diperbarui!"),
+        ("qrd_port_map", "Buka port router secara otomatis"),
+        ("qrd_port_map_tip", "Meminta port UDP ke router (UPnP, NAT-PMP, atau PCP) selama koneksi langsung digunakan, lalu menutupnya."),
+        ("qrd_udp_ports", "Port UDP yang diteruskan"),
+        ("qrd_udp_ports_tip", "Port UDP yang diteruskan ke perangkat ini di router, misalnya 41130 atau 41130-41133. Setiap koneksi langsung memakai satu."),
+        ("qrd_udp_ports_bad", "Masukkan port atau rentang dari 1024 sampai 65535, paling banyak 64 port."),
     ].iter().cloned().collect();
 }

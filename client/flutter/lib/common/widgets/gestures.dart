@@ -416,8 +416,6 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
     GestureBinding.instance.gestureArena.hold(tracker.pointer);
 
     _secondTap = tracker;
-
-    // TODO
   }
 
   void _clearTrackers() {

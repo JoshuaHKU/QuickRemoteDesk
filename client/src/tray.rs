@@ -435,7 +435,9 @@ fn icon_visible(tray: &tray_icon::TrayIcon) -> bool {
         return false;
     };
     let item = &*item as *const _ as *mut objc::runtime::Object;
-    // On the main thread: the tray's event loop.
+    // SAFETY: on the main thread (the tray's event loop); the status item keeps its button and
+    // window alive, and both are checked for nil before use.
+    // SAFETY：在主线程上（托盘的事件循环）；按钮和窗口由状态栏项目持有，使用前都检查过空值。
     unsafe {
         let button: *mut objc::runtime::Object = msg_send![item, button];
         if button.is_null() {

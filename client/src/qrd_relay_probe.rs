@@ -13,6 +13,13 @@
 //! KCP handshake (does UDP get through). A relay with only IPv6 addresses is
 //! "no IPv6" without trying when this host has no global IPv6. Results live
 //! in memory only.
+//!
+//! 测量本机到各个中继的快慢（文档 17 §2.3）。中继名单来自服务端签名过的能力应答；`--server`
+//! 进程把结果放进心跳（本机当被控端时用），界面进程放进 `PunchHoleRequest`（当控制端时用），
+//! 由服务端选两端之和最小的中继，另给两个备用（`qrd_relay_alts`）。
+//!
+//! 启动 30 秒后、每 10 分钟、以及本机地址变化时各测一次。结果只在内存里，过期的不上报；
+//! 测不出来只是没有数字，不影响连接。
 
 use hbb_common::{log, tokio};
 use serde_json::{json, Value};
@@ -67,7 +74,10 @@ lazy_static::lazy_static! {
     static ref ALTS: Mutex<HashMap<String, (Vec<String>, Instant)>> = Default::default();
 }
 
-/// Reads caps `relays`.
+/// Reads caps `relays`: entries lacking an id or an address are dropped, and
+/// name, address length and number of entries are bounded.
+///
+/// 读取能力应答里的 `relays`。内容仍按不可信处理：缺字段的丢弃，名称、地址长度和条数都有上限。
 pub fn parse_relays(v: &Value) -> Vec<RelayInfo> {
     v.as_array()
         .map(|a| {
@@ -394,6 +404,8 @@ pub fn settings_json() -> Value {
 }
 
 /// Remembers the fallback relays the server sent with a punch answer.
+///
+/// 记下服务端随打洞应答给的备用中继；只保留 120 秒，空列表表示清除。
 pub fn set_alts(peer: &str, alts: Vec<String>) {
     let mut m = ALTS.lock().unwrap();
     m.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(120));
@@ -405,6 +417,8 @@ pub fn set_alts(peer: &str, alts: Vec<String>) {
 }
 
 /// The fallback relays for `peer` (taken once).
+///
+/// 取出 `peer` 的备用中继；只能取一次，过期的不返回。
 pub fn take_alts(peer: &str) -> Vec<String> {
     match ALTS.lock().unwrap().remove(peer) {
         Some((v, at)) if at.elapsed() < Duration::from_secs(120) => v,

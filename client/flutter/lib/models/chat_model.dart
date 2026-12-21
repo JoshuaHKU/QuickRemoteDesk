@@ -21,6 +21,7 @@ import '../common.dart';
 import '../common/widgets/overlay.dart';
 import '../main.dart';
 import 'model.dart';
+import 'server_model.dart';
 
 class MessageKey {
   final String peerId;
@@ -295,6 +296,8 @@ class ChatModel with ChangeNotifier {
   toggleCMSidePage() async {
     if (_togglingCMSidePage) return false;
     _togglingCMSidePage = true;
+    // Opening chat resizes the window directly, so leave the collapsed state first.
+    //
     // 收起状态下打开聊天会直接改窗口尺寸，先把状态切回展开。
     qrdMarkCmExpanded();
     if (_isShowCMSidePage) {
@@ -470,6 +473,22 @@ class ChatModel with ChangeNotifier {
       _messages[key] = MessageBody(message.user, []);
     }
     _messages[key]?.insert(message);
+  }
+
+  /// Chat history kept by the manager process (doc 58); [lines] is oldest first.
+  ///
+  /// 后台进程保存的聊天记录（文档 58）；[lines] 从旧到新。
+  void qrdRestore(Client client, List lines) {
+    final key = MessageKey(client.peerId, client.id);
+    final peer = ChatUser(id: client.peerId, firstName: client.name);
+    _messages[key] = MessageBody(peer, [
+      for (final l in lines.reversed)
+        ChatMessage(
+            text: l['text'],
+            user: l['mine'] ? me : peer,
+            createdAt: DateTime.fromMillisecondsSinceEpoch(l['at']))
+    ]);
+    notifyListeners();
   }
 
   updateConnIdOfKey(MessageKey key) {

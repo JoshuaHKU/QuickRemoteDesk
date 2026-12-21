@@ -7,6 +7,10 @@
 //! configured selection (`@N` or a regex, as in ddns-go). The pick is then
 //! checked outbound: a request bound to it must reach an echo service that
 //! sees the same address (or the translated one, which is what gets published).
+//!
+//! 决定发布哪个地址。IPv6 从网卡取：只要稳定的公网地址，排除临时、废弃和检测
+//! 失败的；选中后还要用它向外连一次，确认外面看到的确实是这个地址（或转换后的
+//! 地址，那就发布转换后的）。
 
 use hbb_common::tokio;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

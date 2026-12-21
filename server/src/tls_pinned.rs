@@ -13,6 +13,11 @@
 //!
 //! `QRD_TLS_PINNED=N` turns it off (then only the CA certificate is served,
 //! as before b47).
+//!
+//! 与服务器密钥绑定的 TLS 证书：自签名，但公钥由服务器私钥 `id_ed25519` 签名。
+//! 客户端只要有服务器公钥就能验证，不看域名，所以没有域名、只用 IP 的服务器
+//! 也能提供可验证的 HTTPS。证书跨重启复用，指纹保持不变；快到期或与服务器
+//! 密钥对不上时自动更换。`QRD_TLS_PINNED=N` 可关闭。
 
 use hbb_common::{log, qrd_tlspin, sodiumoxide::crypto::sign};
 use std::path::{Path, PathBuf};
@@ -171,6 +176,8 @@ fn store(dir: &Path, p: &Pinned) -> std::io::Result<()> {
 
 /// The stored certificate if still good, else a new one (stored when the
 /// directory is writable; served from memory either way).
+///
+/// 已存的证书仍可用就沿用，否则新建。目录不可写时只放在内存里照常服务。
 pub fn ensure(dir: &Path, sk: &sign::SecretKey) -> Result<Pinned, String> {
     let now = now_secs();
     if let Some(p) = load(dir, sk, now) {

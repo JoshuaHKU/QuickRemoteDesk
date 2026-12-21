@@ -1,3 +1,18 @@
+//! KCP over UDP as a `Stream`: upstream's plain wrapper (`accept` / `connect`) and, LOCAL FORK,
+//! the tuned sessions of candidates and relay legs (`accept_fast` / `connect_qrd_data`) with an
+//! XOR error-correction layer and a path probe under KCP.
+//!
+//! `KcpStream` owns the task that pumps datagrams: dropping it stops the pump, so it has to live
+//! as long as the `Stream` made with it. Nothing here authenticates the peer; callers do that
+//! with their own preamble and the session's encryption.
+//!
+//! 把 UDP 上的 KCP 包装成 `Stream`：上游的普通封装（`accept` / `connect`），以及本项目为
+//! 候选直连和中继段增加的调优会话（`accept_fast` / `connect_qrd_data`），KCP 之下多一层
+//! XOR 纠错和路径探测。
+//!
+//! 收发数据报的任务归 `KcpStream` 所有，丢弃它收发就停止，所以它必须和配套的 `Stream`
+//! 活得一样久。这里不验证对方身份，由调用方的前导信息和会话加密负责。
+
 use hbb_common::{
     anyhow,
     bytes::{Bytes, BytesMut},
@@ -176,6 +191,9 @@ impl Drop for KcpStream {
 //   payload = XOR of (len u16 BE || datagram), zero-padded to the longest.
 // ---------------------------------------------------------------------------
 
+// KCP 之下的前向纠错：每 k 个数据报后加一个 XOR 校验数据报，一组内丢一个可以在到达
+// 时直接补回，不用等一次往返重传；一组没凑满时 FEC_FLUSH_MS 后提前发校验，一帧的
+// 尾部也有保护。线上格式见上，两端必须都用这个格式，不与上游的普通 KCP 混用。
 const FEC_MAGIC: u8 = 0xF1;
 const FEC_HDR: usize = 5;
 const FEC_FLUSH_MS: u64 = 5;
@@ -207,6 +225,8 @@ impl QrdKcpOpts {
     /// Defaults, overridable with `qrd-kcp-fec` (0..=16) and
     /// `qrd-kcp-resend` (1..=5). Both ends must agree on whether FEC is on;
     /// the option is meant for experiments on paired test machines.
+    ///
+    /// 两端是否启用纠错必须一致，否则互相读不懂；这两个选项只供成对的测试机做实验。
     pub fn from_config() -> Self {
         let mut o = Self::default();
         if let Ok(k) = config::Config::get_option("qrd-kcp-fec").parse::<u8>() {
@@ -311,6 +331,8 @@ struct FecGroup {
 
 /// Receiver half: passes data through at once and repairs a single loss per
 /// group from its parity.
+///
+/// 收到的数据立即上交，不等整组；每组只能补回一个丢失的数据报，丢得更多就由 KCP 重传。
 struct FecDecoder {
     groups: std::collections::VecDeque<(u16, FecGroup)>,
     repaired: u64,
@@ -404,6 +426,8 @@ impl FecDecoder {
 // add the two legs up. Other peers echo the padding unchanged.
 // ---------------------------------------------------------------------------
 
+// 路径探测：在 KCP 之下发一串 PING，量出路径本身的丢包和往返时间（KCP 的重传会把
+// 它们掩盖掉）。对端应用不参与。中继会在回答里附上另一段的往返时间，两段可以相加。
 const PROBE_HDR: usize = 14;
 const PROBE_PING: u8 = 0x20;
 const PROBE_PONG: u8 = 0x40;
@@ -563,6 +587,8 @@ impl ProbeRun {
 impl KcpStream {
     /// Measure this session's path (quality-based path choice). `None` if the session has no
     /// probe support (upstream KCP) or has sent nothing yet.
+    ///
+    /// 量这条会话的路径质量。普通 KCP 会话、还没有发过数据的会话返回 `None`。
     pub async fn probe(
         &self,
         count: u32,
@@ -593,6 +619,8 @@ impl KcpStream {
 
     /// Candidate session, controlled side. `first` is the raw first datagram
     /// (it fixed the peer, so `udp_socket` is already connected).
+    ///
+    /// `udp_socket` 必须已经 connect 到对方：之后只与发来第一个数据报的地址通信。
     pub async fn accept_fast(
         udp_socket: Arc<UdpSocket>,
         timeout: std::time::Duration,
@@ -651,6 +679,8 @@ impl KcpStream {
     /// `connect_fast` with connection data in the SYN (the relay's hello,
     /// 1.9 KCP relay legs) and up to `attempts` SYNs of `timeout` each: kcp-sys does not
     /// retransmit a SYN, so one lost datagram would otherwise fail the leg.
+    ///
+    /// kcp-sys 不重传 SYN，丢一个数据报整段就会失败，所以最多发 `attempts` 次。
     pub async fn connect_qrd_data(
         udp_socket: Arc<UdpSocket>,
         timeout: std::time::Duration,
@@ -708,6 +738,12 @@ impl KcpStream {
         ))
     }
 
+    /// Starts the task that moves datagrams between the socket and the endpoint, through the
+    /// error-correction layer, and runs path probes. It ends on `stop_receiver` (also when the
+    /// sender is dropped) or on a socket error.
+    ///
+    /// 启动收发任务：在套接字与 KCP 端点之间搬运数据报，经过纠错层，并执行路径探测。收到
+    /// 停止信号（发送端被丢弃也算）或套接字出错时结束。
     async fn kcp_io_fec(
         udp_socket: Arc<UdpSocket>,
         input: mpsc::Sender<KcpPacket>,

@@ -5,6 +5,9 @@
 //! `QRDesk-utils idsrv`); the backup shows its mirrored copy read-only. The
 //! enabled rows go out in the signed caps as `id_servers`, so a client that
 //! trusts the server key also trusts the list.
+//!
+//! 主服务器下发给客户端的备用 ID 服务器名单。只能在主服务器上修改；名单放在
+//! 签名的 caps 里，客户端信任服务器公钥，才信任这份名单。
 
 use crate::database::Database;
 use hbb_common::{bail, ResultType};

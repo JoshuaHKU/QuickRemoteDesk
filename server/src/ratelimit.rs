@@ -1,5 +1,7 @@
-//! LOCAL FORK (legacy server 1.8.0, login and credential DoS hardening): in-memory rate limits and the
+//! In-memory rate limits and the
 //! password-hash gate.
+//!
+//! Since legacy server 1.8.0 (before 1.0); current as of 1.0 b71.
 //!
 //! Everything here is per process and forgotten on restart, which is fine: the
 //! point is to make online guessing and request floods expensive, not to keep a
@@ -13,6 +15,11 @@
 //! Where a limit is keyed by address, it is [`ip_key`]: the full IPv4 address,
 //! but an IPv6 client's /64 (1.0 b31) -- one subscriber line gets a whole
 //! /64, so keying by the full address would hand it unlimited buckets.
+//!
+//! 内存里的限速、登录锁定与密码散列闸门，重启即清空。
+//! 目的只是让在线猜密码和刷请求变得昂贵，不是永久记录。
+//! 非登录类限制按凭证（令牌、设备 ID）计数而不按 IP：家里的设备经路由器
+//! 回环访问，会共用同一个来源 IP。按地址计数时，IPv6 以 /64 为一个来源。
 
 use hbb_common::tokio::{
     self,
@@ -27,6 +34,8 @@ use std::{
 
 /// The rate-limit key of a client address: an IPv4 address (also written as
 /// `::ffff:a.b.c.d`) as itself, an IPv6 address by its /64 (`2001:db8:1:2::/64`).
+///
+/// IPv6 按 /64 归为一个来源：一条宽带就有整个 /64，按单个地址限速等于没有。
 pub fn ip_key(ip: IpAddr) -> String {
     match crate::switches::canonical_ip(ip) {
         IpAddr::V4(v4) => v4.to_string(),
@@ -218,6 +227,8 @@ struct AccountLock {
 }
 
 /// The length of the `level`-th lockout in a streak (0-based), capped.
+///
+/// 连续被锁时，锁定时间逐次加倍，到上限为止。
 pub fn account_lock_for(level: u32) -> Duration {
     let mult = 1u32.checked_shl(level.min(16)).unwrap_or(u32::MAX);
     ACCOUNT_LOCK_BASE
@@ -228,6 +239,8 @@ pub fn account_lock_for(level: u32) -> Duration {
 
 /// Login brute-force protection: per-IP rate, per (name, IP) lockout,
 /// per-account progressive lockout, per-name slowdown.
+///
+/// 登录防穷举：按 IP 限速、按（账号, IP）锁定、按账号递增锁定、按账号减速。
 pub struct LoginGuard {
     per_ip: RateLimiter,
     pairs: Mutex<HashMap<String, Window>>,
@@ -265,12 +278,17 @@ impl LoginGuard {
 
     /// True while the (name, IP) pair is locked out, or the account is
     /// locked and `ip` has not signed in to it before.
+    ///
+    /// （账号，IP）组合被锁，或账号被锁且此 IP 近期没有成功登录过。
+    /// 账号被锁时放过近期登录成功过的 IP，免得别人靠猜密码把本人锁在外面。
     pub fn locked(&self, name: &str, ip: IpAddr) -> bool {
         self.locked_at(name, ip, Instant::now())
     }
 
     /// [`Self::locked`] at a given instant: the pair is locked, or the account is
     /// locked and `ip` is not a trusted address for `name`.
+    ///
+    /// 该（账号, IP）已锁定；或账号已锁定，且此 IP 不是该账号的可信地址。
     fn locked_at(&self, name: &str, ip: IpAddr, now: Instant) -> bool {
         let pair = lock(&self.pairs)
             .get(&pair_key(name, ip))
@@ -391,6 +409,8 @@ impl LoginGuard {
 
     /// Extra wait for a name under sustained attack. Applied *before* taking a
     /// hash permit, so slowed attempts do not occupy the hash workers.
+    ///
+    /// 在排队取散列名额之前就先等待，被减速的请求不会占住散列线程。
     pub fn name_delay(&self, name: &str) -> Option<Duration> {
         self.name_delay_at(name, Instant::now())
     }
@@ -492,6 +512,8 @@ impl HashGate {
     }
 
     /// Run `f` on the blocking pool while holding a permit.
+    ///
+    /// Argon2 很耗内存和 CPU：占到名额才在阻塞线程池里算，免得登录请求压垮服务。
     pub async fn run<T, F>(&self, f: F) -> Result<T, HashBusy>
     where
         F: FnOnce() -> T + Send + 'static,
@@ -575,6 +597,9 @@ impl ReplayCache {
 
     /// True the first time `key` is seen within the TTL. A full cache counts
     /// as "seen" (refused).
+    ///
+    /// 有效期内第一次见到才返回 true。缓存满了按“见过”处理（拒绝），
+    /// 绝不提前遗忘旧记录，否则重放窗口会重新打开。
     pub fn first_use(&self, key: &str) -> bool {
         self.try_first_use(key) == Some(true)
     }

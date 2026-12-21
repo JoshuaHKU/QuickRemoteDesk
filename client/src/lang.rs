@@ -394,7 +394,10 @@ mod fork_translation_tests {
         // What the client returns (client::qrd_direct_unreachable) and the
         // Flutter dialog passes to translate() as one string.
         let text = "qrd_direct_ip_unreachable {192.0.2.81:21118}";
-        for (locale, must) in [("zh-CN", "允许 IP 直接访问"), ("en-US", "Enable direct IP access")] {
+        for (locale, must) in [
+            ("zh-CN", "允许 IP 直接访问"),
+            ("en-US", "Enable direct IP access"),
+        ] {
             let t = translate_locale(text.to_owned(), locale);
             assert!(t.contains("192.0.2.81:21118"), "{locale}: {t}");
             assert!(!t.contains("qrd_"), "{locale}: untranslated {t}");
@@ -416,12 +419,20 @@ mod fork_translation_tests {
                 {
                     continue;
                 }
-                if v.replace("RustDesk", "").to_lowercase().contains("rustdesk") {
+                if v.replace("RustDesk", "")
+                    .to_lowercase()
+                    .contains("rustdesk")
+                {
                     leaks.push(format!("{code}:{k}"));
                 }
             }
         }
-        assert!(leaks.is_empty(), "{} values show the upstream name: {:?}", leaks.len(), leaks);
+        assert!(
+            leaks.is_empty(),
+            "{} values show the upstream name: {:?}",
+            leaks.len(),
+            leaks
+        );
     }
 
     /// Doc 29c batch 1: the keys the Rust side shows by name.
@@ -459,13 +470,20 @@ mod fork_translation_tests {
         ] {
             let en = en::T.get(k).copied().unwrap_or_default();
             assert!(en.contains("{}"), "en lacks {k}");
-            for (code, m) in [("cn", cn::T.deref()), ("tw", tw::T.deref()), ("de", de::T.deref())] {
+            for (code, m) in [
+                ("cn", cn::T.deref()),
+                ("tw", tw::T.deref()),
+                ("de", de::T.deref()),
+            ] {
                 let v = m.get(k).copied().unwrap_or_default();
                 assert!(v.contains("{}") && v != en, "{code}:{k} not translated");
             }
             for (code, m) in all_languages() {
                 let v = m.get(k).copied().unwrap_or_default();
-                assert!(v.is_empty() || v.contains("{}"), "{code}:{k} lost its placeholder");
+                assert!(
+                    v.is_empty() || v.contains("{}"),
+                    "{code}:{k} lost its placeholder"
+                );
             }
         }
         assert!(crate::client::QRD_LAN_KEY_CHANGED == "qrd_lan_key_changed");
@@ -533,12 +551,21 @@ mod fork_translation_tests {
                 ],
             ),
             // qrd_features.dart: wake dialog, records, alert channels and flags
-            ("qrd_wake_", &["queued", "sent", "online", "timeout", "failed"]),
+            (
+                "qrd_wake_",
+                &["queued", "sent", "online", "timeout", "failed"],
+            ),
             ("qrd_records_", &["conn", "file", "alarm"]),
             ("qrd_ch_", &["wecom", "bark", "webhook"]),
             (
                 "qrd_notify_",
-                &["on_auth", "on_alarm", "on_close", "on_file", "skip_same_account"],
+                &[
+                    "on_auth",
+                    "on_alarm",
+                    "on_close",
+                    "on_file",
+                    "skip_same_account",
+                ],
             ),
             // qrd_update.rs / qrd_api.rs unavailable_reason ("no_pubkey" is not shown)
             (
@@ -546,7 +573,10 @@ mod fork_translation_tests {
                 &["no_server", "not_qrd", "disabled", "ipc_failed"],
             ),
             // qrd_server_test.rs Item names and reason codes
-            ("qrd_test_item_", &["id", "relay", "relay_udp", "api", "relays"]),
+            (
+                "qrd_test_item_",
+                &["id", "relay", "relay_udp", "api", "relays"],
+            ),
             (
                 "qrd_test_",
                 &[
@@ -567,7 +597,10 @@ mod fork_translation_tests {
             ),
             // qrd_mac_permissions.dart
             ("qrd_perm_", &["screen", "accessibility", "input"]),
-            ("qrd_perm_", &["screen_desc", "accessibility_desc", "input_desc"]),
+            (
+                "qrd_perm_",
+                &["screen_desc", "accessibility_desc", "input_desc"],
+            ),
         ];
         let mut missing = Vec::new();
         for (prefix, values) in families {
@@ -583,8 +616,10 @@ mod fork_translation_tests {
 
     #[test]
     fn fork_keys_in_every_language() {
-        let all: Vec<(&str, &HashMap<&str, &str>)> =
-            all_languages().into_iter().filter(|(c, _)| *c != "en").collect();
+        let all: Vec<(&str, &HashMap<&str, &str>)> = all_languages()
+            .into_iter()
+            .filter(|(c, _)| *c != "en")
+            .collect();
         let fork: Vec<&str> = en::T.keys().copied().filter(|k| is_fork_key(k)).collect();
         assert!(
             fork.len() > 150,

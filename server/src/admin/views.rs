@@ -6,6 +6,9 @@
 //! Everything here is a GET behind the same session check as the older views
 //! (`signed_in!`); values go to the page as JSON and are written with
 //! `textContent` there.
+//!
+//! 管理台的只读视图。全部是 GET，都先核对会话；数据以 JSON 给页面，页面用
+//! `textContent` 显示，设备名之类的外来文字不会被当成 HTML 执行。
 
 use super::*;
 use std::collections::{BTreeMap, HashSet};
@@ -232,7 +235,8 @@ fn parse_ts(s: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(s)
         .map(|t| t.timestamp())
         .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").map(|t| t.and_utc().timestamp())
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+                .map(|t| t.and_utc().timestamp())
         })
         .unwrap_or(0)
 }
@@ -379,7 +383,11 @@ pub(super) async fn device_data(st: &AdminState) -> Result<DeviceData, Response>
     let today = chrono::Local::now().date_naive();
     let days: Vec<String> = (0..CONN_DAYS)
         .rev()
-        .map(|i| (today - chrono::Duration::days(i)).format("%Y-%m-%d").to_string())
+        .map(|i| {
+            (today - chrono::Duration::days(i))
+                .format("%Y-%m-%d")
+                .to_string()
+        })
         .collect();
     let now = chrono::Utc::now().timestamp();
     let mut devs = Vec::with_capacity(peers.len());
@@ -645,9 +653,7 @@ pub(super) async fn devices(
             .then(b(y, "online").cmp(&b(x, "online")))
             .then(ts(y).cmp(&ts(x)))
             .then(label(x).cmp(&label(y))),
-        "last_seen" => b(y, "online")
-            .cmp(&b(x, "online"))
-            .then(ts(y).cmp(&ts(x))),
+        "last_seen" => b(y, "online").cmp(&b(x, "online")).then(ts(y).cmp(&ts(x))),
         "conn" => i(y, "conn_30d").cmp(&i(x, "conn_30d")),
         "version" => i(x, "build")
             .cmp(&i(y, "build"))
@@ -679,7 +685,11 @@ pub(super) async fn devices(
     accounts.dedup();
     let dup_groups = d.strong.iter().filter(|g| g.members.len() > 1).count()
         + d.weak.iter().filter(|g| g.members.len() > 1).count();
-    let online = d.strong.iter().filter(|g| d.devs[g.members[0]].online).count();
+    let online = d
+        .strong
+        .iter()
+        .filter(|g| d.devs[g.members[0]].online)
+        .count();
     Json(json!({
         "view": view,
         "sort": sort,
@@ -706,7 +716,11 @@ pub(super) async fn device_detail(
         Ok(d) => d,
         Err(r) => return r,
     };
-    let Some(idx) = d.rows.iter().position(|r| r["id"].as_str() == Some(id.as_str())) else {
+    let Some(idx) = d
+        .rows
+        .iter()
+        .position(|r| r["id"].as_str() == Some(id.as_str()))
+    else {
         return json_err(StatusCode::NOT_FOUND, "no_device");
     };
     let group = d
@@ -879,7 +893,10 @@ pub(super) async fn device_mark(
             db.with_conn(|mut c| async move {
                 let v: Option<&str> = if note.is_empty() { None } else { Some(&note) };
                 sqlx::query("update peer set note = ? where id = ?")
-                    .bind(v).bind(&id).execute(c.deref_mut()).await?;
+                    .bind(v)
+                    .bind(&id)
+                    .execute(c.deref_mut())
+                    .await?;
                 Ok(format!("{id}: {note}"))
             })
             .await
@@ -949,7 +966,11 @@ pub(super) async fn alarms(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let _u = signed_in!(st, headers, ip);
-    let state = q.get("state").map(|s| s.as_str()).unwrap_or("open").to_owned();
+    let state = q
+        .get("state")
+        .map(|s| s.as_str())
+        .unwrap_or("open")
+        .to_owned();
     let typ = q.get("typ").and_then(|s| s.parse::<i64>().ok());
     let device = q
         .get("device")
@@ -1206,7 +1227,11 @@ pub(super) async fn updates(
     items.sort_by(|a, b| {
         rank(a)
             .cmp(&rank(b))
-            .then(a["update_platform"].as_str().cmp(&b["update_platform"].as_str()))
+            .then(
+                a["update_platform"]
+                    .as_str()
+                    .cmp(&b["update_platform"].as_str()),
+            )
             .then(b["build"].as_i64().cmp(&a["build"].as_i64()))
     });
     let mut dist: BTreeMap<(String, i64), i64> = BTreeMap::new();
@@ -1286,8 +1311,10 @@ pub(super) async fn todo(st: &AdminState, certs: &[Value]) -> Vec<Value> {
     for c in certs {
         let level = c["level"].as_str().unwrap_or("ok");
         if level == "warn" || level == "bad" {
-            out.push(json!({"level": if level == "bad" { "red" } else { "yellow" }, "kind": "cert",
-                "cert": c["cert"], "days_left": c["days_left"], "link": "/admin/certs"}));
+            out.push(
+                json!({"level": if level == "bad" { "red" } else { "yellow" }, "kind": "cert",
+                "cert": c["cert"], "days_left": c["days_left"], "link": "/admin/certs"}),
+            );
         }
     }
     let db = &st.qrd.db;
@@ -1318,7 +1345,13 @@ pub(super) async fn todo(st: &AdminState, certs: &[Value]) -> Vec<Value> {
             .await
             .map(|rows| {
                 rows.iter()
-                    .filter_map(|r| Some((r.try_get(0).ok()?, r.try_get(1).ok()?, r.try_get(2).unwrap_or_default())))
+                    .filter_map(|r| {
+                        Some((
+                            r.try_get(0).ok()?,
+                            r.try_get(1).ok()?,
+                            r.try_get(2).unwrap_or_default(),
+                        ))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1397,7 +1430,12 @@ pub(super) async fn overview_extra(st: &AdminState) -> Value {
             .fetch_all(c.deref_mut())
             .await?
             .iter()
-            .filter_map(|r| Some((r.try_get::<String, _>(0).ok()?, r.try_get::<i64, _>(1).ok()?)))
+            .filter_map(|r| {
+                Some((
+                    r.try_get::<String, _>(0).ok()?,
+                    r.try_get::<i64, _>(1).ok()?,
+                ))
+            })
             .collect::<HashMap<String, i64>>())
         })
         .await
@@ -1406,7 +1444,9 @@ pub(super) async fn overview_extra(st: &AdminState) -> Value {
             (0..7)
                 .rev()
                 .map(|i| {
-                    let d = (today - chrono::Duration::days(i)).format("%Y-%m-%d").to_string();
+                    let d = (today - chrono::Duration::days(i))
+                        .format("%Y-%m-%d")
+                        .to_string();
                     json!({"day": d, "n": m.get(&d).copied().unwrap_or(0)})
                 })
                 .collect()
@@ -1469,10 +1509,16 @@ mod tests {
 
     #[test]
     fn real_mac_skips_virtual_and_random() {
-        assert_eq!(real_mac("00:1A:2B:3C:4D:5E").as_deref(), Some("001a2b3c4d5e"));
+        assert_eq!(
+            real_mac("00:1A:2B:3C:4D:5E").as_deref(),
+            Some("001a2b3c4d5e")
+        );
         assert!(real_mac("").is_none());
         assert!(real_mac("00:00:00:00:00:00").is_none());
-        assert!(real_mac("02:42:ac:11:00:02").is_none(), "locally administered");
+        assert!(
+            real_mac("02:42:ac:11:00:02").is_none(),
+            "locally administered"
+        );
         assert!(real_mac("01:00:5e:00:00:01").is_none(), "multicast");
         assert!(real_mac("00:0c:29:aa:bb:cc").is_none(), "VMware");
         assert!(real_mac("00-15-5D-01-02-03").is_none(), "Hyper-V");

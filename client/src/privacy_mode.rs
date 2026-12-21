@@ -93,6 +93,8 @@ pub fn privacy_notice_text() -> String {
 /// (WDA_EXCLUDEFROMCAPTURE); `vd_ok`: the virtual display mode can run.
 /// The upstream "Mode 1" (injected WindowInjection.dll, or the magnifier on
 /// older systems) is no longer offered: we never shipped the DLL.
+///
+/// Windows 被控端提供哪些隐私模式。上游的“模式 1”依赖一个我们从未发布的 DLL，不再提供。
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_impls(black_ok: bool, vd_ok: bool) -> Vec<(&'static str, &'static str)> {
     let mut v = Vec::new();
@@ -120,6 +122,8 @@ fn windows_default_impl(black_ok: bool, installed: bool) -> &'static str {
 
 /// Keys an older controller may still send (saved per peer from earlier
 /// sessions) mapped to what this side offers, so they work instead of failing.
+///
+/// 旧控制端按设备保存过的模式名，换成本机现在提供的对应模式，不让它直接失败。
 fn map_legacy_impl_key<'a>(key: &'a str, windows: bool, win_black_ok: bool) -> &'a str {
     if windows {
         if !win_black_ok {
@@ -418,6 +422,9 @@ pub fn turn_off_privacy(conn_id: i32, state: Option<PrivacyModeState>) -> Option
 /// `conn_id` turned on has ended by itself, with its state here cleared, so the
 /// controller can be told and can turn it on again. Other connections leave the
 /// event to its owner.
+///
+/// 隐私模式自己结束时（例如接上了无法变黑的显示器），只报告一次、只报告给开启它的那个
+/// 连接，并清掉这里的状态：控制端必须知道屏幕已经露出来了，也才能再次开启。
 #[cfg(target_os = "macos")]
 pub fn qrd_take_lost(conn_id: i32) -> Option<String> {
     let mut lock = PRIVACY_MODE.lock().unwrap();
@@ -567,9 +574,10 @@ mod qrd_privacy_tests {
         // The DLL modes are never listed.
         for b in [true, false] {
             for vd in [true, false] {
-                assert!(!windows_impls(b, vd).iter().any(|(k, _)| *k
-                    == PRIVACY_MODE_IMPL_WIN_MAG
-                    || *k == PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE));
+                assert!(!windows_impls(b, vd)
+                    .iter()
+                    .any(|(k, _)| *k == PRIVACY_MODE_IMPL_WIN_MAG
+                        || *k == PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE));
             }
         }
         // Below 2004: only the virtual display, if it can run.
@@ -586,8 +594,14 @@ mod qrd_privacy_tests {
 
     #[test]
     fn windows_default() {
-        assert_eq!(windows_default_impl(true, true), PRIVACY_MODE_IMPL_WIN_BLACK);
-        assert_eq!(windows_default_impl(true, false), PRIVACY_MODE_IMPL_WIN_BLACK);
+        assert_eq!(
+            windows_default_impl(true, true),
+            PRIVACY_MODE_IMPL_WIN_BLACK
+        );
+        assert_eq!(
+            windows_default_impl(true, false),
+            PRIVACY_MODE_IMPL_WIN_BLACK
+        );
         assert_eq!(
             windows_default_impl(false, true),
             PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
@@ -608,7 +622,10 @@ mod qrd_privacy_tests {
             w("privacy_mode_impl_macos_notice"),
             PRIVACY_MODE_IMPL_WIN_NOTICE
         );
-        assert_eq!(w(PRIVACY_MODE_IMPL_WIN_NOTICE), PRIVACY_MODE_IMPL_WIN_NOTICE);
+        assert_eq!(
+            w(PRIVACY_MODE_IMPL_WIN_NOTICE),
+            PRIVACY_MODE_IMPL_WIN_NOTICE
+        );
         assert_eq!(
             w(PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY),
             PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
@@ -633,13 +650,19 @@ mod qrd_privacy_tests {
     #[test]
     fn macos_keys_match() {
         assert_eq!(macos::PRIVACY_MODE_IMPL, PRIVACY_MODE_IMPL_MACOS_BLACK);
-        assert_eq!(macos::PRIVACY_MODE_IMPL_NOTICE, PRIVACY_MODE_IMPL_MACOS_NOTICE);
+        assert_eq!(
+            macos::PRIVACY_MODE_IMPL_NOTICE,
+            PRIVACY_MODE_IMPL_MACOS_NOTICE
+        );
     }
 
     #[test]
     fn notice_text() {
         assert_eq!(choose_notice_text("  Hi  ", "x"), "Hi");
-        assert_eq!(choose_notice_text("", "此电脑正在远程维护中"), "此电脑正在远程维护中");
+        assert_eq!(
+            choose_notice_text("", "此电脑正在远程维护中"),
+            "此电脑正在远程维护中"
+        );
         assert_eq!(choose_notice_text(" ", NOTICE_KEY), DEFAULT_NOTICE);
         assert_eq!(choose_notice_text("", ""), DEFAULT_NOTICE);
     }

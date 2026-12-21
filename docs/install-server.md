@@ -10,7 +10,7 @@
 |---|---|
 | 服务器地址 | 域名或 IP 地址都可以。只用 IP 时，账号接口（HTTPS）使用服务器自动生成的“Key 绑定证书”，客户端凭 Key 校验，**必须填 Key**（第 4 节） |
 | TLS 证书 | 可选。用域名并希望浏览器打开管理台不报警告时，准备覆盖该域名的证书。公开源码编译的客户端只信任系统根证书，所以用 Let's Encrypt 等公共 CA 签发的证书；自建私有 CA 时，客户端要用 `QRD_API_CA` 编译（见 [build.md](build.md)）。没有 CA 证书时只用 Key 绑定证书 |
-| 端口 | TCP 21115–21117 与 21120、UDP 21116–21117 放行（明文 API 开启时再加 TCP 21114）；在家庭路由器后面时做端口转发。WebSocket 端口 21118/21119 **不要**对外开放（见第 8 节） |
+| 端口 | TCP 21115–21117 与 21120、UDP 21115–21117 放行（明文 API 开启时再加 TCP 21114）；在家庭路由器后面时做端口转发。WebSocket 端口 21118/21119 **不要**对外开放（见第 8 节） |
 | 软件 | `age`（加密备份用，可选）、`logrotate` |
 
 ## 2. 编译
@@ -150,10 +150,12 @@ sudo -u qrdesk bash -c 'cd /home/QRDServer/data && /home/QRDServer/bin/QRDesk-ut
 ```bash
 sudo ufw allow 21115:21117/tcp
 sudo ufw allow 21120/tcp
-sudo ufw allow 21116:21117/udp
+sudo ufw allow 21115:21117/udp
 # 只有开启了明文 API（QRD_PLAIN_API=updates|full）时才需要：
 # sudo ufw allow 21114/tcp
 ```
+
+UDP 21115 只用于检测 UDP NAT 类型；不放行时其他功能不受影响。
 
 **不要**对外开放 WebSocket 端口 21118/21119（QRDesk 客户端不用 WebSocket；21119 的 WebSocket 中继默认根本不监听，要设 `QRD_RELAY_WS=Y` 才开）：它们只给本机或内网的反向代理（WSS）用，而且代理的地址必须写进 `TRUSTED_PROXIES`，`X-Real-IP` / `X-Forwarded-For` 才会被采信。这与 `install.sh` 结束时打印的端口清单一致。
 

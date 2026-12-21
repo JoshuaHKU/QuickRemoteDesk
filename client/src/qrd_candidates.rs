@@ -26,6 +26,19 @@
 //! UDP on this port". Old controlled sides have no UDP socket there, so the
 //! KCP handshake fails and TCP is used. `qrd-candidate-kcp = N` turns it off
 //! on either side.
+//!
+//! 候选内网地址（旧版 1.9 起）。被控端过去只把公网地址告诉控制端，两端本可经 VPN 或内网
+//! 直连，却绕道公网中继。
+//!
+//! 现在被控端另开一个 TCP 端口，把“内网 IPv4:端口”和 16 字节密钥放进 `PunchHoleSent`；
+//! 服务端只转发内网段、最多 4 个；控制端拿它们与原有的几种连法赛跑。
+//!
+//! 安全边界：连到候选端口的一方必须先发 `"FRC1" || 密钥` 这一帧，才会交给正常的会话入口，
+//! 所以局域网里的陌生人拿不到会话，也拿不到 `same_account` 标志。对端身份仍靠服务端签名的
+//! 公钥核对，与走哪条路无关。
+//!
+//! 同一端口号还绑一个 UDP，供一条 KCP 会话使用（丢包线路上比 TCP 好得多），优先于 TCP；
+//! UDP 绑不上或对端是旧版时退回 TCP。任一端设 `qrd-candidate-kcp = N` 即关闭。
 
 use hbb_common::{log, AddrMangle};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -76,9 +89,13 @@ pub fn candidate_mss() -> Option<u32> {
 }
 
 /// When it takes effect depends on the system: see `clamp_mss` and `clamp_mss_early`.
+///
+/// 限制该连接的 TCP 分段大小。何时生效因系统而异，见 `clamp_mss` 与 `clamp_mss_early`。
 #[cfg(unix)]
 pub fn set_mss(socket: &impl std::os::unix::io::AsRawFd, mss: u32) -> std::io::Result<()> {
     let v: hbb_common::libc::c_int = mss as _;
+    // SAFETY: `socket` is borrowed for the whole call, so its fd is open; the option
+    // value points at the live local `v`, and the length passed is exactly its size.
     let rc = unsafe {
         hbb_common::libc::setsockopt(
             socket.as_raw_fd(),
@@ -125,6 +142,9 @@ fn clamp_mss_early(socket: &impl std::os::unix::io::AsRawFd) {
 
 /// RFC 1918 and CGNAT (100.64/10: Tailscale and similar overlays). Same table
 /// as the server's filter.
+///
+/// 候选地址只认 RFC 1918 和 CGNAT（100.64/10，Tailscale 等叠加网络）；IPv6 一律不算。
+/// 与服务端的过滤表相同。
 pub fn is_private_candidate(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -136,6 +156,8 @@ pub fn is_private_candidate(ip: IpAddr) -> bool {
 }
 
 /// First bytes on a candidate TCP connection, proving both sides belong to the same session.
+///
+/// 候选连接上的开头字节，证明两端属于同一会话。
 pub fn preamble(secret: &[u8]) -> Vec<u8> {
     let mut v = MAGIC.to_vec();
     v.extend_from_slice(secret);
@@ -143,6 +165,8 @@ pub fn preamble(secret: &[u8]) -> Vec<u8> {
 }
 
 /// Constant-time check of a received preamble frame.
+///
+/// 校验收到的开头帧；比较耗时与内容无关，不泄露密钥猜对了几个字节。长度不符一律拒绝。
 pub fn preamble_ok(frame: &[u8], secret: &[u8]) -> bool {
     if secret.len() != SECRET_LEN || frame.len() != MAGIC.len() + SECRET_LEN {
         return false;
@@ -156,6 +180,9 @@ pub fn preamble_ok(frame: &[u8], secret: &[u8]) -> bool {
 
 /// What the controller may use from a PunchHoleResponse: decoded, re-checked
 /// (private, non-zero port), capped. Empty without a proper secret.
+///
+/// 控制端从 PunchHoleResponse 里能用的候选地址。不信任服务端给的内容：重新检查是否内网地址、
+/// 端口非零，并限制个数；没有合格的密钥就一个都不用。
 pub fn from_response(cands: &[hbb_common::bytes::Bytes], secret: &[u8]) -> Vec<SocketAddr> {
     if secret.len() != SECRET_LEN {
         return Vec::new();
@@ -191,6 +218,9 @@ pub fn local_private_v4() -> Vec<Ipv4Addr> {
 /// legacy 1.9: whether `ip` sits on one of this machine's own IPv4 subnets,
 /// i.e. a real LAN neighbour rather than an address reached through a VPN or
 /// another router. Point-to-point (/32) and /0 interfaces never count.
+///
+/// `ip` 是否在本机某个 IPv4 子网里，即真正的局域网邻居，而不是经 VPN 或其他路由器才到得了的
+/// 地址。点对点（/32）和 /0 接口不算。
 pub fn on_link(ip: IpAddr) -> bool {
     let IpAddr::V4(ip) = ip else {
         return false;
@@ -220,6 +250,10 @@ fn same_subnet(local: Ipv4Addr, prefix_len: u8, ip: Ipv4Addr) -> bool {
 /// (resolution now drops last), and kept across restarts in the local option
 /// `qrd-avoid-routed` (`ip=unix secs,...`): the 107 upgrade restart forgot
 /// it and the laptop went over its collapsing VPN path again.
+///
+/// 被控端：某个会话经路由的内网路径（VPN）进来，后来过载到只能缩小画面或帧率降到 10 帧以下，
+/// 就在这段时间内不再向对方那个公网地址提供内网候选，后续会话走中继。记录保存在本机选项
+/// `qrd-avoid-routed` 里，重启后仍有效。
 pub const AVOID_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 lazy_static::lazy_static! {
@@ -241,6 +275,9 @@ fn unix_now() -> u64 {
 /// public IP, not the IP itself (it is persisted in the local config). The
 /// salt is this install's uuid, so the tag cannot be looked up across
 /// machines.
+///
+/// 避让名单里存的是对方公网 IP 的加盐散列，不存 IP 本身（名单会写进本机配置）。盐是本机安装的
+/// uuid，因此不能跨机器比对。
 pub fn avoid_tag(ip: IpAddr) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -349,6 +386,9 @@ pub fn untrack_routed(conn_id: i32) {
 
 /// The link to `conn_ids` was overloaded: the capture was scaled down, or
 /// (1.9 b108) the frame rate had to drop to 10 fps or less.
+///
+/// 这些连接的线路过载了（画面被缩小，或帧率降到 10 帧以下）。只有经路由的内网路径进来的连接才
+/// 会被记入避让名单，其他连接忽略。
 pub fn on_capture_downscale(conn_ids: impl IntoIterator<Item = i32>) {
     let peers: Vec<IpAddr> = {
         let r = ROUTED_SESSIONS.lock().unwrap();
@@ -391,6 +431,11 @@ pub struct Offer {
 /// The listener accepts until `timeout_ms`; the first connection that presents
 /// the preamble becomes a normal session (`create_tcp_connection`, with this
 /// request's `meta`), and the listener closes.
+///
+/// 启动候选监听，返回要放进 `PunchHoleSent` 的内容；本机没有内网地址、绑定失败，或该对端正在
+/// 避让期时返回 `None`（照旧走打洞和中继）。
+/// 监听到 `timeout_ms` 为止；第一条给出正确开头帧的连接带着本次请求的 `meta` 成为正常会话，
+/// 随后监听关闭。不在同一子网的连接记下 `qrd_routed_peer`，供过载时避让。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub async fn offer(
     server: crate::server::ServerPtr,
@@ -584,6 +629,10 @@ where
 /// accepted and must present the preamble like a TCP candidate. One attempt
 /// per offer: a stranger who gets in first only makes the controller fall
 /// back to TCP.
+///
+/// 被控端的 KCP 候选：第一个数据报就定下对端（socket 随即 connect 到它），再接受一条 KCP
+/// 会话，同样必须给出开头帧。每次提议只有一次机会：陌生人抢先也只会让控制端退回 TCP，拿不到
+/// 会话。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn kcp_accept_once<F, Fut>(
     udp: hbb_common::tokio::net::UdpSocket,
@@ -662,6 +711,12 @@ pub const PREFER_GRACE_MS: u64 = 500;
 /// - the others (relay, IPv6) succeed first: wait up to `grace` for a
 ///   candidate, use it if it comes, else keep the relay;
 /// - all candidates fail: the others decide, as before.
+///
+/// 控制端：内网路径优先于中继。只按“谁先连上用谁”，中继常因早几毫秒而胜出，整个会话就一直走
+/// 较差的路。
+/// - 候选先成功：直接用；
+/// - 其他路径先成功：最多再等 `grace`，候选来了用候选，否则用已连上的；
+/// - 候选全部失败：由其他路径决定。
 pub async fn prefer_candidates<'a, T, E>(
     candidates: Vec<hbb_common::futures::future::BoxFuture<'a, Result<T, E>>>,
     others: Vec<hbb_common::futures::future::BoxFuture<'a, Result<T, E>>>,
@@ -739,7 +794,10 @@ pub enum PathPrefer {
     Private,
 }
 
-/// Path preference from `qrd-path-prefer` (auto / direct / private / relay).
+/// Path preference from `qrd-path-prefer` (auto / private / relay); any other
+/// value means auto.
+///
+/// 由 `qrd-path-prefer` 决定；不认识的值一律当作 auto。
 pub fn path_prefer() -> PathPrefer {
     match hbb_common::config::Config::get_option("qrd-path-prefer").trim() {
         "relay" => PathPrefer::Relay,
@@ -758,6 +816,11 @@ const PATH_VERDICT_TTL: std::time::Duration = std::time::Duration::from_secs(30 
 // timeout before asking for the relay, on every connection. A failure is
 // remembered per peer and LAN IP for PATH_VERDICT_TTL; a success clears it.
 lazy_static::lazy_static! {
+    /// LAN addresses a direct connection could not reach, by peer and address (see above).
+    ///
+    /// 连不通的局域网直连地址。两端公网 IP 相同时服务端就说 `is_local`，但同一运营商 NAT 后面的
+    /// 两个网络也满足，于是每次连接都要白等 1 秒直连超时才去请求中继。失败按“对端 + 局域网 IP”
+    /// 记一段时间，成功即清除。
     static ref LAN_DIRECT_FAILS: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> = Default::default();
 }
 
@@ -796,7 +859,14 @@ pub fn remember_lan_direct(key: &str, ok: bool) {
 ///   time for this peer on this network (`qrd_pathfinder::remembered`, 7
 ///   days), otherwise it waits up to `grace` for a candidate.
 ///
-/// `qrd-path-prefer=relay|private` still forces one kind.
+/// `qrd-path-prefer=relay|private` still forces one kind (the other is used
+/// only when that kind fails).
+///
+/// 控制端：由候选内网路径还是中继（或其他非候选路径）开始会话。登录前不再测速，先通的先用，
+/// 会话进行中由 `qrd_pathfinder` 测量并切换：
+/// - 候选先通：立即采用；
+/// - 中继先通：若上次在这个网络上对这个对端也是中继胜出，立即采用；否则最多等候选 `grace`。
+/// `qrd-path-prefer=relay|private` 强制只用一种（那一种不通时仍退到另一种）。
 pub async fn choose_path<'a, T: PathLabel + Send + 'a>(
     candidates: Vec<hbb_common::futures::future::BoxFuture<'a, hbb_common::ResultType<T>>>,
     others: Vec<hbb_common::futures::future::BoxFuture<'a, hbb_common::ResultType<T>>>,
@@ -945,6 +1015,12 @@ pub async fn connect_kcp(
 /// which every controlled side (b47 included) drops after at most
 /// `PREAMBLE_TIMEOUT_MS`. The preamble itself and its deadline are unchanged:
 /// the winner presents within `KCP_GRACE_MS` of connecting.
+///
+/// 控制端：取到一个候选地址的最好路径。KCP 与 TCP 赛跑；KCP 先通直接用，TCP 先通则再等 KCP
+/// `KCP_GRACE_MS`。返回数据流、需要一直持有的 KCP 端点和路径类型。
+///
+/// 赛跑时只拨号，开头帧只在胜出的那条上发。若两条都发，被控端会为一次提议开出两个会话，被放弃
+/// 的那个死在握手里。落选的连接不发开头帧就关闭，被控端最多 `PREAMBLE_TIMEOUT_MS` 后丢弃它。
 pub async fn connect_best(
     addr: SocketAddr,
     secret: Vec<u8>,

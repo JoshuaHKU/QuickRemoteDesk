@@ -415,7 +415,7 @@ You can install a second QRDeskServer as a **backup ID server** (hot standby): b
 | Something copied on one remote device cannot be pasted on another | Is Settings › Remote control › Session windows › "Share the clipboard between remote devices of your account only" on; is this computer signed in and do both devices belong to the account (nothing is forwarded with an older server); is the item over 8 MB; does the target session have "Disable clipboard" or "View only" set; does the controlled side allow the clipboard. Copying files is not included. The reason for not forwarding is in the controlling side's log |
 | A FileVault Mac stays offline after a restart | It is waiting at the pre-boot unlock screen and QRDesk is not running yet. For planned restarts use "Restart remote device" in the session menu (authenticated restart). After an unplanned restart, connecting from a controller on the same local network that has connected to it within 90 days opens "Unlock FileVault" (section 2.2 of [install-client.en.md](install-client.en.md)); if it does not, check that Remote Login is on for that Mac, that the controller can reach port 22 on its LAN address, and that the controller has not turned off "Unlock FileVault Macs waiting at their startup screen when connecting" (`qrd-fv-auto`). If it reports that the identity does not match, do not go on: the password was not sent |
 | Forgot the app password | Quit QRDesk, delete `QRDesk_applock.json` in the user configuration directory (section 6 of [install-client.en.md](install-client.en.md)) and open it again. The server keeps no record, so an administrator cannot reset it |
-| The controlled-side prompt window disappeared | It gets out of the way after authorization: while the tray icon can be seen it hides completely, and "Show the connection window" in the icon's menu brings it back; otherwise it is minimized to the Dock on macOS and collapsed into an edge-docked strip on Windows and Linux. A new connection, an incoming call or a new message restores it |
+| The controlled-side connection window disappeared | It gets out of the way after authorization: while the tray icon can be seen it closes (the connection goes on), and "Show the connection window" in the icon's menu brings it back; otherwise it is minimized to the Dock on macOS and collapsed into an edge-docked strip on Windows and Linux. A new connection, an incoming call or a new message restores it |
 
 ## 10. Client logs
 
@@ -453,5 +453,7 @@ Useful log lines:
 | `qrd_fv_unlock:` | FileVault remote unlock: the probe result (`… is offline but its SSH at … answers`), the kind of answer after the password and how long it took (controller's main-window log; never the password) |
 | `relay probe:` | This device's latency to each relay, e.g. `1=23ms+udp 2=no_ipv6` (the main window and the `server` log measure separately) |
 | `relay … failed (…), trying the next one` | The chosen relay is unreachable; trying the alternates the server sent (controlling side) |
+| `port map:`, `UDP NAT:` | Router port mapping; whether this NAT changes the port per destination |
+| `path summary:` | One line per session about its path, without addresses or peer IDs (controlling side) |
 
 When asking for help, attach the output of Settings › About › Copy diagnostic information (it contains no keys or passwords) and the log lines above.

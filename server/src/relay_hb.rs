@@ -14,6 +14,10 @@
 //! not mirrored between them, so an `auto` relay must report to each server
 //! that hands it out. Same token (the relay table is mirrored), CA and key
 //! for all; one heartbeat loop per server ([`configs_from`]).
+//!
+//! 中继一侧的报到：定时把版本、端口、会话数、带宽和自己的公网地址报给主服务器，
+//! 用管理台发的令牌证明身份。可以同时向主、备两台服务器报到，因为在线状态不在
+//! 两台之间同步。
 
 use hbb_common::{log, tokio};
 use serde_json::{json, Value};
@@ -176,6 +180,9 @@ pub fn body(cfg: &Config, sessions: u32, mbps: f64, v6: &[IpAddr], v4: &[IpAddr]
 /// HTTPS client for heartbeats to the main server: pinned to the server key
 /// when `QRD_RELAY_SERVER_KEY` is set, else trusting `QRD_RELAY_CA` (if
 /// given) on top of the system roots.
+///
+/// 报到用的 HTTPS 客户端：设了 `QRD_RELAY_SERVER_KEY` 就绑定服务器密钥，否则信任 `QRD_RELAY_CA`
+/// （若有）加系统根证书。
 fn client(cfg: &Config) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -208,6 +215,9 @@ pub(crate) mod pinned {
     use std::sync::Arc;
     use std::time::Duration;
 
+    /// Accepts the usual chain, else a certificate bound to the server key `pk`.
+    ///
+    /// 先按常规证书链校验，不过再看证书是否由服务器密钥 `pk` 绑定。
     struct Verifier {
         webpki: rustls::client::WebPkiVerifier,
         pk: Vec<u8>,

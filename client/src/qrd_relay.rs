@@ -13,12 +13,21 @@
 //!
 //! A relay that does not answer over UDP (older server, UDP blocked) is
 //! remembered for `FORGET_AFTER`, so it costs the wait once, not on every
-//! connection. The wait itself is at most `KCP_BUDGET_MS` minus however long
-//! TCP takes to connect.
+//! connection. The handshake itself takes at most `KCP_BUDGET_MS`; once TCP is
+//! ready, KCP (name lookup included) gets `KCP_WAIT_AFTER_TCP` more and no longer.
 //!
 //! Options (either side): `qrd-relay-kcp=N` turns it off;
 //! `qrd-relay-kcp-fec=<k>` (0..=16, default 0 = off) adds one XOR parity
 //! datagram per k on this leg. The relay mirrors whatever the client asks for.
+//!
+//! 经 KCP/UDP 连中继（旧版 1.9 起）。会话两端各自用 `connect_best` 连自己那条中继腿：TCP 连接和
+//! KCP 握手同时开始，KCP 在时限内成功就用 KCP，否则用 TCP。
+//!
+//! 关键前提：选定之前，两条传输上都不能发 `RequestRelay`——两边都发会把同一个 uuid 登记两次，
+//! 让这一端与自己配成一对。落选的 TCP 一个字节都没发就关闭，中继会立即丢弃它。
+//!
+//! 中继不应答 UDP（旧版服务端或 UDP 被封）时记住 `FORGET_AFTER`，期间直接用 TCP。
+//! 选项（任一端）：`qrd-relay-kcp=N` 关闭；`qrd-relay-kcp-fec` 设纠错分组大小，默认 0 为关。
 
 use crate::kcp_stream::{KcpStream, QrdKcpOpts};
 use hbb_common::{
@@ -130,6 +139,9 @@ async fn connect_kcp_with(target: &str, k: u8) -> ResultType<(Stream, KcpStream,
 /// anything about the relay; the others are this machine's problem.
 /// The inner errors are read through `Debug` in the log lines (which the
 /// dead-code lint does not count) and by the tests.
+///
+/// KCP 腿没建成的原因。只有 `NoAnswer` 说明中继有问题；其余是本机的问题，不能因此把中继记成
+/// “不应答 UDP”。
 #[derive(Debug)]
 #[allow(dead_code)]
 enum KcpFail {
@@ -157,6 +169,8 @@ impl KcpFail {
 /// KCP leg to the relay at `target` ("host:port"): its IPv4 address if it
 /// has one, else its IPv6 address (b45: relays listen on both; an older
 /// relay does not answer over IPv6 and TCP is used).
+///
+/// 到中继 `target` 的 KCP 腿：有 IPv4 就用 IPv4，否则用 IPv6（旧版中继不应答 IPv6，会退回 TCP）。
 async fn kcp_leg(target: &str, k: u8) -> Result<(Stream, KcpStream, u8), KcpFail> {
     let addr = kcp_addr(target).await.map_err(KcpFail::Local)?;
     let udp = kcp_socket(addr).await.map_err(KcpFail::Local)?;
@@ -211,7 +225,12 @@ pub async fn kcp_reachable(addr: SocketAddr) -> bool {
 /// The leg to the relay: KCP if the relay answers over UDP in time, else the
 /// TCP connection `tcp` makes. Returns the stream, the KCP endpoint to keep
 /// alive for the session, and the path type ("Relay-UDP" or "Relay").
-/// The caller sends `RequestRelay` on the returned stream.
+/// The caller sends `RequestRelay` on the returned stream, and `tcp` must not
+/// have sent it. With WebSocket or a proxy only TCP is used.
+///
+/// 连中继：中继及时应答 UDP 就用 KCP，否则用 `tcp` 连成的 TCP。返回数据流、会话期间必须一直
+/// 持有的 KCP 端点，以及路径类型。使用 WebSocket 或代理时只走 TCP。
+/// 调用者要在返回的流上发 `RequestRelay`，且不能提前在 `tcp` 里发。
 pub async fn connect_best<F>(
     target: &str,
     tcp: F,

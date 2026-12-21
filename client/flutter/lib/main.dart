@@ -312,10 +312,14 @@ void runConnectionManagerScreen() async {
     const DesktopServerPage(),
     MyTheme.currentThemeMode(),
   );
+  // The controlled side's connection window must not be hidden, so upstream's
+  // hide_cm ("hide the connection management window") option is not read.
+  //
   // 被控端提示窗不可隐藏，不再读上游的 hide_cm
   // （“隐藏连接管理窗口”）设置。
   gFFI.serverModel.hideCm = false;
   await showCmWindow(isStartup: true);
+  await qrdApplyCmStart();
   setResizable(false);
   // Start the uni links handler and redirect links to Native, not for Flutter.
   listenUniLinks(handleByFlutter: false);
@@ -351,6 +355,10 @@ showCmWindow({bool isStartup = false}) async {
 }
 
 hideCmWindow({bool isStartup = false}) async {
+  // A window started on demand (doc 58) quits when it has nothing to show.
+  //
+  // 按需启动的窗口（文档 58）没有东西可显示就退出。
+  if (qrdCmSplit) return qrdQuitCmWindow();
   if (isStartup) {
     WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
         size: kConnectionManagerWindowSizeClosedChat);
@@ -364,6 +372,8 @@ hideCmWindow({bool isStartup = false}) async {
     if (await windowManager.getOpacity() != 0) {
       await windowManager.setOpacity(0);
       bind.mainHideDock();
+      // Minimising a window that is already hidden in the tray would make it flash.
+      //
       // 已隐藏到托盘的窗口再最小化会闪一下。
       if (!qrdTakeInTray()) await windowManager.minimize();
       await windowManager.hide();

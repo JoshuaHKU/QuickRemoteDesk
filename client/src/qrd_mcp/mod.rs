@@ -3,6 +3,9 @@
 //!
 //! `QRDesk --mcp` (`stdio`) speaks MCP with the AI client and passes tool calls over the
 //! `_mcp` IPC to the main window's process (`hub`), where everything is decided.
+//!
+//! 让本机的 AI 助手操作一个用户已经打开、并且已经同意的远程会话（文档 38 B）。`--mcp`
+//! 进程只负责传话；谁能操作哪个会话，全部在主窗口所在的进程（`hub`）里决定。
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod host;

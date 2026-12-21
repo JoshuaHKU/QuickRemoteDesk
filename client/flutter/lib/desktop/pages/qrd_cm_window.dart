@@ -1,3 +1,21 @@
+// The controlled side's connection window that "cannot be closed".
+//
+// While a connection is live the window must stay: the close button is hidden
+// (the macOS red button is greyed out) and a close request collapses it instead.
+// Minimising works as usual (since build 35: to the Dock / taskbar, restored
+// when a new connection arrives).
+// Collapsed means a small bar at the screen edge (the window itself shrinks) with
+// the number of connections and the "in use" indicators; a click expands it.
+// When the tray icon is visible (doc 45), making way means hiding completely:
+// the connections and their actions are in the tray menu. The bar is used only
+// when the icon cannot be seen (on macOS, making way automatically still
+// minimises to the Dock).
+// Started on demand (doc 58, qrdCmSplit), the connections live in the manager
+// process, so making way and closing both quit this process; while the icon
+// cannot be seen the window may not be closed and still becomes the bar.
+// The bar's position is kept in this machine's LocalConfig (qrd-cm-bar-pos).
+// macOS has its own bar size; expanding returns to the full size, top right.
+//
 // 被控端提示窗“不可关闭”。
 //
 // 有活动连接时提示窗不能关：关闭按钮隐藏（macOS 红灯置灰），关闭事件改成“收起”；
@@ -6,10 +24,13 @@
 // 点一下展开。
 // 托盘图标看得见时（文档 45），让开就是完全隐藏，连接信息和操作在托盘菜单里；
 // 图标看不见时才用小条（macOS 自动让开时仍最小化到 Dock）。
-// 小条的位置记在本机 LocalConfig（qrd-cm-bar-pos），
-// Windows / macOS 各用自己的小条尺寸；展开时回到右上角的原尺寸。
+// 按需启动（文档 58，qrdCmSplit）：连接在后台进程里，让开和关闭都是退出本进程；
+// 图标看不见时不能关，仍收成小条。
+// 小条的位置记在本机 LocalConfig（qrd-cm-bar-pos）；
+// macOS 的小条尺寸与其他平台不同；展开时回到右上角的原尺寸。
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -24,12 +45,17 @@ import '../../models/qrd_cm_close.dart';
 import '../../models/server_model.dart';
 import '../../utils/platform_channel.dart';
 
+/// Whether the window is collapsed into the bar.
+///
 /// 提示窗是否处于收起（小条）状态。
 final RxBool qrdCmCollapsed = false.obs;
 
 /// LocalConfig key for the collapsed bar's position.
 const String kOptionQrdCmBarPos = 'qrd-cm-bar-pos';
 
+/// Size of the bar: macOS draws no frame of its own, so a little taller is
+/// easier to drag.
+///
 /// 小条尺寸：macOS 没有自绘边框，稍高一点好拖。
 Size get kQrdCmBarSize => isMacOS ? const Size(300, 44) : const Size(300, 40);
 
@@ -39,20 +65,182 @@ bool qrdHasActiveConnections() =>
 
 bool _isCm() => desktopType == DesktopType.cm;
 
+bool? _split;
+
+/// Whether this window was started on demand by the background connection
+/// manager (doc 58).
+///
+/// 窗口是后台连接管理按需启动的（文档 58）。
+bool get qrdCmSplit =>
+    _isCm() && (_split ??= bind.mainGetCommonSync(key: 'qrd-cm-split') == 'Y');
+
+/// Whether the window may be closed while connections are live (decides the
+/// title bar buttons and the macOS red button).
+///
+/// 有连接时窗口能不能关（决定标题栏按钮和 macOS 红灯）。
+final RxBool qrdCmClosable = false.obs;
+
+QrdCmCloseAction _closeAction() => qrdCmCloseAction(
+    isCm: _isCm(),
+    hasActiveConnections: qrdHasActiveConnections(),
+    split: qrdCmSplit,
+    iconVisible: _trayStatus() == 'visible',
+    needsAnswer: _needsAnswer());
+
+/// Close button, red button, Alt+F4. False: the caller goes on as before,
+/// disconnecting everyone and quitting.
+///
+/// 关闭按钮、红灯、Alt+F4。返回 false：照旧断开所有连接再退出。
+bool qrdCloseCm() {
+  if (_closeAction() == QrdCmCloseAction.collapse) {
+    qrdCollapseCm();
+    return true;
+  }
+  if (!qrdCmSplit) return false;
+  qrdQuitCmWindow();
+  return true;
+}
+
+bool _quitting = false;
+
+/// Quits this process; the connections live in the manager and are unaffected.
+///
+/// 退出本进程；连接在后台进程里，不受影响。
+Future<void> qrdQuitCmWindow() async {
+  if (_quitting) return;
+  _quitting = true;
+  await bind.mainSetCommon(key: 'qrd-cm-window', value: 'bye');
+  if (isMacOS) {
+    RdPlatformChannel.instance.terminate();
+  } else if (isLinux) {
+    // Destroying the window directly crashes the engine (doc 38 V2 A.4).
+    //
+    // 直接销毁窗口会让引擎崩溃（文档 38 V2 A.4）。
+    bind.mainSetCommon(key: 'qrd-quit-cm', value: '');
+  } else {
+    await windowManager.setPreventClose(false);
+    windowManager.close();
+  }
+}
+
+/// Tells the manager whether the window is expanded, or only a bar / minimised.
+///
+/// 告诉后台窗口是展开着，还是只剩小条 / 最小化。
+void _tellOpen(bool open) {
+  if (qrdCmSplit && !_quitting) {
+    bind.mainSetCommon(key: 'qrd-cm-window', value: open ? 'open' : 'bar');
+  }
+}
+
+/// The row that is open when there are several connections.
+///
+/// 多连接时展开的那一行。
+int? qrdCmExpandedId;
+
+/// Takes over the chat and file records the manager kept, and shows the window
+/// according to why it was started.
+///
+/// 接手后台保存的聊天和文件记录，并按启动原因显示。
+Future<void> qrdApplyCmStart() async {
+  if (!qrdCmSplit) return;
+  final model = gFFI.serverModel;
+  await model.updateClientState();
+  final Map<String, dynamic> start;
+  try {
+    start = jsonDecode(bind.mainGetCommonSync(key: 'qrd-cm-start'));
+  } catch (e) {
+    debugPrint('qrd cm start: $e');
+    return;
+  }
+  model.setShowElevation(start['elevation'] == true);
+  for (final f in start['files'] as List) {
+    gFFI.cmFileModel.qrdRestore(f['id'], f['action'], f['log']);
+  }
+  for (final c in model.clients) {
+    c.unreadChatMessageCount.value = 0;
+  }
+  for (final chat in start['chats'] as List) {
+    final client =
+        model.clients.firstWhereOrNull((c) => c.peerId == chat['peer']);
+    if (client == null) continue;
+    gFFI.chatModel.qrdRestore(client, chat['lines'] as List);
+    client.unreadChatMessageCount.value = chat['unread'];
+  }
+  final id = start['id'] as int;
+  switch (start['reason']) {
+    case 'bar':
+      await qrdAutoHideCm();
+      break;
+    case 'notice':
+      model.qrdAutoCollapseSoon();
+      break;
+    default:
+      final at = start['at'] as List?;
+      await model.qrdShowClient(id,
+          chat: start['reason'] == 'chat',
+          at: at == null ? null : Offset(at[0] * 1.0, at[1] * 1.0));
+  }
+}
+
+/// Moves the window to the top right of the screen that contains [p] (the one
+/// the controller is looking at).
+///
+/// 把窗口移到包含 [p] 的那块屏幕的右上角（对方正在看的屏幕）。
+Future<void> qrdMoveCmTo(Offset p) async {
+  try {
+    // Screen bounds are half-open, so use a point a little further inside.
+    //
+    // 屏幕边界是半开的，取靠里一点的点。
+    final point = p + const Offset(8, 8);
+    final screen = (await window_size.getScreenList())
+        .firstWhereOrNull((s) => s.frame.contains(point));
+    if (screen == null) return;
+    // Screen coordinates on Windows are physical pixels; window_manager uses
+    // logical ones.
+    //
+    // Windows 的屏幕坐标是物理像素，window_manager 用的是逻辑像素。
+    final scale = isWindows ? windowManager.getDevicePixelRatio() : 1.0;
+    final size = await windowManager.getSize();
+    await windowManager.setPosition(Offset(
+        screen.visibleFrame.right / scale - size.width,
+        screen.visibleFrame.top / scale));
+  } catch (e) {
+    debugPrint('qrd cm: move to screen failed: $e');
+  }
+}
+
+/// The user brought the window back from the Dock / taskbar.
+///
+/// 用户从程序坞 / 任务栏把窗口点了回来。
+void qrdOnCmRestored() {
+  if (!qrdCmSplit || qrdCmCollapsed.value) return;
+  _away = false;
+  _tellOpen(true);
+}
+
+/// The window is hidden and the tray icon stands in for it (doc 45).
+///
 /// 窗口已隐藏，由托盘图标代替（文档 45）。
 bool _inTray = false;
 
-/// 小条是让开的结果：托盘图标重新可见时改为隐藏。用户展开后清除。
+/// The window made way: when the tray icon becomes visible again the bar is
+/// hidden too. Cleared once the user expands the window.
+///
+/// 窗口是主动让开的：托盘图标重新可见时小条也改为隐藏。用户展开后清除。
 bool _away = false;
 
 String _trayStatus() => bind.mainGetCommonSync(key: 'qrd-cm-tray');
 
+/// A request waiting to be accepted, or an incoming call, keeps the window on
+/// screen.
+///
 /// 有请求等着接受或有来电时，窗口必须留在屏幕上。
 bool _needsAnswer() => gFFI.serverModel.clients
     .any((c) => !c.disconnected && (!c.authorized || c.incomingVoiceCall));
 
 /// Hides the window; the tray icon and its menu stand in for it.
 Future<void> _hideInTray() async {
+  if (qrdCmSplit) return qrdQuitCmWindow();
   if (_inTray) return;
   _inTray = true;
   if (gFFI.chatModel.isShowCMSidePage) {
@@ -62,15 +250,34 @@ Future<void> _hideInTray() async {
     qrdCmCollapsed.value = false;
     await qrdSyncMacWindowButtons();
   }
+  // A new connection may have come in during the awaits above; qrdExpandCm has
+  // then already reset the state.
+  //
   // 上面等待期间可能来了新连接，qrdExpandCm 已把状态改回。
   if (_inTray) await windowManager.hide();
 }
 
+/// Called by ServerModel every half second: back to the bar when the icon can
+/// no longer be seen, and the bar hides when it can be seen again.
+///
 /// 每半秒由 ServerModel 调用：图标看不见了就换回小条，重新看见就隐藏小条。
 Future<void> qrdCheckCmTray() async {
-  if (!_isCm() || !qrdHasActiveConnections()) return;
+  if (!_isCm()) return;
+  if (qrdCmSplit) {
+    final closable = _closeAction() == QrdCmCloseAction.quit;
+    if (qrdCmClosable.value != closable) {
+      qrdCmClosable.value = closable;
+      await qrdSyncMacWindowButtons();
+    }
+    if (_away && closable && qrdHasActiveConnections()) await qrdQuitCmWindow();
+    return;
+  }
+  if (!qrdHasActiveConnections()) return;
   final status = _trayStatus();
   if (_inTray) {
+    // The macOS menu bar hides itself in full screen, so there the window comes
+    // back only when the tray process is gone.
+    //
     // macOS 全屏时菜单栏会自动隐藏，所以只在托盘进程没了时才换回。
     if (isMacOS ? status.isNotEmpty : status == 'visible') return;
     _inTray = false;
@@ -87,6 +294,9 @@ Future<void> qrdCheckCmTray() async {
   }
 }
 
+/// If the window is hidden when the last connection ends it does not pop up
+/// again: the records are cleared and the process quits afterwards.
+///
 /// 最后一个连接断开时窗口若已隐藏，就不再弹出：清掉记录，进程随后退出。
 bool qrdForgetIfInTray() {
   if (!_isCm() || !_inTray) return false;
@@ -96,6 +306,9 @@ bool qrdForgetIfInTray() {
   return true;
 }
 
+/// True when the window was hidden in the tray, and hands that state over
+/// (hideCmWindow deals with the whole window next).
+///
 /// 窗口隐藏在托盘里时为 true，并交还状态（整个窗口随后由 hideCmWindow 处理）。
 bool qrdTakeInTray() {
   final v = _inTray;
@@ -104,6 +317,8 @@ bool qrdTakeInTray() {
   return v;
 }
 
+/// Collapse: hidden completely when the tray icon is visible, else the bar.
+///
 /// 收起：托盘图标看得见就完全隐藏，否则收成小条。
 Future<void> qrdCollapseCm() async {
   if (!_isCm() || qrdCmCollapsed.value || _inTray) return;
@@ -115,6 +330,9 @@ Future<void> qrdCollapseCm() async {
 
 /// Collapses the window into the bar (at its saved position, else top right).
 Future<void> _collapseToBar() async {
+  // Already minimised by the user (say within the 3 seconds before it makes way
+  // by itself): do not resize a minimised window.
+  //
   // 用户已经最小化了（例如在自动收起的 3 秒内），不去改最小化窗口的尺寸。
   if (await windowManager.isMinimized()) return;
   if (gFFI.chatModel.isShowCMSidePage) {
@@ -122,6 +340,7 @@ Future<void> _collapseToBar() async {
   }
   _barDragged = false;
   qrdCmCollapsed.value = true;
+  _tellOpen(false);
   await qrdSyncMacWindowButtons();
   final pos = await _savedBarPos();
   if (pos != null) {
@@ -132,6 +351,12 @@ Future<void> _collapseToBar() async {
   }
 }
 
+/// Makes way by itself after authorisation (3-second timer, or after "Accept" /
+/// "Elevate"): hidden when the tray icon is visible; otherwise macOS minimises
+/// to the Dock (since build 37, at the user's suggestion: a bar left on screen
+/// is more in the way) and other platforms use the bar. The collapse button and
+/// close requests do not come through here and never minimise.
+///
 /// 授权后自动让开（3 秒计时、点“接受”/“提权”之后）：托盘图标看得见就隐藏；
 /// 否则 macOS 最小化到 Dock（build 37 起，用户提议，小条停在屏幕上反而碍事），
 /// 其他平台收成小条。手动“收起”按钮和关闭事件不走这里，不最小化。
@@ -140,6 +365,8 @@ Future<void> qrdAutoHideCm() async {
   if (_needsAnswer()) return;
   if (!isMacOS || _trayStatus() == 'visible') return qrdCollapseCm();
   if (await windowManager.isMinimized()) return;
+  _away = true;
+  _tellOpen(false);
   if (gFFI.chatModel.isShowCMSidePage) {
     await gFFI.chatModel.toggleCMSidePage();
   }
@@ -149,19 +376,28 @@ Future<void> qrdAutoHideCm() async {
 /// Minimises the window to the Dock / taskbar. Closing stays impossible.
 Future<void> qrdMinimizeCm() async {
   if (!_isCm()) return;
+  _tellOpen(false);
   await windowManager.minimize();
 }
+
+/// Whether the window has made way (bar, minimised or hidden).
+///
+/// 是否已让开（小条、最小化或隐藏）。
+bool get qrdCmAway => _away || qrdCmCollapsed.value;
 
 /// Restores the full window at the top right (also un-minimises it, so a new
 /// connection, an incoming call or the last disconnect is always seen).
 Future<void> qrdExpandCm() async {
   if (!_isCm()) return;
   _away = false;
+  _tellOpen(true);
   if (_inTray) {
     _inTray = false;
     await windowManager.setSizeAlignment(
         kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
     await windowOnTop(null);
+    // Window managers do not always remember a position set while hidden.
+    //
     // 隐藏期间的位置不一定被窗口管理器记住。
     await windowManager.setSizeAlignment(
         kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
@@ -178,25 +414,38 @@ Future<void> qrdExpandCm() async {
   await qrdSyncMacWindowButtons();
 }
 
+/// For callers that resize the window themselves, such as the chat page: only
+/// the state changes, the window is not touched.
+///
 /// 聊天页等自己改窗口尺寸的地方调用：只改状态，不动窗口。
 void qrdMarkCmExpanded() {
   if (qrdCmCollapsed.value) {
     qrdCmCollapsed.value = false;
+    _tellOpen(true);
     qrdSyncMacWindowButtons();
   }
 }
 
 Timer? _saveBarTimer;
 
+/// Linux: the user has dragged the bar since it was collapsed.
+///
 /// Linux：收起后用户拖动过小条。
 bool _barDragged = false;
 
+/// window_manager on Linux sends only move, never moved, and also sends it when
+/// the program places the window, so the position is saved only after the user
+/// has dragged the bar.
+///
 /// Linux 的 window_manager 只发 move，不发 moved，而且程序自己摆放窗口时也会发，
 /// 所以只在用户拖动过小条之后才记位置。
 void qrdOnCmWindowMove() {
   if (isLinux && _barDragged) qrdOnCmWindowMoved();
 }
 
+/// Remembers where the bar was dragged to (move events come in bursts, so the
+/// write is delayed and done once).
+///
 /// 收起状态下窗口被拖动后记住位置（拖动时 move 事件很密，延后写一次）。
 void qrdOnCmWindowMoved() {
   if (!qrdCmCollapsed.value) return;
@@ -209,6 +458,9 @@ void qrdOnCmWindowMoved() {
   });
 }
 
+/// The bar's saved position; null when there is none, it does not parse, or it
+/// is no longer inside any screen's visible area.
+///
 /// 收起小条上次保存的位置；没有保存、无法解析或已不在任何屏幕可见区内时为 null。
 Future<Offset?> _savedBarPos() async {
   final v = bind.mainGetLocalOption(key: kOptionQrdCmBarPos).split(',');
@@ -216,6 +468,8 @@ Future<Offset?> _savedBarPos() async {
   final x = double.tryParse(v[0]);
   final y = double.tryParse(v[1]);
   if (x == null || y == null) return null;
+  // After a change of display layout, do not put the bar where nobody sees it.
+  //
   // 显示器布局变了时不要把小条放到看不见的地方。
   try {
     final screens = await window_size.getScreenList();
@@ -231,20 +485,31 @@ Future<Offset?> _savedBarPos() async {
   return null;
 }
 
-/// macOS 的红绿灯按钮由系统画，Flutter 里藏不掉：有活动连接时请原生侧把
-/// 关闭按钮置灰（最小化照常可用），收起时三个都藏。
+/// The macOS traffic lights are drawn by the system and cannot be hidden from
+/// Flutter: while a connection is live and the window may not be closed, the
+/// native side greys out the close button (minimise still works); collapsed, all
+/// three are hidden.
+///
+/// macOS 的红绿灯按钮由系统画，Flutter 里藏不掉：有活动连接且窗口不许关闭时
+/// 请原生侧把关闭按钮置灰（最小化照常可用），收起时三个都藏。
 Future<void> qrdSyncMacWindowButtons() async {
   if (!isMacOS || !_isCm()) return;
   try {
     await RdPlatformChannel.instance.qrdSetWindowButtons(
-        disableClose: qrdHasActiveConnections(), hideAll: qrdCmCollapsed.value);
+        disableClose: qrdHasActiveConnections() && !qrdCmClosable.value,
+        hideAll: qrdCmCollapsed.value);
   } catch (e) {
     debugPrint('qrdSetWindowButtons failed: $e');
   }
 }
 
+/// The four "in use" icons for mouse, keyboard, clipboard and files; refreshes
+/// itself every half second so that they go out.
+///
 /// 鼠标 / 键盘 / 剪贴板 / 文件四个“正在使用”小图标，自己每半秒刷新一次以便熄灭。
 class QrdActivityIcons extends StatefulWidget {
+  /// The activity bits lit at [now] (kQrdAct*).
+  ///
   /// 返回此刻亮着的活动位集（kQrdAct*）。
   final int Function(DateTime now) activeKinds;
   final Color activeColor;
@@ -303,6 +568,8 @@ class _QrdActivityIconsState extends State<QrdActivityIcons> {
         icon(kQrdActClipboard, Icons.content_paste_rounded,
             'qrd_cm_act_clipboard'),
         icon(kQrdActFile, Icons.insert_drive_file_outlined, 'qrd_cm_act_file'),
+        // The controller's AI assistant is operating (doc 38 B.7).
+        //
         // 对方的 AI 助手正在操作（文档 38 B.7）。
         if (kinds & kQrdActAgent != 0)
           Tooltip(
@@ -336,6 +603,8 @@ int qrdAllClientsActiveKinds(DateTime now) {
   return r;
 }
 
+/// The bar shown when collapsed: draggable anywhere, a click expands it.
+///
 /// 收起后的贴边小条：整条可拖动，点一下展开。
 class QrdCmCollapsedBar extends StatelessWidget {
   final ServerModel model;

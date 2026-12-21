@@ -1,3 +1,7 @@
+// App entry password: the unlock page shown when the main window starts, the
+// dialogs in Settings, and holding back deep links meanwhile.
+// The rules (counting, lock-out, hashing) are all in Rust, in qrd_app_lock.rs.
+//
 // 进入密码：主窗口启动后的解锁页、设置页对话框和深链接暂存。
 // 规则（计数、锁定、哈希）都在 Rust 的 qrd_app_lock.rs 里。
 
@@ -26,14 +30,20 @@ class QrdAppLock {
   static final _unlockListeners = <VoidCallback>[];
 
   /// Only the desktop main window is gated; CM and session windows are not.
+  ///
+  /// 只拦桌面主窗口；提示窗和会话窗口不受影响。
   static bool get applies => isDesktop && desktopType == DesktopType.main;
 
   /// True while this window is gated and the password has not yet been
   /// entered in this process (asked of the Rust side each time).
+  ///
+  /// 主窗口要拦、且本进程内还没输入过进入密码时为真。每次都问 Rust，不在 Dart 里缓存。
   static bool needsUnlock() => applies && !bind.mainAppLockIsUnlocked();
 
   /// Called by [handleUriLink] before it opens a session window. Keeps the
   /// latest link until the main window is unlocked.
+  ///
+  /// 由 [handleUriLink] 在打开会话窗口之前调用。主窗口解锁前只暂存最近的一个链接，不打开。
   static bool holdLink(List<String> args, {bool fromLink = false}) {
     if (!needsUnlock()) return false;
     _pendingLink = List.from(args);
@@ -46,9 +56,11 @@ class QrdAppLock {
   /// meanwhile (the AI-access question, doc 46 FL-09).
   static void onUnlocked(VoidCallback f) => _unlockListeners.add(f);
 
-  /// Opens the link held by [holdLink], if any, and forgets it, then tells
-  /// the [onUnlocked] listeners. Called once right after the unlock page goes
-  /// away.
+  /// Tells the [onUnlocked] listeners, then opens the link held by [holdLink],
+  /// if any, and forgets it. Called once right after the unlock page goes away.
+  ///
+  /// 先通知 [onUnlocked] 的监听者，再打开 [holdLink] 暂存的链接（如有）并清掉。
+  /// 只在解锁页消失后调用一次。
   static void replayPendingLink() {
     for (final f in List.of(_unlockListeners)) {
       f();
@@ -86,6 +98,8 @@ int _int(dynamic v) => v is int ? v : int.tryParse('$v') ?? 0;
 
 /// Shows the unlock page instead of [child] until the app password has been
 /// entered in this process.
+///
+/// 本进程内输入过进入密码之前，用解锁页代替 [child]。
 class QrdAppLockGate extends StatefulWidget {
   final Widget child;
   const QrdAppLockGate({Key? key, required this.child}) : super(key: key);

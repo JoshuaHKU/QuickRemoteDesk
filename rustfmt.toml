@@ -1,0 +1,3 @@
+# Shared by client/ and server/; everything else stays at the rustfmt defaults.
+# client/ 与 server/ 共用；其余一律用 rustfmt 默认值。
+edition = "2021"

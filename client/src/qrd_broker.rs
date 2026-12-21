@@ -10,13 +10,29 @@
 //! GUI sessions, a login can move a session to the desktop's agent instead of
 //! ending it (phase P2).
 //!
-//! Turned on by the hidden option `qrd-broker` = `Y` (phase P1).
+//! Turned on by the hidden option `qrd-broker` = `Y` (phase P1); off by default.
 //!
 //! Local protocol, all on the `_broker` IPC socket (`ipc::Data::QrdBroker`):
 //! * control: agent → `CheckIn`; broker → `Attach`; agent → `Closed`.
 //! * data: a second connection per session: agent → `Link{token}`, broker →
 //!   `LinkOk`; agent sends one empty frame; from then on both ends exchange
 //!   length-prefixed protocol messages (`Stream::Local`).
+//!
+//! 会话代理（macOS）。
+//!
+//! root 的 `service` 进程持有每个远程会话的网络一侧：向 ID 服务器登记、打洞、中继、局域网、安全
+//! 握手、加密和路径迁移。每个图形会话里的 `--server`（*agent*：登录界面的以 root 运行，用户桌面
+//! 的以该用户运行）经本机 `_broker` 套接字登记，再经本机链路处理代理交给它的会话。网络会话所在
+//! 的进程不随图形会话结束，因此用户登录时会话可以转到桌面的 agent，而不必断开。
+//!
+//! 由隐藏选项 `qrd-broker` = `Y` 打开，默认关闭。
+//!
+//! 安全边界：本机链路传输的是明文协议消息，所以只认套接字凭据（uid 由内核给出）和同一个可执行文
+//! 件，每个会话另用一次性随机令牌配对。`qrd_broker_resume`（免再次登录）只由代理在会话确实登录
+//! 过之后设置，绝不取自控制端发来的内容。
+//!
+//! 失败时：等不到 agent 就结束会话；已登录的会话转移失败时，发一张交接票据再断开，控制端可以不
+//! 输密码重连。
 
 use crate::ipc::{self, Data};
 use hbb_common::{
@@ -59,6 +75,9 @@ const WAIT_CLOSED: Duration = Duration::from_millis(400);
 const KEY_LOGIN_REQUEST: u8 = (7 << 3) | 2;
 const KEY_LOGIN_RESPONSE: u8 = (8 << 3) | 2;
 
+/// Messages between the broker and the agents (JSON over the checked local socket).
+///
+/// 代理与会话端之间的消息，走已核对身份的本机套接字。
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum BrokerMsg {
@@ -98,6 +117,9 @@ pub enum BrokerMsg {
 
 /// The heartbeat's update fields: handled here, or in the broker handed to the
 /// agent serving the console, where the updater and its banner live.
+///
+/// 心跳里的更新字段：一般在本进程处理；在代理进程里则转给控制台的 agent，更新程序和横幅都在那
+/// 里。
 pub fn on_heartbeat_update(hint: Option<serde_json::Value>, push: Option<serde_json::Value>) {
     #[cfg(target_os = "macos")]
     if is_broker() {
@@ -118,6 +140,9 @@ pub fn on_heartbeat_update(hint: Option<serde_json::Value>, push: Option<serde_j
 }
 
 /// [`crate::server::ConnectionMeta`] for the local socket.
+///
+/// [`crate::server::ConnectionMeta`] 在本机套接字上的形式。只在已核对身份的通道上传递，接收方照
+/// 单全收，绝不能从网络数据构造。
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct MetaWire {
     pub control_permissions: Vec<u8>,
@@ -177,6 +202,9 @@ impl MetaWire {
 /// Off unless set to `Y` (doc 53 §8, user decision). Not `option2bool`: for a
 /// name without an `enable-`/`allow-` prefix that treats an unset option as
 /// on, which turned the broker on for every Mac from b65 to b69 (doc 55).
+///
+/// 是否启用会话代理（macOS，隐藏选项 `qrd-broker`）。只有设为 `Y` 才启用。不能用
+/// `option2bool`：名称没有 `enable-` / `allow-` 前缀时，它把未设置当作打开。
 pub fn enabled() -> bool {
     cfg!(target_os = "macos") && hbb_common::config::Config::get_option("qrd-broker") == "Y"
 }
@@ -192,6 +220,9 @@ pub fn is_broker() -> bool {
 // Broker side (root service)
 // ---------------------------------------------------------------------------
 
+/// An agent that checked in: one GUI session's `--server`.
+///
+/// 已报到的会话端：某个图形会话的 `--server`。
 struct Agent {
     id: u64,
     uid: u32,
@@ -236,6 +267,9 @@ pub fn start() {
         .ok();
 }
 
+/// Accepts agents. Each peer's executable and uid are checked before anything is read from it.
+///
+/// 接受 agent 的连接；读取任何数据之前先核对对方的可执行文件和 uid。
 #[cfg(target_os = "macos")]
 async fn listen() {
     let mut incoming = match ipc::new_listener(IPC_POSTFIX).await {
@@ -292,6 +326,9 @@ async fn serve_local(mut conn: ipc::Connection, peer_uid: u32) {
             // for this socket, or a login-window agent that is not root (or a
             // root one claiming a desktop), is refused, so no process can pose
             // as another session's agent and be handed its sessions.
+            // 登记内容是 agent 自己说的，套接字凭据不是。uid 与内核报告的不一致，或登录界面
+            // agent 不是 root（或 root 自称桌面 agent），都拒绝，这样没有进程能冒充别的会话的
+            // agent 来骗取会话。
             if uid != peer_uid || proto != PROTO {
                 log::warn!(
                     "session broker: check-in refused (uid {uid} on a socket of uid {peer_uid}, proto {proto})"
@@ -309,6 +346,8 @@ async fn serve_local(mut conn: ipc::Connection, peer_uid: u32) {
             // A data link carries a session in the clear, so it is matched by
             // the random one-time token sent only to the chosen agent in its
             // `Attach` (doc 53 §3.3); an unknown token gets nothing.
+            // 数据链路明文承载会话，因此用只发给选定 agent 的一次性随机令牌配对；令牌不认识就什
+            // 么也不给。
             let tx = LINKS.lock().unwrap().remove(&token);
             match tx {
                 Some(tx) => {
@@ -376,6 +415,9 @@ async fn run_agent(mut conn: ipc::Connection, uid: u32, login_window: bool, pid:
 
 /// The agent that should serve sessions now: the console user's desktop, or
 /// the login window when nobody is logged in.
+///
+/// 现在应由哪个 agent 处理会话：控制台用户的桌面，没有人登录时是登录界面。绝不交给后台用户的
+/// agent。
 #[cfg(target_os = "macos")]
 fn pick_agent(not: Option<u64>) -> Option<(u64, mpsc::UnboundedSender<BrokerMsg>)> {
     let console = crate::platform::macos::qrd_console_uid();
@@ -398,6 +440,10 @@ fn new_token() -> String {
 /// When the agent's GUI session ends (a login, a logout, a user switch) and
 /// the controller can follow (`qrd_caps` bit 0), the session moves to the
 /// agent of the new console session instead of ending (phase P2).
+///
+/// 接手一个已完成握手的会话：交给一个 agent，并在网络与 agent 之间转发，直到会话结束。agent 所
+/// 在的图形会话结束（登录、注销、切换用户）时，若控制端能跟随，会话会转到新的控制台会话的
+/// agent，而不是断开。
 #[cfg(target_os = "macos")]
 pub async fn adopt(addr: SocketAddr, mut net: Stream, meta: crate::server::ConnectionMeta) {
     let enc_version = net.enc_version();
@@ -424,6 +470,8 @@ pub async fn adopt(addr: SocketAddr, mut net: Stream, meta: crate::server::Conne
         // Doc 53 §7 (security): the only place a login is let in without
         // asking again. Set by the broker for a session it already saw
         // logged in, never taken from anything the controller sends.
+        // 唯一免再次登录的地方：由代理为它已看到登录成功的会话设置，绝不取自控制端发来的任何内
+        // 容。
         wire.qrd_broker_resume = moving;
         let Some((local, closed_rx)) =
             attach(addr, &token, agent_id, &agent_tx, wire, enc_version).await
@@ -493,6 +541,9 @@ const SWITCH_KEEPALIVE: Duration = Duration::from_secs(2);
 /// Bounded: a controller sending options in a loop must not grow it.
 const MAX_REPLAY: usize = 32;
 
+/// What a moved session needs, replayed to the next agent.
+///
+/// 会话转移所需的内容，重放给下一个会话端。
 #[derive(Default)]
 struct SessionState {
     meta: MetaWire,
@@ -516,6 +567,9 @@ impl SessionState {
 
     /// The ID a hand-over ticket may name: only once the agent accepted the
     /// login (doc 55 H-1).
+    ///
+    /// 交接票据可以写明的 ID：只有 agent 接受登录之后才有。否则从未通过验证的控制端也能拿到免密
+    /// 票据。
     fn ticket_id(&self) -> Option<&str> {
         self.logged_in.then_some(self.my_id.as_str())
     }
@@ -528,6 +582,9 @@ impl SessionState {
                 // password) is the one the first agent accepted. A request
                 // sent after that is ignored by the agent, and must not be
                 // kept: it could ask for another session type or ID.
+                // 重放给下一个 agent 的登录（不含再次验证）必须是第一个 agent 接受过的那一份。
+                // 之后再发来的登录请求 agent 不理会，这里也绝不能保存：它可能要求另一种会话类型
+                // 或 ID。
                 if self.logged_in {
                     return;
                 }
@@ -594,6 +651,8 @@ async fn wait_first_agent(addr: SocketAddr) -> Option<(u64, mpsc::UnboundedSende
 
 /// While a session moves: keeps the controller informed (and the session
 /// alive) until the next GUI session's agent checks in.
+///
+/// 会话转移期间，持续告知控制端并保持会话存活，直到下一个图形会话的 agent 登记。
 #[cfg(target_os = "macos")]
 async fn wait_new_agent(
     net: &mut Stream,
@@ -624,6 +683,8 @@ async fn wait_new_agent(
 }
 
 /// Hands a session to an agent and waits for its data link.
+///
+/// 把会话交给一个 agent 并等它的数据链路。没等到时令牌立即作废。
 #[cfg(target_os = "macos")]
 async fn attach(
     addr: SocketAddr,
@@ -680,6 +741,9 @@ async fn attach(
 /// A moved session's start on the new agent: drop the agent's login
 /// challenge (the controller logged in long ago) and replay the login; the
 /// agent lets it in on `qrd_broker_resume`.
+///
+/// 转移后的会话在新 agent 上的开始：丢弃它的登录挑战（控制端早已登录），重放原来的登录；agent
+/// 凭 `qrd_broker_resume` 放行。
 #[cfg(target_os = "macos")]
 async fn resume_on(local: &mut Stream, st: &SessionState) -> ResultType<()> {
     let Some(lr) = st.login_request.clone() else {
@@ -706,6 +770,8 @@ enum End {
 }
 
 /// Moves frames between the network session and an agent's local link.
+///
+/// 在网络会话与 agent 的本机链路之间转发数据帧，并记下转移时需要的内容。返回哪一侧先结束。
 #[cfg(target_os = "macos")]
 async fn relay(net: &mut Stream, local: &mut Stream, st: &mut SessionState) -> End {
     loop {
@@ -792,6 +858,8 @@ async fn end_with_ticket(net: &mut Stream, st: &SessionState) {
     // password, so only a session the agent logged in gets one. A controller
     // that connected but never authenticated, and is still connected when the
     // agent goes away, is just disconnected.
+    // 交接票据可以免密回来，因此只发给 agent 已放行的会话。连上但从未通过验证的控制端，只会被断
+    // 开。
     if let Some(t) = st
         .ticket_id()
         .and_then(|id| crate::qrd_handover::make_here(id))
@@ -826,6 +894,8 @@ fn login_peer_info(bytes: &[u8]) -> Option<PeerInfo> {
 /// What the connection did on the session stream once the login was
 /// accepted (connection.rs, `send_logon_response_and_keep_alive`): lift the
 /// pre-login frame limit and start path migration.
+///
+/// 登录被接受后要对会话流做的事：放开登录前的帧长限制，启动路径迁移。绝不能提前调用。
 #[cfg(target_os = "macos")]
 fn after_login(net: &mut Stream, path_v: u32) {
     net.set_max_packet_length(usize::MAX);
@@ -852,8 +922,12 @@ fn after_login(net: &mut Stream, path_v: u32) {
 /// The agent's part (replaces the rendezvous mediator in `--server` when the
 /// broker design is on): check in with the broker and serve what it hands
 /// over. Runs forever, reconnecting when the broker restarts.
+///
+/// agent 一侧（启用代理时取代 `--server` 里的登记循环）：向代理登记，处理它交来的会话。一直运
+/// 行，代理重启后自动重连。
 #[cfg(target_os = "macos")]
 pub async fn run_agent_side(server: crate::server::ServerPtr) {
+    // SAFETY: geteuid takes no arguments, touches no memory and cannot fail.
     let uid = unsafe { hbb_common::libc::geteuid() };
     let session = if uid == 0 { "LoginWindow" } else { "Aqua" };
     let mut retry = Duration::from_millis(500);

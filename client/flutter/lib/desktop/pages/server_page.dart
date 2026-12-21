@@ -47,6 +47,9 @@ class _DesktopServerPageState extends State<DesktopServerPage>
   @override
   void initState() {
     windowManager.addListener(this);
+    // Intercepts close requests (Alt+F4, the taskbar, the macOS red button):
+    // with a live connection they collapse the window instead.
+    //
     // 拦截关闭事件（Alt+F4、任务栏关闭、macOS 红灯），有活动连接时改为收起。
     if (desktopType == DesktopType.cm) {
       windowManager.setPreventClose(true);
@@ -67,6 +70,12 @@ class _DesktopServerPageState extends State<DesktopServerPage>
   }
 
   @override
+  void onWindowRestore() {
+    qrdOnCmRestored();
+    super.onWindowRestore();
+  }
+
+  @override
   void onWindowMove() {
     qrdOnCmWindowMove();
     super.onWindowMove();
@@ -74,13 +83,7 @@ class _DesktopServerPageState extends State<DesktopServerPage>
 
   @override
   void onWindowClose() {
-    if (qrdCmCloseAction(
-            isCm: desktopType == DesktopType.cm,
-            hasActiveConnections: qrdHasActiveConnections()) ==
-        QrdCmCloseAction.collapse) {
-      qrdCollapseCm();
-      return;
-    }
+    if (qrdCloseCm()) return;
     Future.wait([gFFI.serverModel.closeAll(), gFFI.close()]).then((_) {
       if (isMacOS) {
         RdPlatformChannel.instance.terminate();
@@ -276,7 +279,10 @@ class ConnectionManagerState extends State<ConnectionManager>
     });
   }
 
-  /// 自绘标题栏。有活动连接时没有关闭按钮，只有“最小化”和“收起”。
+  /// Our own title bar. While a connection is live and the window may not be
+  /// closed, it has no close button, only "minimise" and "collapse".
+  ///
+  /// 自绘标题栏。有活动连接且窗口不许关闭时没有关闭按钮，只有“最小化”和“收起”。
   Widget _buildQrdTitleBar(ServerModel model) {
     final active = model.clients.where((c) => !c.disconnected).length;
     return SizedBox(
@@ -316,7 +322,10 @@ class ConnectionManagerState extends State<ConnectionManager>
               ),
             ),
           ),
-          // 最小化（build 35 恢复）：macOS 用系统的黄灯，这里只给 Windows 画按钮。
+          // Minimise (back since build 35): macOS uses the system's yellow button, so
+          // the button is drawn on the other platforms only.
+          //
+          // 最小化（build 35 恢复）：macOS 用系统的黄灯，这里只给其他平台画按钮。
           if (!isMacOS)
             Tooltip(
               message: translate('Minimize'),
@@ -327,7 +336,7 @@ class ConnectionManagerState extends State<ConnectionManager>
                 splashRadius: 16,
               ),
             ),
-          if (active > 0)
+          if (active > 0 && !qrdCmClosable.value)
             Tooltip(
               message: translate('qrd_cm_collapse'),
               child: IconButton(
@@ -336,10 +345,11 @@ class ConnectionManagerState extends State<ConnectionManager>
                     size: 16, color: MyTheme.accentFg(context)),
                 splashRadius: 16,
               ),
-            ),
-          if (active == 0)
+            )
+          else if (active == 0 || !isMacOS)
             IconButton(
-              onPressed: handleWindowCloseButton,
+              onPressed:
+                  qrdCmSplit ? windowManager.close : handleWindowCloseButton,
               icon: const Icon(IconFont.close, size: 18),
               splashColor: Colors.transparent,
               hoverColor: Colors.transparent,
@@ -349,6 +359,9 @@ class ConnectionManagerState extends State<ConnectionManager>
     );
   }
 
+  /// One connection shows the original card; several show a row each, which opens
+  /// to its permissions and buttons, with "disconnect all" at the bottom.
+  ///
   /// 一个连接时是原来的连接卡片；多个连接时每人一行，点开看权限与按钮，
   /// 底部“全部断开”。
   Widget _buildQrdBody(ServerModel model) {
@@ -365,16 +378,16 @@ class ConnectionManagerState extends State<ConnectionManager>
             itemCount: clients.length,
             itemBuilder: (context, i) {
               final c = clients[i];
-              final expanded = _qrdExpandedId == c.id || !c.authorized;
+              final expanded = qrdCmExpandedId == c.id || !c.authorized;
               return _QrdCmRow(
                 key: ValueKey('qrd-row-${c.id}'),
                 client: c,
                 expanded: expanded,
                 onToggle: () {
                   setState(() {
-                    _qrdExpandedId = _qrdExpandedId == c.id ? null : c.id;
+                    qrdCmExpandedId = qrdCmExpandedId == c.id ? null : c.id;
                   });
-                  if (_qrdExpandedId == c.id) {
+                  if (qrdCmExpandedId == c.id) {
                     model.tabController.jumpTo(i);
                   }
                 },
@@ -408,8 +421,6 @@ class ConnectionManagerState extends State<ConnectionManager>
       ],
     );
   }
-
-  int? _qrdExpandedId;
 
   Widget buildSidePage() {
     final selected = gFFI.serverModel.tabController.state.value.selected;
@@ -522,6 +533,9 @@ Widget buildConnectionCard(Client client) {
   );
 }
 
+/// Small label for how the controller was let in (same account, permanent
+/// password, one-time password, accepted, switched sides).
+///
 /// 认证方式小标签（同账号 / 固定密码 / 临时密码 / 已接受 / 切换方向）。
 Widget? _qrdAuthChip(BuildContext context, Client client,
     {bool onDark = false}) {
@@ -544,6 +558,9 @@ Widget? _qrdAuthChip(BuildContext context, Client client,
   );
 }
 
+/// One row of the list shown for several connections; opens to the permission
+/// switches and the action buttons.
+///
 /// 多连接时的一行；点开显示权限开关与操作按钮。
 class _QrdCmRow extends StatelessWidget {
   final Client client;
@@ -725,11 +742,15 @@ class _CmHeaderState extends State<_CmHeader>
     });
   }
 
+  // Counted from when it was authorised: collapsing to the bar and expanding
+  // again rebuilds this widget, and counting from 0 would disagree with the menu.
+  //
   // 按授权时刻算：收成小条再展开时这个组件会重建，从 0 数就与菜单里的不一致。
   void _updateTime() {
     final since = client.connectedAt;
-    if (since != null && client.authorized && !client.disconnected) {
-      _time.value = DateTime.now().difference(since).inSeconds;
+    final until = client.disconnected ? client.endedAt : DateTime.now();
+    if (since != null && until != null && client.authorized) {
+      _time.value = until.difference(since).inSeconds;
     }
   }
 
@@ -787,6 +808,8 @@ class _CmHeaderState extends State<_CmHeader>
                     style: TextStyle(color: Colors.white, fontSize: 14),
                   ),
                 ),
+                // The controller's device name.
+                //
                 // 对方设备名称。
                 if (client.peerDeviceName.isNotEmpty)
                   FittedBox(
@@ -846,6 +869,8 @@ class _CmHeaderState extends State<_CmHeader>
                       )
                   ],
                 )),
+                // How it was let in, and the "in use" indicators.
+                //
                 // 认证方式与“正在使用”指示。
                 if (client.authorized && !client.disconnected)
                   Row(
@@ -861,6 +886,9 @@ class _CmHeaderState extends State<_CmHeader>
                       ),
                     ],
                   ).marginOnly(top: 6),
+                // The controller's AI assistant is operating (doc 38 B.7); re-evaluated every
+                // second.
+                //
                 // 对方的 AI 助手正在操作（文档 38 B.7）；每秒重算。
                 Obx(() {
                   _time.value;
@@ -1376,6 +1404,24 @@ class _CmControlPanel extends StatelessWidget {
         ),
         Row(
           children: [
+            if (client.type_() == ClientType.remote ||
+                client.type_() == ClientType.file)
+              Expanded(
+                child: buildButton(context,
+                    color: MyTheme.accent,
+                    onClick: () => openSidePage(),
+                    text: client.type_() == ClientType.file
+                        ? 'Transfer file'
+                        : 'qrd_cm_send_message',
+                    icon: Icon(
+                      client.type_() == ClientType.file
+                          ? Icons.insert_drive_file_outlined
+                          : Icons.chat_bubble_outline_rounded,
+                      color: Colors.white,
+                      size: 14,
+                    ),
+                    textColor: Colors.white),
+              ),
             Expanded(
               child: buildButton(context,
                   color: Colors.redAccent,
@@ -1482,10 +1528,16 @@ class _CmControlPanel extends StatelessWidget {
     assert(!(onClick == null && onTapDown == null));
     Widget textWidget;
     if (icon != null) {
-      textWidget = Text(
-        translate(text),
-        style: TextStyle(color: textColor),
-        textAlign: TextAlign.center,
+      // Two buttons share the row of a narrow window; some languages are long.
+      textWidget = Flexible(
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            translate(text),
+            style: TextStyle(color: textColor),
+            textAlign: TextAlign.center,
+          ),
+        ),
       );
     } else {
       textWidget = Expanded(
@@ -1529,6 +1581,16 @@ class _CmControlPanel extends StatelessWidget {
               )
             : btn)
         .marginAll(4);
+  }
+
+  /// The chat, or the file log, of this connection.
+  void openSidePage() {
+    gFFI.serverModel.jumpTo(client.id);
+    if (client.type_() == ClientType.file) {
+      gFFI.chatModel.toggleCMFilePage();
+    } else {
+      gFFI.chatModel.toggleCMChatPage(MessageKey(client.peerId, client.id));
+    }
   }
 
   void handleDisconnect() {
@@ -1581,7 +1643,10 @@ void checkClickTime(int id, Function() callback) async {
 
 bool allowRemoteCMModification() {
   return option2bool(kOptionAllowRemoteCmModification,
-      bind.mainGetLocalOption(key: kOptionAllowRemoteCmModification));
+          bind.mainGetLocalOption(key: kOptionAllowRemoteCmModification)) ||
+      qrdOnlyOwnDevices(gFFI.serverModel.clients
+          .where((c) => c.authorized && !c.disconnected)
+          .map((c) => c.authKind));
 }
 
 class _FileTransferLogPage extends StatefulWidget {

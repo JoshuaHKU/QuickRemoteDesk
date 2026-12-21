@@ -16,6 +16,9 @@
 //! `QRD_SIG_NONCE` is `Y` (device requests must carry a signed nonce) and
 //! `QRD_RDV_P1` is `N` (a same-account grant must name the requesting device).
 //! Only builds before b35 need them relaxed.
+//!
+//! 兼容旧客户端用的开关，默认都是最严格的值，放宽只留给确有需要的管理员。
+//! 取值写错时按默认值（即严格值）处理并告警一次，拼写错误不会让安全性降低。
 
 use crate::common::get_arg_or;
 use crate::database::TokenKind;

@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk-ek ez du tunel hau zifratzen: beste gailuak bertsio zaharragoa du, edo IP helbidez konektatu zara zifratu gabe."),
         ("qrd_cm_send_message", "Bidali mezua…"),
         ("qrd_cm_show_window", "Erakutsi konexio-leihoa"),
-        ("qrd_cm_grant_refused", "Beste aldea sagua edo teklatua erabiltzen ari da, beraz baimena ez da aktibatu. Aktibatu hemen."),
         ("Sharing was stopped manually on the remote device", "Partekatzea eskuz gelditu da urruneko gailuan"),
         ("Remote terminal is not supported by the remote side", "Urruneko aldeak ez du urruneko terminala onartzen"),
         ("Updated successfully!", "Ongi eguneratu da!"),
+        ("qrd_port_map", "Ireki bideratzailearen ataka automatikoki"),
+        ("qrd_port_map_tip", "UDP ataka bat eskatzen dio bideratzaileari (UPnP, NAT-PMP edo PCP) zuzeneko konexioa erabiltzen den bitartean, eta gero ixten du."),
+        ("qrd_udp_ports", "Birbidalitako UDP atakak"),
+        ("qrd_udp_ports_tip", "Bideratzailean gailu honetara birbidalitako UDP atakak, adibidez 41130 edo 41130-41133. Zuzeneko konexio bakoitzak bat erabiltzen du."),
+        ("qrd_udp_ports_bad", "Idatzi 1024 eta 65535 arteko ataka edo tarte bat, gehienez 64 ataka."),
     ].iter().cloned().collect();
 }

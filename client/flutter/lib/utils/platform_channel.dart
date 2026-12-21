@@ -37,6 +37,10 @@ class RdPlatformChannel {
         .invokeMethod("setWindowTheme", {"themeName": theme.name});
   }
 
+  /// macOS: the system window buttons of the controlled side's connection window.
+  /// disableClose greys out the close button (minimise still works); hideAll
+  /// hides all three (while collapsed into the bar).
+  ///
   /// macOS：被控端提示窗的系统窗口按钮。
   /// disableClose：关闭按钮置灰（最小化照常）；hideAll：三个都藏（收起成小条时）。
   Future<void> qrdSetWindowButtons(

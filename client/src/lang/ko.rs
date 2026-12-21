@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk가 이 터널을 암호화하지 않습니다. 상대 장치의 버전이 오래되었거나 암호화 없이 IP 주소로 연결했습니다."),
         ("qrd_cm_send_message", "메시지 보내기…"),
         ("qrd_cm_show_window", "연결 창 표시"),
-        ("qrd_cm_grant_refused", "상대방이 마우스나 키보드를 사용 중이어서 권한이 켜지지 않았습니다. 여기에서 켜십시오."),
         ("Sharing was stopped manually on the remote device", "원격 장치에서 공유가 수동으로 중지되었습니다"),
         ("Remote terminal is not supported by the remote side", "상대방이 원격 터미널을 지원하지 않습니다"),
         ("Updated successfully!", "업데이트가 완료되었습니다!"),
+        ("qrd_port_map", "라우터 포트 자동으로 열기"),
+        ("qrd_port_map_tip", "직접 연결을 사용하는 동안 라우터에 UDP 포트를 요청하고(UPnP, NAT-PMP 또는 PCP) 끝나면 닫습니다."),
+        ("qrd_udp_ports", "전달된 UDP 포트"),
+        ("qrd_udp_ports_tip", "라우터에서 이 장치로 전달한 UDP 포트입니다. 예: 41130 또는 41130-41133. 직접 연결마다 하나씩 사용합니다."),
+        ("qrd_udp_ports_bad", "1024에서 65535 사이의 포트 또는 범위를 입력하세요(최대 64개)."),
     ].iter().cloned().collect();
 }

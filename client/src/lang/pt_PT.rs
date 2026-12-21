@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "O QRDesk não encripta este túnel: o outro dispositivo tem uma versão mais antiga ou ligou-se por endereço IP sem encriptação."),
         ("qrd_cm_send_message", "Enviar uma mensagem…"),
         ("qrd_cm_show_window", "Mostrar a janela de ligação"),
-        ("qrd_cm_grant_refused", "A outra parte está a usar o rato ou o teclado, por isso a permissão não foi ativada. Ative-a aqui."),
         ("Sharing was stopped manually on the remote device", "A partilha foi interrompida manualmente no dispositivo remoto"),
         ("Remote terminal is not supported by the remote side", "O dispositivo remoto não suporta o terminal remoto"),
         ("Updated successfully!", "Atualizado com sucesso!"),
+        ("qrd_port_map", "Abrir automaticamente uma porta no router"),
+        ("qrd_port_map_tip", "Pede ao router (UPnP, NAT-PMP ou PCP) uma porta UDP enquanto uma ligação direta está em uso e fecha-a em seguida."),
+        ("qrd_udp_ports", "Portas UDP reencaminhadas"),
+        ("qrd_udp_ports_tip", "Portas UDP reencaminhadas para este dispositivo no router, por exemplo 41130 ou 41130-41133. Cada ligação direta usa uma."),
+        ("qrd_udp_ports_bad", "Introduza uma porta ou um intervalo de 1024 a 65535, no máximo 64 portas."),
     ].iter().cloned().collect();
 }

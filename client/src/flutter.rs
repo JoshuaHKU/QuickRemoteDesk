@@ -2147,19 +2147,11 @@ pub mod connection_manager {
             );
         }
 
-        fn qrd_permissions(&self, client: &crate::ui_cm_interface::Client) {
-            let client_json = serde_json::to_string(&client).unwrap_or("".into());
-            self.push_event("qrd_cm_permissions", &[("client", &client_json)]);
-        }
-
-        fn qrd_show(&self, id: i32, chat: bool, refused: bool) {
+        fn qrd_show(&self, id: i32, at: Option<(i32, i32)>) {
+            let (x, y) = at.map_or(Default::default(), |(x, y)| (x.to_string(), y.to_string()));
             self.push_event(
                 "qrd_cm_show",
-                &[
-                    ("id", &id.to_string()),
-                    ("chat", &chat.to_string()),
-                    ("refused", &refused.to_string()),
-                ],
+                &[("id", &id.to_string()), ("x", &x), ("y", &y)],
             );
         }
     }
@@ -2172,6 +2164,11 @@ pub mod connection_manager {
             let mut h: HashMap<&str, serde_json::Value> =
                 event.iter().map(|(k, v)| (*k, json!(*v))).collect();
             debug_assert!(h.get("name").is_none());
+            // Doc 58: the window is another process.
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if crate::qrd_cm_split::on_event(name, &h) {
+                return;
+            }
             h.insert("name", json!(name));
 
             if let Some(s) = GLOBAL_EVENT_STREAM.read().unwrap().get(super::APP_TYPE_CM) {
@@ -2189,6 +2186,7 @@ pub mod connection_manager {
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn start_cm_no_ui() {
+        crate::qrd_cm_split::start_backend();
         start_listen_ipc(false);
     }
 
@@ -2218,7 +2216,11 @@ pub mod connection_manager {
     #[inline]
     pub fn cm_init() {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        start_listen_ipc_thread();
+        if crate::qrd_cm_split::is_window() {
+            crate::qrd_cm_split::start_window();
+        } else {
+            start_listen_ipc_thread();
+        }
     }
 
     #[cfg(target_os = "android")]

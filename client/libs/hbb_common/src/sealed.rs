@@ -25,6 +25,10 @@
 //! * It is **not** a general TLS substitute: it protects these payloads, not the
 //!   rest of the traffic, and it all rests on the server's secret key staying
 //!   secret.
+//!
+//! 账号接口的载荷加密。密码和令牌用服务器公钥（客户端本来就配置了的 `key=`）加密，
+//! 不依赖传输层是否为 HTTPS。加密本身不防重放，由调用者放入时间戳、服务器核对。
+//! 它只保护这些载荷，不能代替 TLS；一切都建立在服务器私钥不泄露之上。
 
 use crate::{bail, base64, ResultType};
 use sodiumoxide::crypto::{box_, sealedbox, sign};
@@ -36,6 +40,9 @@ use sodiumoxide::crypto::{box_, sealedbox, sign};
 /// the sealed request, and the server seals the answer back to it. The private
 /// half never leaves the client, so a captured response is useless to anyone
 /// else -- and useless to the same attacker next time, because the key is new.
+///
+/// 密封盒不透露发送者，服务器没法原路加密回复，所以客户端每次附上一次性的公钥；
+/// 私钥不离开客户端，回复被截获也解不开。
 pub fn gen_reply_keypair() -> (box_::PublicKey, box_::SecretKey) {
     box_::gen_keypair()
 }
@@ -88,7 +95,11 @@ pub fn seal_to(plaintext: &[u8], pk: &box_::PublicKey) -> String {
 }
 
 /// Decrypt something sealed to `pk`/`sk`.
-pub fn open_with(sealed_b64: &str, pk: &box_::PublicKey, sk: &box_::SecretKey) -> ResultType<Vec<u8>> {
+pub fn open_with(
+    sealed_b64: &str,
+    pk: &box_::PublicKey,
+    sk: &box_::SecretKey,
+) -> ResultType<Vec<u8>> {
     let raw = base64::decode(sealed_b64)?;
     match sealedbox::open(&raw, pk, sk) {
         Ok(v) => Ok(v),
@@ -109,6 +120,8 @@ pub fn now_secs() -> i64 {
 /// How far out of date a request may be before the server rejects it. Wide
 /// enough for ordinary clock skew, narrow enough that a captured blob stops
 /// working quickly.
+///
+/// 允许的时间误差：够容忍一般的时钟偏差，又让截获的数据很快失效。
 pub const MAX_SKEW_SECS: i64 = 120;
 
 pub fn timestamp_acceptable(ts: i64) -> bool {

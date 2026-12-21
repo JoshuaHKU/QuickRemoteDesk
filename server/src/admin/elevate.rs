@@ -12,6 +12,12 @@
 //! one session (keyed by the token hash), never extend the session and are
 //! gone after a restart, a sign-out or when the session ends (a password
 //! change, a disabled or demoted account all end it).
+//!
+//! 写操作分级与密码确认窗口：L1 日常可撤销，L2 影响账号、发布、网络和备份，
+//! L3 难以挽回或会把人锁在外面。
+//! 输入一次密码后，10 分钟内 L1、5 分钟内 L2 不用再输；L3 每次都要密码，并重新
+//! 输入操作对象。窗口只在内存里、只属于当前会话，退出登录、会话失效或服务重启
+//! 即关闭。
 
 use super::*;
 use std::time::Instant;
@@ -22,14 +28,37 @@ pub const L2_WINDOW: Duration = Duration::from_secs(300);
 /// The level of a console write (unknown names count as L3).
 pub fn level(act: &str) -> u8 {
     match act {
-        "alarm_handle" | "device_pin" | "device_unpin" | "device_note" | "device_group"
-        | "device_bind" | "device_unbind" | "device_channel" | "device_macs"
-        | "device_update_push" | "user_enable" | "relay_test" | "ddns_test"
-        | "cert_csr_discard" | "update_offer_ignore" | "update_check_now" => 1,
-        "user_create" | "user_passwd" | "user_disable" | "token_revoke" | "release_upload"
-        | "release_promote" | "release_reissue" | "backup_now" | "audit_purge"
-        | "config_set" | "cert_csr_create" | "cert_upload" | "update_offer_accept"
-        | "update_source_set" | "acme_renew_now" => 2,
+        "alarm_handle"
+        | "device_pin"
+        | "device_unpin"
+        | "device_note"
+        | "device_group"
+        | "device_bind"
+        | "device_unbind"
+        | "device_channel"
+        | "device_macs"
+        | "device_update_push"
+        | "user_enable"
+        | "relay_test"
+        | "ddns_test"
+        | "cert_csr_discard"
+        | "update_offer_ignore"
+        | "update_check_now" => 1,
+        "user_create"
+        | "user_passwd"
+        | "user_disable"
+        | "token_revoke"
+        | "release_upload"
+        | "release_promote"
+        | "release_reissue"
+        | "backup_now"
+        | "audit_purge"
+        | "config_set"
+        | "cert_csr_create"
+        | "cert_upload"
+        | "update_offer_accept"
+        | "update_source_set"
+        | "acme_renew_now" => 2,
         a if a.starts_with("relay_") || a.starts_with("idsrv_") || a.starts_with("ddns_") => 2,
         _ => 3,
     }
@@ -47,10 +76,15 @@ pub fn confirm_expected(act: &str, b: &Value) -> String {
         "release_withdraw" => format!(
             "{} {}",
             s("platform"),
-            b["build"].as_i64().map(|n| n.to_string()).unwrap_or_default()
+            b["build"]
+                .as_i64()
+                .map(|n| n.to_string())
+                .unwrap_or_default()
         ),
         // The name the pending certificate is for.
-        "cert_publish" => crate::certrenew::pending_name().unwrap_or_else(|| "cert_publish".to_owned()),
+        "cert_publish" => {
+            crate::certrenew::pending_name().unwrap_or_else(|| "cert_publish".to_owned())
+        }
         // Nothing to name: a short word saying what happens.
         "cert_rollback" => "rollback".to_owned(),
         "service_restart" => "restart".to_owned(),
@@ -157,6 +191,8 @@ pub fn origin_ok(headers: &HeaderMap) -> bool {
 
 /// The admin's password, checked like a sign-in (same limits and lock-out;
 /// a default password only from loopback).
+///
+/// 与登录同样计入限速和锁定，不能借“确认密码”绕过登录限制去猜密码。
 async fn check_password(
     st: &AdminState,
     u: &User,
@@ -198,6 +234,9 @@ async fn check_password(
 /// Session, CSRF, origin and level check in front of a write. An empty
 /// password passes inside an open window of the write's level; a correct one
 /// passes at any level and (re)opens both windows.
+///
+/// 所有写操作前的统一检查。密码为空时，必须有该级别的窗口仍在有效期内；
+/// 密码正确则放行，并重新打开两个窗口。
 pub(super) async fn guard(
     st: &AdminState,
     headers: &HeaderMap,
@@ -265,9 +304,15 @@ mod tests {
 
     #[test]
     fn confirm_names() {
-        assert_eq!(confirm_expected("user_delete", &json!({"name": " bob "})), "bob");
         assert_eq!(
-            confirm_expected("release_withdraw", &json!({"platform": "windows-x86_64", "build": 50})),
+            confirm_expected("user_delete", &json!({"name": " bob "})),
+            "bob"
+        );
+        assert_eq!(
+            confirm_expected(
+                "release_withdraw",
+                &json!({"platform": "windows-x86_64", "build": 50})
+            ),
             "windows-x86_64 50"
         );
         assert_eq!(confirm_expected("cluster_resync", &json!({})), "resync");
@@ -279,13 +324,25 @@ mod tests {
     #[test]
     fn origins() {
         let mut h = HeaderMap::new();
-        h.insert(header::HOST, HeaderValue::from_static("rd.example.com:41120"));
+        h.insert(
+            header::HOST,
+            HeaderValue::from_static("rd.example.com:41120"),
+        );
         assert!(origin_ok(&h), "no Origin: not a browser");
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://rd.example.com:41120"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://rd.example.com:41120"),
+        );
         assert!(origin_ok(&h));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example:41120"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example:41120"),
+        );
         assert!(!origin_ok(&h));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://rd.example.com:41120"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://rd.example.com:41120"),
+        );
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(!origin_ok(&h));
         h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));

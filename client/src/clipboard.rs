@@ -500,8 +500,7 @@ impl ClipboardContext {
         if let Ok(data) = self.get_formats(&[ClipboardFormat::FileUrl]) {
             let urls = Self::get_file_urls_set_by_rustdesk(data, side);
             if !urls.is_empty() {
-                // FIXME:
-                // The host-side clear file clipboard `let _ = self.inner.clear();`,
+                // FIXME: The host-side clear file clipboard `let _ = self.inner.clear();`,
                 // does not work on KDE Plasma for the installed version.
 
                 // Don't use `hbb_common::platform::linux::is_kde()` here.
@@ -946,7 +945,10 @@ pub mod clipboard_listener {
         if let Some((shutdown, h)) = listener.handle.take() {
             log::warn!("Cleaning up stale clipboard listener handle");
             if let Err(e) = h.join() {
-                log::error!("Clipboard listener thread panicked during stale cleanup: {:?}", e);
+                log::error!(
+                    "Clipboard listener thread panicked during stale cleanup: {:?}",
+                    e
+                );
             }
             drop(shutdown);
         }

@@ -245,7 +245,10 @@ impl Provider for Fake {
         Ok(())
     }
     async fn delete(&self, zone: &str, r: &Record) -> ResultType<()> {
-        self.writes.lock().unwrap().push(format!("delete {} {zone}", r.id));
+        self.writes
+            .lock()
+            .unwrap()
+            .push(format!("delete {} {zone}", r.id));
         Ok(())
     }
 }

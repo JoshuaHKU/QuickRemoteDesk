@@ -1,5 +1,8 @@
 //! The remote picture for the AI (doc 38 B.6): taken from the decoded frames on their way to
 //! the window, only while an AI operates the session.
+//!
+//! 给 AI 看的远程画面：在解码后的帧送往窗口的路上复制，只在 AI 操作会话期间才复制。
+//! 被控端发来的 PNG 不可信，只收自己请求过的，并限制大小和解码内存。
 
 use super::{tools::Format, Fail};
 use hbb_common::tokio::sync::Notify;
@@ -64,6 +67,8 @@ pub struct Tap {
 }
 
 /// Holds [`Tap::decoding`] while a PNG is decoded, also if the decoder panics.
+///
+/// 同一时间只解一张 PNG；解码线程崩溃时也会释放占用。
 struct Decoding(Arc<Tap>);
 
 impl Decoding {
@@ -123,6 +128,8 @@ impl Tap {
 
     /// The display, when `sid` answers a request of ours younger than ANSWER_WITHIN;
     /// each request is answered once.
+    ///
+    /// `sid` 必须是我们发出、且没过期的请求；每个请求只能被回答一次。
     fn answered(&self, sid: &str, now: Instant) -> Option<usize> {
         let mut a = self.asked.lock().unwrap();
         let i = a.iter().position(|(s, _, t)| {
@@ -134,6 +141,9 @@ impl Tap {
     /// A host's screenshot answer with our sid. Decoded off the network thread,
     /// one at a time; answers we did not ask for, late ones and ones that come
     /// while another is decoded are dropped (doc 46 MCP-02).
+    ///
+    /// 被控端对截图请求的回答。不是我们要的、来晚的、正在解另一张时到的，都直接丢弃，
+    /// 恶意的被控端不能靠大量 PNG 占满内存和 CPU。
     pub fn take_png(self: &Arc<Self>, sid: &str, png: hbb_common::bytes::Bytes) {
         // Busy first: an answer dropped because another is being decoded
         // does not use up its request.

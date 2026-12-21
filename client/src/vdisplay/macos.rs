@@ -1,6 +1,10 @@
 //! QRDesk: the macOS virtual-display backend (CGVirtualDisplay), moved out of
 //! vdisplay.rs unchanged (doc 36 §7.2, 36a L4a). The native half is
 //! `src/platform/macos_vdisplay.m`; the manager is in `mod.rs`.
+//!
+//! macOS 的虚拟显示器后端，用的是私有接口 CGVirtualDisplay；原生部分在
+//! `src/platform/macos_vdisplay.m`，管理逻辑在 `mod.rs`。显示器活在 WindowServer 里，按厂商 /
+//! 产品 / 序列号三者识别，macOS 也按它们记住排列和模式。
 
 use super::{
     default_name, load_configs, new_serial, save_configs, second_screen_origin, SlotConfig,
@@ -80,6 +84,9 @@ extern "C" {
 
 /// Main-thread fallback for `--server` when the tray could not start. Never returns.
 pub fn run_nsapp_forever() -> ! {
+    // SAFETY: takes no arguments. AppKit wants the main thread; `--server` calls this from its
+    // main thread only.
+    // SAFETY：没有参数。AppKit 要求在主线程运行，只由 `--server` 的主线程调用。
     unsafe { fr_run_nsapp_forever() };
     // [NSApp run] only returns on terminate:.
     std::process::exit(0)
@@ -87,12 +94,16 @@ pub fn run_nsapp_forever() -> ! {
 
 fn list_online() -> Vec<FrDisp> {
     let mut buf = [FrDisp::default(); 32];
+    // SAFETY: `FrDisp` is `repr(C)` and mirrors `fr_disp`; at most `cap` entries are written to `buf`.
+    // SAFETY：`FrDisp` 与 C 侧的 `fr_disp` 布局一致，最多写入 `cap` 项，不会越过 `buf`。
     let n = unsafe { fr_vd_list_online(buf.as_mut_ptr(), buf.len() as u32) } as usize;
     buf[..n.min(buf.len())].to_vec()
 }
 
 fn current_mode(id: u32) -> Option<(u32, u32, u32, u32, u32)> {
     let (mut w, mut h, mut pw, mut ph, mut hz) = (0, 0, 0, 0, 0);
+    // SAFETY: the out pointers are live locals for the whole call.
+    // SAFETY：输出指针都指向调用期间有效的局部变量。
     if unsafe { fr_vd_current_mode(id, &mut w, &mut h, &mut pw, &mut ph, &mut hz) } == 1 {
         Some((w, h, pw, ph, hz))
     } else {
@@ -122,6 +133,9 @@ fn modes_for(c: &SlotConfig) -> (Vec<u32>, u32, u32) {
 
 /// A display that is a real panel, as opposed to the headless placeholder macOS
 /// spawns, a mirror, or one of ours (legacy virtual-display notes 8.5).
+///
+/// 真正的屏幕，区别于 macOS 在无屏时造的占位显示器、镜像和我们自己建的显示器。判断错会
+/// 在没接屏幕时不建虚拟显示器，或在有屏幕时多建一个。
 fn is_real_panel(d: &FrDisp) -> bool {
     if d.vendor == VENDOR || d.vendor == 0 || d.vendor > 0xFFFF {
         return false;
@@ -152,6 +166,8 @@ pub fn is_vd(display_id: u32) -> bool {
 /// QRDesk b33: the C string the ObjC side wrote into `buf`, without
 /// trusting it to have written the NUL (a buffer filled to the end yields the
 /// whole buffer rather than a read past it).
+///
+/// 不假定 ObjC 一侧写了结尾的 NUL：写满时返回整个缓冲区，不会读越界。
 fn c_buf_str(buf: &[u8]) -> std::borrow::Cow<'_, CStr> {
     match CStr::from_bytes_until_nul(buf) {
         Ok(c) => std::borrow::Cow::Borrowed(c),
@@ -162,6 +178,8 @@ fn c_buf_str(buf: &[u8]) -> std::borrow::Cow<'_, CStr> {
 /// `QRDesk --vdisplay probe`: run the probe in this process.
 pub fn probe_report() -> (i32, String) {
     let mut buf = vec![0u8; 4096];
+    // SAFETY: `buf` is writable for the length passed; the C side cuts the text to it.
+    // SAFETY：`buf` 可写且长度如实传入，C 侧按长度截断。
     let fails = unsafe { fr_vd_probe(buf.as_mut_ptr() as *mut c_char, buf.len() as u32) };
     let report = c_buf_str(&buf).to_string_lossy().to_string();
     (fails, report)
@@ -189,8 +207,15 @@ impl VdBackend for MacBackend {
         crate::platform::is_installed()
     }
 
+    /// Creates the display, first waiting for a leftover one of the same identity; when that stays
+    /// (WindowServer can keep it after its creator has gone) the slot gets a new serial, which is saved.
+    ///
+    /// 创建显示器。先等同一身份的残留显示器消失；若它一直在（创建者退出后 WindowServer 可能
+    /// 仍保留），就换一个新序列号并存盘，否则同一身份会被拒绝。
     fn create(&mut self, c: &SlotConfig, live: &[u32]) -> Result<(u32, SlotConfig), String> {
         let product = PRODUCT_BASE | c.slot as u32;
+        // SAFETY: only numbers are passed (the same for the two `fr_vd_find` calls below).
+        // SAFETY：只传数值，下面两处 `fr_vd_find` 相同。
         let stale = unsafe { fr_vd_find(VENDOR, product, c.serial) };
         if stale != 0 && !live.contains(&stale) {
             log::warn!(
@@ -238,6 +263,11 @@ impl VdBackend for MacBackend {
         .unwrap_or_default();
         let mut err = vec![0u8; 512];
         let t = Instant::now();
+        // SAFETY: `name` is NUL-terminated, `modes` holds the `len / 3` triples announced, `err` is
+        // writable for its length; all outlive the call. A retry on the main thread, which may run after the
+        // call returned, reads a copy of `modes` and never `err`.
+        // SAFETY：`name` 以 NUL 结尾，`modes` 有 `len / 3` 组，`err` 按长度可写，调用期间都有效。C 侧
+        // 改到主线程的重试可能在返回之后才执行，它读的是 `modes` 的副本，也不碰 `err`。
         let id = unsafe {
             fr_vd_create(
                 VENDOR,
@@ -263,6 +293,8 @@ impl VdBackend for MacBackend {
             );
             return Err(e);
         }
+        // SAFETY: only numbers are passed; it just waits.
+        // SAFETY：只传数值，仅等待。
         unsafe { fr_vd_wait_quiet(500, 3000) };
         let applied = apply_target(id, c);
         log::info!(
@@ -278,6 +310,8 @@ impl VdBackend for MacBackend {
     }
 
     fn destroy(&mut self, display_id: u32, settle: bool) -> bool {
+        // SAFETY: only numbers are passed; an id that is not ours is ignored by the C side.
+        // SAFETY：只传数值；不是我们建的 id，C 侧不处理。
         let r = unsafe { fr_vd_destroy(display_id, 1500) };
         if settle {
             unsafe { fr_vd_wait_quiet(500, 3000) };
@@ -294,20 +328,27 @@ impl VdBackend for MacBackend {
     }
 
     fn has_battery(&self) -> bool {
+        // SAFETY: takes no arguments.
         unsafe { fr_vd_has_battery() != 0 }
     }
 
     fn place(&mut self, display_id: u32, placement: i32) {
+        // SAFETY: takes no arguments.
         let main = unsafe { fr_main_display() };
         if main != display_id {
             let (mut mx, mut my, mut mw, mut mh) = (0, 0, 0, 0);
             let (mut vx, mut vy, mut vw, mut vh) = (0, 0, 0, 0);
+            // SAFETY: the out pointers are live locals for the whole call.
+            // SAFETY：输出指针都指向调用期间有效的局部变量。
             let ok = unsafe {
                 fr_vd_bounds(main, &mut mx, &mut my, &mut mw, &mut mh) == 1
                     && fr_vd_bounds(display_id, &mut vx, &mut vy, &mut vw, &mut vh) == 1
             };
             if ok {
                 let (x, y) = second_screen_origin((mx, my, mw, mh), vw, vh, placement);
+                // SAFETY: only numbers are passed. The C side hops to the main thread and waits for it, so
+                // this must not run while the main thread waits for the actor.
+                // SAFETY：只传数值。C 侧会切到主线程并等待，所以主线程不能正在等待 actor。
                 let rc = unsafe { fr_vd_set_origin(display_id, x, y) };
                 log::info!(
                     "vdisplay: second screen {} placed at ({}, {}) rc={}",
@@ -316,6 +357,7 @@ impl VdBackend for MacBackend {
                     y,
                     rc
                 );
+                // SAFETY: only numbers are passed; it just waits.
                 unsafe { fr_vd_wait_quiet(300, 2000) };
             }
         }
@@ -326,10 +368,12 @@ impl VdBackend for MacBackend {
 fn apply_target(id: u32, c: &SlotConfig) -> &'static str {
     let (pw, ph) = c.px();
     for _ in 0..30 {
+        // SAFETY: only numbers are passed.
         match unsafe { fr_vd_apply_mode(id, c.w, c.h, pw, ph, c.refresh) } {
             1 => {
                 // Crisp #284: WindowServer may replace a mode that already held
                 // once during registration; confirm it survives a quiet period.
+                // SAFETY: only numbers are passed; it just waits.
                 unsafe { fr_vd_wait_quiet(300, 1500) };
                 if let Some((w, h, ..)) = current_mode(id) {
                     if w == c.w && h == c.h {

@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk इस टनल को एन्क्रिप्ट नहीं करता: दूसरे डिवाइस पर पुराना संस्करण है, या आपने बिना एन्क्रिप्शन के IP पते से कनेक्ट किया है।"),
         ("qrd_cm_send_message", "संदेश भेजें…"),
         ("qrd_cm_show_window", "कनेक्शन विंडो दिखाएँ"),
-        ("qrd_cm_grant_refused", "दूसरा पक्ष माउस या कीबोर्ड का उपयोग कर रहा है, इसलिए अनुमति चालू नहीं हुई। इसे यहाँ चालू करें।"),
         ("Sharing was stopped manually on the remote device", "रिमोट डिवाइस पर साझाकरण मैन्युअल रूप से रोका गया"),
         ("Remote terminal is not supported by the remote side", "दूसरा डिवाइस रिमोट टर्मिनल का समर्थन नहीं करता"),
         ("Updated successfully!", "सफलतापूर्वक अपडेट हुआ!"),
+        ("qrd_port_map", "राउटर पर पोर्ट अपने आप खोलें"),
+        ("qrd_port_map_tip", "सीधे कनेक्शन के उपयोग के दौरान राउटर से (UPnP, NAT-PMP या PCP) एक UDP पोर्ट माँगता है और बाद में उसे बंद कर देता है।"),
+        ("qrd_udp_ports", "फ़ॉरवर्ड किए गए UDP पोर्ट"),
+        ("qrd_udp_ports_tip", "राउटर पर इस डिवाइस को फ़ॉरवर्ड किए गए UDP पोर्ट, जैसे 41130 या 41130-41133। हर सीधा कनेक्शन एक पोर्ट का उपयोग करता है।"),
+        ("qrd_udp_ports_bad", "1024 से 65535 तक का पोर्ट या सीमा दर्ज करें, अधिकतम 64 पोर्ट।"),
     ].iter().cloned().collect();
 }

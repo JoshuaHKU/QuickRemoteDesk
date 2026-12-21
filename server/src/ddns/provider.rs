@@ -1,4 +1,6 @@
 //! The DNS provider interface (doc 17 §4.7) and the providers we know.
+//!
+//! DNS 服务商接口，以及目前支持的各家实现。
 
 use async_trait::async_trait;
 use hbb_common::ResultType;

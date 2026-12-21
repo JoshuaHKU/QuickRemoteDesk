@@ -452,8 +452,6 @@ class FfiModel with ChangeNotifier {
         parent.target?.serverModel.onClientRemove(evt);
       } else if (name == 'qrd_input_activity') {
         parent.target?.serverModel.onQrdInputActivity(evt);
-      } else if (name == 'qrd_cm_permissions') {
-        parent.target?.serverModel.onQrdCmPermissions(evt);
       } else if (name == 'qrd_cm_show') {
         parent.target?.serverModel.onQrdCmShow(evt);
       } else if (name == 'update_quality_status') {
@@ -4637,6 +4635,9 @@ class PeerInfo with ChangeNotifier {
 
   /// The host offers "Log out" (qrd_logout.rs).
   bool get qrdLogout => platformAdditions['qrd_logout'] == true;
+
+  /// The host can show its connection window to us (doc 58).
+  bool get qrdShowCm => platformAdditions['qrd_show_cm'] == true;
   bool get isWayland => platformAdditions[kPlatformAdditionsIsWayland] == true;
   bool get isHeadless => platformAdditions[kPlatformAdditionsHeadless] == true;
   bool get isInstalled =>

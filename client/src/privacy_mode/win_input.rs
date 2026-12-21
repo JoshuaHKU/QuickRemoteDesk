@@ -189,6 +189,11 @@ pub fn unhook() -> ResultType<()> {
 
 /// b50: `unhook` only posts the exit; a new `hook` right after it (switching
 /// modes in one session) would find the old thread still registered.
+///
+/// `false` when the old thread is still there after `millis`; not to be called on that thread.
+///
+/// `unhook` 只是发出退出请求；同一会话里切换模式时要先等旧线程真的退出，否则新的 `hook`
+/// 会发现旧线程还登记着。超时返回 `false`；不能在钩子线程自己上面调用。
 pub fn wait_unhooked(millis: u64) -> bool {
     let begin = std::time::Instant::now();
     loop {

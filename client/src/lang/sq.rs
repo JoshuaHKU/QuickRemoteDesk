@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk nuk e kodon këtë tunel: pajisja tjetër ka version më të vjetër ose jeni lidhur me adresë IP pa kodim."),
         ("qrd_cm_send_message", "Dërgo një mesazh…"),
         ("qrd_cm_show_window", "Shfaq dritaren e lidhjes"),
-        ("qrd_cm_grant_refused", "Pala tjetër po përdor miun ose tastierën, prandaj leja nuk u aktivizua. Aktivizojeni këtu."),
         ("Sharing was stopped manually on the remote device", "Ndarja u ndal manualisht në pajisjen në distancë"),
         ("Remote terminal is not supported by the remote side", "Pala në distancë nuk e mbështet terminalin në distancë"),
         ("Updated successfully!", "U përditësua me sukses!"),
+        ("qrd_port_map", "Hap automatikisht një portë në ruter"),
+        ("qrd_port_map_tip", "I kërkon ruterit (UPnP, NAT-PMP ose PCP) një portë UDP ndërsa përdoret një lidhje e drejtpërdrejtë dhe më pas e mbyll."),
+        ("qrd_udp_ports", "Porta UDP të përcjella"),
+        ("qrd_udp_ports_tip", "Porta UDP të përcjella te kjo pajisje në ruter, për shembull 41130 ose 41130-41133. Çdo lidhje e drejtpërdrejtë përdor një."),
+        ("qrd_udp_ports_bad", "Jepni një portë ose një interval nga 1024 deri në 65535, jo më shumë se 64 porta."),
     ].iter().cloned().collect();
 }

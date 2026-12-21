@@ -9,6 +9,9 @@
 //!   server itself;
 //! * `ca` -- the private CA root at the end of the API chain (compiled into
 //!   internal clients as `QRD_API_CA`; never replaced here).
+//!
+//! 管理台的证书页：服务器持有哪些证书、各剩多少天、到期告警，以及 API 证书的
+//! 续期入口。私有 CA 根证书已编进内部客户端，这里只监视、从不更换。
 
 use hbb_common::log;
 use serde_json::{json, Value};
@@ -56,8 +59,12 @@ pub fn parse(der: &[u8]) -> Option<CertInfo> {
                 x509_parser::extensions::GeneralName::DNSName(d) => names.push(d.to_string()),
                 x509_parser::extensions::GeneralName::IPAddress(b) => {
                     let ip = match b.len() {
-                        4 => <[u8; 4]>::try_from(*b).ok().map(|a| std::net::IpAddr::from(a).to_string()),
-                        16 => <[u8; 16]>::try_from(*b).ok().map(|a| std::net::IpAddr::from(a).to_string()),
+                        4 => <[u8; 4]>::try_from(*b)
+                            .ok()
+                            .map(|a| std::net::IpAddr::from(a).to_string()),
+                        16 => <[u8; 16]>::try_from(*b)
+                            .ok()
+                            .map(|a| std::net::IpAddr::from(a).to_string()),
                         _ => None,
                     };
                     if let Some(ip) = ip {
@@ -152,7 +159,13 @@ fn days_left(not_after: i64) -> i64 {
     }
 }
 
-fn row(kind: Kind, info: Option<&CertInfo>, path: &Path, source: &str, err: Option<String>) -> Value {
+fn row(
+    kind: Kind,
+    info: Option<&CertInfo>,
+    path: &Path,
+    source: &str,
+    err: Option<String>,
+) -> Value {
     match info {
         Some(c) => {
             let d = days_left(c.not_after);
@@ -356,6 +369,9 @@ mod tests {
         assert!(info.self_signed);
         assert!(info.not_after > info.not_before);
         assert_eq!(info.fp.len(), 32 * 3 - 1);
-        assert_eq!(worst_level(&[json!({"level": "ok"}), json!({"level": "warn"})]), "warn");
+        assert_eq!(
+            worst_level(&[json!({"level": "ok"}), json!({"level": "warn"})]),
+            "warn"
+        );
     }
 }

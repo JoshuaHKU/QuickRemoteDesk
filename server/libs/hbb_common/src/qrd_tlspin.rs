@@ -23,6 +23,12 @@
 //! This file is identical in client/libs/hbb_common and server/libs/hbb_common.
 //! It parses only what it needs from the certificate DER and has no
 //! dependencies beyond sha2 and sodiumoxide.
+//!
+//! 与服务器密钥绑定的 TLS 证书（文档 22）。只知道服务器 IP 时，普通证书的域名无法
+//! 核对，所以服务器另备一张自签名证书，扩展字段里有服务器私钥 `id_ed25519` 对证书公钥
+//! 的签名。客户端用已有的服务器公钥核对签名，不看域名。
+//! 握手本身仍要证明持有证书私钥，只复制证书没有用。
+//! 本文件在客户端和服务端两份 hbb_common 中必须保持一致。
 
 use sha2::{Digest, Sha256};
 use sodiumoxide::crypto::sign;
@@ -199,6 +205,8 @@ impl std::fmt::Display for PinError {
 
 /// Checks that `cert_der` is bound to the server key `pk` and not expired at
 /// `now` (unix seconds). Returns the binding's expiry.
+///
+/// 核对证书确实由服务器密钥 `pk` 签名绑定，且在 `now` 时没有过期。
 pub fn verify(cert_der: &[u8], pk: &[u8], now: u64) -> Result<u64, PinError> {
     let p = parse(cert_der).ok_or(PinError::Malformed)?;
     let ext = p.ext.ok_or(PinError::NoBinding)?;

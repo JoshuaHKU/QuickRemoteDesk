@@ -391,14 +391,18 @@ async fn create_http_client_async_with_url_(
     client
 }
 
-/// legacy 1.8 (HTTPS API): PEM of the private CA the account API is signed by,
-/// compiled in from `QRD_API_CA`. Empty means the public roots are used.
 /// QRDesk b33: whether a URL may carry the account token (Bearer,
 /// `account_token`): only over HTTPS.
+///
+/// 该地址能否携带账号令牌（Bearer、`account_token`）：只有 HTTPS 才行。
 pub fn api_url_is_secure(url: &str) -> bool {
     url::Url::parse(url).map_or(false, |u| u.scheme() == "https")
 }
 
+/// legacy 1.8 (HTTPS API): PEM of the private CA the account API is signed by,
+/// compiled in from `QRD_API_CA`. Empty means the public roots are used.
+///
+/// 签发账号 API 证书的私有 CA（PEM），编译时由 `QRD_API_CA` 写入；为空则用公共根证书。
 pub fn api_ca_pem() -> &'static str {
     option_env!("QRD_API_CA").unwrap_or("").trim()
 }
@@ -467,17 +471,32 @@ pub fn decode_server_key(key: &str) -> Option<Vec<u8>> {
 
 /// Client for a URL under the account API base (see `crate::common::is_api_url`).
 pub fn create_api_client_async(url: &str) -> ResultType<AsyncClient> {
-    Ok(build_api_client!(AsyncClient::builder(), url, api_ca_pem(), api_server_key()))
+    Ok(build_api_client!(
+        AsyncClient::builder(),
+        url,
+        api_ca_pem(),
+        api_server_key()
+    ))
 }
 
 /// Same, verifying a key-bound certificate against `key` rather than the
 /// saved one (the connection test runs before anything is saved).
 pub fn create_api_client_async_with_key(url: &str, key: &str) -> ResultType<AsyncClient> {
-    Ok(build_api_client!(AsyncClient::builder(), url, api_ca_pem(), decode_server_key(key)))
+    Ok(build_api_client!(
+        AsyncClient::builder(),
+        url,
+        api_ca_pem(),
+        decode_server_key(key)
+    ))
 }
 
 pub fn create_api_client(url: &str) -> ResultType<SyncClient> {
-    Ok(build_api_client!(SyncClient::builder(), url, api_ca_pem(), api_server_key()))
+    Ok(build_api_client!(
+        SyncClient::builder(),
+        url,
+        api_ca_pem(),
+        api_server_key()
+    ))
 }
 
 #[cfg(test)]

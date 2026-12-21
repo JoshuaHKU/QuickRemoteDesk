@@ -11,11 +11,19 @@
 //! 3. **Relay UDP**: a KCP SYN to the relay port (as `tools/udpprobe.py`). A
 //!    missing answer is only a warning: sessions still work over TCP.
 //! 4. **Account API** (HTTPS): `GET /api/qrd/caps`; the certificate must verify
-//!    and the answer must be signed by the server key matching the Key.
+//!    (issued by a CA, or from b47 on bound to the Key) and the answer must be
+//!    signed by the server key matching the Key.
 //!
 //! The result is JSON for the Dart side:
 //! `{"ok": bool, "items": [{"name", "state": "ok|warn|fail", "reason", "detail"}]}`.
 //! `reason` is a short code the UI translates (`qrd_test_<reason>`).
+//!
+//! 首次向导和网络设置里的“测试连接”。只检查，不改已保存的配置：
+//! 1. ID 服务器：用给定的 Key 对一个不可能存在的 ID 请求打洞。服务端先验 Key，所以
+//!    除 `LICENSE_MISMATCH` 以外的回答都说明 Key 正确；
+//! 2. 中继 TCP 端口；
+//! 3. 中继 UDP：没有回应只算警告，会话还可以走 TCP；
+//! 4. 账号 API：证书要么由 CA 签发，要么绑定这个 Key；回答必须由这个 Key 签名。
 
 use crate::hbbs_http::qrd_api;
 use hbb_common::{
@@ -104,12 +112,13 @@ fn host_only(addr: &str) -> &str {
     }
 }
 
-/// Whether the host part of `addr` is a literal IP (the account API needs a domain for TLS).
+/// Whether the host part of `addr` is a literal IP.
 pub fn is_ip_host(addr: &str) -> bool {
     host_only(addr).parse::<std::net::IpAddr>().is_ok()
 }
 
-/// An https API addressed by IP cannot pass certificate verification.
+/// Whether `api` is an https address by IP. From b47 on that works too, with a
+/// certificate bound to the Key; a CA-issued one needs a domain.
 pub fn api_host_is_ip(api: &str) -> bool {
     url::Url::parse(api)
         .ok()
@@ -134,6 +143,8 @@ pub fn targets(host: &str, relay: &str, api: &str) -> (String, String, String) {
 /// ID server check: a punch request for an ID that cannot exist, sent with
 /// the Key under test. Any answer proves a rendezvous server; a
 /// `LICENSE_MISMATCH` answer means the Key is wrong.
+///
+/// 对一个不可能存在的 ID 请求打洞：有回答就是 ID 服务器，`LICENSE_MISMATCH` 表示 Key 不对。
 async fn test_id(id_addr: &str, key: &str) -> Item {
     let mut conn = match socket_client::connect_tcp(id_addr.to_owned(), TCP_TIMEOUT_MS).await {
         Ok(c) => c,
@@ -191,6 +202,8 @@ fn kcp_syn() -> Vec<u8> {
 
 /// Relay UDP check: up to three KCP SYNs; any answer longer than a header means
 /// UDP gets through. A failure is only a warning (TCP relay still works).
+///
+/// UDP 不通只算警告：会话仍可以经 TCP 中继。
 async fn test_relay_udp(relay_addr: &str) -> Item {
     let udp_port = relay_addr
         .rsplit_once(':')
@@ -262,6 +275,12 @@ pub fn classify_http_error(e: &str) -> &'static str {
 }
 
 /// Is the `/api/qrd/caps` answer signed by `key` and from a QRDeskServer?
+///
+/// The signature is checked before the body is parsed, so nothing in an unsigned answer
+/// is believed.
+///
+/// 先看签名头和时间（最多差 `MAX_SKEW_SECS`），再验签名，最后才解析内容：没有通过
+/// 签名的回答，内容一概不信。
 pub fn check_caps(
     key: &str,
     ts: &str,
@@ -290,6 +309,8 @@ pub fn check_caps(
 /// API check: `GET /api/qrd/caps` over the strict TLS client bound to the Key;
 /// the answer must be signed by that Key. Also reports the server version,
 /// certificate kind / days and a measurement of each relay the server lists.
+///
+/// 证书必须由 CA 签发或绑定这个 Key，回答必须由这个 Key 签名；任何一项不过都算失败。
 async fn test_api(api: &str, host: &str, key: &str) -> Item {
     if api.is_empty() {
         return Item::new("api", State::Fail, "api_unreachable", "");

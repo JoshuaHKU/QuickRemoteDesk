@@ -19,6 +19,16 @@
 //!   which qrd_gdm_greeter.rs serves (doc 36 A.15, A.16).
 //!
 //! Same permission as restart. Never logs out root or the login window.
+//!
+//! 会话菜单里的“注销”，权限与“重启”相同，绝不注销 root 或登录界面。
+//!
+//! - Windows：在被控进程所在的会话上调用 `WTSLogoffSession`；会话 0 没有用户，直接拒绝。
+//! - macOS：用户的 `--server` 经受保护的 `_service` 通道交给 root 服务，由它执行
+//!   `launchctl bootout`。图形会话立即结束，未保存的内容会丢失（控制端会先确认）。是否成功以控
+//!   制台用户确实变化为准，不看命令的退出码。
+//! - Linux：`--server` 自己调用 `loginctl terminate-session`，用户结束自己的会话不需要授权。
+//!
+//! 失败时会话保持不变，控制端只看到通用的错误提示，细节留在被控端日志里。
 
 use hbb_common::{log, ResultType};
 
@@ -104,6 +114,7 @@ fn windows_logoff() -> Result<(), String> {
     // WTS_CURRENT_SERVER_HANDLE
     const WTS_CURRENT_SERVER_HANDLE: winapi::shared::ntdef::HANDLE = std::ptr::null_mut();
     let mut session: u32 = 0;
+    // SAFETY: `session` is a valid u32 that outlives the call; the pid is our own.
     if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } == 0 {
         return Err(format!(
             "ProcessIdToSessionId: {}",
@@ -114,6 +125,10 @@ fn windows_logoff() -> Result<(), String> {
         return Err("host runs in session 0, no user session to log off".to_owned());
     }
     // bWait = FALSE: return at once; the connection drops when the session ends.
+    // SAFETY: takes no pointers besides the null handle that means "this machine". It is a
+    // privileged call: `session` is this process's own session, checked above not to be 0.
+    // 除表示“本机”的空句柄外不传指针。这是特权操作：`session` 是本进程自己所在的会话，上面已确
+    // 认不是 0。
     if unsafe { WTSLogoffSession(WTS_CURRENT_SERVER_HANDLE, session, 0) } == 0 {
         return Err(format!(
             "WTSLogoffSession({session}): {}",
@@ -125,6 +140,9 @@ fn windows_logoff() -> Result<(), String> {
 }
 
 /// Root side (macOS): end the console user's GUI session.
+///
+/// root 一侧（macOS）：结束控制台用户的图形会话。用户由 root 自己读取，不采信请求方，因此请求方
+/// 无法指定要注销谁。
 #[cfg(target_os = "macos")]
 pub fn run_as_root() -> Result<(), String> {
     let uid = crate::platform::get_active_userid();
@@ -208,6 +226,9 @@ enum Gone {
 /// Polls `read` (the console uid, `None` if unreadable) every `step` until it
 /// is something other than `uid` or `within` has passed. `sleep` is injected
 /// so tests run instantly.
+///
+/// 每隔 `step` 读取一次控制台 uid，直到它不再是 `uid` 或超过 `within`。`sleep` 由外部传入，测试
+/// 时不必真等。
 #[cfg(any(target_os = "macos", test))]
 fn wait_gone(
     mut read: impl FnMut() -> Option<u32>,
@@ -237,6 +258,8 @@ fn wait_gone(
 
 /// Real login users only: not root, not system accounts (macOS gives normal
 /// users uid >= 501; the login window runs as root or uid 89).
+///
+/// 只允许真正的登录用户：不含 root 和系统账号（macOS 普通用户的 uid 从 501 开始）。
 #[cfg(any(target_os = "macos", test))]
 fn is_loggable_uid(uid: u32) -> bool {
     uid >= 501

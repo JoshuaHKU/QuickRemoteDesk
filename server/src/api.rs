@@ -21,6 +21,10 @@
 //! terminated here; see listener.rs. Password-bearing requests may additionally
 //! be sealed to the server key, and `QRD_LOGIN_PLAIN` decides whether an
 //! unsealed one is accepted at all.
+//!
+//! 账号 API：登录、地址簿、改密码等。带密码的请求可以再加密给服务器公钥；
+//! 没有加密的请求是否接受，由 `QRD_LOGIN_PLAIN` 决定。
+//! 除登录、健康检查等少数接口外都要 Bearer 令牌，或设备签名（见 `qrd.rs`）。
 
 use crate::account;
 use crate::database::{self, Database, TokenKind, User};
@@ -117,6 +121,10 @@ pub(crate) fn token_from_headers(headers: &HeaderMap) -> Option<String> {
 /// token, which travels in plaintext signalling, is never a Bearer),
 /// enabled accounts only, at most `BEARER_PER_MIN` calls per token.
 /// A busy database is 503, not 401: a 401 makes the client sign out.
+///
+/// 用户接口的统一鉴权：只认 api 令牌（rdv 令牌会在明文信令里出现，不能当
+/// Bearer 用）、只认启用的账号，并按令牌限速。
+/// 数据库忙时答 503 而不是 401，因为客户端收到 401 会退出登录。
 pub(crate) async fn bearer(
     db: &Database,
     limits: &Limits,
@@ -156,6 +164,9 @@ pub(crate) async fn bearer(
 }
 
 /// Unseal `{"sealed": ...}` or apply the plaintext policy. `Err` is the reply.
+///
+/// 解开加密的请求体，或按策略决定是否接受明文。加密本身不防重放：时间戳限定
+/// 有效期，重放缓存再堵住有效期内的重复提交。
 #[allow(clippy::result_large_err)]
 fn open_body(
     state: &ApiState,
@@ -224,6 +235,9 @@ fn user_payload(u: &User) -> Value {
 // -------------------------------------------------------------------- handlers
 
 /// `POST /api/login`: password login (sealed or, if allowed, plain); returns the api and rdv tokens.
+///
+/// 顺序是：按 IP 限速、解密、锁定检查、减速、最后才算密码散列，
+/// 越便宜的检查越靠前，猜密码的请求拖不垮服务。
 async fn login(
     Extension(state): Extension<ApiState>,
     ClientIp(ip): ClientIp,
@@ -349,6 +363,8 @@ async fn current_user(
 }
 
 /// `POST /api/logout`: revokes the presented token and its sibling.
+///
+/// 同时吊销本次登录的 api 和 rdv 两个令牌。
 async fn logout(Extension(state): Extension<ApiState>, headers: HeaderMap) -> Response {
     if let Some(token) = token_from_headers(&headers) {
         // Deletes the presented token and its sibling (api + rdv of one login).
@@ -430,6 +446,9 @@ async fn post_ab(
 /// per-IP rate, (name, IP) and account lockouts, and a wrong one counts as a
 /// failed login -- otherwise a stolen token would allow unlimited guessing
 /// of the account password.
+///
+/// 必须提供当前密码，只偷到令牌的人改不了密码；错误次数按登录失败计入锁定。
+/// 改完吊销该账号的全部令牌，包括当前这个。
 async fn change_password(
     Extension(state): Extension<ApiState>,
     ClientIp(ip): ClientIp,
@@ -688,7 +707,10 @@ pub(crate) async fn serve(
             &qrd,
             crate::svcconfig::ALARM_REVERTED,
             serde_json::json!({"keys": names}),
-            format!("【QRDesk】服务连续启动失败，已撤销网页管理台上次重启前修改的设置：{}", names.join("、")),
+            format!(
+                "【QRDesk】服务连续启动失败，已撤销网页管理台上次重启前修改的设置：{}",
+                names.join("、")
+            ),
             String::new(),
         )
         .await;

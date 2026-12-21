@@ -552,8 +552,19 @@ async fn data_endpoints_are_read_only_and_redacted() {
 
     let mut all = String::new();
     for p in [
-        "overview", "devices", "audit", "users", "releases", "health", "alarms", "sessions",
-        "updates", "badges", "certs", "device/123456789", "user/alice",
+        "overview",
+        "devices",
+        "audit",
+        "users",
+        "releases",
+        "health",
+        "alarms",
+        "sessions",
+        "updates",
+        "badges",
+        "certs",
+        "device/123456789",
+        "user/alice",
     ] {
         let (s, _, b) = get(&t, &format!("/admin/api/{p}"), Some(&c)).await;
         assert_eq!(s, StatusCode::OK, "{p}");
@@ -771,7 +782,10 @@ async fn writes_need_session_csrf_and_password() {
     let mut none = body.clone();
     none["password"] = json!("");
     let (s, v) = act(&t, Some(&c), Some(&csrf), none).await;
-    assert_eq!((s, v["error"].as_str(), v["level"].as_i64()), (StatusCode::UNAUTHORIZED, Some("elevate"), Some(2)));
+    assert_eq!(
+        (s, v["error"].as_str(), v["level"].as_i64()),
+        (StatusCode::UNAUTHORIZED, Some("elevate"), Some(2))
+    );
     assert!(t.db.get_user_by_name("carol").await.unwrap().is_none());
     // All three: done.
     let (s, v) = act(&t, Some(&c), Some(&csrf), body.clone()).await;
@@ -1219,20 +1233,50 @@ async fn overview_recent_connections_and_uptime() {
 async fn devices_fold_duplicates_and_count_access() {
     let _e = Env::on();
     let t = setup().await;
-    let nics = |mac: &str| format!(r#"{{"hostname":"office","platform":"Windows","nics":[{{"name":"eth0","mac":"{mac}"}}]}}"#);
+    let nics = |mac: &str| {
+        format!(
+            r#"{{"hostname":"office","platform":"Windows","nics":[{{"name":"eth0","mac":"{mac}"}}]}}"#
+        )
+    };
     // 111 and 222: one machine (same real MAC, new ID after a reinstall);
     // 333: a VM with a VMware MAC equal to 444's -- not merged.
-    t.db.insert_peer("111111111", b"u-old", b"pk1", &nics("00:1a:2b:3c:4d:5e")).await.unwrap();
-    t.db.insert_peer("222222222", b"u-new", b"pk2", &nics("00:1A:2B:3C:4D:5E")).await.unwrap();
-    t.db.insert_peer("333333333", b"u-vm1", b"pk3", &nics("00:0c:29:00:00:01").replace("office", "vm1")).await.unwrap();
-    t.db.insert_peer("444444444", b"u-vm2", b"pk4", &nics("00:0c:29:00:00:01").replace("office", "vm2")).await.unwrap();
-    exec(&t.db, "update peer set created_at = datetime('now', '-30 days') where id = '111111111'").await;
+    t.db.insert_peer("111111111", b"u-old", b"pk1", &nics("00:1a:2b:3c:4d:5e"))
+        .await
+        .unwrap();
+    t.db.insert_peer("222222222", b"u-new", b"pk2", &nics("00:1A:2B:3C:4D:5E"))
+        .await
+        .unwrap();
+    t.db.insert_peer(
+        "333333333",
+        b"u-vm1",
+        b"pk3",
+        &nics("00:0c:29:00:00:01").replace("office", "vm1"),
+    )
+    .await
+    .unwrap();
+    t.db.insert_peer(
+        "444444444",
+        b"u-vm2",
+        b"pk4",
+        &nics("00:0c:29:00:00:01").replace("office", "vm2"),
+    )
+    .await
+    .unwrap();
+    exec(
+        &t.db,
+        "update peer set created_at = datetime('now', '-30 days') where id = '111111111'",
+    )
+    .await;
     // 222 is the newer record: seen through the update status.
     exec(&t.db, "insert into qrd_update_status(device_id, platform, build, version, seen_at) values('222222222', 'windows-x86_64', 50, '1.0.0', datetime('now'))").await;
     exec(&t.db, "insert into qrd_update_status(device_id, platform, build, version, seen_at) values('111111111', 'windows-x86_64', 40, '1.0.0', datetime('now', '-20 days'))").await;
     // Access: 3 sessions into 111 (old), 2 into 222, 1 out of 444 to 333.
     let mut n = 0;
-    for (dev, peer, k) in [("111111111", "9", 3), ("222222222", "9", 2), ("333333333", "444444444", 1)] {
+    for (dev, peer, k) in [
+        ("111111111", "9", 3),
+        ("222222222", "9", 2),
+        ("333333333", "444444444", 1),
+    ] {
         for _ in 0..k {
             n += 1;
             exec(&t.db, &format!("insert into audit_conn(device_id, conn_id, action, peer_id, ip, conn_type, primary_auth, nonce) values('{dev}', {n}, 'auth', '{peer}', '192.0.2.1', 0, 2, 'c{n}')")).await;
@@ -1244,7 +1288,10 @@ async fn devices_fold_duplicates_and_count_access() {
     assert_eq!(v["counts"]["machines"], 3, "{v}");
     assert_eq!(v["counts"]["records"], 4);
     let items = v["items"].as_array().unwrap();
-    assert_eq!(items[0]["id"], "222222222", "newest record represents the machine");
+    assert_eq!(
+        items[0]["id"], "222222222",
+        "newest record represents the machine"
+    );
     assert_eq!(items[0]["conn_30d"], 5);
     assert_eq!(items[0]["old_ids"][0]["id"], "111111111");
     assert_eq!(items[0]["reasons"], json!(["mac"]));
@@ -1259,7 +1306,12 @@ async fn devices_fold_duplicates_and_count_access() {
     assert_eq!(v["groups"].as_array().unwrap().len(), 1, "{v}");
     assert_eq!(v["groups"][0]["kind"], "strong");
     // Paging.
-    let (_, _, b) = get(&t, "/admin/api/devices?sort=name&per_page=2&page=2", Some(&c)).await;
+    let (_, _, b) = get(
+        &t,
+        "/admin/api/devices?sort=name&per_page=2&page=2",
+        Some(&c),
+    )
+    .await;
     let v: Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(v["total"], 3);
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
@@ -1273,7 +1325,10 @@ async fn devices_fold_duplicates_and_count_access() {
     let (_, _, b) = get(&t, "/admin/api/device/444444444", Some(&c)).await;
     let v: Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(v["outgoing"].as_array().unwrap().len(), 1, "{v}");
-    assert_eq!(get(&t, "/admin/api/device/999", Some(&c)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get(&t, "/admin/api/device/999", Some(&c)).await.0,
+        StatusCode::NOT_FOUND
+    );
     // Badges and the start page.
     let (_, _, b) = get(&t, "/admin/api/badges", Some(&c)).await;
     let v: Value = serde_json::from_slice(&b).unwrap();
@@ -1295,64 +1350,150 @@ async fn levels_windows_confirm_and_oplog() {
     admin::clear_windows();
     let (c, csrf) = session(&t).await;
     let a = |b: Value| act(&t, Some(&c), Some(&csrf), b);
-    t.db.insert_peer("700000001", b"u1", b"pk", r#"{"hostname":"h"}"#).await.unwrap();
+    t.db.insert_peer("700000001", b"u1", b"pk", r#"{"hostname":"h"}"#)
+        .await
+        .unwrap();
     // No window yet: an L1 write asks for the password.
     let (s, v) = a(json!({"action": "device_pin", "id": "700000001"})).await;
-    assert_eq!((s, v["error"].as_str(), v["level"].as_i64()), (StatusCode::UNAUTHORIZED, Some("elevate"), Some(1)));
+    assert_eq!(
+        (s, v["error"].as_str(), v["level"].as_i64()),
+        (StatusCode::UNAUTHORIZED, Some("elevate"), Some(1))
+    );
     // /elevate opens both windows; then L1 and L2 pass without it.
-    let mut req = request("POST", "/admin/api/elevate", Some(&json!({"password": PW})), LAN, Some(&c));
-    req.headers_mut().insert(admin::CSRF_HEADER, csrf.parse().unwrap());
+    let mut req = request(
+        "POST",
+        "/admin/api/elevate",
+        Some(&json!({"password": PW})),
+        LAN,
+        Some(&c),
+    );
+    req.headers_mut()
+        .insert(admin::CSRF_HEADER, csrf.parse().unwrap());
     let (s, _, b) = send(&t.tls, req).await;
     assert_eq!(s, StatusCode::OK);
     let v: Value = serde_json::from_slice(&b).unwrap();
-    assert!(v["l1"].as_u64().unwrap() > 500 && v["l2"].as_u64().unwrap() > 200, "{v}");
+    assert!(
+        v["l1"].as_u64().unwrap() > 500 && v["l2"].as_u64().unwrap() > 200,
+        "{v}"
+    );
     let (_, _, b) = get(&t, "/admin/api/me", Some(&c)).await;
-    assert!(serde_json::from_slice::<Value>(&b).unwrap()["windows"]["l1"].as_u64().unwrap() > 0);
-    assert_eq!(a(json!({"action": "device_pin", "id": "700000001"})).await.0, StatusCode::OK);
-    let (s, v) = a(json!({"action": "user_create", "name": "dave", "new_password": "another long pass"})).await;
+    assert!(
+        serde_json::from_slice::<Value>(&b).unwrap()["windows"]["l1"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(
+        a(json!({"action": "device_pin", "id": "700000001"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (s, v) =
+        a(json!({"action": "user_create", "name": "dave", "new_password": "another long pass"}))
+            .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     // L3: always the password, and the target typed again.
     let (s, v) = a(json!({"action": "user_delete", "name": "dave", "confirm": "dave"})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("elevate")));
-    let (s, v) = a(json!({"action": "user_delete", "name": "dave", "password": PW, "confirm": "dav"})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("confirm_mismatch")));
-    let (s, v) = a(json!({"action": "user_delete", "name": "dave", "password": PW, "confirm": "dave"})).await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("elevate"))
+    );
+    let (s, v) =
+        a(json!({"action": "user_delete", "name": "dave", "password": PW, "confirm": "dav"})).await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("confirm_mismatch"))
+    );
+    let (s, v) =
+        a(json!({"action": "user_delete", "name": "dave", "password": PW, "confirm": "dave"}))
+            .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(t.db.get_user_by_name("dave").await.unwrap().is_none());
     // Not oneself.
     let (s, v) = a(json!({"action": "user_delete", "name": "boss", "password": PW})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::CONFLICT, Some("self")));
-    let (s, v) = a(json!({"action": "user_admin", "name": "boss", "on": false, "password": PW})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::CONFLICT, Some("self")));
-    let (s, _) = a(json!({"action": "user_admin", "name": "alice", "on": true, "password": PW})).await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::CONFLICT, Some("self"))
+    );
+    let (s, v) =
+        a(json!({"action": "user_admin", "name": "boss", "on": false, "password": PW})).await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::CONFLICT, Some("self"))
+    );
+    let (s, _) =
+        a(json!({"action": "user_admin", "name": "alice", "on": true, "password": PW})).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(t.db.get_user_by_name("alice").await.unwrap().unwrap().is_admin);
+    assert!(
+        t.db.get_user_by_name("alice")
+            .await
+            .unwrap()
+            .unwrap()
+            .is_admin
+    );
     // Purge: at least 30 days.
     let (s, v) = a(json!({"action": "audit_purge", "days": 7})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_days")));
-    assert_eq!(a(json!({"action": "audit_purge", "days": 90})).await.0, StatusCode::OK);
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("bad_days"))
+    );
+    assert_eq!(
+        a(json!({"action": "audit_purge", "days": 90})).await.0,
+        StatusCode::OK
+    );
     // Token revoke: a malformed prefix is refused.
     let (s, _) = a(json!({"action": "token_revoke", "prefix": "xyz"})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     // Deleting a device: only an old record of a machine.
     let (s, v) = a(json!({"action": "device_delete", "id": "700000001", "password": PW})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::CONFLICT, Some("not_old_record")), "{v}");
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::CONFLICT, Some("not_old_record")),
+        "{v}"
+    );
     // Cluster resync needs a cluster.
     let (s, v) = a(json!({"action": "cluster_resync", "password": PW})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::CONFLICT, Some("cluster_off")));
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::CONFLICT, Some("cluster_off"))
+    );
     // A cross-site POST is refused before anything else, sign-in included.
-    let mut req = request("POST", "/admin/api/action", Some(&json!({"action": "device_unpin", "id": "700000001"})), LAN, Some(&c));
-    req.headers_mut().insert(admin::CSRF_HEADER, csrf.parse().unwrap());
-    req.headers_mut().insert("origin", "https://evil.example".parse().unwrap());
-    req.headers_mut().insert("host", "rd.example.com:41120".parse().unwrap());
+    let mut req = request(
+        "POST",
+        "/admin/api/action",
+        Some(&json!({"action": "device_unpin", "id": "700000001"})),
+        LAN,
+        Some(&c),
+    );
+    req.headers_mut()
+        .insert(admin::CSRF_HEADER, csrf.parse().unwrap());
+    req.headers_mut()
+        .insert("origin", "https://evil.example".parse().unwrap());
+    req.headers_mut()
+        .insert("host", "rd.example.com:41120".parse().unwrap());
     let (s, _, b) = send(&t.tls, req).await;
-    assert_eq!((s, serde_json::from_slice::<Value>(&b).unwrap()["error"].clone()), (StatusCode::FORBIDDEN, json!("origin")));
-    let mut req = request("POST", "/admin/api/login", Some(&json!({"username": "boss", "password": PW})), LAN, None);
-    req.headers_mut().insert("sec-fetch-site", "cross-site".parse().unwrap());
+    assert_eq!(
+        (
+            s,
+            serde_json::from_slice::<Value>(&b).unwrap()["error"].clone()
+        ),
+        (StatusCode::FORBIDDEN, json!("origin"))
+    );
+    let mut req = request(
+        "POST",
+        "/admin/api/login",
+        Some(&json!({"username": "boss", "password": PW})),
+        LAN,
+        None,
+    );
+    req.headers_mut()
+        .insert("sec-fetch-site", "cross-site".parse().unwrap());
     assert_eq!(send(&t.tls, req).await.0, StatusCode::FORBIDDEN);
     // Sign-out closes the windows.
     let mut req = request("POST", "/admin/api/logout", None, LAN, Some(&c));
-    req.headers_mut().insert(admin::CSRF_HEADER, csrf.parse().unwrap());
+    req.headers_mut()
+        .insert(admin::CSRF_HEADER, csrf.parse().unwrap());
     assert_eq!(send(&t.tls, req).await.0, StatusCode::OK);
     // The operation log has every write, failures included.
     let (c2, _) = session(&t).await;
@@ -1360,7 +1501,10 @@ async fn levels_windows_confirm_and_oplog() {
     assert_eq!(s, StatusCode::OK);
     let v: Value = serde_json::from_slice(&b).unwrap();
     let rows = v["items"].as_array().unwrap();
-    let find = |act: &str, res: &str| rows.iter().any(|r| r["action"] == act && r["result"].as_str().unwrap_or("").starts_with(res));
+    let find = |act: &str, res: &str| {
+        rows.iter()
+            .any(|r| r["action"] == act && r["result"].as_str().unwrap_or("").starts_with(res))
+    };
     assert!(find("device_pin", "ok"), "{v}");
     assert!(find("user_delete", "ok"));
     assert!(find("user_delete", "failed 409"));
@@ -1388,7 +1532,8 @@ async fn certificate_renewal_flow() {
     let ca_kp = rcgen::KeyPair::generate().unwrap();
     let mut ca_p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    ca_p.distinguished_name.push(rcgen::DnType::CommonName, "Test Private CA");
+    ca_p.distinguished_name
+        .push(rcgen::DnType::CommonName, "Test Private CA");
     let ca = ca_p.self_signed(&ca_kp).unwrap();
     let leaf_kp = rcgen::KeyPair::generate().unwrap();
     let leaf = rcgen::CertificateParams::new(vec!["rd.example.com".to_owned()])
@@ -1405,12 +1550,22 @@ async fn certificate_renewal_flow() {
     let (c, csrf) = session(&t).await;
     let a = |b: Value| act(&t, Some(&c), Some(&csrf), b);
     // ① a request; IP addresses are refused.
-    let (s, v) = a(json!({"action": "cert_csr_create", "names": ["10.0.0.1"], "password": PW})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_name")));
-    let (s, v) = a(json!({"action": "cert_csr_create", "names": ["rd.example.com"], "password": PW})).await;
+    let (s, v) =
+        a(json!({"action": "cert_csr_create", "names": ["10.0.0.1"], "password": PW})).await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("bad_name"))
+    );
+    let (s, v) =
+        a(json!({"action": "cert_csr_create", "names": ["rd.example.com"], "password": PW})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let key_mode = std::fs::metadata(tls.join("pending/key.pem")).unwrap().permissions();
-    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&key_mode) & 0o777, 0o600);
+    let key_mode = std::fs::metadata(tls.join("pending/key.pem"))
+        .unwrap()
+        .permissions();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&key_mode) & 0o777,
+        0o600
+    );
     // ② the CSR, never the key.
     let (s, _, b) = get(&t, "/admin/api/cert/csr", Some(&c)).await;
     assert_eq!(s, StatusCode::OK);
@@ -1420,40 +1575,77 @@ async fn certificate_renewal_flow() {
     let csr = v["csr"].as_str().unwrap().to_owned();
     // ③ upload: the old chain does not belong to the new key.
     let upload = |pem: String| {
-        let mut req = request("POST", "/admin/api/cert/upload", Some(&json!({"pem": pem})), LAN, Some(&c));
-        req.headers_mut().insert(admin::CSRF_HEADER, csrf.parse().unwrap());
+        let mut req = request(
+            "POST",
+            "/admin/api/cert/upload",
+            Some(&json!({"pem": pem})),
+            LAN,
+            Some(&c),
+        );
+        req.headers_mut()
+            .insert(admin::CSRF_HEADER, csrf.parse().unwrap());
         send(&t.tls, req)
     };
     let (s, _, b) = upload(old_chain.clone()).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let v: Value = serde_json::from_slice(&b).unwrap();
-    let key_check = v["checks"].as_array().unwrap().iter().find(|x| x["id"] == "key").unwrap().clone();
+    let key_check = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "key")
+        .unwrap()
+        .clone();
     assert_eq!(key_check["ok"], false, "{v}");
     // A chain from another CA is refused too.
     let other_kp = rcgen::KeyPair::generate().unwrap();
     let mut other_p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     other_p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let other = other_p.self_signed(&other_kp).unwrap();
-    let foreign = rcgen::CertificateSigningRequestParams::from_pem(&csr).unwrap().signed_by(&other, &other_kp).unwrap();
+    let foreign = rcgen::CertificateSigningRequestParams::from_pem(&csr)
+        .unwrap()
+        .signed_by(&other, &other_kp)
+        .unwrap();
     let (s, _, b) = upload(format!("{}{}", foreign.pem(), other.pem())).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let v: Value = serde_json::from_slice(&b).unwrap();
-    assert!(v["checks"].as_array().unwrap().iter().any(|x| x["id"] == "ca" && x["ok"] == false), "{v}");
+    assert!(
+        v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["id"] == "ca" && x["ok"] == false),
+        "{v}"
+    );
     // Signed by the CA in use: accepted.
-    let new = rcgen::CertificateSigningRequestParams::from_pem(&csr).unwrap().signed_by(&ca, &ca_kp).unwrap();
+    let new = rcgen::CertificateSigningRequestParams::from_pem(&csr)
+        .unwrap()
+        .signed_by(&ca, &ca_kp)
+        .unwrap();
     let new_fp = crate::certmgr::fingerprint(new.der());
     let (s, _, b) = upload(format!("{}{}", new.pem(), ca.pem())).await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     // ④ publish: L3, the name typed again.
-    let (s, v) = a(json!({"action": "cert_publish", "password": PW, "confirm": "rd.example.org"})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("confirm_mismatch")));
+    let (s, v) =
+        a(json!({"action": "cert_publish", "password": PW, "confirm": "rd.example.org"})).await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("confirm_mismatch"))
+    );
     let (s, v) = a(json!({"action": "cert_publish", "password": PW})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let served = |p: &str| crate::certmgr::fingerprint(&crate::certmgr::load_chain(&tls.join(p).join("fullchain.pem")).unwrap()[0]);
+    let served = |p: &str| {
+        crate::certmgr::fingerprint(
+            &crate::certmgr::load_chain(&tls.join(p).join("fullchain.pem")).unwrap()[0],
+        )
+    };
     assert_eq!(served("live"), new_fp);
     assert_eq!(served("prev"), old_fp);
     assert!(!tls.join("pending").exists());
-    assert_eq!(crate::listener::tls_paths().0, tls.join("live/fullchain.pem"));
+    assert_eq!(
+        crate::listener::tls_paths().0,
+        tls.join("live/fullchain.pem")
+    );
     // ⑤ rollback swaps them back.
     let (s, v) = a(json!({"action": "cert_rollback", "password": PW})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -1464,7 +1656,12 @@ async fn certificate_renewal_flow() {
     let v: Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(v["source"], "managed");
     assert_eq!(v["prev"]["fp"], new_fp.as_str());
-    let kinds: Vec<&str> = v["events"].as_array().unwrap().iter().filter_map(|e| e["kind"].as_str()).collect();
+    let kinds: Vec<&str> = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
     for k in ["csr", "upload", "publish", "rollback"] {
         assert!(kinds.contains(&k), "{kinds:?}");
     }
@@ -1472,7 +1669,10 @@ async fn certificate_renewal_flow() {
     a(json!({"action": "cert_csr_create", "names": ["rd.example.com"], "password": PW})).await;
     std::env::set_var("QRD_TLS_CERT", live.join("fullchain.pem"));
     let (s, v) = a(json!({"action": "cert_publish", "password": PW})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::CONFLICT, Some("env_locked")));
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::CONFLICT, Some("env_locked"))
+    );
     std::env::remove_var("QRD_TLS_CERT");
     let (s, _) = a(json!({"action": "cert_csr_discard"})).await;
     assert_eq!(s, StatusCode::OK);
@@ -1488,22 +1688,51 @@ async fn service_settings() {
     let a = |b: Value| act(&t, Some(&c), Some(&csrf), b);
     // Valid changes are saved together; any bad one saves nothing.
     let (s, v) = a(json!({"action": "config_set", "password": PW,
-        "changes": {"QRD_SIGNAL_MAX_CONN": "9000", "QRD_RDV_RAW": "Y"}})).await;
-    assert_eq!((s, v["error"].as_str(), v["detail"].as_str()), (StatusCode::BAD_REQUEST, Some("strict_only"), Some("QRD_RDV_RAW")));
+        "changes": {"QRD_SIGNAL_MAX_CONN": "9000", "QRD_RDV_RAW": "Y"}}))
+    .await;
+    assert_eq!(
+        (s, v["error"].as_str(), v["detail"].as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("strict_only"),
+            Some("QRD_RDV_RAW")
+        )
+    );
     let (s, v) = a(json!({"action": "config_set", "changes": {"QRD_LOGIN_PLAIN": "Y"}})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("read_only")));
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("read_only"))
+    );
     let (s, v) = a(json!({"action": "config_set", "changes": {"QRD_ADMIN_WEB": "N"}})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("unknown_key")));
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("unknown_key"))
+    );
     let (s, v) = a(json!({"action": "config_set", "changes": {"AUDIT_RETENTION_DAYS": 7}})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("out_of_range")));
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("out_of_range"))
+    );
     let (s, v) = a(json!({"action": "config_set",
         "changes": {"QRD_SIGNAL_MAX_CONN": "9000", "QRD_RELAY_REQUIRE_KEY": true, "AUDIT_RETENTION_DAYS": 365}})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let (_, _, b) = get(&t, "/admin/api/config", Some(&c)).await;
     let v: Value = serde_json::from_slice(&b).unwrap();
-    let item = |n: &str| v["items"].as_array().unwrap().iter().find(|x| x["name"] == n).unwrap().clone();
+    let item = |n: &str| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == n)
+            .unwrap()
+            .clone()
+    };
     assert_eq!(item("QRD_SIGNAL_MAX_CONN")["saved"], "9000");
-    assert_eq!(item("QRD_SIGNAL_MAX_CONN")["pending"], true, "applies at the next start");
+    assert_eq!(
+        item("QRD_SIGNAL_MAX_CONN")["pending"],
+        true,
+        "applies at the next start"
+    );
     assert_eq!(item("QRD_RELAY_REQUIRE_KEY")["saved"], "Y");
     assert_eq!(item("AUDIT_RETENTION_DAYS")["saved_by"], "boss");
     assert_eq!(item("QRD_LOGIN_PLAIN")["policy"], "read_only");
@@ -1512,11 +1741,24 @@ async fn service_settings() {
     assert_eq!(s, StatusCode::OK);
     let (_, _, b) = get(&t, "/admin/api/config", Some(&c)).await;
     let v: Value = serde_json::from_slice(&b).unwrap();
-    assert!(v["items"].as_array().unwrap().iter().find(|x| x["name"] == "QRD_SIGNAL_MAX_CONN").unwrap()["saved"].is_null());
+    assert!(v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "QRD_SIGNAL_MAX_CONN")
+        .unwrap()["saved"]
+        .is_null());
     // A restart within 10 minutes of the last one is refused.
-    exec(&t.db, "insert into qrd_config(key, value, by_user) values('@restart', '', 'boss')").await;
+    exec(
+        &t.db,
+        "insert into qrd_config(key, value, by_user) values('@restart', '', 'boss')",
+    )
+    .await;
     let (s, v) = a(json!({"action": "service_restart", "password": PW})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::CONFLICT, Some("restart_too_soon")));
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::CONFLICT, Some("restart_too_soon"))
+    );
 }
 
 async fn admin_actions_by(t: &T, action: &str) -> Vec<Value> {
@@ -1692,23 +1934,35 @@ async fn github_update_source() {
     let (m31, s31) = signed_release(&sk, 31, &f31);
     let src = store.path().join("f31");
     std::fs::write(&src, &f31).unwrap();
-    crate::qrd_update::publish(&t.db, &pk, &m31, &s31, &src, false).await.unwrap();
+    crate::qrd_update::publish(&t.db, &pk, &m31, &s31, &src, false)
+        .await
+        .unwrap();
     // On "GitHub": v1.0.3 (build 32, good), v1.0.4 (build 33, signed by another key), v1.0.2 (no index).
     let f32: Vec<u8> = vec![32u8; 5000];
     let (m32, s32) = signed_release(&sk, 32, &f32);
     let (_, other) = sign::gen_keypair();
     let (m33, s33) = signed_release(&other, 33, &f32);
     let kid = crate::update_source::key_id(&pk.0);
-    let index = |build: i64, m: &str, sg: &str| json!({"schema": 1, "key_id": kid, "platforms": [
+    let index = |build: i64, m: &str, sg: &str| {
+        json!({"schema": 1, "key_id": kid, "platforms": [
         {"platform": "windows-x64", "build": build, "version": "1.0.0", "channel": "test",
          "file": "QRDesk-1.0.0-install.exe", "manifest": m, "sig": sg},
         {"platform": "macos-arm64", "build": build, "version": "1.0.0", "channel": "test",
-         "file": "QRDesk.zip", "manifest": "mac.json", "sig": "mac.sig"}]}).to_string().into_bytes();
+         "file": "QRDesk.zip", "manifest": "mac.json", "sig": "mac.sig"}]})
+        .to_string()
+        .into_bytes()
+    };
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     let mut files: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
-    files.insert("QuickRemoteDesk-1.0.4-update.json".into(), index(33, "m33.json", "m33.sig"));
-    files.insert("QuickRemoteDesk-1.0.3-update.json".into(), index(32, "m32.json", "m32.sig"));
+    files.insert(
+        "QuickRemoteDesk-1.0.4-update.json".into(),
+        index(33, "m33.json", "m33.sig"),
+    );
+    files.insert(
+        "QuickRemoteDesk-1.0.3-update.json".into(),
+        index(32, "m32.json", "m32.sig"),
+    );
     files.insert("m32.json".into(), m32.clone());
     files.insert("m32.sig".into(), s32.clone().into_bytes());
     files.insert("m33.json".into(), m33.clone());
@@ -1732,73 +1986,131 @@ async fn github_update_source() {
     let (c, csrf) = session(&t).await;
     let a = |b: Value| act(&t, Some(&c), Some(&csrf), b);
     let (s, v) = a(json!({"action": "update_source_set", "repo": "o/r/x", "password": PW})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_repo")));
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("bad_repo"))
+    );
     // Nothing saved yet: a clear answer, and the one-a-minute limit is not used up.
     let (s, v) = a(json!({"action": "update_check_now", "password": PW})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::CONFLICT, Some("no_source")));
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::CONFLICT, Some("no_source"))
+    );
     let (s, v) = a(json!({"action": "update_source_set", "repo": "o/r", "enabled": true, "mirror": "http://m.example"})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_mirror")));
-    let (s, v) = a(json!({"action": "update_source_set", "repo": "o/r", "enabled": true, "interval_h": 6})).await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("bad_mirror"))
+    );
+    let (s, v) =
+        a(json!({"action": "update_source_set", "repo": "o/r", "enabled": true, "interval_h": 6}))
+            .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let (s, v) = a(json!({"action": "update_check_now"})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let (s, v) = a(json!({"action": "update_check_now"})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("too_soon")));
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("too_soon"))
+    );
     let (_, _, b) = get(&t, "/admin/api/update-source", Some(&c)).await;
     let v: Value = serde_json::from_slice(&b).unwrap();
     let offers = v["offers"].as_array().unwrap().clone();
     assert_eq!(offers.len(), 2, "{v}");
     let o32 = offers.iter().find(|o| o["build"] == 32).unwrap().clone();
     let o33 = offers.iter().find(|o| o["build"] == 33).unwrap().clone();
-    assert_eq!((o32["usable"].as_str(), o32["state"].as_str()), (Some("ok"), Some("new")));
+    assert_eq!(
+        (o32["usable"].as_str(), o32["state"].as_str()),
+        (Some("ok"), Some("new"))
+    );
     assert_eq!(o33["usable"], "bad_sig");
     assert_eq!(o32["notes"], "fixes");
     let rel = v["releases"].as_array().unwrap();
-    assert!(rel.iter().any(|r| r["tag"] == "v1.0.2" && r["status"] == "no_index" && r["server_asset"] == true));
-    assert!(!rel.iter().any(|r| r["tag"] == "v9.9.9"), "drafts are skipped");
+    assert!(rel
+        .iter()
+        .any(|r| r["tag"] == "v1.0.2" && r["status"] == "no_index" && r["server_asset"] == true));
+    assert!(
+        !rel.iter().any(|r| r["tag"] == "v9.9.9"),
+        "drafts are skipped"
+    );
     let n2021: (i64,) = sqlx::query_as("select count(*) from audit_alarm where typ = 2021")
-        .fetch_one(t.db.conn().await.unwrap().deref_mut()).await.unwrap();
+        .fetch_one(t.db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
     let n2020: (i64,) = sqlx::query_as("select count(*) from audit_alarm where typ = 2020")
-        .fetch_one(t.db.conn().await.unwrap().deref_mut()).await.unwrap();
+        .fetch_one(t.db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
     assert_eq!((n2021.0, n2020.0), (1, 1));
     // A bad signature cannot be accepted; the good one is downloaded and published.
     let (s, v) = a(json!({"action": "update_offer_accept", "offer_id": o33["id"]})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::CONFLICT, Some("not_usable")));
-    let (s, v) = a(json!({"action": "update_offer_accept", "offer_id": o32["id"], "password": PW})).await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::CONFLICT, Some("not_usable"))
+    );
+    let (s, v) =
+        a(json!({"action": "update_offer_accept", "offer_id": o32["id"], "password": PW})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let mut state = String::new();
     for _ in 0..50 {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let (_, _, b) = get(&t, "/admin/api/update-source", Some(&c)).await;
         let v: Value = serde_json::from_slice(&b).unwrap();
-        state = v["offers"].as_array().unwrap().iter().find(|o| o["build"] == 32).unwrap()["state"].as_str().unwrap().to_owned();
+        state = v["offers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["build"] == 32)
+            .unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         if state == "published" || state == "failed" {
             break;
         }
     }
     assert_eq!(state, "published");
-    let max: (i64,) = sqlx::query_as("select max(build) from qrd_release where platform = 'windows-x64'")
-        .fetch_one(t.db.conn().await.unwrap().deref_mut()).await.unwrap();
+    let max: (i64,) =
+        sqlx::query_as("select max(build) from qrd_release where platform = 'windows-x64'")
+            .fetch_one(t.db.conn().await.unwrap().deref_mut())
+            .await
+            .unwrap();
     assert_eq!(max.0, 32);
-    assert_eq!(std::fs::read(store.path().join("windows-x64/32/QRDesk-1.0.0-install.exe")).unwrap(), f32);
+    assert_eq!(
+        std::fs::read(store.path().join("windows-x64/32/QRDesk-1.0.0-install.exe")).unwrap(),
+        f32
+    );
     // Unchanged list: 304, nothing new.
     let r = crate::update_source::check(&t.db).await.unwrap();
     assert!(r.not_modified);
     // Another key on this server (an internal server reading public releases): notify only.
     let (pk2, _) = sign::gen_keypair();
     std::env::set_var("QRD_RELEASE_PUBKEY", base64::encode(pk2));
-    let (s, _) = a(json!({"action": "update_source_set", "include_pre": false, "password": PW})).await;
+    let (s, _) =
+        a(json!({"action": "update_source_set", "include_pre": false, "password": PW})).await;
     assert_eq!(s, StatusCode::OK);
     crate::update_source::check(&t.db).await.unwrap();
     let (_, _, b) = get(&t, "/admin/api/update-source", Some(&c)).await;
     let v: Value = serde_json::from_slice(&b).unwrap();
-    let o33 = v["offers"].as_array().unwrap().iter().find(|o| o["build"] == 33).unwrap().clone();
-    assert_eq!((o33["usable"].as_str(), o33["reason"].as_str()), (Some("notify"), Some("key_mismatch")));
+    let o33 = v["offers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["build"] == 33)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (o33["usable"].as_str(), o33["reason"].as_str()),
+        (Some("notify"), Some("key_mismatch"))
+    );
     *crate::update_source::TEST_API.lock().unwrap() = None;
 }
 
 /// A stand-in for api.github.com and its download host on `l`.
-fn fake_github(l: std::net::TcpListener, files: std::collections::HashMap<String, Vec<u8>>, releases: Value) {
+fn fake_github(
+    l: std::net::TcpListener,
+    files: std::collections::HashMap<String, Vec<u8>>,
+    releases: Value,
+) {
     use axum::extract::Path as AxPath;
     let files = std::sync::Arc::new(files);
     let rel = std::sync::Arc::new(releases.to_string());
@@ -1829,7 +2141,11 @@ fn fake_github(l: std::net::TcpListener, files: std::collections::HashMap<String
                 }
             }),
         );
-    tokio::spawn(axum::Server::from_tcp(l).unwrap().serve(app.into_make_service()));
+    tokio::spawn(
+        axum::Server::from_tcp(l)
+            .unwrap()
+            .serve(app.into_make_service()),
+    );
 }
 
 #[tokio::test]
@@ -2552,22 +2868,55 @@ impl crate::ddns::provider::Provider for FakeDns {
     async fn zones(&self) -> hbb_common::ResultType<Vec<String>> {
         Ok(vec!["example.com".into()])
     }
-    async fn get(&self, zone: &str, rr: &str, t: &str) -> hbb_common::ResultType<Vec<crate::ddns::provider::Record>> {
-        Ok(self.recs.lock().unwrap().iter()
+    async fn get(
+        &self,
+        zone: &str,
+        rr: &str,
+        t: &str,
+    ) -> hbb_common::ResultType<Vec<crate::ddns::provider::Record>> {
+        Ok(self
+            .recs
+            .lock()
+            .unwrap()
+            .iter()
             .filter(|r| r.0 == zone && r.1 == rr && r.2 == t)
-            .map(|r| crate::ddns::provider::Record { id: r.4.clone(), value: r.3.clone(), ttl: 600, extra: String::new() })
+            .map(|r| crate::ddns::provider::Record {
+                id: r.4.clone(),
+                value: r.3.clone(),
+                ttl: 600,
+                extra: String::new(),
+            })
             .collect())
     }
-    async fn create(&self, zone: &str, rr: &str, t: &str, v: &str, _ttl: i64) -> hbb_common::ResultType<()> {
+    async fn create(
+        &self,
+        zone: &str,
+        rr: &str,
+        t: &str,
+        v: &str,
+        _ttl: i64,
+    ) -> hbb_common::ResultType<()> {
         let mut l = self.recs.lock().unwrap();
         let id = format!("r{}", l.len() + 1);
         l.push((zone.into(), rr.into(), t.into(), v.into(), id));
         Ok(())
     }
-    async fn update(&self, _: &str, _: &str, _: &str, _: &crate::ddns::provider::Record, _: &str, _: i64) -> hbb_common::ResultType<()> {
+    async fn update(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &crate::ddns::provider::Record,
+        _: &str,
+        _: i64,
+    ) -> hbb_common::ResultType<()> {
         Ok(())
     }
-    async fn delete(&self, _zone: &str, rec: &crate::ddns::provider::Record) -> hbb_common::ResultType<()> {
+    async fn delete(
+        &self,
+        _zone: &str,
+        rec: &crate::ddns::provider::Record,
+    ) -> hbb_common::ResultType<()> {
         self.recs.lock().unwrap().retain(|r| r.4 != rec.id);
         Ok(())
     }
@@ -2596,34 +2945,55 @@ fn b64u_dec(s: &str) -> Vec<u8> {
 impl MockAcme {
     fn thumb(&self) -> String {
         let j = self.jwk.as_ref().unwrap();
-        let canon = format!(r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#, j["x"].as_str().unwrap(), j["y"].as_str().unwrap());
-        base64::encode_config(ring::digest::digest(&ring::digest::SHA256, canon.as_bytes()).as_ref(), base64::URL_SAFE_NO_PAD)
+        let canon = format!(
+            r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
+            j["x"].as_str().unwrap(),
+            j["y"].as_str().unwrap()
+        );
+        base64::encode_config(
+            ring::digest::digest(&ring::digest::SHA256, canon.as_bytes()).as_ref(),
+            base64::URL_SAFE_NO_PAD,
+        )
     }
 
     /// The verified payload (`Null` for POST-as-GET).
     fn verify(&mut self, url: &str, body: &[u8]) -> Result<Value, (u16, &'static str)> {
         let j: Value = serde_json::from_slice(body).map_err(|_| (400, "malformed"))?;
-        let prot: Value = serde_json::from_slice(&b64u_dec(j["protected"].as_str().unwrap())).unwrap();
+        let prot: Value =
+            serde_json::from_slice(&b64u_dec(j["protected"].as_str().unwrap())).unwrap();
         if prot["url"].as_str() != Some(url) || prot["alg"] != "ES256" {
             return Err((400, "malformed"));
         }
         let jwk = match (&prot["jwk"], &prot["kid"]) {
             (Value::Object(_), _) => prot["jwk"].clone(),
-            (_, Value::String(k)) if *k == format!("{}/acct/1", self.base) => self.jwk.clone().ok_or((400, "accountDoesNotExist"))?,
+            (_, Value::String(k)) if *k == format!("{}/acct/1", self.base) => {
+                self.jwk.clone().ok_or((400, "accountDoesNotExist"))?
+            }
             _ => return Err((400, "malformed")),
         };
         let mut pk = vec![4u8];
         pk.extend(b64u_dec(jwk["x"].as_str().unwrap()));
         pk.extend(b64u_dec(jwk["y"].as_str().unwrap()));
-        let input = format!("{}.{}", j["protected"].as_str().unwrap(), j["payload"].as_str().unwrap());
+        let input = format!(
+            "{}.{}",
+            j["protected"].as_str().unwrap(),
+            j["payload"].as_str().unwrap()
+        );
         ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, pk)
-            .verify(input.as_bytes(), &b64u_dec(j["signature"].as_str().unwrap()))
+            .verify(
+                input.as_bytes(),
+                &b64u_dec(j["signature"].as_str().unwrap()),
+            )
             .map_err(|_| (400, "unauthorized"))?;
         if prot["jwk"].is_object() {
             self.jwk = Some(jwk);
         }
         let pl = j["payload"].as_str().unwrap();
-        Ok(if pl.is_empty() { Value::Null } else { serde_json::from_slice(&b64u_dec(pl)).unwrap() })
+        Ok(if pl.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&b64u_dec(pl)).unwrap()
+        })
     }
 
     fn authz(&self, i: usize) -> Value {
@@ -2636,25 +3006,46 @@ impl MockAcme {
                                "error": if self.refuse_challenges { json!({"detail": "TXT record not found"}) } else { Value::Null }}]})
     }
 
-    fn handle(&mut self, method: &str, path: &str, body: &[u8]) -> (u16, Vec<(&'static str, String)>, Vec<u8>) {
+    fn handle(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> (u16, Vec<(&'static str, String)>, Vec<u8>) {
         self.nonces += 1;
         let mut h = vec![("replay-nonce", format!("n{}", self.nonces))];
         let url = format!("{}{path}", self.base);
         let js = |v: Value| v.to_string().into_bytes();
         if method == "GET" && path == "/dir" {
             let b = &self.base;
-            return (200, h, js(json!({"newNonce": format!("{b}/nonce"), "newAccount": format!("{b}/acct"), "newOrder": format!("{b}/order")})));
+            return (
+                200,
+                h,
+                js(
+                    json!({"newNonce": format!("{b}/nonce"), "newAccount": format!("{b}/acct"), "newOrder": format!("{b}/order")}),
+                ),
+            );
         }
         if path == "/nonce" {
             return (200, h, Vec::new());
         }
         if path == "/acct" && self.bad_nonce_once {
             self.bad_nonce_once = false;
-            return (400, h, js(json!({"type": "urn:ietf:params:acme:error:badNonce"})));
+            return (
+                400,
+                h,
+                js(json!({"type": "urn:ietf:params:acme:error:badNonce"})),
+            );
         }
         let payload = match self.verify(&url, body) {
             Ok(p) => p,
-            Err((st, typ)) => return (st, h, js(json!({"type": format!("urn:ietf:params:acme:error:{typ}")}))),
+            Err((st, typ)) => {
+                return (
+                    st,
+                    h,
+                    js(json!({"type": format!("urn:ietf:params:acme:error:{typ}")})),
+                )
+            }
         };
         let seg: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         match seg.as_slice() {
@@ -2664,12 +3055,25 @@ impl MockAcme {
                 (201, h, js(json!({"status": "valid"})))
             }
             ["order"] => {
-                self.names = payload["identifiers"].as_array().unwrap().iter().map(|i| i["value"].as_str().unwrap().to_owned()).collect();
+                self.names = payload["identifiers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| i["value"].as_str().unwrap().to_owned())
+                    .collect();
                 self.valid = vec![false; self.names.len()];
                 self.cert_pem = None;
                 h.push(("location", format!("{}/order/1", self.base)));
-                let az: Vec<String> = (0..self.names.len()).map(|i| format!("{}/authz/{i}", self.base)).collect();
-                (201, h, js(json!({"status": "pending", "authorizations": az, "finalize": format!("{}/finalize", self.base)})))
+                let az: Vec<String> = (0..self.names.len())
+                    .map(|i| format!("{}/authz/{i}", self.base))
+                    .collect();
+                (
+                    201,
+                    h,
+                    js(
+                        json!({"status": "pending", "authorizations": az, "finalize": format!("{}/finalize", self.base)}),
+                    ),
+                )
             }
             ["authz", i] => {
                 let i: usize = i.parse().unwrap();
@@ -2682,15 +3086,27 @@ impl MockAcme {
             ["chal", i] => {
                 let i: usize = i.parse().unwrap();
                 let name = self.names[i].trim_start_matches("*.");
-                let rr = if name == "example.com" { "_acme-challenge".to_owned() } else {
+                let rr = if name == "example.com" {
+                    "_acme-challenge".to_owned()
+                } else {
                     format!("_acme-challenge.{}", name.trim_end_matches(".example.com"))
                 };
                 let want = crate::acme::dns01_value(&format!("tok{i}"), &self.thumb());
-                let found = self.dns.recs.lock().unwrap().iter().any(|r| r.0 == "example.com" && r.1 == rr && r.2 == "TXT" && r.3 == want);
+                let found = self
+                    .dns
+                    .recs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.0 == "example.com" && r.1 == rr && r.2 == "TXT" && r.3 == want);
                 if found && !self.refuse_challenges {
                     self.valid[i] = true;
                 }
-                (200, h, js(json!({"type": "dns-01", "status": "processing"})))
+                (
+                    200,
+                    h,
+                    js(json!({"type": "dns-01", "status": "processing"})),
+                )
             }
             ["finalize"] => {
                 assert!(self.valid.iter().all(|v| *v), "finalize before validation");
@@ -2701,8 +3117,16 @@ impl MockAcme {
                 (200, h, js(json!({"status": "processing"})))
             }
             ["order", "1"] => {
-                let st = if self.cert_pem.is_some() { "valid" } else { "pending" };
-                (200, h, js(json!({"status": st, "certificate": format!("{}/cert", self.base)})))
+                let st = if self.cert_pem.is_some() {
+                    "valid"
+                } else {
+                    "pending"
+                };
+                (
+                    200,
+                    h,
+                    js(json!({"status": st, "certificate": format!("{}/cert", self.base)})),
+                )
             }
             ["cert"] => (200, h, self.cert_pem.clone().unwrap().into_bytes()),
             _ => (404, h, Vec::new()),
@@ -2716,28 +3140,44 @@ fn mock_acme(dns: Arc<FakeDns>) -> (String, Arc<std::sync::Mutex<MockAcme>>) {
     let ca_kp = rcgen::KeyPair::generate().unwrap();
     let mut ca_p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    ca_p.distinguished_name.push(rcgen::DnType::CommonName, "Mock Public Root");
+    ca_p.distinguished_name
+        .push(rcgen::DnType::CommonName, "Mock Public Root");
     let ca = ca_p.self_signed(&ca_kp).unwrap();
     let m = Arc::new(std::sync::Mutex::new(MockAcme {
-        base: base.clone(), dns, ca, ca_kp, jwk: None, names: vec![], valid: vec![], cert_pem: None,
-        nonces: 0, bad_nonce_once: true, refuse_challenges: false,
+        base: base.clone(),
+        dns,
+        ca,
+        ca_kp,
+        jwk: None,
+        names: vec![],
+        valid: vec![],
+        cert_pem: None,
+        nonces: 0,
+        bad_nonce_once: true,
+        refuse_challenges: false,
     }));
     let m2 = m.clone();
     let app = Router::new().route(
         "/*path",
-        axum::routing::any(move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
-            let m = m2.clone();
-            async move {
-                let (st, hs, b) = m.lock().unwrap().handle(method.as_str(), uri.path(), &body);
-                let mut hm = HeaderMap::new();
-                for (k, v) in hs {
-                    hm.insert(k, v.parse().unwrap());
+        axum::routing::any(
+            move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+                let m = m2.clone();
+                async move {
+                    let (st, hs, b) = m.lock().unwrap().handle(method.as_str(), uri.path(), &body);
+                    let mut hm = HeaderMap::new();
+                    for (k, v) in hs {
+                        hm.insert(k, v.parse().unwrap());
+                    }
+                    (StatusCode::from_u16(st).unwrap(), hm, b)
                 }
-                (StatusCode::from_u16(st).unwrap(), hm, b)
-            }
-        }),
+            },
+        ),
     );
-    tokio::spawn(axum::Server::from_tcp(l).unwrap().serve(app.into_make_service()));
+    tokio::spawn(
+        axum::Server::from_tcp(l)
+            .unwrap()
+            .serve(app.into_make_service()),
+    );
     (base, m)
 }
 
@@ -2766,26 +3206,46 @@ async fn acme_renewal() {
     let leaf = lp.signed_by(&leaf_kp, &ca, &ca_kp).unwrap();
     let live = tls.join("live");
     std::fs::create_dir_all(&live).unwrap();
-    std::fs::write(live.join("fullchain.pem"), format!("{}{}", leaf.pem(), ca.pem())).unwrap();
+    std::fs::write(
+        live.join("fullchain.pem"),
+        format!("{}{}", leaf.pem(), ca.pem()),
+    )
+    .unwrap();
     std::fs::write(live.join("key.pem"), leaf_kp.serialize_pem()).unwrap();
 
     let dns = Arc::new(FakeDns::default());
     let (base, mock) = mock_acme(dns.clone());
-    *crate::certrenew::TEST_PUBLIC_ROOTS.lock().unwrap() = vec![mock.lock().unwrap().ca.der().to_vec()];
+    *crate::certrenew::TEST_PUBLIC_ROOTS.lock().unwrap() =
+        vec![mock.lock().unwrap().ca.der().to_vec()];
     *crate::acme::TEST_PROVIDER.lock().unwrap() = Some(dns.clone());
-    let ddns_id = crate::ddns::save(&t.db, &crate::ddns::Config::from_json(&json!({
-        "name": "dns", "provider": "cloudflare", "access_id": "", "v4": {}, "v6": {}}))).await.unwrap();
+    let ddns_id = crate::ddns::save(
+        &t.db,
+        &crate::ddns::Config::from_json(&json!({
+        "name": "dns", "provider": "cloudflare", "access_id": "", "v4": {}, "v6": {}})),
+    )
+    .await
+    .unwrap();
 
     let (c, csrf) = session(&t).await;
     let a = |b: Value| act(&t, Some(&c), Some(&csrf), b);
-    let set = |confirm: bool| json!({"action": "acme_set", "enabled": true, "directory": format!("{base}/dir"),
+    let set = |confirm: bool| {
+        json!({"action": "acme_set", "enabled": true, "directory": format!("{base}/dir"),
         "names_text": "rd.example.com, *.example.com", "ddns_id": ddns_id, "dns_wait_secs": 0,
-        "confirm_clients": confirm, "confirm_relay": confirm, "confirm_cluster": confirm, "password": PW});
+        "confirm_clients": confirm, "confirm_relay": confirm, "confirm_cluster": confirm, "password": PW})
+    };
     let (s, v) = a(set(false)).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("acme_unconfirmed")));
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("acme_unconfirmed"))
+    );
     assert!(!crate::certrenew::public_trust());
-    let (s, v) = a(json!({"action": "acme_set", "directory": "https://evil.example/dir", "password": PW})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_directory")));
+    let (s, v) =
+        a(json!({"action": "acme_set", "directory": "https://evil.example/dir", "password": PW}))
+            .await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("bad_directory"))
+    );
     let (s, v) = a(set(true)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(crate::certrenew::public_trust());
@@ -2797,7 +3257,9 @@ async fn acme_renewal() {
     let r = crate::acme::renew(&t.qrd, "boss").await;
     assert!(r.is_ok(), "{r:?}");
     let chain = std::fs::read_to_string(live.join("fullchain.pem")).unwrap();
-    let info = crate::certmgr::parse(&crate::certmgr::load_chain(&live.join("fullchain.pem")).unwrap()[0]).unwrap();
+    let info =
+        crate::certmgr::parse(&crate::certmgr::load_chain(&live.join("fullchain.pem")).unwrap()[0])
+            .unwrap();
     assert!(info.issuer.contains("Mock Public Root"), "{chain}");
     assert!(info.names.contains(&"*.example.com".to_owned()));
     assert!(tls.join("prev/fullchain.pem").exists());
@@ -2805,13 +3267,30 @@ async fn acme_renewal() {
     assert!(dns.recs.lock().unwrap().is_empty(), "TXT records removed");
     assert!(!crate::acme::due(&cfg));
     // The account key is kept for next time.
-    assert!(crate::secret::get(&t.db, "acme:account").await.unwrap().is_some());
+    assert!(crate::secret::get(&t.db, "acme:account")
+        .await
+        .unwrap()
+        .is_some());
     let (_, _, b) = get(&t, "/admin/api/acme", Some(&c)).await;
     let v: Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!((v["state"]["fails"].as_i64(), v["state"]["account"].as_bool()), (Some(0), Some(true)), "{v}");
+    assert_eq!(
+        (
+            v["state"]["fails"].as_i64(),
+            v["state"]["account"].as_bool()
+        ),
+        (Some(0), Some(true)),
+        "{v}"
+    );
     let (_, _, b) = get(&t, "/admin/api/certs", Some(&c)).await;
     let v: Value = serde_json::from_slice(&b).unwrap();
-    assert!(v["events"].as_array().unwrap().iter().any(|e| e["kind"] == "acme" && e["result"] == "ok"), "{v}");
+    assert!(
+        v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "acme" && e["result"] == "ok"),
+        "{v}"
+    );
 
     // Failing challenges: TXT cleaned up, the certificate untouched, alarm 2019 at the third failure.
     mock.lock().unwrap().refuse_challenges = true;
@@ -2822,12 +3301,23 @@ async fn acme_renewal() {
     assert_eq!(std::fs::read(live.join("fullchain.pem")).unwrap(), before);
     assert!(dns.recs.lock().unwrap().is_empty());
     let n: (i64,) = sqlx::query_as("select count(*) from audit_alarm where typ = 2019")
-        .fetch_one(t.db.conn().await.unwrap().deref_mut()).await.unwrap();
+        .fetch_one(t.db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
     assert_eq!(n.0, 1);
     // Renew-now needs L2.
     crate::admin::clear_windows();
-    let (s, v) = act(&t, Some(&c), Some(&csrf), json!({"action": "acme_renew_now"})).await;
-    assert_eq!((s, v["level"].as_i64()), (StatusCode::UNAUTHORIZED, Some(2)));
+    let (s, v) = act(
+        &t,
+        Some(&c),
+        Some(&csrf),
+        json!({"action": "acme_renew_now"}),
+    )
+    .await;
+    assert_eq!(
+        (s, v["level"].as_i64()),
+        (StatusCode::UNAUTHORIZED, Some(2))
+    );
     *crate::acme::TEST_PROVIDER.lock().unwrap() = None;
     crate::certrenew::TEST_PUBLIC_ROOTS.lock().unwrap().clear();
     crate::certrenew::set_public_trust(false);

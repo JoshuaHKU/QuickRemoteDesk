@@ -20,6 +20,9 @@ pub struct Capturer {
 /// display, it takes the parked stream and only changes its output size
 /// (`sck::Capturer::set_size`) instead of starting a new stream -- the
 /// stop/start was the black flash on every link-driven scale change.
+///
+/// 因重建而丢弃的采集器先在这里停放片刻，流仍在运行。下一个采集器若是同一个显示器，就接过来
+/// 只改输出尺寸，不再停止、重启，避免每次调整缩放时黑屏一闪。
 struct Parked {
     display_id: u32,
     seq: u64,
@@ -27,7 +30,8 @@ struct Parked {
     frame: Arc<Mutex<Option<sck::Frame>>>,
 }
 
-// The stream is only touched under the PARKED lock or by its single owner.
+// SAFETY: the stream is only touched under the PARKED lock or by its single owner.
+// SAFETY：流只在持有 PARKED 锁时、或由唯一的所有者访问。
 unsafe impl Send for Parked {}
 
 static PARKED: Mutex<Option<Parked>> = Mutex::new(None);

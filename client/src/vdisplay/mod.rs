@@ -18,6 +18,15 @@
 //! the actor publishes a `Snapshot` that `platform_additions()`, the tray and
 //! the status query read without waiting. The native calls still run off the
 //! main thread, which keeps pumping NSEvents (CGVirtualDisplay needs that).
+//!
+//! 虚拟显示器管理，与平台无关；平台相关的部分由 `VdBackend` 提供。
+//!
+//! 各个入口（登录、工具栏、托盘、命令行、设置页）只修改某个槽位的“需求”，由
+//! `reconcile()` 统一创建和销毁，别处不能直接动。需求有三种来源：持久（来自配置）、
+//! 会话（最后一个会话结束后回收）、本地（托盘 / 命令行，保留到 `--server` 退出）。
+//!
+//! 状态归 `vd-actor` 一个线程所有。创建、销毁可能要几秒，入口把任务交给它；读状态的一方
+//! 只看它发布的快照，不会被挡住。原生调用不在主线程上，主线程要一直处理 NSEvent。
 
 use hbb_common::{config::Config, log, message_proto::ClientDisplayInfo};
 use serde::{Deserialize, Serialize};
@@ -38,6 +47,8 @@ pub use macos::run_nsapp_forever;
 /// What a platform provides to the manager (doc 36 §7.2). Demand, the actor,
 /// `reconcile`, configuration, status and the controller-facing keys are shared;
 /// only making, removing and placing displays (and telling ours apart) is not.
+///
+/// 平台要提供的部分：探测、创建、销毁、摆放，以及认出哪些是自己建的显示器。
 pub(crate) trait VdBackend: Send + Default {
     /// `idd_impl` in `platform_additions`: tells the controller which kind it is.
     const IDD_IMPL: &'static str;
@@ -237,6 +248,9 @@ struct Live {
     cfg: SlotConfig,
 }
 
+/// Owned by the `vd-actor` thread; nothing else touches it.
+///
+/// 只归 `vd-actor` 线程所有，其他线程一律通过任务访问。
 #[derive(Default)]
 struct Manager {
     demand: HashMap<u8, BTreeSet<Source>>,
@@ -305,6 +319,9 @@ impl<S: Send + 'static> Executor<S> {
     /// Runs `f` on the actor and waits for its result. Blocking: async callers
     /// use spawn_blocking (and a timeout where a slow create must not hold
     /// them up).
+    ///
+    /// 会阻塞到任务做完：异步代码里要放进 spawn_blocking；也不能在 actor 自己的任务里调用，
+    /// 那样会等待自己。
     pub(crate) fn call<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut S) -> R + Send + 'static,
@@ -438,6 +455,9 @@ impl Manager {
     }
 
     /// Whether removing `slot` leaves the machine with something to show (legacy virtual-display notes 8.5).
+    ///
+    /// 删掉 `slot` 之后机器是否还有画面可显示。还有会话时不删最后一个显示器；笔记本失去
+    /// 最后一个显示器会立即睡眠，所以也不删。
     fn can_remove(&self, slot: u8) -> bool {
         let Some(l) = self.live.get(&slot) else {
             return true;
@@ -454,6 +474,10 @@ impl Manager {
         !self.backend.has_battery()
     }
 
+    /// Makes the live displays match the demand. The only place that creates or destroys them.
+    ///
+    /// 让现有的显示器与需求一致，是创建和销毁的唯一入口。会话需求创建失败后清掉该需求，
+    /// 不无限重试；持久需求保留，下次再试。
     fn reconcile(&mut self) {
         let configs = load_configs();
         // Persistent demand follows the config.
@@ -513,8 +537,10 @@ impl Manager {
         }
     }
 
-    /// Change a live slot to `c`: switch mode if declared, else recreate it with
-    /// the same identity (legacy virtual-display notes 8.5).
+    /// Changes a live slot to `c` by creating it again with the same identity: the modes
+    /// are fixed when a display is created (legacy virtual-display notes 8.5).
+    ///
+    /// 可用的分辨率在创建时就定死了，换尺寸只能重建；沿用同一身份，macOS 记住的排列不丢。
     fn reshape(&mut self, slot: u8, c: &SlotConfig) {
         // A display only offers the modes declared at creation, which are derived
         // from the target size, so a new size means recreating it with the same
@@ -594,6 +620,8 @@ impl Manager {
 
 /// Start the manager in `--server`: create persistent displays; the actor's
 /// 1 s tick runs the reclaim timer from then on. Safe to call more than once.
+///
+/// 在 `--server` 里启动管理：先丢掉上次异常退出留下的“第二屏”，再创建持久的显示器。
 pub fn init() {
     actor().post(|m| {
         if m.inited {
@@ -622,6 +650,8 @@ pub fn init() {
 }
 
 /// Every second on the actor (idle rounds): reclaim session displays.
+///
+/// 每秒一次：到期且没有会话时，回收会话需求的显示器。
 fn tick(m: &mut Manager) {
     if !m.inited {
         return;
@@ -642,6 +672,9 @@ fn tick(m: &mut Manager) {
 /// Returns the display id the session should start on, if any (decisions 1-3).
 /// Blocks until the actor has done it (a create takes up to ~3.5 s): the
 /// connection runs it in spawn_blocking with a timeout.
+///
+/// 建立显示器列表之前调用，返回会话应当从哪个显示器开始。会阻塞（创建最长约 3.5 秒），
+/// 调用方要放进 spawn_blocking 并加超时。
 pub fn on_login(conn_id: i32, cdi: Option<ClientDisplayInfo>) -> Option<u32> {
     actor()
         .call(move |m| on_login_in(m, conn_id, cdi.as_ref()))
@@ -730,6 +763,9 @@ pub fn second_screen_origin(
 
 /// legacy 1.6.0: a dedicated display the size of the
 /// controller's screen, next to the main display, for this session only.
+///
+/// 给这个会话单独建一个与控制端屏幕一样大的显示器，放在主屏旁边，会话结束就删。关闭了
+/// “允许远程更改”时不建。
 fn second_screen_login(
     m: &mut Manager,
     conn_id: i32,
@@ -786,6 +822,8 @@ fn second_screen_login(
 
 /// Called when a remote connection ends; `remote_left` is the number still open.
 /// Runs from a destructor (connection.rs), so it only queues the work.
+///
+/// 在析构函数里调用，只排队，不等待。第二屏立即删除，其余会话显示器过保留时间再回收。
 pub fn on_conn_closed(conn_id: i32, remote_left: usize) {
     actor().post(move |m| on_conn_closed_in(m, conn_id, remote_left));
 }
@@ -943,6 +981,8 @@ fn set_resolution_in(
 /// Reads the snapshot only: every login calls this, and it must never wait
 /// behind a create. Before the first probe it reports nothing, like an
 /// unsupported Mac.
+///
+/// 每次登录都会调用，只读快照，绝不等待创建；第一次探测完成之前当作不支持。
 pub fn platform_additions() -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     let snap = snapshot();

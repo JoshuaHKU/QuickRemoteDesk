@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk はこのトンネルを暗号化していません。相手のバージョンが古いか、IP アドレスで暗号化なしに接続しています。"),
         ("qrd_cm_send_message", "メッセージを送信…"),
         ("qrd_cm_show_window", "接続ウィンドウを表示"),
-        ("qrd_cm_grant_refused", "相手がマウスまたはキーボードを使用中のため、権限はオンになりませんでした。ここでオンにしてください。"),
         ("Sharing was stopped manually on the remote device", "リモートデバイス側で共有が手動で停止されました"),
         ("Remote terminal is not supported by the remote side", "相手側はリモートターミナルに対応していません"),
         ("Updated successfully!", "更新が完了しました！"),
+        ("qrd_port_map", "ルーターのポートを自動的に開く"),
+        ("qrd_port_map_tip", "直接接続の使用中だけルーターに UDP ポートを要求し（UPnP、NAT-PMP、PCP）、終了後に閉じます。"),
+        ("qrd_udp_ports", "転送済みの UDP ポート"),
+        ("qrd_udp_ports_tip", "ルーターでこのデバイスに転送した UDP ポート。例：41130 または 41130-41133。直接接続ごとに 1 つ使用します。"),
+        ("qrd_udp_ports_bad", "1024～65535 のポートまたは範囲を入力してください（最大 64 ポート）。"),
     ].iter().cloned().collect();
 }

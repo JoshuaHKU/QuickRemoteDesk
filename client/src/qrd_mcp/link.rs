@@ -1,5 +1,8 @@
 //! What a session tells the hub (doc 38 B): kept in its `LoginConfigHandler`, because the
 //! threads that know these things must not wait for the hub.
+//!
+//! 会话告诉 `hub` 的事（用户的键鼠、对端剪贴板、对端是否允许 AI）都存在会话自己的
+//! `LoginConfigHandler` 里：知道这些事的线程不能停下来等 `hub`。
 
 use std::{
     sync::{
@@ -67,10 +70,17 @@ impl Link {
         self.asking.load(Ordering::Relaxed)
     }
 
+    /// While the question is open the session window holds keys back: what was typed for
+    /// another program must not reach the host.
+    ///
+    /// 询问框打开期间，会话窗口不转发按键，免得本来打给别的程序的字发到被控端。
     pub fn set_asking(&self, asking: bool) {
         self.asking.store(asking, Ordering::SeqCst);
     }
 
+    /// Starts from nothing each time: input, Esc and clipboard of before do not count.
+    ///
+    /// 每次开启或关闭都从头开始：之前的键鼠动作、Esc 状态和剪贴板内容都清掉。
     pub fn set_on(&self, on: bool) {
         self.on.store(on, Ordering::SeqCst);
         let mut i = self.inner();
@@ -149,6 +159,8 @@ impl Link {
     }
 
     /// When the user last did something, and whether Esc has been held to stop the AI.
+    ///
+    /// 用户最近一次操作的时间，以及是否按住 Esc 要求停止 AI。
     pub fn user(&self) -> (Option<Instant>, bool) {
         let i = self.inner();
         (

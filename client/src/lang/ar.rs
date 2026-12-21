@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "لا يشفّر QRDesk هذا النفق: الجهاز الآخر يعمل بإصدار أقدم، أو أنك اتصلت بعنوان IP دون تشفير."),
         ("qrd_cm_send_message", "إرسال رسالة…"),
         ("qrd_cm_show_window", "إظهار نافذة الاتصال"),
-        ("qrd_cm_grant_refused", "الطرف الآخر يستخدم الفأرة أو لوحة المفاتيح، لذلك لم يتم تفعيل الإذن. فعّله من هنا."),
         ("Sharing was stopped manually on the remote device", "تم إيقاف المشاركة يدويًا على الجهاز البعيد"),
         ("Remote terminal is not supported by the remote side", "الطرف البعيد لا يدعم الطرفية عن بُعد"),
         ("Updated successfully!", "تم التحديث بنجاح!"),
+        ("qrd_port_map", "فتح منفذ في جهاز التوجيه تلقائيًا"),
+        ("qrd_port_map_tip", "يطلب من جهاز التوجيه (UPnP أو NAT-PMP أو PCP) منفذ UDP أثناء استخدام اتصال مباشر، ثم يغلقه بعد ذلك."),
+        ("qrd_udp_ports", "منافذ UDP المُعاد توجيهها"),
+        ("qrd_udp_ports_tip", "منافذ UDP المُعاد توجيهها إلى هذا الجهاز في جهاز التوجيه، مثل 41130 أو 41130-41133. يستخدم كل اتصال مباشر منفذًا واحدًا."),
+        ("qrd_udp_ports_bad", "أدخل منفذًا أو نطاقًا من 1024 إلى 65535، بحد أقصى 64 منفذًا."),
     ].iter().cloned().collect();
 }

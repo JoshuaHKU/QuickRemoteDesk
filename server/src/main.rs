@@ -1,3 +1,9 @@
+//! QRDeskServer: the ID server with the HTTP API and the web console.
+//!
+//! QRDeskServer 的入口：ID 服务器，内含 HTTP API 和网页管理台。
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
 // https://tools.ietf.org/rfc/rfc5128.txt
 // https://blog.csdn.net/bytxl/article/details/44344855
 
@@ -21,7 +27,9 @@ fn main() -> ResultType<()> {
         -R, --rendezvous-servers=[HOSTS] '[DEPRECATED] Sets rendezvous servers, separated by comma'
         -u, --software-url=[URL] '[DEPRECATED] Sets download url of QRDesk software of newest version'
         -r, --relay-servers=[HOST] 'Sets the default relay servers, separated by comma'
-        -M, --rmem=[NUMBER(default={RMEM})] 'Sets UDP recv buffer size, set system rmem_max first, e.g., sudo sysctl -w net.core.rmem_max=52428800. vi /etc/sysctl.conf, net.core.rmem_max=52428800, sudo sysctl –p'
+        -M, --rmem=[NUMBER(default={RMEM})] 'Sets UDP recv buffer size, set system rmem_max first, \
+            e.g., sudo sysctl -w net.core.rmem_max=52428800. \
+            vi /etc/sysctl.conf, net.core.rmem_max=52428800, sudo sysctl -p'
         , --mask=[MASK] '[DEPRECATED] Determine if the connection comes from LAN, e.g. 192.168.0.0/16'
         -k, --key=[KEY] 'Only allow the client with the same key'
         --init 'Create the database if it does not exist (only needed when this data directory has been used before)'",

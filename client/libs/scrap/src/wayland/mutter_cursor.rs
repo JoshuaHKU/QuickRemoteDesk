@@ -21,6 +21,14 @@
 //! [`current_id`] starts a supervisor thread; it records the desktop, starts again when the
 //! monitors change (a resized virtual monitor is a new one) and ends once nobody has asked for
 //! the shape for a while.
+//!
+//! GNOME Wayland 上指针的形状。XFixes 只知道 X11 程序设置的指针，所以另开一个带指针元数据的
+//! 录屏会话来读；与采集画面的会话分开，移动指针不会产生视频帧。
+//!
+//! 录制方式按版本区分，选错会让用户的整个桌面崩溃：Mutter 48 起只录整个桌面的区域，不录
+//! 显示器（Mutter 50 在被录的显示器消失、指针同时变化时崩溃）；47 及以前录区域必定崩溃，只能
+//! 逐个录显示器，所以删除我们的虚拟显示器之前必须先调用 [`release_monitors`]。剩下防不住的是：
+//! 真实显示器恰好在指针变化时被拔掉。
 
 use super::mutter::{self, DC, SC, TIMEOUT};
 use dbus::{
@@ -56,6 +64,8 @@ const RETRY: Duration = Duration::from_secs(2);
 /// Monitor changes come in bursts (size, then scale).
 const SETTLE: Duration = Duration::from_millis(300);
 /// First GNOME Shell (Mutter has the same number) whose area streams can send the shape.
+///
+/// 从这个版本起录区域才安全；更早的版本录区域会使桌面崩溃。
 const FIRST_AREA_SHELL: u32 = 48;
 /// How long nothing is recorded after `release_monitors`: the monitor is gone by then.
 const RELEASE: Duration = Duration::from_secs(1);
@@ -222,6 +232,9 @@ lazy_static::lazy_static! {
 }
 
 /// Id of the pointer's present shape, None as long as it is not known. Keeps the reader alive.
+///
+/// 指针当前形状的编号，还不知道时为 None。调用它就会让读取线程保持运行，一段时间没人调用
+/// 线程自行结束。
 pub fn current_id() -> Option<u64> {
     let now = Instant::now();
     let mut st = STATE.lock().unwrap();
@@ -258,6 +271,9 @@ fn released() -> bool {
 
 /// To be called before a monitor of ours is removed: returns once no monitor is recorded, and
 /// none will be for a moment. Does nothing where an area is recorded.
+///
+/// 删除我们的显示器之前必须调用：返回时已没有显示器在被录制，之后片刻内也不会开始录制。超时
+/// 只写日志并返回。
 pub fn release_monitors() {
     let start = Instant::now();
     loop {
@@ -277,6 +293,8 @@ pub fn release_monitors() {
 }
 
 /// Monitors are recorded as long as this lives.
+///
+/// 存在期间表示正在录制显示器，`release_monitors` 会等它被丢弃。
 struct OnMonitors;
 
 impl OnMonitors {
@@ -298,6 +316,9 @@ impl Drop for OnMonitors {
 }
 
 /// Body of the reader thread: keeps a stream up while the shape is wanted, then ends.
+///
+/// 读取线程：有人需要时保持录制，否则结束。结束的判断在锁内做，新的请求要么看到线程还在，
+/// 要么启动一个新的。
 fn supervise() {
     let mut last_err = String::new();
     loop {
@@ -330,6 +351,8 @@ fn supervise() {
 }
 
 /// `ud` is the number of the stream.
+///
+/// 由 C 一侧在读取线程上调用；`pixels` 只在本次回调期间有效，必须复制。
 extern "C" fn on_cursor(
     ud: *mut c_void,
     pixels: *const u8,
@@ -360,7 +383,8 @@ extern "C" fn on_cursor(
         }
         return;
     }
-    // Safety: `pixels` has `len` readable bytes for the duration of this callback.
+    // SAFETY: `pixels` has `len` readable bytes for the duration of this callback.
+    // SAFETY：`pixels` 在本次回调期间有 `len` 字节可读，C 侧已核对过边界。
     let data = unsafe { std::slice::from_raw_parts(pixels, len as usize) };
     if let Some(rgba) = pack(data, w, h, stride, bgra != 0) {
         let shape = Shape::new(w, h, hotx, hoty, rgba);
@@ -401,6 +425,8 @@ fn shell_version(conn: &SyncConnection) -> ResultType<String> {
 }
 
 /// Records the desktop until the monitors change, the stream ends or nobody asks any more.
+///
+/// 录制到显示器变化、流结束或没人再需要为止。先问清 GNOME 版本，问不到就不录。
 fn record() -> ResultType<()> {
     let conn = SyncConnection::new_session()?;
     // Asked before anything is recorded; without an answer nothing is.
@@ -516,6 +542,10 @@ fn record_session(
             let (stop, ended) = (stop.clone(), ended.clone());
             std::thread::spawn(move || {
                 let ud = stream as *mut c_void;
+                // SAFETY: the call blocks until it is stopped; this thread's own `Arc` keeps `stop` alive
+                // meanwhile. `ud` is only a number and `on_cursor` copies what it is given.
+                // SAFETY：调用一直阻塞到停止为止，期间本线程自己的 `Arc` 保证 `stop` 有效；`ud` 只是一个
+                // 编号，`on_cursor` 会复制收到的数据。
                 if unsafe { qrd_cursor_run(serial, MAX_FPS, stop.as_ptr(), on_cursor, ud) } != 0 {
                     ended.store(true, Ordering::SeqCst);
                 }

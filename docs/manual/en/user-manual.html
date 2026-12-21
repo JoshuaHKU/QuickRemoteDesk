@@ -14,7 +14,7 @@
     <div class="logo">QR</div>
     <div>
       <h1>QRDesk User Manual</h1>
-      <p class="sub">Version 1.0.0 (build 70, GitHub release v1.0.6) · 2026-12</p>
+      <p class="sub">Version 1.0.0 (build 74, GitHub release v1.0.7) · 2026-12</p>
     </div>
   </div>
   <p class="muted">QRDesk is the client of the QuickRemoteDesk remote desktop system, available for macOS, Windows and Linux (Ubuntu). This manual is for people who use QRDesk day to day: how to install it, how to connect to other computers, what to do when someone connects to yours, and what each setting does. For installing and maintaining the server, see the “Installation and Maintenance Guide” (<a href="install-guide.html">install-guide.html</a>).</p>
@@ -140,7 +140,7 @@
 <table>
   <tr><th>Role</th><th>Who</th><th>What they see</th></tr>
   <tr><td><b>Controlling side</b></td><td>The person who starts the connection and operates the other computer</td><td>A “remote window” showing the other computer's screen, with a toolbar at the top</td></tr>
-  <tr><td><b>Controlled side</b></td><td>The computer being connected to</td><td>An “Incoming connections” window pops up in a corner of the screen, showing who has connected and what they can do; it can disconnect them at any time</td></tr>
+  <tr><td><b>Controlled side</b></td><td>The computer being connected to</td><td>The tray icon changes to its “connected” look; the “Incoming connections” window shows who has connected and what they can do, and can disconnect them at any time</td></tr>
 </table>
 
 <figure>
@@ -821,6 +821,7 @@ def verify(secret, headers, raw_body):
 </figure>
 <table>
   <tr><th>Menu item</th><th>Purpose</th></tr>
+  <tr><td><span class="ui">Show the connection window</span></td><td>Opens the “Incoming connections” window of the other computer on the screen you are looking at (<a href="#s7-4">7.4</a>); not shown when the other side runs an older version</td></tr>
   <tr><td><span class="ui">Text chat</span></td><td>Opens a chat box over the screen to exchange text messages with the other side</td></tr>
   <tr><td><span class="ui">Voice call</span></td><td>Asks the other side for a voice call; it starts once they accept</td></tr>
   <tr><td><span class="ui">Transfer file</span>, <span class="ui">View camera</span>, <span class="ui">Terminal (beta)</span>, <span class="ui">TCP tunneling</span></td><td>Open another type of session to the same device directly, without entering the password again (Chapter 6)</td></tr>
@@ -984,9 +985,10 @@ def verify(secret, headers, raw_body):
 <h2 id="s7">7. When someone controls your computer</h2>
 
 <h3 id="s7-1">7.1 The incoming-connections window</h3>
-<p>When someone connects to this computer, a window titled <span class="ui">Incoming connections</span> pops up in the upper right of the screen. It makes sure the person sitting at the computer always knows someone is connected:</p>
+<p>When someone connects to this computer, the QRDesk tray icon changes to its “connected” look and shows how many there are. When something needs your attention, a window titled <span class="ui">Incoming connections</span> pops up in the upper right of the screen:</p>
 <ul>
-  <li><b>Cannot be closed</b>: as long as there is a connection, the window has no close button (the red close button on macOS is grayed out), and this is true for same-account connections too. You can minimize or collapse it (<a href="#s7-4">7.4</a>); if you close it the system way (such as <kbd>Alt</kbd>+<kbd>F4</kbd> on Windows), it only steps aside; the connection goes on.</li>
+  <li><b>When it pops up</b>: when someone connects with a password (it leaves by itself after about 3 seconds), when someone waits for you to accept, and when the other person sends a message or asks for a voice call. It does not pop up for your own devices signed in to the same account;</li>
+  <li><b>You can close it</b>: closing the window does not end the connection. In two cases it can only be collapsed: while someone waits for you to accept, and while the tray icon cannot be seen (<a href="#s7-4">7.4</a>);</li>
   <li>It shows the other person's name, ID, and device name, the connection type (file transfer, camera view, terminal, and so on), the status, and how long they have been connected;</li>
   <li>An authentication method label: <span class="ui">Same account</span>, <span class="ui">Permanent password</span>, <span class="ui">One-time password</span>, <span class="ui">Accepted here</span>, or <span class="ui">Switched control direction</span>;</li>
   <li>“In use” indicators: four small icons, <span class="ui">Mouse</span>, <span class="ui">Keyboard</span>, <span class="ui">Clipboard</span>, and <span class="ui">Files</span>, which light up for whatever the other person is using (hover to see “Mouse: in use” or “idle”);</li>
@@ -1105,13 +1107,15 @@ def verify(secret, headers, raw_body):
 
 <h3 id="s7-4">7.4 Collapsing, minimizing, and stepping aside automatically</h3>
 <ul>
-  <li><b>Collapse</b>: while the tray icon can be seen, the <span class="ui">Collapse</span> button in the title bar hides the window completely; bring it back with <span class="ui">Show the connection window</span> in the tray menu. Otherwise it shrinks the window into a small bar against the edge of the screen, showing the other person's name (“N connections” when there are several) and the “in use” icons. You can drag the bar anywhere (its position is remembered); click it, or click the <span class="ui">Expand</span> icon, to restore the window.</li>
+  <li><b>Close</b>: while the tray icon can be seen, the close button in the title bar ends the window and the connection goes on. Open it again with <span class="ui">Show the connection window</span> in the tray menu; the chat and the file log are still there.</li>
+  <li><b>Collapse</b>: while the tray icon cannot be seen, there is a <span class="ui">Collapse</span> button instead. It shrinks the window into a small bar against the edge of the screen, showing the other person's name (“N connections” when there are several) and the “in use” icons. You can drag the bar anywhere (its position is remembered); click it, or click the <span class="ui">Expand</span> icon, to restore the window.</li>
   <li><b>Minimize</b>: on Windows click <span class="ui">Minimize</span> in the title bar, on macOS click the yellow button; the window goes to the taskbar / Dock.</li>
-  <li><b>Stepping aside automatically</b>: about 3 seconds after a connection is authorized (or after you click <span class="ui">Accept</span> / <span class="ui">Elevate</span>), the window moves out of the way by itself. While the QRDesk tray icon is visible, the window hides completely and the icon changes to its “connected” look; otherwise it minimizes to the Dock on macOS and collapses into the edge bar on Windows and Linux.</li>
-  <li><b>Using the tray icon</b>: during a connection, the icon's menu shows the other person's name, the connected time, <span class="ui">Permissions</span>, <span class="ui">Send a message...</span>, <span class="ui">Disconnect</span> and <span class="ui">Show the connection window</span>. With several people, each has a submenu, and there is an item to disconnect all of them. While the other person is using the mouse or keyboard, a permission cannot be turned on from the menu; the window opens so that you can do it there.</li>
+  <li><b>Stepping aside automatically</b>: about 3 seconds after a connection is authorized (or after you click <span class="ui">Accept</span> / <span class="ui">Elevate</span>), the window moves out of the way by itself. While the QRDesk tray icon is visible, the window closes; otherwise it minimizes to the Dock on macOS and collapses into the edge bar on Windows and Linux.</li>
+  <li><b>Using the tray icon</b>: during a connection, the icon's menu shows each person's name and connected time (three at most), <span class="ui">Show the connection window</span>, and an item to disconnect everyone. Permissions, chat, and disconnecting one person are in the window.</li>
+  <li><b>Opened by the other side</b>: with <span class="ui">Show the connection window</span> in the Session menu, the controlling side can open this window on the screen it is looking at. When every connection comes from your own account, its switches and buttons can be used remotely; while anyone else is connected, they cannot.</li>
   <li><b>The overflow area on Windows 11</b>: Windows puts the icon of a newly installed program behind the “^” on the taskbar, and the edge bar is still shown then. Drag the QRDesk icon onto the taskbar to keep only the icon.</li>
   <li><b>“Stop sharing” on Ubuntu</b>: the stop button on the orange indicator in the top bar ends all connections, and the other side does not reconnect by itself.</li>
-  <li><b>Restoring automatically</b>: when a new connection arrives, or the other person calls or sends a message, the window returns to its full size so that you are sure to see it. When everyone disconnects, the edge bar opens to its full size too; a window hidden behind the tray icon stays hidden.</li>
+  <li><b>Restoring automatically</b>: when someone waits for you to accept, or the other person calls or sends a message, the window opens or returns to its full size so that you are sure to see it. When a connection ends, an open window shows that it is disconnected and closes by itself after about 10 seconds.</li>
 </ul>
 <figure>
 <svg viewBox="0 0 760 330" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13" role="img" aria-label="States of the incoming-connections window: full window, edge bar, minimized, and an enlarged view of the edge bar">
@@ -1332,8 +1336,10 @@ def verify(secret, headers, raw_body):
   <tr><td><span class="ui">Connection path</span></td><td>How sessions started from this computer choose a route: <span class="ui">Automatic</span> (picks the faster path automatically and switches to a better one during the session) / <span class="ui">Prefer direct (private network)</span> / <span class="ui">Always relay</span></td><td>Keep “Automatic”. If direct connections keep causing trouble, temporarily choose “Always relay”</td></tr>
   <tr><td><span class="ui">Use WebSocket</span></td><td>“Connects to the server over WebSocket (ID server port +2, relay port +2). Useful on networks that only allow web traffic; connections then always go through the relay.”</td><td>Use only when the normal way cannot connect and your administrator has enabled WebSocket</td></tr>
   <tr><td><span class="ui">Disable UDP</span></td><td>“This device registers with the ID server and stays online over TCP instead of UDP. Use it on networks that block or limit UDP.”</td><td>Keep off; try it if the status bar always says “Not ready” although the network works</td></tr>
-  <tr><td><span class="ui">Enable UDP hole punching</span></td><td>Tries IPv4 UDP hole punching for direct connections. Off by default with a self-hosted server</td><td>Try turning it on if you often end up on the relay</td></tr>
+  <tr><td><span class="ui">Enable UDP hole punching</span></td><td>Tries IPv4 UDP hole punching while connecting. With a self-hosted server this is not done by default; it is tried in the background once the session runs. Turning it off by hand stops both</td><td>Try turning it on if you often end up on the relay</td></tr>
   <tr><td><span class="ui">Enable IPv6 P2P connection</span></td><td>Connects directly over IPv6 when both sides have public IPv6. If not set manually, it follows the server: on by default when the server supports IPv6</td><td>Keep the default</td></tr>
+  <tr><td><span class="ui">Open a router port automatically</span></td><td>Asks the router (UPnP, NAT-PMP or PCP) for a UDP port while a direct connection is in use, and closes it afterwards. Off by default</td><td>Turn it on if connections to a computer on a company, hotel or mobile network always stay on the relay</td></tr>
+  <tr><td><span class="ui">Forwarded UDP ports</span></td><td>UDP ports you forwarded to this computer on the router, for example 41130 or 41130-41133. Each direct connection uses one</td><td>For routers that cannot open ports automatically, or two routers in a row; use the same port number outside and inside</td></tr>
   <tr><td><span class="ui">Allow insecure TLS fallback</span></td><td>Continues connecting even if the server certificate fails verification</td><td><b>Keep off</b></td></tr>
 </table>
 
@@ -1591,7 +1597,7 @@ def verify(secret, headers, raw_body):
   <tr><td>Key (server public key)</td><td>Used to confirm that you are connecting to the genuine server; provided by your administrator; required when the server address is an IP address</td></tr>
   <tr><td>Direct / private network / direct (IPv6)</td><td>Paths on which two devices exchange data directly without the server (<a href="#s9-1">9.1</a>)</td></tr>
   <tr><td>Hole punching</td><td>A technique that lets two computers behind different routers establish a direct connection</td></tr>
-  <tr><td>Incoming-connections window</td><td>The “Incoming connections” window on the controlled side's screen that shows the connection status; it cannot be closed while there is a connection</td></tr>
+  <tr><td>Incoming-connections window</td><td>The “Incoming connections” window on the controlled side's screen that shows the connection status; while the tray icon can be seen it can be closed without ending the connection</td></tr>
   <tr><td>Privacy mode / privacy screen</td><td>Blacks out the controlled side's screen or shows a notice, so bystanders cannot see the remote work</td></tr>
   <tr><td>View mode / Watch</td><td>View without operating</td></tr>
   <tr><td>Service</td><td>A system service running in the background that keeps the computer connectable at any time</td></tr>
@@ -1622,7 +1628,7 @@ def verify(secret, headers, raw_body):
 <p>Uninstalling: on Windows, uninstall QRDesk under “Settings › Apps”; on macOS, first click <span class="ui">Stop</span> under <span class="ui">Settings › General › Service</span> (enter the administrator password; this uninstalls the system service), then quit QRDesk and move <code>QRDesk.app</code> to the Trash (if needed, also delete the configuration and log directories in the table above); on Ubuntu, run <code>sudo apt remove qrdesk</code>.</p>
 
 <footer>
-QRDesk User Manual · Version 1.0.0 (build 70, GitHub release v1.0.6) · 2026-12<br>
+QRDesk User Manual · Version 1.0.0 (build 74, GitHub release v1.0.7) · 2026-12<br>
 QuickRemoteDesk is a modified version of the open-source edition of RustDesk, released under AGPL-3.0; it is not affiliated with the official RustDesk project. For installing, configuring, and maintaining the server, see the “Installation and Maintenance Guide”.
 </footer>
 

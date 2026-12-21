@@ -1,3 +1,9 @@
+//! QRDeskRelay: the relay server (see `relay_server.rs`).
+//!
+//! QRDeskRelay 的入口：中继服务器（见 `relay_server.rs`）。
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
 use clap::App;
 mod common;
 // Shared with QRDeskServer (lib.rs); the relay uses only part of it.

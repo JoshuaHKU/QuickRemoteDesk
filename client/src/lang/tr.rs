@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk bu tüneli şifrelemiyor: diğer cihazda eski bir sürüm var ya da IP adresiyle şifreleme olmadan bağlandınız."),
         ("qrd_cm_send_message", "Mesaj gönder…"),
         ("qrd_cm_show_window", "Bağlantı penceresini göster"),
-        ("qrd_cm_grant_refused", "Karşı taraf fareyi veya klavyeyi kullanıyor, bu yüzden izin açılmadı. Buradan açın."),
         ("Sharing was stopped manually on the remote device", "Paylaşım uzak cihazda elle durduruldu"),
         ("Remote terminal is not supported by the remote side", "Karşı taraf uzak terminali desteklemiyor"),
         ("Updated successfully!", "Başarıyla güncellendi!"),
+        ("qrd_port_map", "Yönlendiricide otomatik olarak port aç"),
+        ("qrd_port_map_tip", "Doğrudan bağlantı kullanılırken yönlendiriciden (UPnP, NAT-PMP veya PCP) bir UDP portu ister ve ardından kapatır."),
+        ("qrd_udp_ports", "Yönlendirilmiş UDP portları"),
+        ("qrd_udp_ports_tip", "Yönlendiricide bu cihaza yönlendirilmiş UDP portları, örneğin 41130 veya 41130-41133. Her doğrudan bağlantı bir tane kullanır."),
+        ("qrd_udp_ports_bad", "1024 ile 65535 arasında bir port veya aralık girin, en fazla 64 port."),
     ].iter().cloned().collect();
 }

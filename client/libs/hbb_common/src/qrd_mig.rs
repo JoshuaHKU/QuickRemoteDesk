@@ -38,6 +38,17 @@
 //!
 //! The policy (when to look for a path, which one to take) lives in the
 //! client's `qrd_pathfinder`; this module only moves frames.
+//!
+//! 会话内换路：在不重新握手的情况下，把会话从一条传输路径换到另一条（TCP 或 KCP）。
+//! 加密状态（密钥和收发计数）由 `MigStream` 自己保管，与路径无关。
+//! * 每条路径要么是控制模式（只测速、保活），要么是会话模式；每个方向同一时刻只有
+//!   一条路径承载会话数据。
+//! * 换路时，发送方在旧路径末尾写 `QSWO`、新路径开头写 `QSST`；接收方照此衔接，所以
+//!   数据帧始终按加密时的顺序送达，两边的计数不会错开。
+//! * 会话路径断了：最近几秒发过的帧还留着，双方通过另一条活着的路径告知各自收到哪里，
+//!   再补发对方没收到的。
+//! * 第 2 版起控制帧带 MAC，注入的伪造帧会被忽略。
+//! 何时换、换到哪条，由客户端的 `qrd_pathfinder` 决定，这里只负责搬运数据帧。
 
 use crate::{
     bail,
@@ -70,6 +81,8 @@ pub const AUTH_VERSION: u32 = 2;
 /// controlled side answers `PeerInfo.qrd_path_v` with this, and both ends
 /// pass it to [`MigCtl::set_version`]. A version 1 peer (b32–b38) only checks
 /// for a value of at least 1, so answering it with 1 is what it expects.
+///
+/// 双方取较低的版本。只会说第 1 版的旧端收到 1，正是它期望的值。
 pub fn negotiate(peer: u32) -> u32 {
     peer.min(VERSION)
 }
@@ -176,6 +189,8 @@ fn keyed_hash(out_len: usize, key: &[u8], parts: &[&[u8]]) -> Option<Vec<u8>> {
 }
 
 /// The session's control-frame key and the nonces pinned by its paths.
+///
+/// 本会话控制帧的认证密钥，以及各路径已占用的随机数。
 struct AuthState {
     /// None only if the derivation failed (it cannot with these sizes); then
     /// authentication is never turned on. Cleared on drop (doc 46 CC-11).
@@ -228,6 +243,9 @@ impl AuthState {
 
     /// `body | nonce | seq | mac`: a control frame authenticated for this
     /// side's direction (a zero MAC if there is no key, which never verifies).
+    ///
+    /// 方向字节参与 MAC，帧不能被原样弹回给发送者；没有密钥时写入全零 MAC，
+    /// 接收方必定拒绝。
     fn seal(&self, body: &[u8], nonce: &[u8; CTL_NONCE], seq: u64) -> Bytes {
         let seq = seq.to_be_bytes();
         let mut b = BytesMut::with_capacity(body.len() + CTL_TRAILER);
@@ -242,6 +260,9 @@ impl AuthState {
     }
 
     /// Checks a frame from the peer against this path's pin and counter.
+    ///
+    /// 核对 MAC、本路径绑定的随机数和严格递增的序号：别的路径上截获的帧、
+    /// 同一路径上重复的帧都不接受。
     fn verify(&self, rx: &mut RxAuth, b: &[u8]) -> Verified {
         if b.len() <= CTL_TRAILER {
             return Verified::Invalid;
@@ -529,6 +550,8 @@ impl ProbeHandle {
 
 /// Queues a control frame on a path: refused while this side sends session
 /// frames there, or when [`PRIO_LIMIT`] bytes are already queued.
+///
+/// 本端正在这条路径上发会话帧时，拒绝发控制帧：对端会把它当会话数据解密，会话就断了。
 fn push_ctl(shared: &PathShared, prio: &mpsc::UnboundedSender<Bytes>, b: Bytes) -> bool {
     if shared.sending.load(Ordering::SeqCst) {
         return false;
@@ -688,6 +711,8 @@ type Src = futures::stream::SplitStream<
 /// Path writer: sends priority (control) frames first, then queued session
 /// frames and switch markers; seals control frames once authentication is on.
 /// Ends on stop or a write error.
+///
+/// 路径的写任务：控制帧优先，再写排队的会话帧和换路标记。
 async fn writer(
     mut sink: Sink,
     mut q: mpsc::UnboundedReceiver<QItem>,
@@ -772,6 +797,9 @@ fn note_drop(shared: &PathShared, n: &mut u64, what: &str) {
 /// Path reader: sorts what arrives into session frames, switch markers,
 /// control frames (verified once authentication is on) and probe answers;
 /// drops what does not belong to the path's mode. Ends on stop, EOF or error.
+///
+/// 路径的读任务：按模式区分会话帧、换路标记和控制帧，不属于当前模式的一律丢弃，
+/// 绝不把控制帧当会话数据去解密。
 async fn reader(
     mut src: Src,
     in_tx: mpsc::Sender<PathIn>,
@@ -1052,6 +1080,8 @@ impl MigCtl {
     /// authenticated. Call it right after wrapping, before any path carries
     /// a control frame (the peer sends none before the session's first
     /// session-level message). Returns whether frames are authenticated.
+    ///
+    /// 协商出版本后要立刻调用，早于任何路径发出控制帧。
     pub fn set_version(&self, v: u32) -> bool {
         let Some(a) = self.auth.0.as_ref() else {
             return false;
@@ -1070,6 +1100,9 @@ impl MigCtl {
 // ---------------------------------------------------------------------------
 // Replay buffer
 
+/// Sealed session frames kept for a resume, oldest first.
+///
+/// 最近发过的加密帧，供断线续接时补发。
 struct Ring {
     v: VecDeque<(u64, Instant, Bytes)>,
     bytes: usize,
@@ -1363,6 +1396,8 @@ impl MigStream {
 
     /// Encrypts one session frame, keeps it for replay and queues it on the send
     /// path; while suspended it is only kept (up to `RING_BYTES_SUSPENDED`).
+    ///
+    /// 每帧只加密一次并留底；续接时补发的是同一份密文，计数不会重复使用。
     fn seal_and_queue(&mut self, data: &[u8]) -> ResultType<()> {
         let suspended = self.suspend.is_some();
         let ct = Bytes::from(self.enc.enc(data));
@@ -1409,6 +1444,8 @@ impl MigStream {
 
     /// The next session frame (decrypted). Cancel safe: all state changes
     /// happen synchronously after an event has been taken.
+    ///
+    /// 取下一个会话帧（已解密）。可以安全取消：状态只在取到事件之后同步修改。
     pub async fn next(&mut self) -> Option<Result<BytesMut, std::io::Error>> {
         loop {
             let ev = std::future::poll_fn(|cx| self.poll_event(cx)).await;
@@ -1582,6 +1619,8 @@ impl MigStream {
 
     /// Moves the read side once the peer's QSWO and QSST are both in; on the
     /// controlled side also mirrors the switch for our sends.
+    ///
+    /// 收齐对端的 `QSWO` 和 `QSST` 之后才换读路径；被控端同时把自己的发送也换过去。
     fn advance_switch(&mut self) {
         let (Some(out), Some((path, start))) = (self.switched_out, self.held) else {
             return;
@@ -1610,6 +1649,8 @@ impl MigStream {
 
     /// Moves our session frames to path `to`: `QSWO` ends them on the old path,
     /// `QSST` starts them on the new one, under the new `epoch`.
+    ///
+    /// 旧路径以 `QSWO` 结束，新路径以 `QSST` 开始，两者用同一个新编号。
     fn switch_sends(&mut self, to: u32, epoch: u32) {
         let from = self.send_id;
         if let Some(p) = self.path(from) {
@@ -1706,6 +1747,8 @@ impl MigStream {
 
     /// A path ended. A spare is just dropped; for the session path a resume is
     /// started over another live path, else the session ends (an `io_err`).
+    ///
+    /// 备用路径断了只是丢掉；会话路径断了，就经另一条活着的路径续接，没有则会话结束。
     fn path_gone(&mut self, id: u32) -> Option<Option<Result<BytesMut, std::io::Error>>> {
         let label = self.label_of(id);
         self.emit(MigEvent::PathClosed(id));
@@ -1756,6 +1799,8 @@ impl MigStream {
 
     /// Controller: suspends the session and asks the peer to resume over `via`
     /// under a new epoch, stating how many session frames were received.
+    ///
+    /// 控制端发起续接，并告诉对方自己收到了第几帧。
     fn start_resume(&mut self, via: u32) {
         if self.path(via).is_none() {
             return;
@@ -1806,6 +1851,10 @@ impl MigStream {
     /// controller has not told us lately that it hears nothing from us. That
     /// last signal matters for a path broken in one direction only: we still
     /// hear the controller, but it does not hear us and resumes.
+    ///
+    /// 会话路径看起来正常时，RESUME 先压着不处理：照做就会丢掉好好的路径，
+    /// 这也挡住了伪造的 RESUME。但路径可能只坏了一个方向（我们听得到对方，对方听不到
+    /// 我们），所以还要看对方最近是否报告过“什么都没收到”。
     fn resume_allowed(&self) -> bool {
         if self.suspend.is_some() {
             return true;
@@ -1891,6 +1940,8 @@ impl MigStream {
 
     /// Resends over `via` the session frames after `last` (the peer's count) and
     /// makes `via` the send path; the session ends if some were already dropped.
+    ///
+    /// 补发对方没收到的帧；其中有已经丢弃的就只能结束会话，绝不能跳号。
     fn replay(
         &mut self,
         via: u32,

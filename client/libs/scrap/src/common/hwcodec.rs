@@ -829,6 +829,8 @@ pub(crate) mod qrd_linux {
 
     /// Changes when a GPU, its driver or the NVENC library changes, or when the
     /// hevc_vaapi option does: then the probe runs again instead of using the cache.
+    ///
+    /// 显卡、驱动、NVENC 库或 hevc_vaapi 选项变化时它也变，编码器会重新探测，不再用缓存的结果。
     pub fn gpu_signature() -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         if let Ok(rd) = std::fs::read_dir("/sys/class/drm") {

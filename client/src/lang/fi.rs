@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk ei salaa tätä tunnelia: toisessa laitteessa on vanhempi versio tai yhdistit IP-osoitteella ilman salausta."),
         ("qrd_cm_send_message", "Lähetä viesti…"),
         ("qrd_cm_show_window", "Näytä yhteysikkuna"),
-        ("qrd_cm_grant_refused", "Toinen osapuoli käyttää hiirtä tai näppäimistöä, joten käyttöoikeutta ei otettu käyttöön. Ota se käyttöön tästä."),
         ("Sharing was stopped manually on the remote device", "Jakaminen lopetettiin manuaalisesti etälaitteella"),
         ("Remote terminal is not supported by the remote side", "Etälaite ei tue etäpäätettä"),
         ("Updated successfully!", "Päivitys onnistui!"),
+        ("qrd_port_map", "Avaa reitittimen portti automaattisesti"),
+        ("qrd_port_map_tip", "Pyytää reitittimeltä (UPnP, NAT-PMP tai PCP) UDP-portin suoran yhteyden ajaksi ja sulkee sen lopuksi."),
+        ("qrd_udp_ports", "Edelleenohjatut UDP-portit"),
+        ("qrd_udp_ports_tip", "Reitittimessä tähän laitteeseen ohjatut UDP-portit, esimerkiksi 41130 tai 41130-41133. Jokainen suora yhteys käyttää yhtä."),
+        ("qrd_udp_ports_bad", "Anna portti tai alue väliltä 1024–65535, enintään 64 porttia."),
     ].iter().cloned().collect();
 }

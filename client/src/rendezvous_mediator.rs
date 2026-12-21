@@ -43,6 +43,14 @@ type Message = RendezvousMessage;
 /// - `control_permissions` from the message is ignored: this server never sends
 ///   it, and honouring it would let a forged message turn on what the local
 ///   settings turned off.
+///
+/// 一条信令消息能让它所宣告的连接做什么。
+///
+/// 信令消息本身没有认证（能向这个套接字发包的人都能伪造 UDP 消息），因此：
+/// - `same_account` 只有附带 ID 服务器签发的授权才算数：授权绑定本设备、指明的请求者及其公钥，
+///   并用 `key=` 核对；之后登录时仍要请求者自己的签名；
+/// - 消息里的 `control_permissions` 一律忽略：本服务端从不发送它，若采信，伪造的消息就能打开本
+///   机设置里关掉的权限。
 async fn connection_meta(
     _control_permissions: Option<ControlPermissions>,
     controlled_context: Option<ControlledContext>,
@@ -89,6 +97,9 @@ async fn connection_meta(
 
 /// The grant check of [`connection_meta`], with the server key as configured
 /// (base64) and the time given.
+///
+/// [`connection_meta`] 中的授权核对，服务器公钥（base64）和当前时间由参数传入。没有配置公钥时拒
+/// 绝。
 fn qrd_grant_ok(
     key_b64: &str,
     grant: &[u8],
@@ -184,6 +195,11 @@ pub struct RendezvousMediator {
 /// return nonces (`echoed` false, `got` empty) is recognised by its address; a
 /// plain OK is taken from any of its addresses, as it changes nothing here. After a
 /// server went back to a version without nonces, its OK still counts.
+///
+/// 判断一条 RegisterPkResponse 是否是对随机数 `sent` 那次请求的应答。能向本设备 UDP 端口发包的
+/// 人都能发这种消息，伪造的 UUID_MISMATCH 会让本机放弃自己的 ID。服务端不回传随机数时（`echoed`
+/// 为 false、`got` 为空）按来源地址辨认；单纯的 OK 不改变本机状态，来自哪个地址都接受。服务端退
+/// 回到不带随机数的版本后，它的 OK 仍然有效。
 fn qrd_pk_answer_valid(
     sent: &[u8],
     got: &[u8],
@@ -212,6 +228,10 @@ fn qrd_pk_answer_valid(
 /// 9.5-10 s: a PunchHole arriving 10-15 s after a registration was dropped,
 /// and the viewer waited 3 or 9 s for its retry. 4 s stays under that with
 /// room for one lost packet; it is one small datagram per device.
+///
+/// UDP 登记的刷新间隔。上游是 15 秒，但服务端只能经最近一次登记打开的 NAT 映射找到本设备，而且
+/// PunchHole 只转发一次；实测映射可能只活约 10 秒，过期后控制端要等几秒重试。4 秒留出了丢一个包
+/// 的余量，代价是每台设备一个小数据报。
 const QRD_UDP_REG_INTERVAL: i64 = 4_000;
 
 lazy_static::lazy_static! {
@@ -307,6 +327,8 @@ impl RendezvousMediator {
                 // registration retries on its own, so one server going down
                 // does not take the others with it. A single server keeps the
                 // upstream behaviour (exit, then the loop below restarts it).
+                // 有备用 ID 服务器时，每个登记各自重试，一台停机不会连累其他；只有一台时保持上
+                // 游行为（退出后由外层循环重启）。
                 let independent = servers.len() > 1;
                 for host in servers.clone() {
                     let server = server.clone();
@@ -352,6 +374,9 @@ impl RendezvousMediator {
     /// One of several ID servers (S6b): restart its registration after an
     /// error (3 s, growing to 30 s while it keeps failing) until the whole
     /// mediator restarts (`SHOULD_EXIT`: options changed, manual restart).
+    ///
+    /// 多台 ID 服务器之一：出错后重新登记（3 秒起，持续失败时增到 30 秒），直到整个登记循环重启
+    /// （`SHOULD_EXIT`）。
     async fn run_one(server: ServerPtr, host: String) {
         let mut delay = 3_000u64;
         loop {
@@ -527,6 +552,8 @@ impl RendezvousMediator {
         // Doc 36 A.17: this host process told its connections it is restarting and is about
         // to exit. A controller reconnecting at once must reach the next one, not log in here
         // and be dropped a moment later.
+        // 本进程已通知各连接“即将重启”，马上退出。此时立即重连的控制端应连到下一个进程，而不是
+        // 登录到这里又随即断开。
         if crate::server::qrd_is_restarting()
             && matches!(
                 msg,
@@ -790,6 +817,8 @@ impl RendezvousMediator {
         // and is accepted for now (b35-b58 send none), so servers can refuse it
         // once all devices send one. Servers up to 91ccc36 forward it as before;
         // the requester's `request_relay` reads only `refuse_reason` from it.
+        // 应答中总是写明本机 ID，应答转来的 RequestRelay 时也一样：服务端只让被请求的那台设备应
+        // 答；没有 ID 的应答无法核对，目前暂时接受，等所有设备都带上后即可拒绝。
         rr.set_id(Config::get_id());
         if initiate {
             rr.uuid = uuid.clone();
@@ -919,6 +948,11 @@ impl RendezvousMediator {
         Ok(())
     }
 
+    /// A controller wants to connect: chooses relay, UDP or TCP punch from both NAT types and
+    /// answers the server. Repeats within 100 ms are dropped.
+    ///
+    /// 有控制端要连接：按两端 NAT 类型决定走中继、UDP 还是 TCP 打洞并回复服务端。100 毫秒内的重
+    /// 复请求丢弃。
     async fn handle_punch_hole(&self, ph: PunchHole, server: ServerPtr) -> ResultType<()> {
         let mut peer_addr = AddrMangle::decode(&ph.socket_addr);
         let last = *LAST_MSG.lock().await;
@@ -953,9 +987,15 @@ impl RendezvousMediator {
             );
         }
         let relay_server = self.get_relay_server(ph.relay_server);
+        // Doc 60: when the controller punches over UDP, our NAT's treatment of UDP counts.
+        let my_nat_type = if ph.udp_port > 0 {
+            crate::qrd_nat::for_udp(Config::get_nat_type())
+        } else {
+            Config::get_nat_type()
+        };
         // for ensure, websocket go relay directly
         if ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
-            || Config::get_nat_type() == NatType::SYMMETRIC as i32
+            || my_nat_type == NatType::SYMMETRIC as i32
             || relay
             || (config::is_disable_tcp_listen() && ph.udp_port <= 0)
         {
@@ -974,7 +1014,7 @@ impl RendezvousMediator {
                 .await;
         }
         use hbb_common::protobuf::Enum;
-        let nat_type = NatType::from_i32(Config::get_nat_type()).unwrap_or(NatType::UNKNOWN_NAT);
+        let nat_type = NatType::from_i32(my_nat_type).unwrap_or(NatType::UNKNOWN_NAT);
         let mut msg_punch = PunchHoleSent {
             socket_addr: ph.socket_addr,
             id: Config::get_id(),
@@ -1045,6 +1085,10 @@ impl RendezvousMediator {
         Ok(())
     }
 
+    /// Registers this device's ID and public key, with a nonce kept until answered. The message is
+    /// unsigned, so it never carries the account token.
+    ///
+    /// 向服务端登记本机 ID 和公钥，随机数保留到收到应答。此消息不签名，因此绝不携带账号令牌。
     async fn register_pk(&mut self, socket: Sink<'_>) -> ResultType<()> {
         // Throttle register_pk when the device is awaiting deployment: server
         // already told us we're not in its db; sending more often than every
@@ -1090,6 +1134,11 @@ impl RendezvousMediator {
         Ok(())
     }
 
+    /// The server holds this ID for another machine, so take a new one. With several servers,
+    /// only the first to report it is followed: two changing the ID in turn would never settle.
+    ///
+    /// 服务端上这个 ID 属于另一台机器，因此换一个新 ID。有多台服务器时只听最先报告的那台，否则
+    /// 两边轮流改 ID，永远定不下来。
     async fn handle_uuid_mismatch(&mut self, socket: Sink<'_>) -> ResultType<()> {
         {
             let mut solving = SOLVING_PK_MISMATCH.lock().await;
@@ -1157,6 +1206,12 @@ fn get_direct_port() -> i32 {
     port
 }
 
+/// Direct access by address, off unless the option is set. There is no signalling here, hence
+/// no key to encrypt with and no same-account grant: the session is not encrypted and always
+/// needs the normal login.
+///
+/// 按地址直连，选项打开时才监听。这里没有信令，也就没有加密用的密钥和同账号授权：会话不加密，并
+/// 且总要走正常登录。
 async fn direct_server(server: ServerPtr) {
     let mut listener = None;
     let mut port = 0;
@@ -1228,6 +1283,9 @@ async fn direct_server(server: ServerPtr) {
 
 /// Whether a datagram `from` came from the server at `addr`. A domain name on
 /// either side means a SOCKS5 proxy, and then only the proxy can send to us.
+///
+/// 数据报 `from` 是否来自 `addr` 处的服务器。任一方是域名说明用了 SOCKS5 代理，那时只有代理能向
+/// 本机发包，因此视为是。
 fn qrd_is_from(addr: &TargetAddr<'_>, from: &TargetAddr<'_>) -> bool {
     match (addr, from) {
         (TargetAddr::Ip(a), TargetAddr::Ip(b)) => {
@@ -1398,7 +1456,14 @@ mod qrd_grant_tests {
         // A grant for another device, or signed by another server.
         assert!(ok(&key, &g, "333333333", "111111111", &rpk.0).is_err());
         let (opk, _) = sign::gen_keypair();
-        assert!(ok(&crate::encode64(opk.0), &g, "222222222", "111111111", &rpk.0).is_err());
+        assert!(ok(
+            &crate::encode64(opk.0),
+            &g,
+            "222222222",
+            "111111111",
+            &rpk.0
+        )
+        .is_err());
         // No key configured, or no requester named (legacy p1 grant).
         assert!(ok("", &g, "222222222", "111111111", &rpk.0).is_err());
         assert!(ok(&key, &g, "222222222", "", &[]).is_err());

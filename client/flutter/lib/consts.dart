@@ -180,6 +180,11 @@ const String kOptionEnableIpv6Punch = "enable-ipv6-punch";
 
 /// Path preference, `` (auto) / `private` / `relay` (qrd_candidates.rs).
 const String kOptionQrdPathPrefer = "qrd-path-prefer";
+
+/// Doc 60: ask the router for a UDP port (`Y`), and UDP ports forwarded to this
+/// device by hand, `41130` or `41130-41133` (qrd_port_map.rs).
+const String kOptionQrdPortMap = "qrd-port-map";
+const String kOptionQrdUdpPorts = "qrd-udp-ports";
 const String kOptionEnableTrustedDevices = "enable-trusted-devices";
 const String kOptionShowVirtualMouse = "show-virtual-mouse";
 const String kOptionVirtualMouseScale = "virtual-mouse-scale";

@@ -1,3 +1,10 @@
+//! Server settings carried in the installer's file name (`host=…,key=…`) or as an
+//! encoded config string. Anyone can rename a file: this only pre-fills which
+//! server to use and proves nothing about it.
+//!
+//! 从安装包文件名（`host=…,key=…`）或编码后的配置串里取出服务器设置。文件名谁都能改，所以它只用来
+//! 预填要连哪台服务器，不代表那台服务器可信。
+
 use hbb_common::{
     bail,
     base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _},

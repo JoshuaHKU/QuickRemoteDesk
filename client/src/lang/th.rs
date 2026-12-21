@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk ไม่ได้เข้ารหัสอุโมงค์นี้: อุปกรณ์อีกเครื่องใช้เวอร์ชันเก่า หรือคุณเชื่อมต่อด้วยที่อยู่ IP โดยไม่เข้ารหัส"),
         ("qrd_cm_send_message", "ส่งข้อความ…"),
         ("qrd_cm_show_window", "แสดงหน้าต่างการเชื่อมต่อ"),
-        ("qrd_cm_grant_refused", "อีกฝ่ายกำลังใช้เมาส์หรือคีย์บอร์ด จึงยังไม่ได้เปิดสิทธิ์ โปรดเปิดที่นี่"),
         ("Sharing was stopped manually on the remote device", "การแชร์ถูกหยุดด้วยตนเองบนอุปกรณ์ระยะไกล"),
         ("Remote terminal is not supported by the remote side", "อุปกรณ์ปลายทางไม่รองรับเทอร์มินัลระยะไกล"),
         ("Updated successfully!", "อัปเดตสำเร็จ!"),
+        ("qrd_port_map", "เปิดพอร์ตบนเราเตอร์โดยอัตโนมัติ"),
+        ("qrd_port_map_tip", "ขอพอร์ต UDP จากเราเตอร์ (UPnP, NAT-PMP หรือ PCP) ขณะใช้การเชื่อมต่อโดยตรง และปิดเมื่อเสร็จสิ้น"),
+        ("qrd_udp_ports", "พอร์ต UDP ที่ส่งต่อไว้"),
+        ("qrd_udp_ports_tip", "พอร์ต UDP ที่เราเตอร์ส่งต่อมายังอุปกรณ์นี้ เช่น 41130 หรือ 41130-41133 การเชื่อมต่อโดยตรงแต่ละครั้งใช้หนึ่งพอร์ต"),
+        ("qrd_udp_ports_bad", "ป้อนพอร์ตหรือช่วงพอร์ตตั้งแต่ 1024 ถึง 65535 ไม่เกิน 64 พอร์ต"),
     ].iter().cloned().collect();
 }

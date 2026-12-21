@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk no xifra aquest túnel: l'altre dispositiu té una versió antiga o us heu connectat per adreça IP sense xifratge."),
         ("qrd_cm_send_message", "Envia un missatge…"),
         ("qrd_cm_show_window", "Mostra la finestra de connexió"),
-        ("qrd_cm_grant_refused", "L'altra part està fent servir el ratolí o el teclat; el permís no s'ha activat. Activeu-lo aquí."),
         ("Sharing was stopped manually on the remote device", "La compartició s'ha aturat manualment al dispositiu remot"),
         ("Remote terminal is not supported by the remote side", "L'equip remot no admet el terminal remot"),
         ("Updated successfully!", "S'ha actualitzat correctament!"),
+        ("qrd_port_map", "Obre automàticament un port de l'encaminador"),
+        ("qrd_port_map_tip", "Demana a l'encaminador (UPnP, NAT-PMP o PCP) un port UDP mentre s'usa una connexió directa i després el tanca."),
+        ("qrd_udp_ports", "Ports UDP redirigits"),
+        ("qrd_udp_ports_tip", "Ports UDP redirigits a aquest dispositiu a l'encaminador, per exemple 41130 o 41130-41133. Cada connexió directa n'usa un."),
+        ("qrd_udp_ports_bad", "Introduïu un port o un interval de 1024 a 65535, com a màxim 64 ports."),
     ].iter().cloned().collect();
 }

@@ -18,6 +18,7 @@ import '../desktop/widgets/tabbar_widget.dart';
 import '../mobile/pages/server_page.dart';
 import 'model.dart';
 import 'qrd_cm_activity.dart';
+import 'qrd_cm_close.dart';
 
 const kLoginDialogTag = "LOGIN";
 
@@ -546,6 +547,7 @@ class ServerModel with ChangeNotifier {
   void addConnection(Map<String, dynamic> evt) {
     try {
       final client = Client.fromJson(jsonDecode(evt["client"]));
+      final waited = _clients.any((c) => c.id == client.id && !c.authorized);
       if (client.authorized) {
         parent.target?.dialogManager.dismissByTag(getLoginDialogTag(client.id));
         final index = _clients.indexWhere((c) => c.id == client.id);
@@ -559,6 +561,8 @@ class ServerModel with ChangeNotifier {
           }
           _clients[index].authorized = true;
           _clients[index].privacyMode = client.privacyMode;
+          // The server process knows how it was let in only once it is authorised.
+          //
           // 授权完成时服务进程才知道认证方式。
           _clients[index].authKind = client.authKind;
           _clients[index].peerDeviceName = client.peerDeviceName;
@@ -581,8 +585,22 @@ class ServerModel with ChangeNotifier {
         _clients.removeAt(index_disconnected);
         tabController.remove(index_disconnected);
       }
-      if (desktopType == DesktopType.cm && !hideCm) {
+      if (qrdCmSplit) {
+        // Doc 58: the user's own devices come and go without disturbing; for anyone
+        // else, a window that has made way shows itself for 3 seconds.
+        //
+        // 文档 58：自己的设备来去不打扰；其他人进来，窗口已让开的话露面 3 秒。
+        final own = qrdOnlyOwnDevices([client.authKind]);
+        final away = qrdCmAway;
+        if (!client.authorized || (away && !own)) qrdExpandCm();
+        if (client.authorized && (waited || (away && !own))) {
+          qrdAutoCollapseSoon();
+        }
+      } else if (desktopType == DesktopType.cm && !hideCm) {
         showCmWindow();
+        // A new connection must always be seen (same account included); once
+        // authorised, the window makes way after 3 seconds (see qrdAutoHideCm).
+        //
         // 新连接总要让人看见（同账号也一样），已授权的 3 秒后再自动让开
         // （见 qrdAutoHideCm）。
         qrdExpandCm();
@@ -612,15 +630,22 @@ class ServerModel with ChangeNotifier {
         .updateConnIdOfKey(MessageKey(client.peerId, client.id));
   }
 
+  /// Makes way 3 seconds after authorisation: hidden when the tray icon is
+  /// visible, else the bar or minimised (see qrdAutoHideCm). A new connection, a
+  /// call or a message brings the window back.
+  ///
   /// 授权 3 秒后让开提示窗：托盘图标看得见就隐藏，否则收成小条或最小化
   /// （见 qrdAutoHideCm）。新连接、来电、来消息时会自动还原。
   void _scheduleQrdAutoCollapse(Client client) {
     if (!client.authorized || !isDesktop) return;
-    _qrdAutoCollapseSoon();
+    qrdAutoCollapseSoon();
   }
 
+  /// Restarts the 3-second timer. A click in the window, a message or being
+  /// called up from the tray cancels it; it does not make way while chat is open.
+  ///
   /// 重新计时 3 秒。点一下窗口、收到消息或从托盘叫出窗口都会取消；聊天开着时不让开。
-  void _qrdAutoCollapseSoon() {
+  void qrdAutoCollapseSoon() {
     cancelQrdAutoHide();
     cmHiddenTimer = Timer(const Duration(seconds: 3), () {
       cmHiddenTimer = null;
@@ -634,43 +659,39 @@ class ServerModel with ChangeNotifier {
     cmHiddenTimer = null;
   }
 
-  /// 托盘菜单里改了权限（文档 45），窗口里的开关跟着变。
-  void onQrdCmPermissions(Map<String, dynamic> evt) {
-    final c = Client.fromJson(jsonDecode(evt['client']));
-    final mine = _clients.firstWhereOrNull((e) => e.id == c.id);
-    if (mine == null) return;
-    mine
-      ..keyboard = c.keyboard
-      ..clipboard = c.clipboard
-      ..audio = c.audio
-      ..file = c.file
-      ..restart = c.restart
-      ..recording = c.recording
-      ..blockInput = c.blockInput
-      ..privacyMode = c.privacyMode;
-    notifyListeners();
+  /// The tray menu or a controller asks for the window.
+  ///
+  /// 托盘菜单或控制端要求显示窗口。
+  Future<void> onQrdCmShow(Map<String, dynamic> evt) async {
+    int? field(String k) => int.tryParse(evt[k]?.toString() ?? '');
+    final x = field('x');
+    final y = field('y');
+    await qrdShowClient(field('id') ?? 0,
+        at: x == null || y == null ? null : Offset(x * 1.0, y * 1.0));
   }
 
-  /// 托盘菜单要求显示窗口：原样、某个连接的聊天，或说明为什么没有打开权限。
-  Future<void> onQrdCmShow(Map<String, dynamic> evt) async {
-    final id = int.tryParse(evt['id']?.toString() ?? '') ?? 0;
+  /// Expands the window and keeps it, showing connection [id] (0: as it was);
+  /// [at] is a point on the screen it should appear on.
+  ///
+  /// 展开窗口并留着，显示连接 [id]（0：原样）；[at] 是要显示在哪块屏幕上的一个点。
+  Future<void> qrdShowClient(int id, {bool chat = false, Offset? at}) async {
     cancelQrdAutoHide();
     await qrdExpandCm();
+    if (at != null) await qrdMoveCmTo(at);
     await windowOnTop(null);
     final client = _clients.firstWhereOrNull((c) => c.id == id);
-    if (client != null) {
-      jumpTo(id);
-      if (evt['chat'] == 'true') {
-        await parent.target?.chatModel
-            .showChatPage(MessageKey(client.peerId, client.id));
-      }
-    }
-    if (evt['refused'] == 'true') {
-      showToast(translate('qrd_cm_grant_refused'),
-          timeout: const Duration(seconds: 6));
+    if (client == null) return;
+    qrdCmExpandedId = id;
+    jumpTo(id);
+    notifyListeners();
+    if (chat) {
+      await parent.target?.chatModel
+          .showChatPage(MessageKey(client.peerId, client.id));
     }
   }
 
+  /// "In use" activity from the server process.
+  ///
   /// 服务进程发来的“正在使用”活动。
   void onQrdInputActivity(Map<String, dynamic> evt) {
     final id = int.tryParse(evt['id']?.toString() ?? '');
@@ -801,6 +822,7 @@ class ServerModel with ChangeNotifier {
             tabController.remove(index);
           } else {
             _clients[index].disconnected = true;
+            _clients[index].endedAt = DateTime.now();
           }
         }
         parent.target?.dialogManager.dismissByTag(getLoginDialogTag(id));
@@ -810,6 +832,9 @@ class ServerModel with ChangeNotifier {
         hideCmWindow();
       } else if (desktopType == DesktopType.cm &&
           !_clients.any((c) => !c.disconnected)) {
+        // Everyone is gone: expand so that the outcome can be seen and closed; a
+        // window hidden in the tray does not pop up again.
+        //
         // 都断开了，展开以便看到结果并关闭；已隐藏到托盘的不再弹出。
         if (qrdForgetIfInTray()) {
           _clients.clear();
@@ -819,8 +844,10 @@ class ServerModel with ChangeNotifier {
           qrdExpandCm();
         }
       } else if (desktopType == DesktopType.cm && waiting) {
+        // The window came up for this request; it makes way now that it is gone.
+        //
         // 为这个请求弹出的窗口，请求没了就让开。
-        _qrdAutoCollapseSoon();
+        qrdAutoCollapseSoon();
       }
       if (desktopType == DesktopType.cm) qrdSyncMacWindowButtons();
       if (isAndroid) androidUpdatekeepScreenOn();
@@ -868,8 +895,10 @@ class ServerModel with ChangeNotifier {
             });
           }
         } else if (!client.inVoiceCall && desktopType == DesktopType.cm) {
+          // The call was refused or has ended.
+          //
           // 来电已拒绝或通话结束。
-          _qrdAutoCollapseSoon();
+          qrdAutoCollapseSoon();
         }
         notifyListeners();
       }
@@ -931,12 +960,19 @@ class Client {
   bool fromSwitch = false;
   bool inVoiceCall = false;
   bool incomingVoiceCall = false;
+  // How it was let in (same_account / password / otp / approve / switch_sides),
+  // the controller's device name, the "in use" indicators, and when it was
+  // authorised (for the duration shown in the list).
+  //
   // 认证方式（same_account / password / otp / approve / switch_sides）、
   // 对方设备名称、“正在使用”指示、授权时刻（多连接列表里显示时长）。
   String authKind = "";
   String peerDeviceName = "";
   final QrdCmActivity activity = QrdCmActivity();
   DateTime? connectedAt;
+
+  /// When it was disconnected while this window was open.
+  DateTime? endedAt;
 
   RxInt unreadChatMessageCount = 0.obs;
 
@@ -968,7 +1004,11 @@ class Client {
     incomingVoiceCall = json['incoming_voice_call'];
     authKind = json['auth_kind'] ?? '';
     peerDeviceName = json['peer_device_name'] ?? '';
-    if (authorized) connectedAt = DateTime.now();
+    if (authorized) {
+      final ms = json['connected_ms'] ?? 0;
+      connectedAt =
+          ms > 0 ? DateTime.fromMillisecondsSinceEpoch(ms) : DateTime.now();
+    }
   }
 
   Map<String, dynamic> toJson() {

@@ -175,6 +175,11 @@ static BOOL fr_is_online(uint32_t did) {
     return NO;
 }
 
+// Creates a display and waits for it to come online. Returns its id, 0 with the reason in
+// `err_buf`. The display lives until `fr_vd_destroy` or the end of this process.
+//
+// 创建显示器并等它上线。返回显示器 id，失败返回 0，原因写在 `err_buf`。显示器一直存在，
+// 直到 `fr_vd_destroy` 或本进程结束。
 uint32_t fr_vd_create(uint32_t vendor, uint32_t product, uint32_t serial, const char *name_utf8,
                       uint32_t max_px_w, uint32_t max_px_h, const uint32_t *modes, uint32_t n,
                       int32_t hidpi, char *err_buf, uint32_t err_cap) {
@@ -189,9 +194,14 @@ uint32_t fr_vd_create(uint32_t vendor, uint32_t product, uint32_t serial, const 
             __block id vd2 = nil;
             __block NSString *err2 = nil;
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            // Doc 56 §8: a retry that runs after the wait below gave up must not read the caller's
+            // list, which is gone by then. The block keeps this copy alive.
+            // 下面等到超时返回后，迟到的重试不能再读调用方的列表（那时已释放）；这份副本由 block 持有。
+            NSData *kept = [NSData dataWithBytes:modes length:(size_t)n * 3 * sizeof(uint32_t)];
             dispatch_async(dispatch_get_main_queue(), ^{
               NSString *e = nil;
-              vd2 = fr_make(vendor, product, serial, name, max_px_w, max_px_h, modes, n, hidpi, &e);
+              vd2 = fr_make(vendor, product, serial, name, max_px_w, max_px_h,
+                            (const uint32_t *)kept.bytes, n, hidpi, &e);
               err2 = e;
               dispatch_semaphore_signal(sem);
             });
@@ -290,6 +300,9 @@ int32_t fr_vd_current_mode(uint32_t did, uint32_t *w, uint32_t *h, uint32_t *px_
 // works on it, so hop there. The caller must not be the main thread while holding
 // something the main thread waits for (vdisplay.rs calls this from a connection
 // task; the tray on the main thread reads only the status cache).
+//
+// 移动显示器在排列里的位置，只在主线程上有效，所以会切到主线程并等待。主线程正在等待的
+// 东西，调用方不能占着，否则互相等死。
 int32_t fr_vd_set_origin(uint32_t did, int32_t x, int32_t y) {
     __block CGError e = kCGErrorFailure;
     dispatch_block_t b = ^{
@@ -323,6 +336,10 @@ int32_t fr_vd_bounds(uint32_t did, int32_t *x, int32_t *y, int32_t *w, int32_t *
 
 uint32_t fr_main_display(void) { return CGMainDisplayID(); }
 
+// Destroys a display this process created: 1 = gone, -1 = still online after the wait,
+// 0 = not ours, nothing done.
+//
+// 销毁本进程创建的显示器：1 已消失，-1 等待后仍在线，0 不是我们创建的，什么也不做。
 int32_t fr_vd_destroy(uint32_t did, uint32_t wait_offline_ms) {
     fr_init_once();
     BOOL had = NO;
@@ -429,6 +446,9 @@ int32_t fr_vd_has_battery(void) {
 // Fallback main-thread loop for --server when the tray could not start: display
 // notifications are delivered through the NSEvent stream, so a bare CFRunLoop is
 // not enough (measured). Never returns.
+//
+// 托盘启动失败时，主线程改用这个循环：显示器的变化通知经 NSEvent 送达，没有它，虚拟显示器
+// 的模式和重配置回调都收不到。不会返回。
 void fr_run_nsapp_forever(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];

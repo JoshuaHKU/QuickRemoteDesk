@@ -44,6 +44,8 @@ impl<T> Drop for ComPtr<T> {
 /// `LastPresentTime` (a QueryPerformanceCounter value) as an `Instant`.
 fn present_instant(qpc: i64) -> Option<std::time::Instant> {
     use winapi::um::profileapi::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    // SAFETY: both out pointers are live locals, and all-zero is valid for them.
+    // SAFETY：两个输出指针都是有效的局部变量，全零对它们是合法的值。
     let now = unsafe {
         let mut now = mem::zeroed();
         let mut freq = mem::zeroed();

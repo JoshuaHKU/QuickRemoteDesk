@@ -1,4 +1,6 @@
 //! Cluster interface (handlers) and the pull task.
+//!
+//! 主备镜像的接口处理与定时拉取任务。请求的签名、来源和重放检查见 `mod.rs`。
 
 use super::store::{self, Change, Role};
 use super::{Refusal, Status};

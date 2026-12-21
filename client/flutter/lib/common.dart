@@ -1107,7 +1107,7 @@ void showToast(String text,
   });
 }
 
-// TODO
+// TODO: tidy the arguments of this dialog.
 // - Remove argument "contentPadding", no need for it, all should look the same.
 // - Remove "required" for argument "content". See simple confirm dialog "delete peer", only title and actions are used. No need to "content: SizedBox.shrink()".
 // - Make dead code alive, transform arguments "onSubmit" and "onCancel" into correspondenting buttons "ConfirmOkButton", "CancelButton".
@@ -3870,9 +3870,8 @@ Future<bool> setServerConfig(
   }
   // S6b: a pasted / imported configuration with `ids` sets the backups.
   if (config.ids != null) {
-    await qrdSaveIdServers(config.ids!
-        .where((e) => e['host'] != config.idServer)
-        .toList());
+    await qrdSaveIdServers(
+        config.ids!.where((e) => e['host'] != config.idServer).toList());
   }
   qrdServerConfigRev.value++;
   final newApiServer = await bind.mainGetApiServer();

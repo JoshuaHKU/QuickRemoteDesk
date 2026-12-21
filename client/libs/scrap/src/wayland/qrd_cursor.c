@@ -28,6 +28,10 @@ struct reader {
   int ended;
 };
 
+// The metadata comes from another process: every offset and size is checked against the buffer
+// before use, and a shape that does not fit is dropped.
+//
+// 元数据来自另一个进程：偏移和尺寸都先与缓冲区核对再使用，放不下的形状直接丢弃。
 static void read_cursor(struct reader *r, struct spa_buffer *buf) {
   struct spa_meta *meta = spa_buffer_find_meta(buf, SPA_META_Cursor);
   if (!meta || meta->size < sizeof(struct spa_meta_cursor)) return;
@@ -107,6 +111,9 @@ static void on_timer(void *ud, uint64_t expirations) {
 
 // Reads the stream with PipeWire object.serial `serial` until `*stop` is set (0), the stream
 // ends (1) or it cannot be set up (-1). Calls `cb` on this thread.
+//
+// 读取序号为 `serial` 的流，一直阻塞到 `*stop` 被置位（0）、流结束（1）或无法建立（-1）。`cb`
+// 在本线程上调用；`stop` 在返回之前必须一直有效。
 int qrd_cursor_run(uint64_t serial, uint32_t max_fps, const int *stop, qrd_cursor_cb cb, void *ud) {
   struct reader r = {.stop = stop, .cb = cb, .ud = ud};
   int ret = -1;

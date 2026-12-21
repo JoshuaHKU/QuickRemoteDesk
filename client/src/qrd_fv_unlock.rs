@@ -21,11 +21,30 @@
 //! counts that as a failed unlock (doc 54 §9.2).
 //!
 //! The user then types the password once ([`start_unlock`]). It goes to that
-//! one SSH connection only, after the host key matched again, and is wiped
-//! afterwards. Whether the Mac was locked (`System successfully unlocked`) or
+//! one SSH connection only, after the host key matched again, and our copy is
+//! wiped afterwards (the SSH library's own copy is out of our reach). Whether
+//! the Mac was locked (`System successfully unlocked`) or
 //! already running (the login just succeeds; we open no channel and run
 //! nothing), the password only reached the Mac itself. Then we wait for the
 //! device to come online and the UI reconnects.
+//!
+//! 解锁停在开机解锁界面的 FileVault Mac。
+//!
+//! 这样的 Mac 普通重启后停在开机解锁界面，那里没有我们的程序在运行；macOS 26 起，只要打开了远程
+//! 登录，就能在那里用 SSH 登录来解锁。
+//!
+//! 被控端在线时，经已认证的加密会话报告开机前 SSH 解锁是否可用、主机公钥和内网地址；控制端按设
+//! 备记住这些，从不保存密码。设备离线而连接失败时，只向记住的内网地址的 22 端口做密钥交换来探
+//! 测，不做任何认证：开机前的 sshd 会把空密码也算作一次失败。
+//!
+//! 安全边界：
+//! - 只尝试设备自己报告过的内网地址，从不扫描网络，也不会连到公网主机。
+//! - 只有主机公钥与报告的一致，才会发出密码；不一致就在认证之前中止。
+//! - 密码只用一次，不落盘、不写日志；本模块持有的副本用后抹掉（SSH 库内部的副本不受我们控制）。
+//! - 每台设备 10 分钟内失败 5 次即锁定 20 分钟。没有回应也算失败，直到设备上线证明密码正确。计
+//!   数只在本进程内存中，macOS 另有自己的计数。
+//!
+//! 无法解锁时只给出状态，由界面提示用户到现场或稍后再试。
 
 use hbb_common::{config::Config, log, tokio};
 use serde::{Deserialize, Serialize};
@@ -54,6 +73,9 @@ const HANDSHAKE: Duration = Duration::from_secs(6);
 /// not answer an unlock that worked with "success": it hangs or drops the
 /// connection while the Mac boots on (b68 test, doc 54 §11). Only a clear
 /// "failure" means a wrong password; silence after this long means "sent".
+///
+/// 发出密码后等待回应的时间。解锁成功时，开机前的 sshd 未必回答“成功”，也可能不再回应或断开。只
+/// 有明确的“失败”才算密码错误；一直没有回应只表示“已发出”。
 const AUTH_WAIT: Duration = Duration::from_secs(10);
 /// How long we wait for the unlocked Mac to show up online (doc 54 §9.1:
 /// QRDesk starts 2 s after the unlock, online some 15 s later).
@@ -64,6 +86,9 @@ const ONLINE_POLL: Duration = Duration::from_secs(3);
 /// (the same numbers as the secure restart, `qrd_restart`; doc 54 §5.6), so
 /// this dialog cannot be used to guess the Mac's password at speed. macOS
 /// keeps its own count on top.
+///
+/// 每台设备在时间窗内失败达到此次数即锁定，免得有人用这个对话框快速猜 Mac 的密码。macOS 另有自
+/// 己的计数。
 const LOCKOUT_FAILURES: usize = 5;
 const LOCKOUT_WINDOW: Duration = Duration::from_secs(10 * 60);
 const LOCKOUT_DURATION: Duration = Duration::from_secs(20 * 60);
@@ -75,6 +100,8 @@ lazy_static::lazy_static! {
 }
 
 /// What a controller remembers about one FileVault Mac (never a password).
+///
+/// 控制端为一台 FileVault Mac 记住的内容，绝不含密码。
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 pub struct Rec {
     /// Pre-boot SSH unlock is on.
@@ -141,6 +168,9 @@ fn save(s: &Store) {
 /// a public or link-local one (the latter needs a scope we cannot carry).
 /// Doc 54 §5.6: a peer cannot point us at a host on the internet, and we never
 /// scan a network; only addresses the device itself reported are tried.
+///
+/// 可以保存和探测的地址：只限 IPv4 私有地址和 IPv6 唯一本地地址。这样对端无法让本机去连公网主
+/// 机，我们也从不扫描网络。
 fn lan_addr(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_private(),
@@ -175,6 +205,9 @@ fn parse_key(s: &str) -> Option<russh::keys::PublicKey> {
 
 /// Controller side: a session's PeerInfo arrived. A FileVault Mac is
 /// remembered (or refreshed); a device that says FileVault is off is forgotten.
+///
+/// 控制端收到会话的 PeerInfo 时调用。FileVault 开启的 Mac 会被记住或刷新，报告已关闭的则忘掉。
+/// 内容来自对端，因此只保留能解析的公钥、内网地址和不过长的用户名，数量都有上限。
 pub fn remember(id: &str, platform_additions: &str, username: &str) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(platform_additions) else {
         return;
@@ -266,6 +299,11 @@ fn set_user(id: &str, user: &str) {
     }
 }
 
+/// Wrong FileVault passwords per device: after `LOCKOUT_FAILURES` within `LOCKOUT_WINDOW`, none are
+/// sent for `LOCKOUT_DURATION`.
+///
+/// 每台设备的 FileVault 密码错误计数：`LOCKOUT_WINDOW` 内达到 `LOCKOUT_FAILURES` 次后，
+/// `LOCKOUT_DURATION` 内不再发送。
 #[derive(Default)]
 struct Lockout {
     fails: Vec<Instant>,
@@ -336,6 +374,8 @@ fn busy(id: &str) -> bool {
 }
 
 /// russh callbacks: accept only the remembered host keys; keep any banner.
+///
+/// russh 回调：只接受记住的主机公钥；保留提示文字。
 struct Pinned {
     keys: Vec<russh::keys::PublicKey>,
     mismatch: Arc<Mutex<bool>>,
@@ -352,6 +392,7 @@ impl russh::client::Handler for Pinned {
         // Doc 54 §5.4: the password only ever goes to a host whose key is one
         // the device reported over its authenticated session; any other key
         // ends the key exchange before any authentication is attempted.
+        // 密码只会发给公钥与设备报告过的一致的主机；其他公钥会在任何认证之前终止密钥交换。
         let ok = self.keys.iter().any(|k| k.key_data() == key.key_data());
         *self.mismatch.lock().unwrap() = !ok;
         Ok(ok)
@@ -395,6 +436,9 @@ fn ssh_config() -> Arc<russh::client::Config> {
 /// Connects to `addrs` in turn and completes the key exchange with a pinned
 /// host key. No authentication of any kind: the pre-boot sshd counts even an
 /// empty password as a failed unlock (doc 54 §5.3, §9.2).
+///
+/// 依次连接 `addrs`，用固定的主机公钥完成密钥交换。不做任何认证：开机前的 sshd 会把空密码也算作
+/// 一次解锁失败。
 async fn reach(addrs: &[String], keys: &[String]) -> Reach {
     let keys: Vec<_> = keys.iter().filter_map(|k| parse_key(k)).collect();
     if keys.is_empty() {
@@ -472,6 +516,8 @@ fn spawn<F: std::future::Future<Output = ()> + Send + 'static>(name: &str, f: F)
 
 /// The connection to `id` failed because it is offline: look whether it waits
 /// at its FileVault screen. Result in [`state`].
+///
+/// 到 `id` 的连接因离线而失败：探测它是否停在 FileVault 解锁界面。结果见 [`state`]。
 pub fn start_probe(id: &str) {
     if busy(id) {
         return;
@@ -493,6 +539,8 @@ pub fn start_probe(id: &str) {
         // Doc 55 I-2: a Mac the server sees online only timed out; its running
         // sshd has the same host key, so asking for a password here would just
         // be an ordinary SSH login. Only an offline Mac can be at the screen.
+        // 服务端显示在线的 Mac 只是连接超时；它正在运行的 sshd 公钥相同，此时索要密码不过是一次
+        // 普通 SSH 登录。只有离线的 Mac 才可能停在解锁界面。
         if is_online(&id).await {
             log::info!("qrd_fv_unlock: {id} is online: nothing to unlock");
             set_state(
@@ -539,6 +587,10 @@ enum Outcome {
 /// wrong password: the host key matched, so the password reached the Mac
 /// itself, and `sshd-fvunlock` drops or stalls the connection once it has
 /// unlocked. Whether it really unlocked shows when the Mac comes online.
+///
+/// 根据回应和横幅判断一次尝试。只有明确的认证失败、且横幅没有说“已解锁”，才算密码错误：主机公钥
+/// 已核对过，密码确实到达了那台 Mac，而解锁成功后连接可能被断开或不再回应。是否真的解锁，要看它
+/// 是否上线。
 fn judge(answer: Answer, banner: &str) -> Outcome {
     let unlocked = banner.to_ascii_lowercase().contains("unlocked");
     match answer {
@@ -549,6 +601,8 @@ fn judge(answer: Answer, banner: &str) -> Outcome {
 
 /// The user typed the password for the Mac `id` waits with at its FileVault
 /// screen. Result in [`state`]; the password is wiped when this attempt ends.
+///
+/// 用户为停在解锁界面的 `id` 输入了密码。结果见 [`state`]；这次尝试结束时抹掉传入的密码。
 pub fn start_unlock(id: &str, user: &str, password: Zeroizing<String>) {
     if busy(id) {
         return;
@@ -595,8 +649,9 @@ pub fn start_unlock(id: &str, user: &str, password: Zeroizing<String>) {
             }
             Err(_) => Answer::Silent,
         };
-        // Doc 54 §5.6: the password is wiped as soon as it has been sent; it
-        // is never stored or logged.
+        // Doc 54 §5.6: our copy of the password is wiped as soon as it has been
+        // sent; it is never stored or logged.
+        // 密码发出后立即抹掉我们持有的副本；从不保存，也不写日志。
         drop(password);
         let b = banner.lock().unwrap().clone();
         bye(handle).await;
@@ -614,6 +669,9 @@ pub fn start_unlock(id: &str, user: &str, password: Zeroizing<String>) {
                 // like, so it counts as a failure until the Mac comes online
                 // (which proves the password); otherwise silence would reset
                 // the 5-in-10-minutes limit after every guess.
+                // 只有能证明密码正确的回应才立即清除失败计数。没有回应或断开既可能是解锁成功，
+                // 也可能是一次猜错后卡住，所以先算失败，等 Mac 上线（证明密码正确）再清除；否则
+                // 每猜一次不回应就会把次数限制清零。
                 let confirmed =
                     answer == Answer::Success || b.to_ascii_lowercase().contains("unlocked");
                 if confirmed {
@@ -647,6 +705,8 @@ pub fn start_unlock(id: &str, user: &str, password: Zeroizing<String>) {
 }
 
 /// Whether the server reports `id` online (false when it cannot tell).
+///
+/// 服务端是否显示 `id` 在线；无法判断时返回 `false`，因此只能用作参考。
 async fn is_online(id: &str) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     crate::client::peer_online::query_online_states(vec![id.to_owned()], move |on, _| {

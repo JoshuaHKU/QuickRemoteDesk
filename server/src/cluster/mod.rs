@@ -18,6 +18,11 @@
 //! (method, path, time, nonce; ±60 s; nonce once), must come from the
 //! address `QRD_CLUSTER_PEER` resolves to (same /64 for IPv6, or a network
 //! in `QRD_CLUSTER_ALLOW`), and each answer is signed back over its body.
+//!
+//! 主备两台 ID 服务器之间的数据镜像。两台共用同一把服务器密钥，各自拉取对方的
+//! 变更；已用过的一次性证明和随机数也一并交换，在一台上用过的证明不能拿到另一台再用。
+//! 只走 HTTPS；每个请求要有共用密钥的签名、随机数只用一次，并且来自对方域名
+//! 解析出的地址，回应同样签名。主服务器绝不会用快照覆盖自己的数据。
 
 pub mod idsrv;
 pub mod net;
@@ -287,6 +292,8 @@ impl Refusal {
 }
 
 /// Checks the header; returns the request nonce. `first_use` records it.
+///
+/// 校验格式、时间（±60 秒）和签名，签名正确之后才登记随机数，垃圾请求占不满缓存。
 pub fn verify_request(
     pk: &[u8; 32],
     method: &str,
@@ -333,6 +340,8 @@ pub(crate) fn first_use(nonce: &str) -> bool {
 }
 
 /// Checks an answer's `X-Qrd-Cluster-Sig`.
+///
+/// 回应的签名包含本次请求的随机数，旧的回应不能拿来冒充。
 pub fn verify_response(pk: &[u8; 32], nonce: &str, body: &[u8], header: &str) -> bool {
     let (Ok(sig), Some(pk)) = (base64::decode(header), sign::PublicKey::from_slice(pk)) else {
         return false;
@@ -346,6 +355,9 @@ pub fn verify_response(pk: &[u8; 32], nonce: &str, body: &[u8], header: &str) ->
 /// Whether `ip` may call the cluster interface: an address the peer's host
 /// name resolves to (any address in the same /64 for IPv6: the peer's
 /// outgoing connections may use a temporary address), or `QRD_CLUSTER_ALLOW`.
+///
+/// 来源必须是对方域名解析出的地址（IPv6 放宽到同一 /64，因为外连可能用临时
+/// 地址），或在 `QRD_CLUSTER_ALLOW` 名单里。
 pub fn source_ok(ip: IpAddr, peer_addrs: &[IpAddr], allow: &[IpNetwork]) -> bool {
     let ip = crate::switches::canonical_ip(ip);
     if allow.iter().any(|n| n.contains(ip)) {

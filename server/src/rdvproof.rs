@@ -1,5 +1,7 @@
-//! LOCAL FORK (legacy server 1.8): one-time proofs instead of the
+//! One-time proofs instead of the
 //! raw rdv token on the signalling channel.
+//!
+//! Since legacy server 1.8 (before 1.0); current as of 1.0 b71.
 //!
 //! PunchHoleRequest / RequestRelay / ListPeersRequest travel as plaintext TCP
 //! or UDP. With the raw rdv token in them, one captured connection was enough
@@ -41,6 +43,12 @@
 //! Residual risk: whoever has a copy of the database can compute k
 //! and forge proofs -- the same as a leaked rdv token, but still no Bearer.
 //! Backups are age-encrypted (see `backup.rs`).
+//!
+//! 用一次性证明代替账号令牌原文，在信令通道上证明“我属于某账号”。
+//! 信令是明文的；以前直接带令牌，被截获一次就能免密连到该账号的所有设备。
+//! 现在的证明只对一台目标设备有效，120 秒内有效且只能用一次；p2 还写明发起
+//! 设备，由目标设备要求对方用该设备的私钥签名，单截获证明没有用。
+//! 剩余风险：拿到数据库副本的人能算出 HMAC 密钥并伪造 p1 / p2 证明。
 
 use crate::database::{token_hash, Database, User};
 use hbb_common::{
@@ -190,6 +198,8 @@ pub fn make(rdv_token: &str, target: &str, ts: i64, nonce: &str) -> String {
 }
 
 /// Constant-time check of `p.mac` against the row with stored hash `h_hex`.
+///
+/// 用固定时间比较，不让攻击者靠响应时间逐字节猜 MAC。
 fn mac_ok(h_hex: &str, target: &str, p: &Proof) -> bool {
     let (Some(k), Some(given)) = (key_from_hash(h_hex), unhex(&p.mac)) else {
         return false;
@@ -216,6 +226,8 @@ pub enum Refused {
 /// Checks the time window and the mac against the candidate rows (normally
 /// one: rows whose hash starts with `kid`). The replay cache is consulted only
 /// after the mac checks out, so garbage cannot fill it.
+///
+/// 校验时间窗口和 MAC。只有 MAC 正确才查重放缓存，垃圾请求占不满缓存。
 pub fn verify(
     p: &Proof,
     target: &str,
@@ -267,6 +279,9 @@ fn now_secs() -> i64 {
 /// (while `QRD_RDV_RAW` allows it) a raw token of the signalling kinds.
 /// `Err` only when the database could not answer, so callers can tell "no
 /// account" from "could not check" (ListPeers answers empty on the latter).
+///
+/// 查出信令凭证对应的账号。只有数据库答不上来才返回 `Err`，
+/// 调用者因此能区分“没有这个账号”和“没法核对”。
 pub async fn signalling_lookup(
     db: &Database,
     credential: &str,
@@ -314,6 +329,8 @@ pub async fn signalling_lookup(
 
 /// `signalling_lookup` where a database error counts as "no account": a
 /// password prompt, never a wrong grant.
+///
+/// 数据库出错时按“没有账号”处理：最多多要一次密码，绝不误放行。
 pub async fn signalling_user(db: &Database, credential: &str, target: &str) -> Option<User> {
     signalling_lookup(db, credential, target)
         .await

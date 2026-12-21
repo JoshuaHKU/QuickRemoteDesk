@@ -1,5 +1,11 @@
 //! Session diagnostics of the controller (doc 38 A): where the time of a frame goes, the
 //! input round trip and the paths. Collected per session and read by the panel as JSON.
+//!
+//! 控制端的会话诊断：一帧的时间花在哪里、输入往返时间和各条路径。按会话收集，由面板以 JSON 读
+//! 取，只用于显示。
+//!
+//! 面板打开期间才让鼠标移动事件请求回应（停止查询 3 秒后关闭）。被控端没有报告或报告过旧时，对
+//! 应的值为空，绝不用旧值冒充当前值。供复制到机器外的文本使用掩码后的地址，不含完整 IP。
 
 use hbb_common::message_proto::{MouseEvent, QrdCapture, QrdEncodeMs, QrdInputEcho};
 use serde_json::{json, Value};
@@ -24,6 +30,8 @@ const HOST_STALE: Duration = Duration::from_secs(3);
 const LOG_LEN: usize = 32;
 
 /// Matches echoes to the mouse events that asked for them; one at a time.
+///
+/// 把回应与请求它的鼠标事件配对，一次只等一个。
 #[derive(Default)]
 struct EchoProbe {
     seq: u32,
@@ -143,6 +151,8 @@ impl Diag {
     }
 
     /// The connection now; a path finder that outlives its own must not write any more.
+    ///
+    /// 当前是第几次连接。比自己的连接活得久的路径查找任务据此停止写入。
     pub fn round(&self) -> u32 {
         self.paths.lock().unwrap().round
     }
@@ -165,6 +175,8 @@ impl Diag {
     }
 
     /// Called right before a mouse event goes out.
+    ///
+    /// 在鼠标事件即将发出时调用；只给移动事件加编号，并且只在面板打开期间。
     pub fn tag_mouse(&self, e: &mut MouseEvent) {
         let now = Instant::now();
         let mut f = self.frames.lock().unwrap();
@@ -295,6 +307,8 @@ fn host_json(e: &QrdEncodeMs, stale: bool) -> Value {
 }
 
 /// An address for a text that leaves the machine: the first two parts (IPv4) or /48 (IPv6).
+///
+/// 给会离开本机的文本用的地址：IPv4 只留前两段，IPv6 只留 /48。
 fn mask(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => {

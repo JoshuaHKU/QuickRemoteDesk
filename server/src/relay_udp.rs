@@ -32,6 +32,12 @@
 //! round trip (`PL || u32 BE ms`, right after the probe's sequence number). The
 //! controller adds it to its own leg to get the relay path end to end. Older
 //! clients ignore the extra bytes: they are inside the echoed padding.
+//!
+//! 中继在与 TCP 相同的端口号上接受 KCP（UDP）。每一段各自是独立的传输，在这里
+//! 终结后按普通数据流配对，密钥核对、限速、黑名单与 TCP 完全相同，KCP 段也能
+//! 与 TCP 段配对。丢包在本段内修复，不用等端到端重传。
+//! 防滥用：UDP 来源可以伪造，所以只有格式正确的首包才建会话，并限制每个来源的
+//! 新建数、总会话数和握手时间；应答不比请求大，不能被用来放大流量。
 
 use hbb_common::{
     bytes::BytesMut,
@@ -237,6 +243,8 @@ impl Drop for SessionGuard {
 
 /// If `pkt` is the first datagram of a relay session, its FEC group size
 /// (0 = no FEC). Anything else is not allowed to create state.
+///
+/// 不是合法的会话首包就返回 `None`，这样的包不能让中继留下任何状态。
 pub fn parse_hello(pkt: &[u8]) -> Option<u8> {
     let plain = |p: &[u8], k: u8| {
         p.len() == KCP_HDR + HELLO.len() + 1
@@ -390,6 +398,7 @@ mod pktinfo {
     /// Turns on `IPV6_RECVPKTINFO`; `false` if the kernel refused.
     pub(super) fn enable(udp: &UdpSocket) -> bool {
         let on: libc::c_int = 1;
+        // SAFETY: `on` outlives the call and the length passed is its size.
         unsafe {
             libc::setsockopt(
                 udp.as_raw_fd(),
@@ -407,6 +416,13 @@ mod pktinfo {
         udp: &UdpSocket,
         buf: &mut [u8],
     ) -> io::Result<(usize, SocketAddr, Option<Local6>)> {
+        // SAFETY: every pointer in `msg` (name, iov, control) is to a live local
+        // or to `buf`, with its real size, so the kernel writes in bounds; the
+        // zeroed C structs are valid as all-zero. `cbuf` is u64 for cmsghdr's
+        // alignment, and headers come only from CMSG_FIRSTHDR / CMSG_NXTHDR,
+        // which stay within `msg_controllen`.
+        // 传给内核的指针都指向存活的缓冲区并带真实长度；控制消息只用
+        // CMSG_* 宏遍历，不会越界。
         unsafe {
             let mut name: libc::sockaddr_storage = zeroed();
             let mut iov = libc::iovec {
@@ -452,6 +468,10 @@ mod pktinfo {
         let SocketAddr::V6(to6) = to else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not IPv6"));
         };
+        // SAFETY: as in `recv`; the kernel only reads. `cbuf` (64 bytes) holds
+        // the one IPV6_PKTINFO message (CMSG_SPACE of 20 bytes), so
+        // CMSG_FIRSTHDR is not null and the write is in bounds.
+        // 同 `recv`，内核只读；`cbuf` 放得下这一条控制消息，写入不会越界。
         unsafe {
             let mut name: libc::sockaddr_in6 = zeroed();
             name.sin6_family = libc::AF_INET6 as libc::sa_family_t;
@@ -496,11 +516,15 @@ mod pktinfo {
     }
 
     /// A `sockaddr_storage` filled by the kernel as a `SocketAddr` (IPv4/IPv6
-    /// only). Safety: `s` must hold a valid address of the family it names.
+    /// only).
+    ///
+    /// # Safety
+    /// `s` must hold a valid address of the family it names.
     unsafe fn to_socket_addr(s: &libc::sockaddr_storage) -> Option<SocketAddr> {
         match s.ss_family as libc::c_int {
             libc::AF_INET6 => {
-                let a = &*(s as *const _ as *const libc::sockaddr_in6);
+                // SAFETY: the family says IPv6 and `s` is large enough and aligned.
+                let a = unsafe { &*(s as *const _ as *const libc::sockaddr_in6) };
                 Some(SocketAddr::V6(SocketAddrV6::new(
                     Ipv6Addr::from(a.sin6_addr.s6_addr),
                     u16::from_be(a.sin6_port),
@@ -509,7 +533,8 @@ mod pktinfo {
                 )))
             }
             libc::AF_INET => {
-                let a = &*(s as *const _ as *const libc::sockaddr_in);
+                // SAFETY: as above, for IPv4.
+                let a = unsafe { &*(s as *const _ as *const libc::sockaddr_in) };
                 Some(SocketAddr::V4(SocketAddrV4::new(
                     Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)),
                     u16::from_be(a.sin_port),

@@ -29,7 +29,12 @@ message PunchHoleRequest {
   int32 upnp_port = 9;
   bytes socket_addr_v6 = 10;
   string switch_code = 11;
-  // LOCAL FORK: 地址簿账号令牌。服务端据此判断请求方与目标是否同一账号，
+  // LOCAL FORK: the address-book account token. The server uses it to decide
+  // whether requester and target belong to one account; if so it sets
+  // same_account on the PunchHole it forwards and the target skips the
+  // password. Not the `token` above (the Pro access token, which the open
+  // source server never reads).
+  // 地址簿账号令牌。服务端据此判断请求方与目标是否同一账号，
   // 是则在转发给被控端的 PunchHole 上置 same_account，被控端免密放行。
   // 与上面的 `token`(Pro 的 access token，开源服务端根本不读) 是两回事。
   string account_token = 20;
@@ -77,7 +82,10 @@ message PunchHole {
   bytes socket_addr_v6 = 7;
   ControlPermissions control_permissions = 8;
   ControlledContext controlled_context = 9;
-  // LOCAL FORK: 由服务端置位 —— 发起方与本机绑定同一个地址簿账号。
+  // LOCAL FORK: set by the server: the requester is bound to the same account
+  // as this device, so the target may skip the password (see the
+  // authentication chain in server/connection.rs).
+  // 由服务端置位 —— 发起方与本机绑定同一个地址簿账号。
   // 被控端据此跳过密码校验(见 server/connection.rs 的鉴权链)。
   // 只有服务端能设它，而与服务端的信令连接是用公钥校验过的。
   bool same_account = 20;
@@ -212,7 +220,10 @@ message RequestRelay {
   ControlPermissions control_permissions = 9;
   ControlledContext controlled_context = 10;
   string switch_code = 11;
-  // LOCAL FORK: 见 PunchHoleRequest.account_token / PunchHole.same_account。
+  // LOCAL FORK: see PunchHoleRequest.account_token / PunchHole.same_account.
+  // Used both ways: the controller fills account_token, the server fills
+  // same_account when it forwards the message to the target.
+  // 见 PunchHoleRequest.account_token / PunchHole.same_account。
   // 这个消息两个方向都用：主控端发起时填 account_token，
   // 服务端转发给被控端时填 same_account。
   string account_token = 20;
@@ -265,7 +276,8 @@ message FetchLocalAddr {
   bytes socket_addr_v6 = 3;
   ControlPermissions control_permissions = 4;
   ControlledContext controlled_context = 5;
-  // LOCAL FORK: 见 PunchHole.same_account。局域网直连走的是这条路。
+  // LOCAL FORK: see PunchHole.same_account; direct LAN connections come this way.
+  // 见 PunchHole.same_account。局域网直连走的是这条路。
   bool same_account = 20;
   // See PunchHole.qrd_requester_id / qrd_requester_pk.
   string qrd_requester_id = 21;

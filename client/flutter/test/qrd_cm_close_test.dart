@@ -15,6 +15,31 @@ void main() {
         QrdCmCloseAction.quit);
   });
 
+  test('an on-demand window may close while the icon tells about it', () {
+    QrdCmCloseAction f({bool icon = true, bool waits = false}) =>
+        qrdCmCloseAction(
+            isCm: true,
+            hasActiveConnections: true,
+            split: true,
+            iconVisible: icon,
+            needsAnswer: waits);
+    expect(f(), QrdCmCloseAction.quit);
+    expect(f(icon: false), QrdCmCloseAction.collapse);
+    expect(f(waits: true), QrdCmCloseAction.collapse);
+    // In a single process closing would end the connections.
+    expect(
+        qrdCmCloseAction(
+            isCm: true, hasActiveConnections: true, iconVisible: true),
+        QrdCmCloseAction.collapse);
+  });
+
+  test('only the own account may use the switches from afar', () {
+    expect(qrdOnlyOwnDevices(['same_account', 'same_account']), isTrue);
+    expect(qrdOnlyOwnDevices(['same_account', 'password']), isFalse);
+    expect(qrdOnlyOwnDevices(['']), isFalse);
+    expect(qrdOnlyOwnDevices([]), isFalse);
+  });
+
   test('other windows quit whatever the connections', () {
     expect(qrdCmCloseAction(isCm: false, hasActiveConnections: true),
         QrdCmCloseAction.quit);

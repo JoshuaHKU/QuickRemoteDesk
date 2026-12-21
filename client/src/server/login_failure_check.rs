@@ -2,9 +2,9 @@ use crate::AlarmAuditType;
 use hbb_common::get_time;
 #[cfg(target_os = "windows")]
 use hbb_common::tokio::sync::{Mutex as TokioMutex, OwnedMutexGuard};
-use std::sync::Mutex;
 #[cfg(target_os = "windows")]
 use std::sync::Arc;
+use std::sync::Mutex;
 
 const OS_CREDENTIAL_LOGIN_TOTAL_IDLE_RESET_MS: i64 = 120 * 60 * 1_000;
 const OS_CREDENTIAL_LOGIN_BACKOFF_BASE_SECONDS: i64 = 15;
@@ -60,6 +60,9 @@ fn backoff_audit_type_for_scope(scope: FailureScope) -> Option<AlarmAuditType> {
     }
 }
 
+/// Two free failures, then the wait doubles with each one, up to the maximum.
+///
+/// 前两次失败不等待，之后每次加倍，直到上限。
 fn os_credential_login_backoff_seconds(total_failures: i32) -> i64 {
     if total_failures <= 2 {
         return 0;
@@ -77,6 +80,9 @@ fn normalize_backoff(state: &mut OsCredentialFailureState, now_ms: i64) {
     }
 }
 
+/// Failures are forgotten after a quiet period.
+///
+/// 一段时间没有失败后清零。
 fn reset_totals_on_idle(state: &mut OsCredentialFailureState, now_ms: i64) {
     if let Some(last_ms) = state.last_failure_ms {
         if now_ms.saturating_sub(last_ms) >= OS_CREDENTIAL_LOGIN_TOTAL_IDLE_RESET_MS {

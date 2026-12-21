@@ -1,5 +1,8 @@
 //! Signed webhooks (doc 38 C): the Standard Webhooks format
 //! (https://www.standardwebhooks.com/), one secret per `webhook` channel.
+//!
+//! 给通知加签名（Standard Webhooks 格式），每个 `webhook` 渠道一把密钥，
+//! 接收方可以据此确认消息确实来自本服务器。
 
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};

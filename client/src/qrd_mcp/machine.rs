@@ -1,5 +1,8 @@
 //! One session's approval and what may be done under it (doc 38 B.5). No clock and no
 //! session of its own, so that every way through it can be tested.
+//!
+//! 一个会话的批准状态，以及在它之下能做什么。时钟和会话状态都由调用方传入，每条路径都
+//! 能单独测试。
 
 use super::Fail;
 use std::{
@@ -82,6 +85,9 @@ impl Grant {
     }
 
     /// The user said yes. False when there was nothing to say yes to.
+    ///
+    /// 用户点了同意。只有正在询问、并且会话在线时才算数；同时记下设备指纹和连接次数，
+    /// 以后重连要与它们比对。
     pub fn allow(&mut self, seen: &Seen, now: Instant) -> bool {
         if !matches!(self.state, State::Asking { .. }) || !seen.live {
             return false;
@@ -105,6 +111,12 @@ impl Grant {
     }
 
     /// Compares the session with what was approved; the caller acts on the change.
+    ///
+    /// An approval ends when the question is not answered in `ASK_FOR`, when the connection stays
+    /// away for `RECONNECT_FOR`, or when the host that comes back has another key or none.
+    ///
+    /// 把会话现状与批准时比对。以下情况批准作废：询问超时没有回答；断线太久没有恢复；
+    /// 恢复后对方的设备指纹不同，或者没有指纹可比。
     pub fn observe(&mut self, seen: &Seen, now: Instant) -> Change {
         if let State::Asking { since } = self.state {
             if now - since >= ASK_FOR {
@@ -151,6 +163,8 @@ impl Grant {
     }
 
     /// Whether `client` may look at the session now.
+    ///
+    /// 只有拿到批准的那个客户端能看；被控端停在登录界面、断线重连期间都不行。
     pub fn may_see(&self, client: u64) -> Result<(), Fail> {
         if client != self.client {
             return Err(Fail::new(
@@ -173,6 +187,8 @@ impl Grant {
     }
 
     /// Whether an input may go out now; counts it if so.
+    ///
+    /// 在 `may_see` 之外再加两条：用户刚动过键鼠时让用户先用；每秒的操作数有上限。
     pub fn may_act(&mut self, client: u64, now: Instant) -> Result<(), Fail> {
         self.may_see(client)?;
         if self.user_active(now) {

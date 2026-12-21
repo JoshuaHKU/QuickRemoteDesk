@@ -13,6 +13,11 @@
 //! go to the newer `updated_at`; at the same millisecond the primary wins.
 //! Deletes leave a tombstone (`qrd_tombstone`, kept 30 days) so a late
 //! update from the other side cannot bring the row back.
+//!
+//! 镜像的变更采集与写入。触发器只记“哪一行变了”，发送时才读该行的当前值，
+//! 所以重复应用无害，中断后可以接着拉。
+//! 写入对方的数据期间触发器不记录，变更不会来回弹。冲突以修改时间新的为准，
+//! 同一毫秒以主服务器为准；删除会留下 30 天的墓碑，迟到的更新不能让它复活。
 
 use crate::database::{Database, DbConn};
 use hbb_common::{bail, log, ResultType};
@@ -766,12 +771,16 @@ fn note_peer(t: &Table, ch: &Change, out: &mut Applied) {
 }
 
 /// Does the remote version (`r_at`, `r_o`) beat the local one?
+///
+/// 新的胜出；时间相同则主服务器胜出，两边因此总能得出相同的结果。
 pub fn remote_wins(r_at: i64, r_o: &str, l_at: i64, l_o: &str) -> bool {
     r_at > l_at || (r_at == l_at && r_o == "P" && l_o != "P")
 }
 
 /// Applies `changes` and stores `cursor` under the meta key `cursor_key`, in
 /// one transaction.
+///
+/// 变更和拉取游标在同一个事务里写入，中断后不会漏掉，也不会跳过。
 pub async fn apply(
     db: &Database,
     me: Role,
@@ -830,6 +839,9 @@ fn short(pk: &str) -> String {
 /// what this role must not take (configuration from the backup, account
 /// creation or protected columns from the backup, older versions), and
 /// counts what it did in `out`.
+///
+/// 在应用事务内套用对端的一条变更：跳过本角色不该接受的（备机来的配置、建账号、受保护的列）和较
+/// 旧的版本。
 async fn apply_one(
     c: &mut DbConn,
     me: Role,
@@ -1293,6 +1305,8 @@ fn sane_snapshot_rows(t: &Table, rows: &[Value], now_ms: i64) -> Vec<Map<String,
 /// sessions of accounts that no longer exist go too; the local changelog is
 /// cleared, so the primary resets its cursor instead of re-reading rows the
 /// snapshot replaced.
+///
+/// 用快照整体替换镜像表，只允许在备用服务器上做。
 pub async fn apply_snapshot(
     db: &Database,
     snap: Value,

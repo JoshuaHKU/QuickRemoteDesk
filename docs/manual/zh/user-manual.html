@@ -14,7 +14,7 @@
     <div class="logo">QR</div>
     <div>
       <h1>QRDesk 用户手册</h1>
-      <p class="sub">版本 1.0.0（build 70，即 GitHub 发布版 v1.0.6）· 2026-12</p>
+      <p class="sub">版本 1.0.0（build 74，即 GitHub 发布版 v1.0.7）· 2026-12</p>
     </div>
   </div>
   <p class="muted">QRDesk 是 QuickRemoteDesk 远程桌面系统的客户端，适用于 macOS、Windows 和 Linux（Ubuntu）。本手册写给日常使用 QRDesk 的人：怎么装、怎么连别人、别人连你时怎么办，以及每个设置项是做什么的。服务器的安装与维护见《安装与维护指南》（<a href="install-guide.html">install-guide.html</a>）。</p>
@@ -140,7 +140,7 @@
 <table>
   <tr><th>角色</th><th>是谁</th><th>看到什么</th></tr>
   <tr><td><b>主控端</b>（控制方）</td><td>发起连接、操作对方电脑的人</td><td>一个“远程窗口”，里面是对方的屏幕，顶部有工具栏</td></tr>
-  <tr><td><b>被控端</b>（被控制方）</td><td>被连接的那台电脑</td><td>屏幕角落弹出“远程连接”提示窗，显示谁连了进来、能做什么，可随时断开</td></tr>
+  <tr><td><b>被控端</b>（被控制方）</td><td>被连接的那台电脑</td><td>托盘图标变成“连接中”；“远程连接”窗口显示谁连了进来、能做什么，可随时断开</td></tr>
 </table>
 
 <figure>
@@ -819,6 +819,7 @@ def verify(secret, headers, raw_body):
 </figure>
 <table>
   <tr><th>菜单项</th><th>作用</th></tr>
+  <tr><td><span class="ui">显示连接窗口</span></td><td>在对方电脑上、你正在看的那块屏幕打开它的“远程连接”窗口（<a href="#s7-4">7.4</a>）；对方版本较旧时没有这一项</td></tr>
   <tr><td><span class="ui">文字聊天</span></td><td>在画面上打开聊天框，与对方互发文字</td></tr>
   <tr><td><span class="ui">语音通话</span></td><td>请求与对方语音通话，对方接受后开始</td></tr>
   <tr><td><span class="ui">传输文件</span>、<span class="ui">查看摄像头</span>、<span class="ui">终端 (beta)</span>、<span class="ui">TCP 隧道</span></td><td>不用再输密码，直接对同一台设备打开其他类型的会话（第 6 章）</td></tr>
@@ -982,9 +983,10 @@ def verify(secret, headers, raw_body):
 <h2 id="s7">7. 被别人控制</h2>
 
 <h3 id="s7-1">7.1 被控端提示窗</h3>
-<p>有人连接本机时，屏幕右上角弹出标题为 <span class="ui">远程连接</span> 的提示窗。它让坐在电脑前的人始终知道有人连着：</p>
+<p>有人连接本机时，QRDesk 的托盘图标变成“连接中”样式并显示人数；需要你留意时，屏幕右上角弹出标题为 <span class="ui">远程连接</span> 的提示窗：</p>
 <ul>
-  <li><b>不可关闭</b>：只要还有连接，提示窗就没有关闭按钮（macOS 的红色关闭按钮置灰），同账号的连接也一样。可以最小化或收起（<a href="#s7-4">7.4</a>）；用系统方式关闭它（如 Windows 上按 <kbd>Alt</kbd>+<kbd>F4</kbd>）时，提示窗只会收起，不会断开连接。</li>
+  <li><b>什么时候弹出</b>：有人用密码连进来（约 3 秒后自动离开）、有人等你接受、对方发来消息或请求语音通话时。你自己同账号的设备连进来时不弹出；</li>
+  <li><b>可以关闭</b>：关掉窗口不会断开连接。只有两种情况关不掉，只能收起：有人正等你接受，或托盘图标看不见（<a href="#s7-4">7.4</a>）；</li>
   <li>显示对方的名字、ID、设备名称，连接类型（传输文件、查看摄像头、终端等），状态和已连接时长；</li>
   <li>认证方式标签：<span class="ui">同账号</span>、<span class="ui">固定密码</span>、<span class="ui">临时密码</span>、<span class="ui">本机已接受</span> 或 <span class="ui">切换控制方向</span>；</li>
   <li>“正在使用”指示：<span class="ui">鼠标</span>、<span class="ui">键盘</span>、<span class="ui">剪贴板</span>、<span class="ui">文件</span> 四个小图标，对方正在用哪种就亮起（悬停显示“鼠标: 正在使用”或“空闲”）；</li>
@@ -1103,13 +1105,15 @@ def verify(secret, headers, raw_body):
 
 <h3 id="s7-4">7.4 收起、最小化与自动让开</h3>
 <ul>
-  <li><b>收起</b>：托盘图标看得见时，点标题栏的 <span class="ui">收起</span> 会完全隐藏提示窗，从托盘菜单的 <span class="ui">显示连接窗口</span> 叫回；看不见时，提示窗缩成贴在屏幕边上的一条小窗，显示对方名字（多人时“N 个连接”）和“正在使用”图标。小条可以拖到任意位置（会记住），点一下或点 <span class="ui">展开</span> 图标恢复。</li>
+  <li><b>关闭</b>：托盘图标看得见时，点标题栏的关闭按钮，窗口就没有了，连接照常进行；从托盘菜单的 <span class="ui">显示连接窗口</span> 重新打开，聊天和文件记录都还在。</li>
+  <li><b>收起</b>：托盘图标看不见时，关闭按钮换成 <span class="ui">收起</span>，提示窗缩成贴在屏幕边上的一条小窗，显示对方名字（多人时“N 个连接”）和“正在使用”图标。小条可以拖到任意位置（会记住），点一下或点 <span class="ui">展开</span> 图标恢复。</li>
   <li><b>最小化</b>：Windows 上点标题栏的 <span class="ui">最小化</span>，macOS 上点黄色按钮，提示窗缩到任务栏 / Dock。</li>
-  <li><b>自动让开</b>：连接被授权约 3 秒后（或你点了 <span class="ui">接受</span> / <span class="ui">提权</span> 之后），提示窗自动让开。QRDesk 的托盘图标看得见时，它完全隐藏，图标变成“连接中”样式；看不见时，macOS 上最小化到 Dock，Windows 和 Linux 上收成小条。</li>
-  <li><b>从托盘图标操作</b>：有连接时，点图标打开的菜单里有对方名字、已连接时长、<span class="ui">权限</span>、<span class="ui">发消息…</span>、<span class="ui">断开连接</span> 和 <span class="ui">显示连接窗口</span>；多人时每人一个子菜单，另有 <span class="ui">全部断开</span>。对方正在操作鼠标或键盘时，不能从菜单打开权限，提示窗会弹出来让你在里面打开。</li>
+  <li><b>自动让开</b>：连接被授权约 3 秒后（或你点了 <span class="ui">接受</span> / <span class="ui">提权</span> 之后），提示窗自动让开。QRDesk 的托盘图标看得见时，它直接关闭；看不见时，macOS 上最小化到 Dock，Windows 和 Linux 上收成小条。</li>
+  <li><b>从托盘图标操作</b>：有连接时，点图标打开的菜单里有每个人的名字和已连接时长（最多列 3 个）、<span class="ui">显示连接窗口</span> 和 <span class="ui">全部断开</span>。改权限、聊天、单独断开某个人，都在连接窗口里做。</li>
+  <li><b>由对方打开</b>：控制端可以用“会话”菜单里的 <span class="ui">显示连接窗口</span>，在对方正在看的那块屏幕上打开这个窗口。所有连接都来自你自己的账号时，可以远程点里面的权限和按钮；有其他人连着时不行。</li>
   <li><b>Windows 11 的折叠区</b>：新装程序的图标默认收在任务栏的“^”里，这时仍显示小条。把 QRDesk 图标拖到任务栏上，以后就只留图标。</li>
   <li><b>Ubuntu 的“停止共享”</b>：点顶栏橙色标志上的停止按钮，会断开所有连接，对方不会自动重连。</li>
-  <li><b>自动还原</b>：有新连接、对方来电或发来消息时，提示窗自动恢复成完整窗口，确保你看得到。全部断开时，小条也会恢复成完整窗口；已隐藏到托盘图标的不再弹出。</li>
+  <li><b>自动还原</b>：有人等你接受、对方来电或发来消息时，窗口自动打开或恢复成完整大小，确保你看得到。连接结束后，开着的窗口显示“已断开”，约 10 秒后自己关闭。</li>
 </ul>
 <figure>
 <svg viewBox="0 0 760 330" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13" role="img" aria-label="提示窗的几种状态：完整提示窗、贴边小条、最小化，以及贴边小条的放大示意">
@@ -1327,8 +1331,10 @@ def verify(secret, headers, raw_body):
   <tr><td><span class="ui">连接方式</span></td><td>本机发起的会话如何选路：<span class="ui">自动</span>（自动选更快的路径，并在会话中择优切换）/ <span class="ui">优先直连（私网）</span> / <span class="ui">总是中继</span></td><td>保持“自动”。直连总出问题时可临时选“总是中继”</td></tr>
   <tr><td><span class="ui">使用 WebSocket</span></td><td>“通过 WebSocket 连接服务器（ID 服务器端口 +2、中继端口 +2）。适合只放行网页流量的网络；启用后连接一律经过中继。”</td><td>仅在普通方式连不上、且管理员开放了 WebSocket 时使用</td></tr>
   <tr><td><span class="ui">禁用 UDP</span></td><td>“本机改用 TCP 而不是 UDP 向 ID 服务器注册并保持在线。适合屏蔽或限制 UDP 的网络。”</td><td>保持关闭；状态栏总是“未就绪”而网络正常时可试</td></tr>
-  <tr><td><span class="ui">启用 UDP 打洞</span></td><td>尝试 IPv4 UDP 打洞直连。使用自建服务器时默认关</td><td>经常只能走中继时可以试着打开</td></tr>
+  <tr><td><span class="ui">启用 UDP 打洞</span></td><td>建立连接时尝试 IPv4 UDP 打洞直连。使用自建服务器时默认不做，改为会话开始后在后台尝试；手动关闭则两处都不做</td><td>经常只能走中继时可以试着打开</td></tr>
   <tr><td><span class="ui">启用 IPv6 P2P 连接</span></td><td>双方都有公网 IPv6 时经 IPv6 直连。没手动设置时跟随服务器：服务器支持 IPv6 时默认开</td><td>保持默认</td></tr>
+  <tr><td><span class="ui">自动在路由器上开端口</span></td><td>直连期间向路由器申请一个 UDP 端口（UPnP、NAT-PMP 或 PCP），用完即关闭。默认关</td><td>对方在公司、酒店或手机网络里，总是只能走中继时可以打开</td></tr>
+  <tr><td><span class="ui">已转发的 UDP 端口</span></td><td>你在路由器上手工转发到本机的 UDP 端口，例如 41130 或 41130-41133。每个直连会话占用一个</td><td>路由器不支持自动开端口，或有两层路由器时使用；路由器上内外端口号要相同</td></tr>
   <tr><td><span class="ui">允许回退到不安全的 TLS 连接</span></td><td>服务器证书验证失败时仍继续连接</td><td><b>保持关闭</b></td></tr>
 </table>
 
@@ -1586,7 +1592,7 @@ def verify(secret, headers, raw_body):
   <tr><td>Key（服务器公钥）</td><td>用来确认连的是真正的服务器，由管理员提供；服务器地址填 IP 地址时必须填</td></tr>
   <tr><td>直连 / 内网 / IPv6 直连</td><td>不经服务器、两台设备直接传输的路径（<a href="#s9-1">9.1</a>）</td></tr>
   <tr><td>打洞</td><td>让两台处在不同路由器后面的电脑建立直连的技术</td></tr>
-  <tr><td>被控端提示窗</td><td>被控端屏幕上显示连接情况的“远程连接”窗口，有连接时不能关闭</td></tr>
+  <tr><td>被控端提示窗</td><td>被控端屏幕上显示连接情况的“远程连接”窗口；托盘图标看得见时可以关闭，连接不受影响</td></tr>
   <tr><td>隐私模式 / 隐私屏</td><td>让被控端屏幕变黑或显示提示文字，旁人看不到远程操作</td></tr>
   <tr><td>浏览模式 / 观看</td><td>只看不操作</td></tr>
   <tr><td>服务</td><td>在后台运行、让电脑随时可被连接的系统服务</td></tr>
@@ -1617,7 +1623,7 @@ def verify(secret, headers, raw_body):
 <p>卸载：Windows 在“设置 › 应用”里卸载 QRDesk；macOS 先在 <span class="ui">设置 › 常规 › 服务</span> 点 <span class="ui">停止</span>（输入管理员密码，卸载系统服务），再退出 QRDesk，把 <code>QRDesk.app</code> 移到废纸篓（需要时再删除上表的配置与日志目录）；Ubuntu 执行 <code>sudo apt remove qrdesk</code>。</p>
 
 <footer>
-QRDesk 用户手册 · 版本 1.0.0（build 70，即 GitHub 发布版 v1.0.6）· 2026-12<br>
+QRDesk 用户手册 · 版本 1.0.0（build 74，即 GitHub 发布版 v1.0.7）· 2026-12<br>
 QuickRemoteDesk 基于 RustDesk 开源版修改，按 AGPL-3.0 发布；与 RustDesk 官方无关联。服务器的安装、配置与维护见《安装与维护指南》。
 </footer>
 

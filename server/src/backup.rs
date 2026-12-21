@@ -1,4 +1,6 @@
-//! LOCAL FORK (legacy server 1.8.0): encrypted backups.
+//! Encrypted backups.
+//!
+//! Since legacy server 1.8.0 (before 1.0); current as of 1.0 b71.
 //!
 //! `QRDesk-utils backup` (run as `qrdesk`, daily from a systemd timer):
 //!
@@ -18,6 +20,10 @@
 //! every exit path. The finished file is written to a temporary name (created
 //! 0600) and renamed; its final mode is `QRD_BACKUP_FILE_MODE` (default 0640,
 //! doc 29 P2-E; 0644 before).
+//!
+//! 加密备份：数据库一致性快照，加上服务器密钥、TLS 文件、配置和发布清单
+//! （不含安装包），打包后用 age 公钥加密。解密私钥不在服务器上，备份被偷也
+//! 打不开。明文只出现在 0700 的临时目录里，任何退出路径都会清掉。
 
 use crate::database::Database;
 use hbb_common::{bail, log, ResultType};
@@ -247,6 +253,8 @@ fn old(e: &std::fs::DirEntry) -> bool {
 }
 
 /// Makes one backup; returns its path.
+///
+/// 生成一份备份并返回路径。先核对收件公钥和 age 程序，任何一步失败都不留半成品。
 pub async fn run(db: &Database, o: &Opts) -> ResultType<PathBuf> {
     let n_rcpt = check_recipients(&o.recipients)?;
     if !o.age.is_file() {

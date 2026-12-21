@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk nu criptează acest tunel: celălalt dispozitiv are o versiune mai veche sau v-ați conectat prin adresă IP fără criptare."),
         ("qrd_cm_send_message", "Trimite un mesaj…"),
         ("qrd_cm_show_window", "Afișează fereastra de conexiune"),
-        ("qrd_cm_grant_refused", "Cealaltă parte folosește mouse-ul sau tastatura, așa că permisiunea nu a fost activată. Activați-o aici."),
         ("Sharing was stopped manually on the remote device", "Partajarea a fost oprită manual pe dispozitivul la distanță"),
         ("Remote terminal is not supported by the remote side", "Dispozitivul la distanță nu acceptă terminalul la distanță"),
         ("Updated successfully!", "Actualizat cu succes!"),
+        ("qrd_port_map", "Deschide automat un port în router"),
+        ("qrd_port_map_tip", "Cere routerului (UPnP, NAT-PMP sau PCP) un port UDP cât timp este folosită o conexiune directă, apoi îl închide."),
+        ("qrd_udp_ports", "Porturi UDP redirecționate"),
+        ("qrd_udp_ports_tip", "Porturi UDP redirecționate în router către acest dispozitiv, de exemplu 41130 sau 41130-41133. Fiecare conexiune directă folosește unul."),
+        ("qrd_udp_ports_bad", "Introduceți un port sau un interval de la 1024 la 65535, cel mult 64 de porturi."),
     ].iter().cloned().collect();
 }

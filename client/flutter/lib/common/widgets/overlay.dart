@@ -591,49 +591,48 @@ class QualityMonitor extends StatelessWidget {
                   .show
               ? const SizedBox.shrink()
               : Container(
-                      constraints: BoxConstraints(maxWidth: 200),
-                      padding: const EdgeInsets.all(8),
-                      color: MyTheme.canvasColor.withAlpha(150),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _row("Speed", qualityMonitorModel.data.speed ?? '-'),
-                          _row("FPS", qualityMonitorModel.data.fps ?? '-'),
-                          // let delay be 0 if fps is 0
-                          _row(
-                              "Delay",
-                              "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
-                              rightColor: Colors.green),
-                          _row("Target Bitrate",
-                              "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
-                          _row("Codec",
-                              qualityMonitorModel.data.codecFormat ?? '-'),
-                          _row(
-                              "Chroma", qualityMonitorModel.data.chroma ?? '-'),
-                          // 1.9 b107: what is actually transmitted; smaller than
-                          // the display while the host lowers its capture.
-                          _row(translate("qrd_frame_size"),
-                              qualityMonitorModel.frameSizeText()),
-                          // LOCAL FORK: direct vs relayed. Green for direct, orange
-                          // for relayed -- the latter is not an error, but it costs
-                          // latency and server bandwidth, so it is worth noticing.
-                          // Grey '-' while still connecting: at that point nobody
-                          // knows yet, and guessing "No" would be a lie.
-                          _row(
-                              "P2P",
-                              qualityMonitorModel.direct == null
-                                  ? '-'
-                                  : (qualityMonitorModel.direct!
-                                      ? translate('qrd_yes')
-                                      : translate('qrd_no')),
-                              rightColor: qualityMonitorModel.direct == null
-                                  ? null
-                                  : (qualityMonitorModel.direct!
-                                      ? Colors.green
-                                      : Colors.orange)),
-                        ],
-                      ),
-                    )));
+                  constraints: BoxConstraints(maxWidth: 200),
+                  padding: const EdgeInsets.all(8),
+                  color: MyTheme.canvasColor.withAlpha(150),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _row("Speed", qualityMonitorModel.data.speed ?? '-'),
+                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
+                      // let delay be 0 if fps is 0
+                      _row(
+                          "Delay",
+                          "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
+                          rightColor: Colors.green),
+                      _row("Target Bitrate",
+                          "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
+                      _row(
+                          "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
+                      _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
+                      // 1.9 b107: what is actually transmitted; smaller than
+                      // the display while the host lowers its capture.
+                      _row(translate("qrd_frame_size"),
+                          qualityMonitorModel.frameSizeText()),
+                      // LOCAL FORK: direct vs relayed. Green for direct, orange
+                      // for relayed -- the latter is not an error, but it costs
+                      // latency and server bandwidth, so it is worth noticing.
+                      // Grey '-' while still connecting: at that point nobody
+                      // knows yet, and guessing "No" would be a lie.
+                      _row(
+                          "P2P",
+                          qualityMonitorModel.direct == null
+                              ? '-'
+                              : (qualityMonitorModel.direct!
+                                  ? translate('qrd_yes')
+                                  : translate('qrd_no')),
+                          rightColor: qualityMonitorModel.direct == null
+                              ? null
+                              : (qualityMonitorModel.direct!
+                                  ? Colors.green
+                                  : Colors.orange)),
+                    ],
+                  ),
+                )));
 }
 
 Color qrdQualityColor(QrdQualityLevel l) => switch (l) {

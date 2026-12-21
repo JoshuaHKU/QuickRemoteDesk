@@ -1,5 +1,11 @@
 //! Linux restart (doc 36 §5.2). The plain restart only: no auth-restart exists here, a
 //! LUKS machine stops at its passphrase prompt (reported to the controller, which warns).
+//!
+//! Linux 重启。只有普通重启，没有认证重启；使用 LUKS 的机器会停在口令提示处并离线（已告知控制
+//! 端，由它提醒用户）。
+//!
+//! 重启和阻止睡眠都由 root 服务执行，只接受受保护的 `_service` 通道上已核对过身份的请求。服务不
+//! 可用时重启失败并报错；阻止睡眠失败只记日志，会话照常进行，但机器可能中途休眠。
 
 use hbb_common::{log, ResultType};
 use std::{process::Command, time::Duration};
@@ -22,6 +28,8 @@ pub async fn linux_reboot() -> ResultType<Result<(), String>> {
 }
 
 /// Root side: `systemctl reboot` 1.5 s from now, after the answer went out.
+///
+/// root 一侧：1.5 秒后执行 `systemctl reboot`，先让应答发出去。调用者必须已核对过请求方。
 pub fn linux_reboot_as_root() -> Result<(), String> {
     if !crate::platform::is_root() {
         return Err("not root".to_owned());
@@ -57,6 +65,9 @@ pub fn linux_luks() -> bool {
 /// inhibit outside a session ("sleep" asks for admin auth), which gsd-power ignores.
 /// So the root service holds the sleep block, for as long as this IPC connection
 /// stays open: a crashed `--server` releases it with the socket.
+///
+/// 远程会话期间阻止系统睡眠。用户的 `--server` 在会话之外无权阻止睡眠，因此由 root 服务代持，持
+/// 续到这条 IPC 连接关闭；`--server` 崩溃时套接字关闭，阻止随之解除。
 pub struct SleepBlock(Option<std::sync::mpsc::Sender<()>>);
 
 impl SleepBlock {

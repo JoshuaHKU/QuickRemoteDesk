@@ -24,6 +24,18 @@
 //! LAN discovery answers carry `{"qrd_lan":1,"port":N,"fp":"<16 hex>"}` in
 //! `PeerDiscovery.misc`. That is unsigned UDP: it only picks the port and is
 //! shown; trust comes from the pin store alone.
+//!
+//! 文档 30 阶段 0 + 1：没有服务端也能用的局域网模式，以及加密的局域网通道。
+//!
+//! 被控端在自己的 TCP 端口上监听，握手与经服务端的会话相同，差别有两处：
+//! * 没有服务端作证，设备公钥放在 `SignedId.qrd_device_pk` 里。第一次由用户比对
+//!   指纹后固定下来（TOFU），以后同一个设备 ID 换了公钥就拒绝；
+//! * 密码证明绑定本次握手（`bound_h2`）。中间人两头各建一条加密连接时，两次握手
+//!   不同，他转发的证明验不过。
+//!
+//! 局域网发现的应答是没有签名的 UDP，谁都能伪造：只用来取端口和显示，信任只来自
+//! 固定下来的公钥。明文直连端口（21118）不变，只在加密端口没有回应时才退到那里，
+//! 并且要先提示用户。
 
 use hbb_common::{
     anyhow::anyhow,
@@ -118,6 +130,9 @@ pub fn lan_port() -> u16 {
 
 /// H(handshake): the `SignedId` frame the controlled side sent and the
 /// `PublicKey` frame the controller answered, exactly as on the wire.
+///
+/// 对握手的两帧（被控端的 `SignedId`、控制端的 `PublicKey`）求散列。两帧都必须是线上
+/// 的原始字节，重新编码过的不行；每帧前面加长度，边界不会混淆。
 pub fn transcript_hash(signed_id_frame: &[u8], public_key_frame: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"QRD1H");
@@ -129,6 +144,8 @@ pub fn transcript_hash(signed_id_frame: &[u8], public_key_frame: &[u8]) -> [u8; 
 }
 
 /// h2' = sha256("QRD1B" ‖ h1 ‖ challenge ‖ H(handshake)) (doc 30 §2.2 E2).
+///
+/// 绑定到本次握手的密码证明。中间人两头的握手不同，拿到一头的证明在另一头无效。
 pub fn bound_h2(h1: &[u8], challenge: &[u8], bind: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"QRD1B");
@@ -171,6 +188,9 @@ pub struct Pin {
 }
 
 /// What the pin store says about a key a device presented.
+///
+/// 公钥与固定记录比对的结果。`New` 要先由用户比对指纹，`Changed` 一律拒绝，直到用户
+/// 自己“忘记”这台设备（可能是重装，也可能有中间人）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinCheck {
     /// Pinned: go on.
@@ -207,6 +227,9 @@ fn pins_path() -> PathBuf {
 
 impl PinStore {
     /// Reads `path`; a missing or unreadable file is empty.
+    ///
+    /// 文件缺失或损坏时当作空表：已固定的设备会重新变成 `New`，要再比对一次指纹，
+    /// 不会因此被直接信任。
     pub fn load_from(path: &Path) -> Self {
         let mut s = std::fs::read(path)
             .ok()
@@ -250,6 +273,8 @@ impl PinStore {
     }
 
     /// Read, change and write the store under one lock.
+    ///
+    /// 读、改、写在同一把锁内完成，并发的固定 / 忘记不会互相覆盖。
     fn update<R>(f: impl FnOnce(&mut PinStore) -> R) -> R {
         let _l = PINS_LOCK.lock().unwrap();
         let path = pins_path();
@@ -263,6 +288,8 @@ impl PinStore {
 
     /// Known when this key is pinned; Changed when another key is pinned
     /// under the same device ID; else New.
+    ///
+    /// 公钥已固定为 `Known`；同一设备 ID 下固定的是别的公钥为 `Changed`；其余为 `New`。
     pub fn check(&self, pk: &[u8], id: &str) -> PinCheck {
         let fp = fp_hex(pk);
         if self.pins.contains_key(&fp) {
@@ -279,6 +306,8 @@ impl PinStore {
     }
 
     /// Pins `pk` (or refreshes its address and time).
+    ///
+    /// 固定公钥 `pk`；已固定的只更新地址和时间。
     pub fn pin(&mut self, pk: &[u8], id: &str, name: &str, addr: &str, now: u64) {
         let e = self.pins.entry(fp_hex(pk)).or_insert_with(|| Pin {
             first: now,
@@ -414,6 +443,8 @@ pub fn own_misc() -> String {
 /// Parses `PeerDiscovery.misc`. Anything else than our object (old
 /// versions send nothing; a forged answer may send anything) is `None`; an
 /// odd fingerprint is dropped, not the port.
+///
+/// 输入来自没有签名的 UDP，不可信：格式不对就当没有，指纹不对只丢指纹、保留端口。
 pub fn parse_misc(s: &str) -> Option<LanCap> {
     if s.is_empty() || s.len() > 512 {
         return None;
@@ -461,6 +492,8 @@ pub fn target_of(peer: &config::DiscoveryPeer) -> String {
 /// Server mode, a connection by ID failed: the device's LAN address when it
 /// is in the discovery cache and announced the encrypted port (the session
 /// window then offers to connect over LAN; never automatic).
+///
+/// 按 ID 连接失败时，给出这台设备的局域网地址供界面提示。只是建议，绝不自动改连。
 pub fn offer_for(id: &str) -> Option<String> {
     if id.is_empty() || crate::common::is_direct_ip_access(id) || lan_mode() {
         return None;
@@ -582,6 +615,13 @@ pub async fn connect_secure(addr: &str, connect_ms: u64) -> ResultType<Probe> {
 
 /// The controller's half on a connected stream; `None` when the other side
 /// is a plaintext server.
+///
+/// The key check is only reported here, in `LanSession::check`: the caller must not send
+/// a login before it has dealt with `New` (ask the user) and `Changed` (refuse).
+///
+/// 控制端的一半握手。对方是明文服务端时返回 `None`。这里只报告公钥比对结果
+/// （`LanSession::check`），不替调用方做决定：`New` 要先问用户，`Changed` 要拒绝，
+/// 处理完之前不能发登录请求。
 pub async fn client_handshake(conn: &mut Stream, addr: &str) -> ResultType<Option<LanSession>> {
     let frame = match timeout(READ_TIMEOUT, conn.next()).await? {
         Some(r) => r?,
@@ -636,6 +676,8 @@ fn to32(b: &[u8]) -> Option<[u8; 32]> {
 
 /// Server mode: the ID a pinned key belongs to differs from what the server
 /// vouches for (a log line, doc 30 §3.1; the server's word decides).
+///
+/// 只写日志：服务端模式下以服务端给出的公钥为准。
 pub fn note_server_key(id: &str, pk: &[u8]) {
     let s = PinStore::load();
     if let PinCheck::Changed { old_fp } = s.check(pk, id) {
@@ -651,6 +693,8 @@ pub fn note_server_key(id: &str, pk: &[u8]) {
 /// The controlled side's half of the handshake: sends `SignedId` with the
 /// device key, requires an encrypted answer (no plaintext fallback on this
 /// port) and returns H(handshake).
+///
+/// 被控端的一半握手。这个端口没有明文退路：对方不加密就报错断开。
 pub async fn server_handshake(
     stream: &mut Stream,
     sk: &[u8],
@@ -702,6 +746,12 @@ pub async fn server_handshake(
 
 /// The encrypted LAN listener (a variant of `direct_server`): runs while
 /// [`listener_enabled`], follows port changes.
+///
+/// At most `MAX_HANDSHAKES` run at once; further connections are dropped before any key is
+/// generated for them. A slot is given back when its handshake ends, either way.
+///
+/// 加密局域网监听：跟随开关和端口变化。同时最多处理 `MAX_HANDSHAKES` 个握手，多出的
+/// 直接断开，不为它们生成密钥；握手无论成败，结束时都归还名额。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub async fn listen_loop(server: crate::server::ServerPtr) {
     use hbb_common::tokio;

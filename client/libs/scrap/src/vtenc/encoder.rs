@@ -5,6 +5,9 @@
 //! with Annex-B H265 payloads, same bitrate maths as the hwcodec path so image
 //! quality at a given "quality" setting is comparable. The only difference is
 //! that the pixels never come back to the CPU.
+//!
+//! 把 IOSurface 直接交给 VTCompressionSession 编码，像素不回到 CPU。对其余部分来说没有变化：同样
+//! 的 `VideoFrame`，码率算法也与 hwcodec 一致，相同质量设置下画质可比。
 
 use crate::codec::{base_bitrate, EncoderApi, EncoderCfg};
 use crate::vtenc::{annexb, bitstream};
@@ -272,10 +275,17 @@ extern "C" {
 /// stalls. `DataRateLimits` is a hard cap that VideoToolbox enforces by raising
 /// the quantizer (and dropping frames if it must). Best effort: logged if the
 /// encoder refuses it.
+///
+/// `AverageBitRate` 只是目标，实测峰值可达两倍多，窄带线路会因此丢包和卡顿；`DataRateLimits` 才是
+/// 硬上限。编码器拒绝时只写日志，继续用平均码率。
 fn set_rate_limit(session: &CompressionSession, bitrate_kbps: u32) -> bool {
     use videotoolbox::ffi;
     let bytes: i64 = rate_limit_bytes(bitrate_kbps);
     let secs: f64 = RATE_WINDOW_S;
+    // SAFETY: `bytes` and `secs` match the number types named and are copied by CFNumberCreate; the
+    // array holds its own references to the numbers, so all three are released here, once each.
+    // SAFETY：`bytes`、`secs` 与所写的数值类型一致，并由 CFNumberCreate 复制；数组自己持有数字的
+    // 引用，所以三个对象都在这里各释放一次。
     let r = unsafe {
         let n_bytes = ffi::CFNumberCreate(
             ffi::kCFAllocatorDefault,

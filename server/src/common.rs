@@ -1,3 +1,10 @@
+//! Shared by the ID server, the relay and the command line: reading settings
+//! (arguments, environment, configuration file), the server key pair and small
+//! helpers.
+//!
+//! ID 服务器、中继和命令行共用：读取设置（参数、环境变量、配置文件）、服务器密钥对，
+//! 以及一些小工具。
+
 use clap::App;
 use hbb_common::{
     anyhow::{Context, Result},

@@ -80,7 +80,7 @@ pub fn change_resolution(name: &str, width: usize, height: usize) -> ResultType<
 // Android
 #[cfg(target_os = "android")]
 pub fn get_active_username() -> String {
-    // TODO
+    // TODO: look up the real user name; a fixed placeholder for now.
     "android".into()
 }
 

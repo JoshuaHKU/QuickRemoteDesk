@@ -1,3 +1,17 @@
+//! The SQLite database: connection pool, schema steps, and the queries on
+//! devices, accounts and tokens.
+//!
+//! One file, WAL mode, shared by the service and `QRDesk-utils`. The schema only
+//! moves forward, one numbered step at a time, and a copy is made first. Checks
+//! that must hold together with a write (the last admin, a token's two halves)
+//! run inside the same `BEGIN IMMEDIATE` transaction. Tokens are stored as
+//! hashes, passwords as Argon2id strings.
+//!
+//! SQLite 数据库：连接池、表结构升级，以及设备、账号、令牌的查询。
+//! 只有一个文件，WAL 模式，服务和 `QRDesk-utils` 共用。表结构只能一步步向前升级，升级前
+//! 先留一份副本。必须与写入同时成立的检查（例如最后一个管理员）放在同一个
+//! `BEGIN IMMEDIATE` 事务里。令牌只存散列，密码只存 Argon2id 结果。
+
 use async_trait::async_trait;
 use hbb_common::{bail, log, tokio, ResultType};
 use sodiumoxide::crypto::hash::sha256;
@@ -314,6 +328,9 @@ impl Database {
     /// `MIGRATION_BACKUPS_KEPT`. A failed copy stops the migration (and so
     /// the start): an operator would rather free some disk than lose the way
     /// back to the older binary.
+    ///
+    /// 升级表结构前先做一致性快照。快照失败就停止升级（服务也不启动）：
+    /// 腾出磁盘空间，总好过失去退回旧版本的机会。
     async fn backup_before_migration(&self, file: &std::path::Path) -> ResultType<()> {
         let current = {
             let mut c = self.conn().await?;
@@ -368,6 +385,10 @@ impl Database {
     ///
     /// A later schema change adds a step to `apply_step` and bumps
     /// `SCHEMA_VERSION`; it never edits the baseline tables in place.
+    ///
+    /// 建表和逐级升级，可重复执行，服务运行时用命令行执行也安全。每一步各用一个
+    /// 事务并记下版本号，两个进程不会重复执行。以后改表结构只能新增一步，
+    /// 不能回头改基线表。
     pub async fn migrate(&self) -> ResultType<i64> {
         self.create_tables().await?;
         crate::qrd::migrate(self).await?;
@@ -729,6 +750,8 @@ impl Database {
     /// Changing a password drops every token for that user: a password change is
     /// how you evict a device you no longer trust, so leaving old sessions alive
     /// would defeat the point. One transaction, both token kinds.
+    ///
+    /// 改密码会同时作废该用户的全部令牌（两类都删，同一事务）：改密码就是为了踢掉不再信任的设备。
     pub async fn set_user_password(&self, guid: &[u8], password_hash: &str) -> ResultType<()> {
         let guid = guid.to_vec();
         let hash = password_hash.to_owned();
@@ -760,6 +783,9 @@ impl Database {
     /// legacy 1.8.0: disabling also deletes the account's tokens in the same
     /// transaction, so a disabled account is signed out everywhere at once and
     /// re-enabling requires a fresh login.
+    ///
+    /// 停用账号时同一事务删除其令牌，立即在所有地方退出；重新启用后要重新登录。带 `keep` 时，同
+    /// 一事务内拒绝停用最后一个可用的管理员。
     pub async fn set_user_status(&self, name: &str, status: i64) -> ResultType<bool> {
         self.set_user_status_tx(name, status, false).await
     }
@@ -834,12 +860,16 @@ impl Database {
 
     /// `set_user_admin`, but demoting the last enabled admin fails with
     /// [`LastAdmin`] (checked in the same transaction).
+    ///
+    /// 取消最后一个启用的管理员会失败；检查和修改在同一个事务里，并发也绕不过。
     pub async fn set_user_admin_keep_admin(&self, guid: &[u8], on: bool) -> ResultType<()> {
         self.set_user_admin_tx(guid, on, true).await
     }
 
     /// Shared body of `set_user_admin*`: one transaction; with `keep`, refuses
     /// to demote the last enabled admin.
+    ///
+    /// 同一事务内修改；带 `keep` 时拒绝取消最后一个可用管理员的权限。
     async fn set_user_admin_tx(&self, guid: &[u8], on: bool, keep: bool) -> ResultType<()> {
         let guid = guid.to_vec();
         self.with_conn_detached(move |mut c| async move {
@@ -871,6 +901,8 @@ impl Database {
 
     /// `delete_user`, but deleting the last enabled admin fails with
     /// [`LastAdmin`] (checked in the same transaction).
+    ///
+    /// 不允许删除最后一个启用的管理员，检查和删除在同一个事务里。
     pub async fn delete_user_keep_admin(&self, guid: &[u8]) -> ResultType<u64> {
         self.delete_user_tx(guid, true).await
     }
@@ -878,6 +910,8 @@ impl Database {
     /// Shared body of `delete_user*`: unbinds the user's devices, drops its
     /// tokens and the user row in one transaction; with `keep`, refuses to delete
     /// the last enabled admin.
+    ///
+    /// 同一事务内解绑设备、删除令牌和账号；带 `keep` 时拒绝删除最后一个可用的管理员。
     async fn delete_user_tx(&self, guid: &[u8], keep: bool) -> ResultType<u64> {
         let guid = guid.to_vec();
         self.with_conn_detached(move |mut c| async move {
@@ -933,6 +967,8 @@ impl Database {
     // backup holds nothing a client could present.
 
     /// Stores sha256(`token`) for a new login; the token itself is never stored.
+    ///
+    /// 登录令牌只存 sha256，原文从不入库。
     pub async fn insert_token(
         &self,
         token: &str,
@@ -974,6 +1010,9 @@ impl Database {
     /// `Expired` is reported only for a token that exists, is of an accepted
     /// kind and belongs to an enabled account: the device-binding rules keep the
     /// binding for those and clear it for everything else.
+    ///
+    /// 查令牌。过期、账号已停用、或类型不被调用者接受的令牌都在查询里拒绝，清理未跑也不会放行。
+    /// 只有令牌存在、类型相符且账号可用时才报 `Expired`。
     pub async fn lookup_token(&self, token: &str, kinds: &[TokenKind]) -> ResultType<TokenLookup> {
         if token.is_empty() || kinds.is_empty() {
             return Ok(TokenLookup::Invalid);
@@ -1010,6 +1049,9 @@ impl Database {
     /// One-time signalling proofs: live rdv rows of enabled accounts whose stored hash starts
     /// with `kid` (16 hex chars), with that hash. Normally one row; the proof's
     /// mac decides between collisions.
+    ///
+    /// 信令一次性证明用：散列以 `kid` 开头、账号可用的有效 rdv 记录。通常只有一条，有重复时由证
+    /// 明的校验码判定。
     pub async fn rdv_rows_by_kid(&self, kid: &str) -> ResultType<Vec<(String, User)>> {
         if kid.len() != 16 || !kid.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(Vec::new());
@@ -1040,6 +1082,8 @@ impl Database {
     }
 
     /// The account behind a valid, unexpired token of one of `kinds`.
+    ///
+    /// 有效、未过期且类型相符的令牌对应的账号。
     pub async fn user_by_token(
         &self,
         token: &str,
@@ -1055,6 +1099,9 @@ impl Database {
     /// an api token logs out: an rdv token travels in plaintext
     /// signalling, and capturing one must not let anyone sign the user out.
     /// Returns whether anything was deleted.
+    ///
+    /// 退出登录：删除所给令牌及同次登录的另一枚。只有 api 令牌能退出；rdv 令牌在明文信令里传输，
+    /// 被截获也不能让别人把用户登出。
     pub async fn delete_token(&self, token: &str) -> ResultType<bool> {
         let h = token_hash(token);
         self.with_conn_detached(move |mut c| async move {
@@ -1080,6 +1127,8 @@ impl Database {
     }
 
     /// One login's two tokens, in one transaction (both or neither).
+    ///
+    /// 一次登录的两枚令牌在同一事务写入，要么都有要么都没有。
     pub async fn insert_login(
         &self,
         api: &str,
@@ -1139,6 +1188,8 @@ impl Database {
 
     /// `token list [name]`. Only an 8-character prefix of the stored hash is
     /// shown: enough to name a login for `token revoke`, useless as a credential.
+    ///
+    /// 只显示散列的前 8 位：够 `token revoke` 指定某次登录，不能当凭据用。
     pub async fn list_tokens(&self, user_guid: Option<&[u8]>) -> ResultType<Vec<TokenInfo>> {
         let guid = user_guid.map(|g| g.to_vec());
         self.with_conn(|mut c| async move {
@@ -1190,6 +1241,8 @@ impl Database {
 
     /// `token revoke`. A prefix must name exactly one login; it revokes both
     /// tokens of that login. Returns the number of rows deleted.
+    ///
+    /// 前缀必须只对应一次登录，撤销该次登录的两枚令牌；返回删除的行数。
     pub async fn revoke_tokens(&self, sel: TokenSelector) -> ResultType<u64> {
         self.with_conn_detached(move |mut c| async move {
             sqlx::query("begin immediate").execute(c.deref_mut()).await?;
@@ -1287,6 +1340,9 @@ impl Database {
     /// The enabled admin a console session belongs to, sliding its idle
     /// deadline. `None` for unknown, expired (either bound), revoked, other
     /// kinds, disabled accounts and accounts that are no longer admin.
+    ///
+    /// 管理台会话对应的可用管理员，并顺延空闲期限。未知、过期（两种期限任一）、已撤销、类型不符、
+    /// 账号停用或已不是管理员，一律返回 `None`。
     pub async fn web_session_user(&self, token: &str) -> ResultType<Option<User>> {
         if token.is_empty() {
             return Ok(None);
@@ -1435,6 +1491,8 @@ pub fn valid_token_prefix(p: &str) -> bool {
 }
 
 /// What `user_token.token` holds: lowercase hex sha256 of the token.
+///
+/// 数据库只存令牌的 sha256，数据库外泄时拿不到可用的令牌。
 pub fn token_hash(token: &str) -> String {
     sha256::hash(token.as_bytes())
         .0
@@ -1488,6 +1546,8 @@ pub const MIGRATION_BACKUPS_KEPT: usize = 3;
 
 /// Delete all but the newest `MIGRATION_BACKUPS_KEPT` `<name>.pre-v*.bak`
 /// files beside `file`, judged by modification time.
+///
+/// 只留最新的 `MIGRATION_BACKUPS_KEPT` 份升级前备份，按修改时间判断。
 fn prune_migration_backups(file: &std::path::Path, name: &str) {
     let dir = match file.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
@@ -1523,6 +1583,9 @@ fn prune_migration_backups(file: &std::path::Path, name: &str) {
 
 /// Schema steps after the v1 baseline: add `n => { ... }` here and bump
 /// `SCHEMA_VERSION`. Each runs once, inside the caller's transaction.
+///
+/// v1 之后的数据库升级步骤：在此加 `n => {…}` 并提高 `SCHEMA_VERSION`。每步只跑一次，在调用者的
+/// 事务内。
 async fn apply_step(c: &mut DbConn, v: i64) -> Result<(), SqlxError> {
     match v {
         2 => {

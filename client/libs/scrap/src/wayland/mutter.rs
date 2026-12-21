@@ -17,6 +17,13 @@
 //!
 //! The portal stays as the fallback: when Mutter's interfaces are not on the bus (another
 //! desktop, or a future GNOME that closes them), or when `QRD_WAYLAND_PORTAL=1` is set.
+//!
+//! GNOME 上直接用 Mutter 自己的 D-Bus 接口采集和输入，不经过 xdg-desktop-portal：同一用户的
+//! 会话总线上的程序都可以用，没有共享确认框。桌面一个显示器都没有时，录制一个临时的虚拟
+//! 显示器，会话结束就由 Mutter 删除。
+//!
+//! 这样建出来的会话做成与 portal 会话相同的样子，其余代码不必区分。Mutter 的接口不在总线上，
+//! 或设了 `QRD_WAYLAND_PORTAL=1` 时，仍走 portal。
 
 use super::pipewire::{MutterTarget, PwStreamInfo};
 use dbus::{
@@ -77,6 +84,8 @@ lazy_static::lazy_static! {
 /// The virtual monitor for a controller whose main display is `w` x `h` points at `scale`
 /// (`ClientDisplayInfo`): its pixel size, landscape, even, within the limits, and the scale
 /// to give it. None when the controller sent no size.
+///
+/// 根据控制端主显示器的大小算出虚拟显示器的像素尺寸和缩放；数值来自对方，限制在允许范围内。
 pub fn virtual_target_from(w: i32, h: i32, scale: f64) -> Option<((usize, usize), f64)> {
     if w <= 0 || h <= 0 {
         return None;
@@ -114,6 +123,9 @@ static RESIZE_PENDING: AtomicBool = AtomicBool::new(false);
 /// from its consumer. Returns false when there is no such monitor (the caller goes on with
 /// the normal resolution change). The scale keeps the controller's, but not so far that the
 /// desktop gets narrower than 1920 logical pixels (a 1920x1080 choice gets scale 1).
+///
+/// 虚拟显示器的大小只在创建时确定一次，所以换尺寸要重建会话。返回 false 表示没有我们的虚拟
+/// 显示器，调用方按普通的分辨率切换处理。
 pub fn request_virtual_resize(w: usize, h: usize) -> bool {
     if !VIRTUAL_ACTIVE.load(Ordering::SeqCst) {
         return false;
@@ -210,6 +222,8 @@ lazy_static::lazy_static! {
 }
 
 /// Makes every capture start again; the pending size is applied once the old ones are gone.
+///
+/// 让所有采集重新开始；等旧的都结束后才应用新尺寸。
 fn request_restart() {
     RESIZE_PENDING.store(true, Ordering::SeqCst);
     RESTARTS.fetch_add(1, Ordering::SeqCst);
@@ -230,6 +244,8 @@ pub fn restart_requested(display: usize, seen: u64) -> bool {
 }
 
 /// True for one caller per resize: it ends the session and calls `apply_pending_mode`.
+///
+/// 每次改尺寸只有一个调用方得到 true，由它结束会话并调用 `apply_pending_mode`。
 pub fn take_resize_request() -> bool {
     RESIZE_PENDING.swap(false, Ordering::SeqCst)
 }
@@ -243,6 +259,8 @@ pub fn take_resize_announce(display: usize) -> bool {
 
 /// End a Mutter RemoteDesktop session now (its ScreenCast session and virtual monitor go with
 /// it). Other holders of the connection (input) would otherwise keep it alive.
+///
+/// 立即结束会话，虚拟显示器随之消失。只丢掉自己的引用不够：输入那边还拿着同一个连接。
 pub fn stop_session(conn: &SyncConnection, session: &Path) {
     if !is_mutter_session(session) {
         return;
@@ -300,6 +318,9 @@ pub(super) fn pick_scale(supported: &[f64], want: f64) -> Option<f64> {
 /// lasts as long as the monitor. Then read back the scale it really has for the pointer: a
 /// new virtual monitor is `Meta-0` again and Mutter may hand it the scale the previous one was
 /// given, so even a wanted scale of 1 is set and checked. Runs on its own thread.
+///
+/// 虚拟显示器出现后设置缩放，再读回实际值供指针换算；新建的虚拟显示器可能沿用上一个的缩放，
+/// 所以要的是 1 也照样设置并核对。在单独的线程上运行。
 fn apply_virtual_scale(node: u32, px: (usize, usize), scale: f64) {
     let r = std::thread::Builder::new()
         .name("qrd-mutter-scale".into())
@@ -415,6 +436,8 @@ fn try_apply_scale(conn: &SyncConnection, px: (usize, usize), want: f64) -> Resu
 /// Whether captures and input should go to Mutter directly: both interfaces have an owner on
 /// the session bus of this process. A positive answer is kept for the process; a negative one
 /// is asked again after a while (gnome-shell may come up after the server).
+///
+/// 是否直接用 Mutter。肯定的结论保留到进程结束；否定的过一会儿再问，桌面可能比服务启动得晚。
 pub fn is_available() -> bool {
     let mut lock = AVAILABLE.lock().unwrap();
     match *lock {
@@ -565,6 +588,8 @@ fn pair(params: &PropMap, key: &str) -> Option<(i64, i64)> {
 /// monitor of the desktop, or a virtual monitor when there is none, and start it. Returns the
 /// connection (the session lives as long as it does), the streams, and the RemoteDesktop
 /// session path for input.
+///
+/// 建立并启动会话，录制所有显示器，没有显示器时录制一个虚拟的。会话与返回的连接同寿命。
 pub fn request_session() -> ResultType<(SyncConnection, Vec<PwStreamInfo>, Path<'static>)> {
     let conn = SyncConnection::new_session()?;
     let rd = conn.with_proxy(RD, "/org/gnome/Mutter/RemoteDesktop", TIMEOUT);
@@ -740,6 +765,8 @@ pub(super) fn streams_gone(conn: &SyncConnection, nodes: &[u32]) -> bool {
 
 /// Whether Mutter lets a session be created now; it refuses while the screen is locked
 /// ("Session creation inhibited"). logind's LockedHint may lag behind, so ask Mutter.
+///
+/// 现在能否建立会话：锁屏时 Mutter 会拒绝。logind 的锁屏标记可能滞后，所以直接问 Mutter。
 pub fn can_create_session() -> bool {
     let Ok(conn) = SyncConnection::new_session() else {
         return false;
@@ -751,6 +778,8 @@ pub fn can_create_session() -> bool {
 }
 
 /// What the video service finds when it looks at the session from time to time.
+///
+/// 视频服务定期检查会话时得到的状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
     Alive,
@@ -784,6 +813,9 @@ fn layout_serial(conn: &SyncConnection) -> Option<u32> {
 
 /// Mutter does not say why it ended a session (doc 45, section 6), so everything else that
 /// ends one is ruled out: a lock, a change of the monitors. Asked every few seconds.
+///
+/// Mutter 不说明为什么结束会话，只能逐一排除锁屏和显示器变化；都不是，就当作用户在本机按了
+/// “停止共享”。
 pub(super) fn session_state(conn: &SyncConnection, nodes: &[u32]) -> SessionState {
     // The virtual monitor goes away with the session, which changes the layout by itself.
     let real_monitors = nodes.iter().any(|n| stream_connector(*n).is_some());
@@ -812,6 +844,8 @@ pub(super) fn session_state(conn: &SyncConnection, nodes: &[u32]) -> SessionStat
 }
 
 /// The decision of `session_state`, without D-Bus.
+///
+/// `session_state` 的判断部分，不涉及 D-Bus，可单独测试。
 fn ended_state(can_create: bool, was_locked: bool, layout_changed: bool) -> SessionState {
     if !can_create {
         SessionState::Locked
@@ -872,6 +906,8 @@ pub fn apply_pending_mode() {
 }
 
 /// The last controller is gone: give the monitors back the modes they had.
+///
+/// 最后一个控制端离开后，把显示器恢复到原来的分辨率。
 pub fn restore_modes() {
     if super::mutter_modes::restore() && super::pipewire::is_rdp_session_hold() {
         // Somebody connected meanwhile and captures the size that just went.

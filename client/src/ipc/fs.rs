@@ -611,7 +611,7 @@ pub(crate) fn write_pid(postfix: &str) {
 // - read(2): read bytes via fd
 //   https://man7.org/linux/man-pages/man2/read.2.html
 #[inline]
-fn read_pid_file_secure(path: &Path) -> Option<usize> {
+pub(crate) fn read_pid_file_secure(path: &Path) -> Option<usize> {
     let path_c = CString::new(path.as_os_str().as_bytes().to_vec()).ok()?;
     let flags = hbb_common::libc::O_RDONLY
         | hbb_common::libc::O_CLOEXEC

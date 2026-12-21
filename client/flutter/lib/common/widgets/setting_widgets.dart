@@ -194,8 +194,8 @@ List<Widget> ServerConfigImportExportWidgets(
     // S6b: the backup ID servers travel along (`ids`).
     List<Map<String, String>>? ids;
     try {
-      ids = ServerConfig.fromOptions(jsonDecode(await bind.mainGetOptions()))
-          .ids;
+      ids =
+          ServerConfig.fromOptions(jsonDecode(await bind.mainGetOptions())).ids;
     } catch (_) {}
     final text = ServerConfig(
             idServer: controllers[0].text.trim(),

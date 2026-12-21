@@ -2,7 +2,17 @@
 //!
 //! The tray process polls the connection manager over the `_cm` ipc, once a second: it says
 //! whether its icon can be seen, sends what was clicked and gets the connections back. While the
-//! icon can be seen the window may hide completely; otherwise it stays on the screen as a bar.
+//! icon can be seen there need not be a window; otherwise it stays on the screen as a bar.
+//! The menu only tells who is connected, opens the window and disconnects everybody (doc 57).
+//!
+//! 托盘菜单里的连接信息。
+//!
+//! 托盘进程每秒一次经 `_cm` 通道询问连接管理：报告自己的图标是否看得到，传送菜单里的点击，取回
+//! 连接列表。图标看得到时不必有窗口，否则窗口以小条形式留在屏幕上。菜单只显示谁连着、打开窗口、
+//! 断开所有连接，不能放行任何人。
+//!
+//! 连接管理超过 3 秒没有托盘的消息，就当作图标看不到，因此托盘崩溃后仍会显示窗口：远程连接始终
+//! 有可见的提示。
 
 use crate::{
     client::translate,
@@ -24,26 +34,15 @@ use std::{
 const POLL: Duration = Duration::from_secs(1);
 /// Without word from the tray for this long, its icon does not count.
 const TRAY_EXPIRY: Duration = Duration::from_secs(3);
-/// The controller used the mouse or keyboard this recently: the click may be its own.
-const REMOTE_INPUT: Duration = Duration::from_secs(2);
+/// This many connections are listed, the others only counted.
+const MAX_LISTED: usize = 3;
 
-/// What was clicked in the tray menu; `id` is the connection.
+/// What was clicked in the tray menu.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "t")]
 pub enum Cmd {
-    Permission {
-        id: i32,
-        name: String,
-        enabled: bool,
-    },
-    Close {
-        id: i32,
-    },
     CloseAll,
     Show,
-    Chat {
-        id: i32,
-    },
 }
 
 /// Tray -> connection manager.
@@ -66,13 +65,11 @@ pub struct Item {
     pub auth_kind: String,
     /// `qrd_cm::ACT_*`
     pub activity: u8,
-    pub permissions: Vec<(String, bool)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct State {
     pub items: Vec<Item>,
-    pub can_change: bool,
 }
 
 // ---- connection manager side ----
@@ -83,6 +80,8 @@ lazy_static::lazy_static! {
 }
 
 /// What the window goes by: "visible", "alive" (the icon cannot be seen) or "".
+///
+/// 窗口依据的托盘状态："visible"、"alive"（托盘在运行但图标看不到）或 ""（没有托盘）。
 pub fn tray_status() -> &'static str {
     match *TRAY.lock().unwrap() {
         Some((t, visible)) if t.elapsed() < TRAY_EXPIRY => {
@@ -97,6 +96,8 @@ pub fn tray_status() -> &'static str {
 }
 
 /// The tray reports with every poll whether its icon can be seen; see `TRAY_EXPIRY`.
+///
+/// 托盘每次询问都会报告图标是否看得到，见 `TRAY_EXPIRY`。
 pub fn note_tray(visible: bool) {
     *TRAY.lock().unwrap() = Some((Instant::now(), visible));
 }
@@ -128,16 +129,6 @@ pub fn activity(id: i32) -> u8 {
             Some(t) if t.elapsed() < Duration::from_secs(expiry) => r | kind,
             _ => r,
         }
-    })
-}
-
-/// Whether any controller used its mouse or keyboard just now.
-pub fn remote_input_now() -> bool {
-    let input = qrd_cm::ACT_MOUSE | qrd_cm::ACT_KEYBOARD;
-    ACTIVITY.lock().unwrap().values().any(|last| {
-        last.iter().enumerate().any(|(bit, t)| {
-            input & (1 << bit) != 0 && t.map_or(false, |t| t.elapsed() < REMOTE_INPUT)
-        })
     })
 }
 
@@ -176,6 +167,9 @@ impl Link {
 
 /// Body of the tray's link thread: tells the connection window whether the icon can be seen,
 /// passes clicks on and keeps `state` current.
+///
+/// 托盘通信线程的主体：告诉连接管理图标是否看得到，传送点击，更新 `state`。偶尔超时保留原显示，
+/// 连续三次没有回应才当作已消失，并丢弃这期间的点击。
 #[tokio::main(flavor = "current_thread")]
 async fn poll(
     state: Arc<Mutex<State>>,
@@ -375,20 +369,6 @@ pub fn status(i: &Item) -> String {
     parts.join(" · ")
 }
 
-pub fn permission_label(name: &str) -> String {
-    t(match name {
-        "keyboard" => "Enable keyboard/mouse",
-        "clipboard" => "Enable clipboard",
-        "audio" => "Enable audio",
-        "file" => "Enable file copy and paste",
-        "restart" => "Enable remote restart",
-        "recording" => "Enable recording session",
-        "block_input" => "Enable blocking user input",
-        "privacy_mode" => "Enable privacy mode",
-        other => other,
-    })
-}
-
 /// The icon while somebody is connected: a dot in the corner. `template` icons (macOS) have
 /// only their shape, so there the dot is cut free from the picture.
 pub fn connected_icon(rgba: &[u8], w: u32, h: u32, template: bool) -> Vec<u8> {
@@ -421,35 +401,22 @@ pub use menu::CmMenu;
 #[cfg(feature = "flutter")]
 mod menu {
     use super::*;
-    use tray_icon::menu::{
-        CheckMenuItem, IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu,
-    };
+    use tray_icon::menu::{IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem};
 
     /// The connections at the top of the tray menu. Main thread only.
     pub struct CmMenu {
         link: Link,
         state: State,
         /// What the items were built from.
-        sig: String,
+        sig: Vec<(i32, String)>,
         items: Vec<Box<dyn IsMenuItem>>,
         status: HashMap<i32, MenuItem>,
-        permissions: Vec<(i32, String, CheckMenuItem)>,
         actions: HashMap<MenuId, Cmd>,
-        /// A permission was clicked: its item shows what was asked for, not what is.
-        recheck: bool,
     }
 
-    /// Everything that changes the items themselves; texts and checks are updated in place.
-    fn signature(s: &State) -> String {
-        let items: Vec<_> = s
-            .items
-            .iter()
-            .map(|i| {
-                let names: Vec<_> = i.permissions.iter().map(|p| p.0.as_str()).collect();
-                (i.id, title(i), i.authorized, names)
-            })
-            .collect();
-        format!("{:?} {}", items, s.can_change)
+    /// Everything that changes the items themselves; the status is updated in place.
+    fn signature(s: &State) -> Vec<(i32, String)> {
+        s.items.iter().map(|i| (i.id, title(i))).collect()
     }
 
     impl CmMenu {
@@ -457,12 +424,10 @@ mod menu {
             Self {
                 link: Link::start(),
                 state: Default::default(),
-                sig: signature(&State::default()),
+                sig: vec![],
                 items: vec![],
                 status: Default::default(),
-                permissions: vec![],
                 actions: Default::default(),
-                recheck: false,
             }
         }
 
@@ -474,19 +439,12 @@ mod menu {
             self.state.items.len()
         }
 
-        /// For the tooltip.
-        pub fn titles(&self) -> Vec<String> {
-            self.state.items.iter().map(title).collect()
-        }
-
         /// Returns whether the connections themselves changed.
         pub fn tick(&mut self, menu: &Menu) -> bool {
             let state = self.link.state();
-            if state == self.state && !self.recheck {
+            if state == self.state {
                 return false;
             }
-            // Once more when the answer to the click is there.
-            self.recheck = self.recheck && state == self.state;
             self.state = state;
             let sig = signature(&self.state);
             let rebuilt = sig != self.sig;
@@ -499,14 +457,6 @@ mod menu {
                     let s = status(i);
                     if m.text() != s {
                         m.set_text(s);
-                    }
-                }
-                for (id, name, check) in &self.permissions {
-                    let on = i.permissions.iter().find(|p| p.0 == *name);
-                    if let (true, Some((_, on))) = (*id == i.id, on) {
-                        if check.is_checked() != *on {
-                            check.set_checked(*on);
-                        }
                     }
                 }
             }
@@ -525,59 +475,21 @@ mod menu {
                 menu.remove(i.as_ref()).ok();
             }
             self.status.clear();
-            self.permissions.clear();
             self.actions.clear();
-            let state = self.state.clone();
             let mut items: Vec<Box<dyn IsMenuItem>> = vec![];
-            let single = state.items.len() == 1;
-            for i in &state.items {
+            for i in self.state.items.iter().take(MAX_LISTED) {
                 let status_item = MenuItem::new(status(i), false, None);
                 self.status.insert(i.id, status_item.clone());
-                let checks: Vec<CheckMenuItem> = i
-                    .permissions
-                    .iter()
-                    .map(|(name, on)| {
-                        let label = permission_label(name);
-                        let c = CheckMenuItem::new(label, state.can_change, *on, None);
-                        self.permissions.push((i.id, name.clone(), c.clone()));
-                        c
-                    })
-                    .collect();
-                let chat = (i.authorized && i.kind == "remote")
-                    .then(|| self.action(t("qrd_cm_send_message"), Cmd::Chat { id: i.id }));
-                let close = self.action(t("Disconnect"), Cmd::Close { id: i.id });
-                if single {
-                    items.push(Box::new(MenuItem::new(title(i), false, None)));
-                    items.push(Box::new(status_item));
-                    if !checks.is_empty() {
-                        let sub = Submenu::new(t("Permissions"), true);
-                        for c in &checks {
-                            sub.append(c).ok();
-                        }
-                        items.push(Box::new(sub));
-                    }
-                    items.extend(chat);
-                    items.push(close);
-                } else {
-                    // One level only: GNOME shows a submenu inside a submenu badly.
-                    let sub = Submenu::new(title(i), true);
-                    sub.append(&status_item).ok();
-                    for c in &checks {
-                        sub.append(c).ok();
-                    }
-                    sub.append(&PredefinedMenuItem::separator()).ok();
-                    if let Some(chat) = &chat {
-                        sub.append(chat.as_ref()).ok();
-                    }
-                    sub.append(close.as_ref()).ok();
-                    items.push(Box::new(sub));
-                }
+                items.push(Box::new(MenuItem::new(title(i), false, None)));
+                items.push(Box::new(status_item));
             }
-            if state.items.len() > 1 {
-                items.push(self.action(t("qrd_cm_disconnect_all"), Cmd::CloseAll));
+            let more = self.state.items.len().saturating_sub(MAX_LISTED);
+            if more > 0 {
+                items.push(Box::new(MenuItem::new(format!("+{more}"), false, None)));
             }
             if !items.is_empty() {
                 items.push(self.action(t("qrd_cm_show_window"), Cmd::Show));
+                items.push(self.action(t("qrd_cm_disconnect_all"), Cmd::CloseAll));
                 items.push(Box::new(PredefinedMenuItem::separator()));
             }
             for (n, i) in items.iter().enumerate() {
@@ -590,28 +502,10 @@ mod menu {
 
         /// Whether the clicked item was one of ours.
         pub fn handle(&mut self, id: &MenuId) -> bool {
-            if let Some(cmd) = self.actions.get(id) {
-                self.link.send(cmd.clone());
-                return true;
-            }
-            let Some((conn, name, _)) = self.permissions.iter().find(|p| p.2.id() == id) else {
+            let Some(cmd) = self.actions.get(id) else {
                 return false;
             };
-            // From what the window last said, not from the item: it has changed its own check,
-            // and `tick` may have put it back since. The answer sets it right again.
-            let on = self
-                .state
-                .items
-                .iter()
-                .filter(|i| i.id == *conn)
-                .flat_map(|i| &i.permissions)
-                .any(|p| p.0 == *name && p.1);
-            self.link.send(Cmd::Permission {
-                id: *conn,
-                name: name.clone(),
-                enabled: !on,
-            });
-            self.recheck = true;
+            self.link.send(cmd.clone());
             true
         }
     }
@@ -639,7 +533,6 @@ mod tests {
         note_activity(-71, qrd_cm::ACT_MOUSE | qrd_cm::ACT_AGENT);
         assert_eq!(activity(-71), qrd_cm::ACT_MOUSE | qrd_cm::ACT_AGENT);
         assert_eq!(activity(-72), 0);
-        assert!(remote_input_now());
         forget_activity(-71);
         assert_eq!(activity(-71), 0);
     }
@@ -669,7 +562,7 @@ mod tests {
     fn messages_survive_the_ipc() {
         let m = ToCm {
             visible: true,
-            cmd: Some(Cmd::Close { id: 7 }),
+            cmd: Some(Cmd::CloseAll),
         };
         let s = serde_json::to_string(&m).unwrap();
         let back: ToCm = serde_json::from_str(&s).unwrap();

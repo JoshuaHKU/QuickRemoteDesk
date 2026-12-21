@@ -2,6 +2,9 @@
 //! accounts, admin rights, revoking sign-ins, purging records, reissuing a
 //! manifest, cluster resync, backups, deleting a device's old record and
 //! replacing the key-bound certificate; plus the operation log.
+//!
+//! 从命令行工具搬到管理台的写操作：删账号、管理员权限、吊销登录、清理记录、重签清单、
+//! 主备重新同步、备份、删除设备旧记录、更换与密钥绑定的证书；操作记录也在这里。
 
 use super::*;
 
@@ -83,8 +86,14 @@ pub(super) async fn oplog_view(
         .and_then(|s| s.parse().ok())
         .unwrap_or(100)
         .clamp(1, AUDIT_PAGE_MAX);
-    let admin_f = q.get("admin").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-    let action_f = q.get("action").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let admin_f = q
+        .get("admin")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let action_f = q
+        .get("action")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let r = st
         .qrd
         .db
@@ -233,7 +242,8 @@ pub(super) async fn apply(
             let was = crate::tls_pinned::fingerprint();
             crate::listener::ROTATE_PINNED.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::listener::RELOAD.notify_one();
-            crate::certrenew::record_event(db, "rotate", "pinned", &was, "", "", me, "ok", "").await;
+            crate::certrenew::record_event(db, "rotate", "pinned", &was, "", "", me, "ok", "")
+                .await;
             cert_alarm(st, crate::certrenew::ALARM_CERT_CHANGED, json!({"cert": "pinned", "from_fp": was, "by": me}),
                 format!("【QRDesk】Key 绑定证书已由 {me} 在网页管理台更换；用 IP 打开管理台时请核对新指纹"));
             Ok(format!("was {was}"))
@@ -244,7 +254,10 @@ pub(super) async fn apply(
             Err("backup_readonly") => Err(json_err(StatusCode::CONFLICT, "backup_readonly")),
             Err("no_source") => Err(json_err(StatusCode::CONFLICT, "no_source")),
             Err(e) => {
-                let detail = crate::update_source::source(db).await.last_error.unwrap_or_default();
+                let detail = crate::update_source::source(db)
+                    .await
+                    .last_error
+                    .unwrap_or_default();
                 Err(json_err_detail(StatusCode::BAD_GATEWAY, e, &detail))
             }
         },
@@ -284,10 +297,12 @@ pub(super) async fn apply(
             // The dialog's text fields say Y / N.
             let yn = |k: &str| {
                 b[k].as_bool().or_else(|| {
-                    b[format!("{k}_text")].as_str().and_then(|t| match t.trim().to_uppercase().as_str() {
-                        "Y" | "YES" | "1" | "ON" | "TRUE" => Some(true),
-                        "N" | "NO" | "0" | "OFF" | "FALSE" => Some(false),
-                        _ => None,
+                    b[format!("{k}_text")].as_str().and_then(|t| {
+                        match t.trim().to_uppercase().as_str() {
+                            "Y" | "YES" | "1" | "ON" | "TRUE" => Some(true),
+                            "N" | "NO" | "0" | "OFF" | "FALSE" => Some(false),
+                            _ => None,
+                        }
                     })
                 })
             };
@@ -305,7 +320,12 @@ pub(super) async fn apply(
             }
             crate::update_source::save_source(db, &src)
                 .await
-                .map(|_| format!("{} enabled={} every {} h", src.repo, src.enabled, src.interval_h))
+                .map(|_| {
+                    format!(
+                        "{} enabled={} every {} h",
+                        src.repo, src.enabled, src.interval_h
+                    )
+                })
                 .map_err(|e| db_error(&e))
         }
         "acme_set" => {
@@ -323,7 +343,10 @@ pub(super) async fn apply(
                     .collect();
                 c.names.dedup();
             }
-            if let Some(id) = b["ddns_id"].as_i64().or_else(|| b["ddns_id"].as_str().and_then(|s| s.parse().ok())) {
+            if let Some(id) = b["ddns_id"]
+                .as_i64()
+                .or_else(|| b["ddns_id"].as_str().and_then(|s| s.parse().ok()))
+            {
                 c.ddns_id = id;
             }
             if let Some(e) = b["email"].as_str() {
@@ -332,9 +355,15 @@ pub(super) async fn apply(
             if let Some(w) = b["dns_wait_secs"].as_u64() {
                 c.dns_wait_secs = w.clamp(0, 600);
             }
-            c.confirmed = flag("confirm_clients") && flag("confirm_relay") && flag("confirm_cluster");
+            c.confirmed =
+                flag("confirm_clients") && flag("confirm_relay") && flag("confirm_cluster");
             match crate::acme::save(db, &c, me).await {
-                Ok(()) => Ok(format!("enabled={} {} {}", c.enabled, c.directory, c.names.join(","))),
+                Ok(()) => Ok(format!(
+                    "enabled={} {} {}",
+                    c.enabled,
+                    c.directory,
+                    c.names.join(",")
+                )),
                 Err((code, detail)) => Err(json_err_detail(StatusCode::BAD_REQUEST, code, &detail)),
             }
         }
@@ -364,7 +393,16 @@ pub(super) async fn apply(
                 Ok(names) => Ok(changes
                     .iter()
                     .filter(|(k, _)| names.iter().any(|n| n.eq_ignore_ascii_case(k)))
-                    .map(|(k, v)| format!("{k}={}", if v.is_null() { "(default)".to_owned() } else { v.to_string().trim_matches('"').to_owned() }))
+                    .map(|(k, v)| {
+                        format!(
+                            "{k}={}",
+                            if v.is_null() {
+                                "(default)".to_owned()
+                            } else {
+                                v.to_string().trim_matches('"').to_owned()
+                            }
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(" ")),
                 Err((_, "db")) => Err(json_err(StatusCode::INTERNAL_SERVER_ERROR, "db")),
@@ -379,7 +417,11 @@ pub(super) async fn apply(
         "cert_csr_create" => {
             let mut names: Vec<String> = b["names"]
                 .as_array()
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
                 .unwrap_or_default();
             if names.is_empty() {
                 // The dialog's text field: names separated by commas or spaces.
@@ -391,12 +433,25 @@ pub(super) async fn apply(
             }
             match crate::certrenew::csr_create(&names) {
                 Ok(_) => {
-                    crate::certrenew::record_event(db, "csr", "api", "", "", "", me, "ok", &names.join(",")).await;
+                    crate::certrenew::record_event(
+                        db,
+                        "csr",
+                        "api",
+                        "",
+                        "",
+                        "",
+                        me,
+                        "ok",
+                        &names.join(","),
+                    )
+                    .await;
                     Ok(names.join(","))
                 }
-                Err(e) if e.starts_with("bad_name") => {
-                    Err(json_err_detail(StatusCode::BAD_REQUEST, "bad_name", &e.trim_start_matches("bad_name:")))
-                }
+                Err(e) if e.starts_with("bad_name") => Err(json_err_detail(
+                    StatusCode::BAD_REQUEST,
+                    "bad_name",
+                    &e.trim_start_matches("bad_name:"),
+                )),
                 Err(e) => {
                     log::error!("admin console: certificate request: {e}");
                     Err(json_err_detail(StatusCode::INTERNAL_SERVER_ERROR, "io", &e))
@@ -405,14 +460,19 @@ pub(super) async fn apply(
         }
         "cert_csr_discard" => {
             if crate::certrenew::discard_pending() {
-                crate::certrenew::record_event(db, "discard", "api", "", "", "", me, "ok", "").await;
+                crate::certrenew::record_event(db, "discard", "api", "", "", "", me, "ok", "")
+                    .await;
                 Ok("discarded".to_owned())
             } else {
                 Err(json_err(StatusCode::NOT_FOUND, "no_pending"))
             }
         }
         "cert_publish" | "cert_rollback" => {
-            let kind = if act == "cert_publish" { "publish" } else { "rollback" };
+            let kind = if act == "cert_publish" {
+                "publish"
+            } else {
+                "rollback"
+            };
             let r = if act == "cert_publish" {
                 crate::certrenew::publish().await
             } else {
@@ -420,18 +480,39 @@ pub(super) async fn apply(
             };
             match r {
                 Ok(c) => {
-                    crate::certrenew::record_event(db, kind, "api", &c.from_fp, &c.to_fp, &c.not_after, me, "ok", &c.note).await;
-                    cert_alarm(st, crate::certrenew::ALARM_CERT_CHANGED,
+                    crate::certrenew::record_event(
+                        db,
+                        kind,
+                        "api",
+                        &c.from_fp,
+                        &c.to_fp,
+                        &c.not_after,
+                        me,
+                        "ok",
+                        &c.note,
+                    )
+                    .await;
+                    cert_alarm(
+                        st,
+                        crate::certrenew::ALARM_CERT_CHANGED,
                         json!({"cert": "api", "kind": kind, "from_fp": c.from_fp, "to_fp": c.to_fp, "not_after": c.not_after, "by": me}),
-                        format!("【QRDesk】账号接口证书已更换（{kind}，{}，有效期至 {}），操作人 {me}", c.name, c.not_after));
+                        format!(
+                            "【QRDesk】账号接口证书已更换（{kind}，{}，有效期至 {}），操作人 {me}",
+                            c.name, c.not_after
+                        ),
+                    );
                     Ok(format!("{} {}", c.name, c.to_fp))
                 }
                 Err((code, detail)) => {
-                    crate::certrenew::record_event(db, kind, "api", "", "", "", me, &code, &detail).await;
+                    crate::certrenew::record_event(db, kind, "api", "", "", "", me, &code, &detail)
+                        .await;
                     if code == "publish_failed" {
-                        cert_alarm(st, crate::certrenew::ALARM_CERT_ROLLBACK,
+                        cert_alarm(
+                            st,
+                            crate::certrenew::ALARM_CERT_ROLLBACK,
                             json!({"cert": "api", "kind": kind, "error": detail, "by": me}),
-                            format!("【QRDesk】账号接口证书发布失败，已自动换回原证书：{detail}"));
+                            format!("【QRDesk】账号接口证书发布失败，已自动换回原证书：{detail}"),
+                        );
                     }
                     let status = match code.as_str() {
                         "no_pending" | "no_chain" | "no_prev" => StatusCode::NOT_FOUND,
@@ -462,6 +543,9 @@ fn last_admin_or_db(e: &hbb_common::anyhow::Error) -> Response {
 /// not the machine's current one, offline for `DELETE_OFFLINE_DAYS`, with a
 /// backup from the last `DELETE_BACKUP_HOURS`. The row goes through the
 /// cluster mirror like a CLI delete (a tombstone).
+///
+/// 删除设备的旧记录：必须不是该机器当前的记录、已离线足够久，且近期有备份。
+/// 条件从严，是因为删错会让设备失去归属和名称。
 async fn device_delete(st: &AdminState, id: &str) -> Result<String, Response> {
     let d = views::device_data(st).await?;
     let Some(idx) = d.rows.iter().position(|r| r["id"].as_str() == Some(id)) else {
@@ -492,7 +576,9 @@ async fn device_delete(st: &AdminState, id: &str) -> Result<String, Response> {
         .qrd
         .db
         .with_conn(|mut c| async move {
-            sqlx::query("begin immediate").execute(c.deref_mut()).await?;
+            sqlx::query("begin immediate")
+                .execute(c.deref_mut())
+                .await?;
             let r: Result<u64, sqlx::Error> = async {
                 let n = sqlx::query("delete from peer where id = ?")
                     .bind(&id2)
@@ -569,7 +655,9 @@ async fn backup_now(st: &AdminState) -> Result<String, Response> {
         let line = match &r {
             Ok(p) => format!(
                 "ok {}",
-                p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             ),
             Err(e) => format!("failed: {e}"),
         };
@@ -578,7 +666,11 @@ async fn backup_now(st: &AdminState) -> Result<String, Response> {
             Err(_) => log::error!("admin console: backup {line}"),
         }
         let mut g = backup_state();
-        *g = (false, Some(line), Some(chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()));
+        *g = (
+            false,
+            Some(line),
+            Some(chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        );
     });
     Ok("started".to_owned())
 }
@@ -669,13 +761,19 @@ pub(super) async fn release_reissue(
                 &st,
                 qrd::ALARM_ADMIN_ACTION,
                 json!({"user": u.name, "action": act, "target": msg, "ip": ip.to_string()}),
-                format!("【QRDesk】网页管理台操作：{} {act} {msg}，来自 {ip}", u.name),
+                format!(
+                    "【QRDesk】网页管理台操作：{} {act} {msg}，来自 {ip}",
+                    u.name
+                ),
                 ip,
             );
             Json(json!({"ok": true, "action": act, "message": msg})).into_response()
         }
         Err(e) => {
-            log::warn!("admin console: release reissue by {} from {ip}: {e}", u.name);
+            log::warn!(
+                "admin console: release reissue by {} from {ip}: {e}",
+                u.name
+            );
             oplog(&st, &u.name, ip, &headers, act, 2, "", "reissue_failed").await;
             json_err_detail(StatusCode::BAD_REQUEST, "reissue_failed", &e)
         }
@@ -728,13 +826,20 @@ pub(super) async fn cert_upload(
     let result = if ok { "ok" } else { "checks_failed" };
     let target = crate::certrenew::pending_name().unwrap_or_default();
     oplog(&st, &u.name, ip, &headers, act, 2, &target, result).await;
-    crate::certrenew::record_event(&st.qrd.db, "upload", "api", "", "", "", &u.name, result, "").await;
+    crate::certrenew::record_event(&st.qrd.db, "upload", "api", "", "", "", &u.name, result, "")
+        .await;
     let (l1, l2) = elevate::remaining(&headers);
-    let status = if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST };
+    let status = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
     (
         status,
-        Json(json!({"ok": ok, "error": if ok { Value::Null } else { json!("checks_failed") },
-            "checks": checks, "windows": {"l1": l1, "l2": l2}})),
+        Json(
+            json!({"ok": ok, "error": if ok { Value::Null } else { json!("checks_failed") },
+            "checks": checks, "windows": {"l1": l1, "l2": l2}}),
+        ),
     )
         .into_response()
 }

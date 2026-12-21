@@ -1,5 +1,8 @@
 //! Input messages for the host. Built here and not by the functions behind the session
 //! window, which mix in the keys the user holds and the window's key swapping.
+//!
+//! 发给被控端的输入消息，在这里单独构造，不用会话窗口的那套函数：那套会混入用户按住的
+//! 键和窗口的按键对调。
 
 use super::tools::{key_name, Button, Modifiers};
 use crate::{

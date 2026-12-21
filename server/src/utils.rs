@@ -1,3 +1,14 @@
+//! QRDesk-utils: the administrator's command line on the server (keys, accounts,
+//! devices, tokens, releases, backups, checks). It works on the same database
+//! as the running service, and when started with sudo it switches to the
+//! service account, so files it creates stay readable to the service.
+//!
+//! QRDesk-utils：服务器上的管理命令行（密钥、账号、设备、令牌、发布、备份、检查）。
+//! 与运行中的服务共用同一个数据库；用 sudo 启动时会切换到服务账号，
+//! 免得新建的文件属于 root、服务读不了。
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
 use dns_lookup::{lookup_addr, lookup_host};
 // The tokio::main macro expands to `tokio::...` paths, so the name has to be in
 // scope here even though hbb_common owns the dependency.
@@ -214,7 +225,7 @@ fn doctor_ip(server_ip_address: std::net::IpAddr, server_address: Option<&str>, 
     println!("Is IPV6: {}", server_ip_address.is_ipv6());
 
     // reverse dns lookup
-    // TODO: (check) doesn't seem to do reverse lookup on OSX...
+    // Informational only: a miss (seen on macOS) does not fail the check.
     let reverse = match lookup_addr(&server_ip_address) {
         Ok(r) => r,
         Err(e) => {
@@ -232,14 +243,10 @@ fn doctor_ip(server_ip_address: std::net::IpAddr, server_address: Option<&str>, 
         }
     }
 
-    // TODO: ICMP ping?
-
     // port check TCP (UDP is hard to check)
     for (port, desc) in doctor_ports(base).unwrap_or_default() {
         doctor_tcp(server_ip_address, &port.to_string(), desc);
     }
-
-    // TODO: key check
 }
 
 /// Default base port P (the QRDeskServer port); the others are relative to it.
@@ -376,6 +383,7 @@ fn enter_service_context(args: &mut Vec<String>) {
     }
     #[cfg(unix)]
     {
+        // SAFETY: geteuid has no arguments and cannot fail.
         let me = user_name_of(unsafe { libc::geteuid() }).unwrap_or_default();
         if me != SERVICE_USER
             && std::env::var_os("QRD_REEXEC").is_none()
@@ -776,7 +784,12 @@ async fn user_run(
                 if on { "now" } else { "no longer" }
             )))
         }
-        // LOCAL FORK: 设备与账号的绑定平时由客户端登录后随心跳上报，
+        // LOCAL FORK: a device normally reports its account with the heartbeat
+        // after someone signs in on it. These commands let an admin bind it on
+        // the server instead; same-account access without a password
+        // (PunchHole.same_account) depends on this binding.
+        //
+        // 设备与账号的绑定平时由客户端登录后随心跳上报，
         // 但那要求每台设备都手工登录一次。这几个命令让管理员在服务端直接指派，
         // 同组免密(PunchHole.same_account)依赖的就是这个绑定关系。
         "devices" => {
@@ -807,6 +820,7 @@ async fn user_run(
                 return Err(usage("usage: user bind [name] [device-id]"));
             };
             let u = account(db, name).await?;
+            // The device must have registered once, or there is no `peer` row.
             // 设备必须先在服务器注册过(连过一次)，否则 peer 表里没有这一行。
             match db.get_peer(id).await {
                 Ok(Some(_)) => {}

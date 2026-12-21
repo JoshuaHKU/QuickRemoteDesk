@@ -26,6 +26,14 @@ class CmFileModel {
     });
   }
 
+  /// One record kept by the manager process (doc 58).
+  ///
+  /// 后台进程保存的一条记录（文档 58）。
+  void qrdRestore(int connId, String action, String log) {
+    _jobTables[connId] ??= RxList<CmFileLog>();
+    onFileTransferLog({action: log});
+  }
+
   onFileTransferLog(Map<String, dynamic> evt) {
     if (evt['transfer'] != null) {
       _onFileTransfer(evt['transfer']);

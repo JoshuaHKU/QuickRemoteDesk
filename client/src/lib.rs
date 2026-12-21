@@ -14,13 +14,16 @@ pub use self::server::*;
 mod client;
 // legacy 1.9: private-address candidates.
 mod lan;
-mod qrd_candidates;
-mod qrd_repunch;
-pub mod qrd_handover;
 pub mod qrd_broker;
+mod qrd_candidates;
 pub mod qrd_diag;
+pub mod qrd_handover;
 pub mod qrd_mcp;
+// Doc 60: UDP behaviour of our NAT, and ports opened on the router.
+mod qrd_nat;
 pub mod qrd_pathfinder;
+mod qrd_port_map;
+mod qrd_repunch;
 // b29: interface list without blocking on Windows gateway ARP.
 pub mod qrd_ifaces;
 mod qrd_relay;
@@ -84,9 +87,17 @@ mod ui_session_interface;
 
 mod hbbs_http;
 
+/// Plain logic of the host's connection window (CM).
+///
 /// 被控端提示窗（CM）的纯逻辑。
 pub mod qrd_cm;
 
+/// The connection window apart from the connection manager (doc 58).
+#[cfg(all(
+    feature = "flutter",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+pub mod qrd_cm_split;
 /// The host's connection window inside the tray menu (doc 45).
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod qrd_cm_tray;
@@ -103,15 +114,17 @@ pub mod privacy_mode;
 pub mod virtual_display_manager;
 
 // QRDesk: macOS virtual displays.
+/// App entry password (a local password for the desktop main window).
+///
 /// 进入密码（桌面主窗口的本地密码）。
 pub mod qrd_app_lock;
-pub mod qrd_logout;
-#[cfg(target_os = "macos")]
-pub mod qrd_restart;
-#[cfg(target_os = "linux")]
-pub mod qrd_reboot_linux;
 #[cfg(target_os = "linux")]
 pub mod qrd_gdm_greeter;
+pub mod qrd_logout;
+#[cfg(target_os = "linux")]
+pub mod qrd_reboot_linux;
+#[cfg(target_os = "macos")]
+pub mod qrd_restart;
 /// legacy 1.7.0: updates from the self-hosted server.
 pub mod qrd_update;
 #[cfg(target_os = "macos")]

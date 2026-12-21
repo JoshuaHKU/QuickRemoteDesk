@@ -15,6 +15,10 @@
 //! side). For a relay whose address is `auto`, the address comes from its
 //! latest heartbeat (its own stable global addresses first, else the source
 //! address seen); without a heartbeat for [`HB_STALE_MS`] it drops out.
+//!
+//! 中继名单：命令行给出的（只读）加上管理台维护的表。定时用 TCP 和 KCP 探测，
+//! 最近一次 TCP 探测失败的退出轮换（除非全部失败，免得一个都不剩）。
+//! 地址为 `auto` 的中继凭注册令牌定时报到，地址取自报到内容；久未报到就不再下发。
 
 use crate::database::Database;
 use hbb_common::{bail, log, tokio, ResultType};
@@ -556,6 +560,8 @@ async fn store_health(db: &Database) {
 
 /// A new registration token for relay `id` (shown once; only its hash is
 /// kept). Replaces any earlier token.
+///
+/// 为中继生成新的登记令牌：只显示一次，只存散列，旧令牌随即作废。
 pub async fn new_token(db: &Database, id: i64) -> ResultType<String> {
     let token = crate::account::generate_token();
     let hash = crate::database::token_hash(&token).into_bytes();

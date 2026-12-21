@@ -15,6 +15,10 @@
 //! legacy 1.8.0: hashing runs on the blocking pool behind `ratelimit::HashGate`;
 //! a new database gets a random admin password instead of admin/admin;
 //! a login issues an api token and an rdv token (the signalling credential).
+//!
+//! 账号与密码。密码用 Argon2id 散列：本服务面向公网，快速散列一旦泄露就等于
+//! 密码泄露。散列在 `HashGate` 限流下计算；新库的管理员密码随机生成；每次登录
+//! 签发两个令牌：api 令牌用于接口，rdv 令牌只用于信令。
 
 use crate::database::{Database, User};
 use crate::ratelimit::{HashBusy, HashGate};
@@ -37,6 +41,8 @@ pub const DEFAULT_ADMIN_PASSWORD: &str = "admin";
 /// Whether `password` is the legacy default and `ip` is not the server
 /// itself: such a password is refused for logins and (doc 29, 29b B6) for the
 /// re-entered password of admin console writes.
+///
+/// 旧版默认密码只允许在服务器本机使用，从其他地址登录或确认操作都拒绝。
 pub fn default_password_refused(password: &str, ip: std::net::IpAddr) -> bool {
     password == DEFAULT_ADMIN_PASSWORD && !crate::switches::is_loopback(ip)
 }
@@ -50,6 +56,9 @@ pub const MIN_PASSWORD_LEN: usize = 10;
 /// make bulk offline cracking painful without stalling a login. The stored
 /// string records the parameters, so raising these later does not invalidate
 /// existing hashes.
+///
+/// 交互登录用的强度：每次约 64 MB、零点几秒，批量离线破解代价高而登录不卡。参数写在散列里，以后
+/// 调高不影响已有散列。
 fn hash_limits() -> (argon2id13::OpsLimit, argon2id13::MemLimit) {
     (
         argon2id13::OPSLIMIT_INTERACTIVE,
@@ -58,6 +67,8 @@ fn hash_limits() -> (argon2id13::OpsLimit, argon2id13::MemLimit) {
 }
 
 /// Argon2id hash of `password`, as a printable `$argon2id$...` string.
+///
+/// 密码的 Argon2id 散列，格式为可打印的 `$argon2id$...`。
 pub fn hash_password(password: &str) -> ResultType<String> {
     let (ops, mem) = hash_limits();
     let Ok(hashed) = argon2id13::pwhash(password.as_bytes(), ops, mem) else {
@@ -74,6 +85,8 @@ pub fn hash_password(password: &str) -> ResultType<String> {
 }
 
 /// True if `password` matches a hash made by [`hash_password`].
+///
+/// 存储的散列格式不对时一律判“密码错误”，不会因为数据损坏而放行。
 pub fn verify_password(password: &str, encoded: &str) -> bool {
     // Rebuild the fixed-size buffer libsodium expects, NUL-padded.
     let mut buf = [0u8; argon2id13::HASHEDPASSWORDBYTES];
@@ -90,6 +103,8 @@ pub fn verify_password(password: &str, encoded: &str) -> bool {
 }
 
 /// A fresh random token: 32 bytes as lowercase hex.
+///
+/// 新的随机令牌：32 字节，小写十六进制。
 pub fn generate_token() -> String {
     randombytes::randombytes(32)
         .iter()
@@ -124,6 +139,8 @@ pub fn generate_admin_password() -> String {
 }
 
 /// Password policy for a new password; `Err` carries the reason.
+///
+/// 新密码的规则检查；`Err` 说明原因。
 pub fn check_new_password(pw: &str) -> Result<(), String> {
     if pw.chars().count() < MIN_PASSWORD_LEN {
         return Err(format!(
@@ -135,6 +152,8 @@ pub fn check_new_password(pw: &str) -> Result<(), String> {
 
 /// Writes `content` and a newline to `path` as a new file, readable only by
 /// the owner (0600 on Unix); an existing file is removed first.
+///
+/// 把内容写成只有属主可读（Unix 0600）的新文件，已有的同名文件先删除。
 fn write_private(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
     let _ = std::fs::remove_file(path);
@@ -158,6 +177,9 @@ fn write_private(path: &std::path::Path, content: &str) -> std::io::Result<()> {
 /// to `INITIAL_ADMIN_FILE` (0600) in the data directory; only the path is
 /// logged. The file is written first, so a failure leaves no account nobody
 /// knows the password of.
+///
+/// 只在用户表为空时创建管理员；已有账号时再悄悄加一个，就成了后门。
+/// 先写密码文件再建账号，失败时不会留下没人知道密码的账号。
 pub async fn ensure_default_admin(db: &Database) -> ResultType<()> {
     ensure_default_admin_in(db, std::path::Path::new(".")).await
 }
@@ -251,6 +273,9 @@ impl From<HashBusy> for AuthError {
 /// Returns `None` for unknown name, wrong password, or disabled account --
 /// deliberately indistinguishable to the caller, so the error cannot be used to
 /// enumerate valid usernames. Every branch costs one Argon2 run through `gate`.
+///
+/// 账号不存在、密码错误、账号停用对调用者一律相同，且都花一次 Argon2 的时间，
+/// 因此无法借此试探有哪些用户名。
 pub async fn authenticate(
     db: &Database,
     gate: &HashGate,
@@ -284,6 +309,8 @@ pub struct IssuedTokens {
 
 /// Issue the two tokens of one login (api and rdv), sharing a login id so logout
 /// and revocation remove both.
+///
+/// 两个令牌共用一个登录编号，登出或吊销时一起失效。
 pub async fn issue_tokens(db: &Database, user: &User, device_id: &str) -> ResultType<IssuedTokens> {
     let api = generate_token();
     let rdv = generate_token();

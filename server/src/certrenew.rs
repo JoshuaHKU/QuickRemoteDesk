@@ -15,6 +15,11 @@
 //! `<data>/tls/` belongs to the service account (0700, keys 0600). When the
 //! service file sets `QRD_TLS_CERT` / `QRD_TLS_KEY` the console only prepares
 //! the files and shows the root commands (the paths are locked).
+//!
+//! 在管理台续期 API 证书。私有 CA 的私钥只在发布用的 Mac 上，服务器不能给自己
+//! 签发：这里生成新密钥和 CSR，由管理员拿去签好再上传。
+//! 启用前核对证书链、密钥、域名、日期和用途；启用后服务器连自己一次，确认
+//! 实际提供的证书，任何一步失败都换回旧证书。
 
 use crate::certmgr::{self, CertInfo};
 use crate::listener;
@@ -87,6 +92,8 @@ fn remove_dir_wiped(d: &Path) {
 /// A host name the CA may sign: letters, digits and '-' in dot-separated
 /// labels, at least two labels, an optional leading `*.`; never an IP
 /// address (connections by IP use the key-bound certificate).
+///
+/// CA 允许签的主机名：至少两段，可带开头的 `*.`；绝不含 IP（按 IP 连接用密钥绑定证书）。
 pub fn valid_name(n: &str) -> bool {
     if n.is_empty() || n.len() > 253 || n.parse::<std::net::IpAddr>().is_ok() {
         return false;
@@ -101,7 +108,9 @@ pub fn valid_name(n: &str) -> bool {
                 && !l.ends_with('-')
                 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
-        && labels.last().is_some_and(|l| l.bytes().any(|b| b.is_ascii_alphabetic()))
+        && labels
+            .last()
+            .is_some_and(|l| l.bytes().any(|b| b.is_ascii_alphabetic()))
 }
 
 // ------------------------------------------------------------------ step 1: CSR
@@ -227,8 +236,14 @@ fn locked_commands(p: &Path) -> Vec<String> {
     let c = listener::tls_cert_path();
     let k = listener::tls_key_path();
     vec![
-        format!("install -o root -g qrdesk -m 0644 {} {c}", p.join(CHAIN).display()),
-        format!("install -o root -g qrdesk -m 0640 {} {k}", p.join(KEY).display()),
+        format!(
+            "install -o root -g qrdesk -m 0644 {} {c}",
+            p.join(CHAIN).display()
+        ),
+        format!(
+            "install -o root -g qrdesk -m 0640 {} {k}",
+            p.join(KEY).display()
+        ),
         "systemctl reload QRDeskServer".to_owned(),
     ]
 }
@@ -244,6 +259,8 @@ fn info_json(c: &CertInfo) -> Value {
 
 /// The CA certificates a new chain must lead to: the self-signed CA of the
 /// chain in use, and the CA in `QRD_CLUSTER_CA`.
+///
+/// 新证书链必须能追溯到的 CA：现用链里的自签 CA，以及 `QRD_CLUSTER_CA`。
 pub fn known_roots() -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
     let mut add = |chain: Vec<Vec<u8>>| {
@@ -287,6 +304,9 @@ pub fn public_trust() -> bool {
 /// Path validation as rustls clients do it (rustls-webpki 0.101, which
 /// honours the private CA's nameConstraints): chain to one of `roots`,
 /// valid now, serverAuth, and covering each of `names`.
+///
+/// 按 rustls 客户端的方式校验（含私有 CA 的域名约束），免得启用一张
+/// 客户端不接受的证书。
 pub fn verify_chain(chain: &[Vec<u8>], roots: &[Vec<u8>], names: &[String]) -> Result<(), String> {
     use rustls_webpki as rw;
     let mut anchors: Vec<rw::TrustAnchor> = roots
@@ -296,13 +316,21 @@ pub fn verify_chain(chain: &[Vec<u8>], roots: &[Vec<u8>], names: &[String]) -> R
     #[cfg(test)]
     let test_roots = TEST_PUBLIC_ROOTS.lock().unwrap().clone();
     if public_trust() {
-        anchors.extend(webpki_roots::TLS_SERVER_ROOTS.iter().map(|a| rw::TrustAnchor {
-            subject: a.subject,
-            spki: a.spki,
-            name_constraints: a.name_constraints,
-        }));
+        anchors.extend(
+            webpki_roots::TLS_SERVER_ROOTS
+                .iter()
+                .map(|a| rw::TrustAnchor {
+                    subject: a.subject,
+                    spki: a.spki,
+                    name_constraints: a.name_constraints,
+                }),
+        );
         #[cfg(test)]
-        anchors.extend(test_roots.iter().filter_map(|r| rw::TrustAnchor::try_from_cert_der(r).ok()));
+        anchors.extend(
+            test_roots
+                .iter()
+                .filter_map(|r| rw::TrustAnchor::try_from_cert_der(r).ok()),
+        );
     }
     if anchors.is_empty() {
         return Err("no known CA (the chain in use carries no CA certificate)".to_owned());
@@ -324,10 +352,18 @@ pub fn verify_chain(chain: &[Vec<u8>], roots: &[Vec<u8>], names: &[String]) -> R
         &rw::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
     ];
     let now = rw::Time::try_from(SystemTime::now()).map_err(|_| "clock before 1970")?;
-    ee.verify_for_usage(algs, &anchors, &inter, now, rw::KeyUsage::server_auth(), &[])
-        .map_err(|e| format!("does not chain to a known CA ({e:?})"))?;
+    ee.verify_for_usage(
+        algs,
+        &anchors,
+        &inter,
+        now,
+        rw::KeyUsage::server_auth(),
+        &[],
+    )
+    .map_err(|e| format!("does not chain to a known CA ({e:?})"))?;
     for n in names {
-        let sn = rw::SubjectNameRef::try_from_ascii_str(n).map_err(|_| format!("{n}: not a name"))?;
+        let sn =
+            rw::SubjectNameRef::try_from_ascii_str(n).map_err(|_| format!("{n}: not a name"))?;
         ee.verify_is_valid_for_subject_name(sn)
             .map_err(|e| format!("does not cover {n} ({e:?})"))?;
     }
@@ -338,6 +374,8 @@ pub fn verify_chain(chain: &[Vec<u8>], roots: &[Vec<u8>], names: &[String]) -> R
 /// §5.4 ③ a–f). All pass: the chain is kept as `pending/fullchain.pem` and
 /// `Ok(checks)`; otherwise nothing is kept and `Err(checks)`. Each check is
 /// `{id, ok, detail}`.
+///
+/// 对照待用私钥和请求检查上传的证书链；全部通过才保留，否则什么都不留。
 pub fn upload(pem: &[u8]) -> Result<Value, Value> {
     let p = sub("pending");
     let Some((names, _)) = pending_meta(&p) else {
@@ -378,7 +416,8 @@ pub fn upload(pem: &[u8]) -> Result<Value, Value> {
     let roots = known_roots();
     all &= push(
         "ca",
-        verify_chain(&chain, &roots, &[]).map(|_| format!("chains to a known CA ({})", roots.len())),
+        verify_chain(&chain, &roots, &[])
+            .map(|_| format!("chains to a known CA ({})", roots.len())),
     );
     // c. every requested name
     all &= push(
@@ -433,6 +472,9 @@ pub fn upload(pem: &[u8]) -> Result<Value, Value> {
     Ok(json!(checks))
 }
 
+/// Whether the leaf may serve TLS: digitalSignature and serverAuth when the extensions are present.
+///
+/// 证书用途是否允许做 TLS 服务端：有扩展时须含 digitalSignature 与 serverAuth。
 fn key_usage_ok(der: &[u8]) -> Result<String, String> {
     let (_, c) = x509_parser::parse_x509_certificate(der).map_err(|e| e.to_string())?;
     if let Ok(Some(ku)) = c.key_usage() {
@@ -476,6 +518,8 @@ fn iso(t: i64) -> String {
 /// Publishes the pending pair: `Ok(change)`, or `Err((code, detail))` with
 /// the old pair back in service. Codes: env_locked, no_pending, no_chain,
 /// io, publish_failed (rolled back).
+///
+/// 启用待用证书。失败时旧证书已恢复服务，再返回错误码。
 pub async fn publish() -> Result<Change, (String, String)> {
     let (cur_cert, cur_key) = listener::tls_paths();
     if certmgr::api_source(&cur_cert) == "env" {
@@ -545,7 +589,9 @@ pub async fn publish() -> Result<Change, (String, String)> {
             } else {
                 let _ = std::fs::rename(&prev, &live);
             }
-            let back = leaf_of(&listener::tls_paths().0).map(|c| c.fp).unwrap_or_default();
+            let back = leaf_of(&listener::tls_paths().0)
+                .map(|c| c.fp)
+                .unwrap_or_default();
             if let Err(e) = reload_and_check(&back, &name, &roots).await {
                 log::error!("TLS certificate after rollback: {e}");
             }
@@ -555,6 +601,8 @@ pub async fn publish() -> Result<Change, (String, String)> {
 }
 
 /// Swaps `live/` and `prev/` and checks the result; on failure swaps back.
+///
+/// 交换当前与上一份证书并检查结果；检查不过就换回来。
 pub async fn rollback() -> Result<Change, (String, String)> {
     let (cur_cert, _) = listener::tls_paths();
     if certmgr::api_source(&cur_cert) == "env" {
@@ -602,7 +650,9 @@ pub async fn rollback() -> Result<Change, (String, String)> {
                 let _ = std::fs::rename(&prev, &live);
             }
             let _ = std::fs::rename(&swap, &prev);
-            let back = leaf_of(&listener::tls_paths().0).map(|c| c.fp).unwrap_or_default();
+            let back = leaf_of(&listener::tls_paths().0)
+                .map(|c| c.fp)
+                .unwrap_or_default();
             if let Err(e) = reload_and_check(&back, &name, &roots).await {
                 log::error!("TLS certificate after failed rollback: {e}");
             }
@@ -653,6 +703,10 @@ async fn reload_and_check(fp: &str, name: &str, roots: &[Vec<u8>]) -> Result<Str
         .map(|_| String::new())
 }
 
+/// Accepts any chain during the self-check handshake only; `self_check` then validates it itself.
+/// Never use it for a real connection.
+///
+/// 仅供自检握手使用：先接受任何证书链，再由 `self_check` 自行校验。绝不能用于真实连接。
 struct Capture;
 
 impl rustls::client::ServerCertVerifier for Capture {
@@ -700,7 +754,10 @@ fn self_check(port: u16, name: &str, fp: &str, roots: &[Vec<u8>]) -> Result<(), 
         .unwrap_or_default();
     conn.send_close_notify();
     let _ = conn.complete_io(&mut sock);
-    let got = chain.first().map(|d| certmgr::fingerprint(d)).unwrap_or_default();
+    let got = chain
+        .first()
+        .map(|d| certmgr::fingerprint(d))
+        .unwrap_or_default();
     if got != fp {
         return Err(format!("self-check: served {got}, expected {fp}"));
     }

@@ -91,7 +91,10 @@ message LoginRequest {
   // QRDesk extension: the controlling side's main display, so a macOS
   // controlled side can size a virtual display to match. Old peers ignore it.
   ClientDisplayInfo qrd_client_display = 1001;
-  // QRDesk 阶段 E（03 §7）：控制端的设备名称（设置里起的名字，没起就是主机名），
+  // QRDesk stage E (03 §7): the controller's device name (the one set in the
+  // settings, else the host name); shown only in the target's connection
+  // window. Older versions ignore it.
+  // 阶段 E（03 §7）：控制端的设备名称（设置里起的名字，没起就是主机名），
   // 只给被控端的连接管理窗显示。旧版本忽略。
   string qrd_device_name = 1002;
 }

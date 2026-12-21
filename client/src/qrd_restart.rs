@@ -11,6 +11,16 @@
 //! minute even if our own `shutdown -r now` (1.5 s later, after answering the
 //! controller) fails; the Mac is never left armed indefinitely. Failures are
 //! rate-limited in the root process and the controller only sees one generic error.
+//!
+//! 远程重启开启了 FileVault 的 Mac，并让它自己恢复在线。
+//!
+//! 普通重启会停在开机解锁界面，那里没有我们的程序在运行。`fdesetup authrestart` 能跳过一次，但
+//! 即使是 root 也要提供一个可解锁 FileVault 的用户的密码。因此由控制端在重启时输入，经加密会话
+//! 传来，在这里只用一次，从不保存、不写日志，也不出现在命令行上。
+//!
+//! 武装时带 `-delayminutes 1`：即使我们自己的重启命令失败，fdesetup 也会在一分钟内重启，不会让
+//! Mac 一直处于已武装状态。没有得到明确的成功就绝不重启。失败次数在 root 进程里限制，控制端只看
+//! 到一个笼统的错误，无从得知是密码错还是被锁定。
 
 use hbb_common::{log, ResultType};
 use std::{
@@ -28,6 +38,8 @@ lazy_static::lazy_static! {
 }
 
 /// Auth-restart lockout: this many failures within the window lock auth-restart out.
+///
+/// 时间窗内失败达到此次数，就暂时拒绝认证重启。
 pub const LOCKOUT_FAILURES: usize = 5;
 /// Window in which `LOCKOUT_FAILURES` failures trigger the lockout.
 pub const LOCKOUT_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -35,6 +47,9 @@ pub const LOCKOUT_WINDOW: Duration = Duration::from_secs(10 * 60);
 pub const LOCKOUT_DURATION: Duration = Duration::from_secs(20 * 60);
 /// How long fdesetup gets to answer. No answer is a failure: we never restart
 /// without a positive result. Must stay well below the `--server`'s IPC wait.
+///
+/// 等待 fdesetup 回应的时间。没有回应就算失败：没有明确的成功绝不重启。必须明显短于 `--server`
+/// 等待 IPC 应答的时间。
 pub const ARM_WAIT: Duration = Duration::from_secs(15);
 /// The user `--server` waits this long for the root service's answer.
 pub const SERVICE_WAIT: Duration = Duration::from_secs(30);
@@ -46,6 +61,8 @@ pub const REASON_LOCKED: &str = "locked";
 /// Auth-restart could not be armed here (not root, or FileVault refused).
 pub const REASON_UNAVAILABLE: &str = "unavailable";
 /// The only error the controller is told.
+///
+/// 告诉控制端的唯一错误，不泄露失败原因。
 pub const ERR_GENERIC: &str = "auth_failed_or_unavailable";
 
 #[derive(Default)]
@@ -213,6 +230,9 @@ pub fn filevault() -> (bool, bool) {
 /// `replace` calls left several unwiped copies of the FileVault password on
 /// the heap; this writes straight into the caller's (zeroized) buffer, which
 /// must already have room (`xml_escaped_len`) so it never reallocates.
+///
+/// 把 `s` 一次转义写入 `out`。直接写进调用者会抹掉的缓冲区，不留下密码的中间副本；缓冲区必须预
+/// 先留足空间（`xml_escaped_len`），否则重新分配会留下未抹掉的旧副本。
 fn xml_escape_into(out: &mut String, s: &str) {
     for c in s.chars() {
         match c {
@@ -239,6 +259,8 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// Overwrite a secret's bytes before it is dropped.
+///
+/// 秘密用完后先覆写再释放。
 fn wipe(s: &mut String) {
     zeroize::Zeroize::zeroize(s);
 }
@@ -270,6 +292,9 @@ fn drain<R: std::io::Read + Send + 'static>(r: Option<R>) -> std::sync::mpsc::Re
 
 /// Root only. Arms a one-time unlock and a restart one minute out; validates the
 /// credentials. Only fdesetup exiting successfully within `ARM_WAIT` is success.
+///
+/// 仅限 root。准备一次性解锁并定在一分钟后重启，同时校验凭据。只有 fdesetup 在 `ARM_WAIT` 内成
+/// 功退出才算成功。密码经标准输入传递，不出现在命令行上。
 fn arm(username: &str, password: &str) -> Result<(), ArmError> {
     const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\
@@ -352,6 +377,9 @@ fn arm(username: &str, password: &str) -> Result<(), ArmError> {
 
 /// Root only: arm, then restart a moment later so the caller can answer first.
 /// The error is a reason code (`REASON_*`); details stay in this machine's log.
+///
+/// 仅限 root：先武装，稍后再重启，好让调用者先作出应答。返回的错误是原因代码（`REASON_*`），细
+/// 节只留在本机日志里。两个字符串在每条路径上都会被抹掉。
 pub fn run_as_root(mut username: String, mut password: String) -> Result<(), String> {
     if !crate::platform::is_root() {
         wipe(&mut password);
@@ -401,6 +429,9 @@ pub fn run_as_root(mut username: String, mut password: String) -> Result<(), Str
 
 /// From the connection: do it here when root (login window), otherwise hand it to
 /// the root service over the protected `_service` channel.
+///
+/// 由连接调用：本身是 root（登录界面）就在这里做，否则经受保护的 `_service` 通道交给 root 服
+/// 务。
 pub async fn request(username: String, password: String) -> ResultType<Result<(), String>> {
     if crate::platform::is_root() {
         return Ok(tokio_blocking(move || run_as_root(username, password)).await);

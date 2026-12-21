@@ -11,6 +11,10 @@
 //! Frames are copied to BGRA inside the stream callback rather than handed out as a
 //! locked IOSurface. The old backend copied in `surface_to_bgra` anyway, so this
 //! costs nothing and avoids holding a `CVPixelBuffer` lock across threads.
+//!
+//! macOS 的 ScreenCaptureKit 采集后端，只替换已被弃用的 `CGDisplayStream`；显示器的几何信息仍用
+//! `quartz::Display`。对外形状与 `quartz::Capturer`、`quartz::Frame` 一致。帧在流的回调里就复制，
+//! 不跨线程持有 `CVPixelBuffer` 的锁。
 
 use std::sync::{Arc, Mutex};
 use std::{
@@ -398,6 +402,8 @@ impl Capturer {
     /// item 10). `updateConfiguration` keeps the stream running, so a link
     /// driven resolution change no longer stops and restarts the capture --
     /// the restart was the black flash between the two sizes.
+    ///
+    /// 直接修改运行中的流的输出尺寸，不停止采集，避免两种尺寸之间黑屏一闪。
     pub fn set_size(&mut self, width: usize, height: usize) -> Result<(), CGError> {
         if (width, height) == (self.width, self.height) {
             return Ok(());
@@ -469,6 +475,8 @@ fn stream_configuration(
 }
 
 /// How long a stopped stream is kept before it is released.
+///
+/// 停止后的流还要保留这么久才释放：系统可能还有排队的回调，提前释放会访问已释放的内存。
 const STREAM_RELEASE_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl Drop for Capturer {
@@ -506,6 +514,8 @@ lazy_static::lazy_static! {
 
 /// legacy 1.6.0: CGWindowIDs to leave out of the capture. Capturers built
 /// before the change report themselves stale and get rebuilt with the new list.
+///
+/// 不进入采集画面的窗口（隐私模式的提示窗口）。已在运行的采集器会发现名单变了，并按新名单重建。
 pub fn set_excluded_windows(ids: Vec<u32>) {
     let mut e = EXCLUDED_WINDOWS.lock().unwrap();
     if e.1 != ids {

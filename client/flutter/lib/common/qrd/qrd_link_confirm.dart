@@ -1,5 +1,6 @@
 // Doc 43 FL-03: the question asked before a qrdesk:// link opens a session.
 
+// 文档 43 FL-03：qrdesk:// 链接打开会话之前先问用户。
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -22,6 +23,10 @@ import 'package:flutter_hbb/common.dart';
 /// such a link too; its code is checked before the login (client.rs
 /// `handle_hash`), so a plain one, without server, key or password, needs none.
 /// Only for remote desktop: the other kinds never pass the code on.
+///
+/// 链接是否必须先确认。切换控制方向也是通过这种链接开始会话，它的代码在登录前就校验过
+/// （client.rs `handle_hash`），所以不带服务器、key、密码的这种链接不用确认。
+/// 只限远程桌面：其他类型不会把代码传下去。
 bool qrdLinkNeedsConfirm(UriLinkType type, String id,
         {String? password, String? switchUuid}) =>
     type != UriLinkType.remoteDesktop ||
@@ -43,6 +48,9 @@ List<String>? _asking;
 
 /// Shows the main window and asks; [args] run again on "Connect". The same link
 /// can arrive twice at start (uni_links and the command line): asked once.
+///
+/// 显示主窗口并询问；点“连接”后用 [args] 重新执行。启动时同一个链接可能到达两次
+/// （uni_links 和命令行），只问一次。
 Future<void> qrdConfirmLink(UriLinkType type, String fullId, bool hasPassword,
     List<String> args) async {
   if (listEquals(_asking, args)) return;

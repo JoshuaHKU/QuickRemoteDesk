@@ -605,6 +605,15 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(msg));
     }
 
+    /// Opens the connection window of the host.
+    pub fn qrd_show_cm(&self) {
+        let mut misc = Misc::new();
+        misc.set_qrd_show_cm(true);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send(Data::Message(msg));
+    }
+
     /// Session-menu log out: log out the host's user session.
     pub fn qrd_logout(&self) {
         let msg = self.lc.read().unwrap().qrd_logout();

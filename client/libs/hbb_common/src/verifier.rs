@@ -7,6 +7,10 @@ use tokio_rustls::rustls::{
     DigitallySignedStruct, Error as TLSError, SignatureScheme,
 };
 
+/// Accepts any certificate and any handshake signature. Only for a host the user or a cached
+/// decision allowed to be unverified; never for the account API.
+///
+/// 接受任何证书和握手签名。只用于已被允许不校验的主机，绝不用于账号 API。
 // https://github.com/seanmonstar/reqwest/blob/fd61bc93e6f936454ce0b978c6f282f06eee9287/src/tls.rs#L608
 #[derive(Debug)]
 pub(crate) struct NoVerifier;
@@ -167,6 +171,10 @@ impl ServerCertVerifier for FallbackPlatformVerifier {
 /// name or address was used to reach it. The handshake signature is still
 /// checked against the certificate's public key by `inner`, so only the
 /// holder of that certificate's private key gets through.
+///
+/// 先按常规方式校验；不通过时，再看证书是否由服务器密钥 `pk` 签名绑定（见
+/// `crate::qrd_tlspin`），此时不看域名。握手签名仍由 `inner` 核对，所以只有持有该
+/// 证书私钥的一方才能通过。
 #[derive(Debug)]
 pub struct KeyBoundVerifier {
     inner: Arc<dyn ServerCertVerifier>,
@@ -188,12 +196,16 @@ impl ServerCertVerifier for KeyBoundVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, TLSError> {
-        match self
-            .inner
-            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
-        {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
             Ok(v) => Ok(v),
-            Err(e) => match crate::qrd_tlspin::verify(end_entity.as_ref(), &self.pk, now.as_secs()) {
+            Err(e) => match crate::qrd_tlspin::verify(end_entity.as_ref(), &self.pk, now.as_secs())
+            {
                 Ok(_) => Ok(ServerCertVerified::assertion()),
                 // An ordinary certificate: report why it failed normally.
                 Err(crate::qrd_tlspin::PinError::NoBinding) => Err(e),
@@ -229,6 +241,9 @@ impl ServerCertVerifier for KeyBoundVerifier {
 /// when given (an internal build's private CA), else the usual roots (plus
 /// the platform verifier on Android/iOS); and, with the server key `pk`, the
 /// server's key-bound certificate too.
+///
+/// 账号 API 的 TLS 配置：给了 `ca_pem`（内部版的私有 CA）就只信任它，否则用常规根证书；有服务器
+/// 密钥 `pk` 时，也接受与它绑定的证书。
 pub fn api_client_config(ca_pem: &str, pk: Option<Vec<u8>>) -> ResultType<ClientConfig> {
     let builder = rustls::ClientConfig::builder();
     let provider = builder.crypto_provider().clone();
@@ -387,7 +402,10 @@ mod key_bound_tests {
     fn server_made_certificate_verifies() {
         let cert = b64(CERT);
         let pk = b64(PK);
-        assert_eq!(crate::qrd_tlspin::verify(&cert, &pk, NOW), Ok(NOW + 365 * 86400));
+        assert_eq!(
+            crate::qrd_tlspin::verify(&cert, &pk, NOW),
+            Ok(NOW + 365 * 86400)
+        );
         let mut other = pk.clone();
         other[0] ^= 1;
         assert!(crate::qrd_tlspin::verify(&cert, &other, NOW).is_err());
@@ -402,7 +420,9 @@ mod key_bound_tests {
         let name = ServerName::try_from("192.168.1.10").unwrap();
         let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(NOW));
         // Public roots alone reject it ...
-        assert!(inner.verify_server_cert(&cert, &[], &name, &[], now).is_err());
+        assert!(inner
+            .verify_server_cert(&cert, &[], &name, &[], now)
+            .is_err());
         // ... the server's Key accepts it, under any name.
         let v = KeyBoundVerifier::new(inner.clone(), b64(PK));
         assert!(v.verify_server_cert(&cert, &[], &name, &[], now).is_ok());
@@ -412,7 +432,9 @@ mod key_bound_tests {
         let mut other = b64(PK);
         other[1] ^= 1;
         let v = KeyBoundVerifier::new(inner.clone(), other);
-        let e = v.verify_server_cert(&cert, &[], &name, &[], now).unwrap_err();
+        let e = v
+            .verify_server_cert(&cert, &[], &name, &[], now)
+            .unwrap_err();
         assert!(e.to_string().contains("different server key"), "{e}");
         // Past the binding's end: refused.
         let v = KeyBoundVerifier::new(inner, b64(PK));
@@ -425,6 +447,10 @@ mod key_bound_tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         assert!(api_client_config("", None).is_ok());
         assert!(api_client_config("", Some(b64(PK))).is_ok());
-        assert!(api_client_config("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", None).is_err());
+        assert!(api_client_config(
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            None
+        )
+        .is_err());
     }
 }

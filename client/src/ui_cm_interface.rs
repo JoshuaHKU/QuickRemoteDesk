@@ -147,15 +147,27 @@ pub struct Client {
     pub from_switch: bool,
     pub in_voice_call: bool,
     pub incoming_voice_call: bool,
+    /// How it was let in (`qrd_cm::auth_kind`), empty while not authorized; "approve" once
+    /// accepted in this window.
+    ///
     /// 认证方式（`qrd_cm::auth_kind`），未授权时为空；在 CM 里点“接受”后为 approve。
     pub auth_kind: String,
+    /// Name of the controller's device, empty from older controllers.
+    ///
     /// 对方设备名称，旧控制端为空。
     pub peer_device_name: String,
-    #[serde(skip)]
+    /// For the window: when it was let in, in Unix ms.
+    #[serde(rename = "connected_ms", serialize_with = "unix_ms")]
     pub authorized_at: Option<std::time::Instant>,
     #[serde(skip)]
     #[cfg(not(any(target_os = "ios")))]
     tx: UnboundedSender<Data>,
+}
+
+fn unix_ms<S: serde::Serializer>(t: &Option<std::time::Instant>, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_i64(t.map_or(0, |t| {
+        hbb_common::get_time() - t.elapsed().as_millis() as i64
+    }))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -203,14 +215,14 @@ pub trait InvokeUiCM: Send + Clone + 'static + Sized {
 
     fn file_transfer_log(&self, action: &str, log: &str);
 
+    /// What a connection is being used for (bits of `qrd_cm::ACT_*`), at most once a second for
+    /// each connection.
+    ///
     /// 某连接“正在使用”的位集（`qrd_cm::ACT_*`），每连接每秒最多一次。
     fn qrd_input_activity(&self, _id: i32, _kinds: u8) {}
 
-    /// Permissions were changed from the tray menu (doc 45).
-    fn qrd_permissions(&self, _client: &Client) {}
-
-    /// Show the window on this connection (0: as it is), from the tray menu.
-    fn qrd_show(&self, _id: i32, _chat: bool, _refused: bool) {}
+    /// Show the window on this connection (0: any), on the screen with the point `_at`.
+    fn qrd_show(&self, _id: i32, _at: Option<(i32, i32)>) {}
 }
 
 impl<T: InvokeUiCM> Deref for ConnectionManager<T> {
@@ -300,6 +312,11 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
     }
 
     fn remove_connection(&self, id: i32, close: bool) {
+        #[cfg(all(
+            feature = "flutter",
+            not(any(target_os = "android", target_os = "ios"))
+        ))]
+        let close = close && !(crate::qrd_cm_split::keep_ended() && is_let_in(id));
         if close {
             CLIENTS.write().unwrap().remove(&id);
         } else {
@@ -344,27 +361,11 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
         tray::note_tray(msg.visible);
         match msg.cmd {
             None => {}
-            Some(Cmd::Close { id }) => close(id),
             Some(Cmd::CloseAll) => {
                 let ids: Vec<i32> = CLIENTS.read().unwrap().keys().copied().collect();
                 ids.into_iter().for_each(close);
             }
-            Some(Cmd::Show) => self.ui_handler.qrd_show(0, false, false),
-            Some(Cmd::Chat { id }) => self.ui_handler.qrd_show(id, true, false),
-            Some(Cmd::Permission { id, name, enabled }) => {
-                // The window shields its switches from the controller's pointer; the menu is
-                // drawn by the system, so granting waits until the controller is quiet.
-                // Taking away is always possible.
-                if enabled && !remote_may_change() && tray::remote_input_now() {
-                    log::info!("tray: not granting {name} while the controller gives input");
-                    self.ui_handler.qrd_show(id, false, true);
-                } else if tray_permissions().contains(&name.as_str()) {
-                    switch_permission(id, name, enabled);
-                    if let Some(c) = CLIENTS.read().unwrap().get(&id) {
-                        self.ui_handler.qrd_permissions(c);
-                    }
-                }
-            }
+            Some(Cmd::Show) => self.ui_handler.qrd_show(0, None),
         }
         serde_json::to_string(&tray_state()).unwrap_or_default()
     }
@@ -415,6 +416,10 @@ pub fn get_click_time() -> i64 {
     CLICK_TIME.load(Ordering::SeqCst)
 }
 
+/// The local user accepted this connection. This only tells the server process, which decides
+/// and enforces; what is stored here is for display.
+///
+/// 本机用户接受了这个连接。这里只是通知服务进程，由它决定并执行；此处保存的内容仅供显示。
 #[inline]
 #[cfg(not(any(target_os = "ios")))]
 pub fn authorize(id: i32) {
@@ -426,6 +431,9 @@ pub fn authorize(id: i32) {
     };
 }
 
+/// Asks the server process to end this connection.
+///
+/// 请服务进程断开这个连接。
 #[inline]
 #[cfg(not(any(target_os = "ios")))]
 pub fn close(id: i32) {
@@ -449,38 +457,8 @@ pub fn send_chat(id: i32, text: String) {
     }
 }
 
-/// The local option that lets the controller click in the connection window.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn remote_may_change() -> bool {
-    use hbb_common::config::{keys::OPTION_ALLOW_REMOTE_CM_MODIFICATION as KEY, LocalConfig};
-    option2bool(KEY, &LocalConfig::get_option(KEY))
-}
-
-/// The permissions of a remote control session, as in the connection window.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn tray_permissions() -> &'static [&'static str] {
-    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
-    NAMES.get_or_init(|| {
-        let mut v = vec![
-            "keyboard",
-            "clipboard",
-            "audio",
-            "file",
-            "restart",
-            "recording",
-        ];
-        if cfg!(windows) {
-            v.push("block_input");
-        }
-        if !crate::privacy_mode::get_supported_privacy_mode_impl().is_empty() {
-            v.push("privacy_mode");
-        }
-        v
-    })
-}
-
 impl Client {
-    /// The switch behind a permission name of the tray menu.
+    /// The switch behind a permission name.
     fn permission(&mut self, name: &str) -> Option<&mut bool> {
         Some(match name {
             "keyboard" => &mut self.keyboard,
@@ -517,13 +495,6 @@ fn tray_state() -> crate::qrd_cm_tray::State {
             } else {
                 "remote"
             };
-            let names: &[&str] = match kind {
-                _ if !c.authorized => &[],
-                "remote" => tray_permissions(),
-                "camera" => &["audio", "recording"],
-                _ => &[],
-            };
-            let mut values = c.clone();
             Item {
                 id: c.id,
                 name: c.name.clone(),
@@ -533,23 +504,17 @@ fn tray_state() -> crate::qrd_cm_tray::State {
                 secs: c.authorized_at.map_or(0, |t| t.elapsed().as_secs()),
                 auth_kind: c.auth_kind.clone(),
                 activity: activity(c.id),
-                permissions: names
-                    .iter()
-                    .filter_map(|n| Some((n.to_string(), *values.permission(n)?)))
-                    .collect(),
             }
         })
         .collect();
     items.sort_by_key(|i| i.id);
-    State {
-        items,
-        can_change: option2bool(
-            OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW,
-            &crate::get_builtin_option(OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW),
-        ),
-    }
+    State { items }
 }
 
+/// Changes one permission of a live connection, unless policy forbids it. The server process
+/// enforces it.
+///
+/// 修改在线连接的一项权限（策略禁止时不改），由服务进程执行。
 #[inline]
 #[cfg(not(any(target_os = "ios")))]
 pub fn switch_permission(id: i32, name: String, enabled: bool) {
@@ -602,6 +567,49 @@ pub fn switch_permission_all(name: String, enabled: bool) {
             enabled
         }));
     }
+}
+
+/// The connections as the window gets them (doc 58).
+#[cfg(all(
+    feature = "flutter",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+pub fn qrd_clients() -> Vec<serde_json::Value> {
+    let clients = CLIENTS.read().unwrap();
+    clients
+        .values()
+        .filter_map(|c| serde_json::to_value(c).ok())
+        .collect()
+}
+
+#[cfg(all(
+    feature = "flutter",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+pub fn qrd_peer_of(id: i32) -> Option<String> {
+    CLIENTS.read().unwrap().get(&id).map(|c| c.peer_id.clone())
+}
+
+/// (id, peer, live, let in) of every connection in the list.
+#[cfg(all(
+    feature = "flutter",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+pub fn qrd_connections() -> Vec<(i32, String, bool, bool)> {
+    let clients = CLIENTS.read().unwrap();
+    clients
+        .values()
+        .map(|c| (c.id, c.peer_id.clone(), !c.disconnected, c.authorized))
+        .collect()
+}
+
+#[cfg(all(
+    feature = "flutter",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+fn is_let_in(id: i32) -> bool {
+    let clients = CLIENTS.read().unwrap();
+    clients.get(&id).map_or(false, |c| c.authorized)
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
@@ -730,8 +738,13 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     #[cfg(windows)]
                                     cm_inner_send(_id, data);
                                 }
+                                Data::QrdShowCm { id, x, y } => {
+                                    self.cm.ui_handler.qrd_show(id, Some((x, y)));
+                                }
                                 Data::ClickTime(ms) => {
                                     CLICK_TIME.store(ms, Ordering::SeqCst);
+                                    #[cfg(feature = "flutter")]
+                                    crate::qrd_cm_split::on_click_time(ms);
                                 }
                                 Data::QrdInputActivity { id, kinds } => {
                                     crate::qrd_cm_tray::note_activity(id, kinds);
@@ -739,6 +752,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 }
                                 Data::QrdCmTray(msg) => {
                                     // The tray of this user, never a controller's connection.
+                                    // 只接受本用户的托盘，绝不接受已登记为控制端连接的通道。
                                     if self.conn_id > 0
                                         || ipc::authorize_same_app(&self.stream, "_cm").is_err()
                                     {
@@ -1869,6 +1883,13 @@ pub fn quit_cm() {
     // in case of std::process::exit not work
     log::info!("quit cm");
     CLIENTS.write().unwrap().clear();
+    // No window, so nothing of the GUI to end. The next one starts with its own sockets.
+    #[cfg(feature = "flutter")]
+    if crate::qrd_cm_split::is_backend() {
+        ipc::qrd_remove_listener("_cm");
+        ipc::qrd_remove_listener(crate::qrd_cm_split::POSTFIX);
+        std::process::exit(0);
+    }
     // `quit_gui()` ends the process on Windows and macOS, but on Linux it calls
     // `gtk_main_quit()`, which has no effect in the Flutter connection manager:
     // `flutter/linux/main.cc` runs `g_application_run()` (GtkApplication), so

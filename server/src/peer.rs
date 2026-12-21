@@ -1,3 +1,14 @@
+//! The device table in memory: address, last registration and key of every
+//! device seen, loaded from the database on demand.
+//!
+//! Heartbeats touch only memory; the database is written when a key, address or
+//! status really changes. The number of rows is capped (`QRD_MAX_PEERS`) and
+//! rows nobody ever used are purged, because anyone can send a registration.
+//!
+//! 内存中的设备表：每台设备的地址、最近注册时间和公钥，需要时从数据库读入。
+//! 心跳只改内存，密钥、地址或状态真正变化时才写库。谁都能发注册请求，所以记录数有
+//! 上限（`QRD_MAX_PEERS`），从没被用过的记录会定期清理。
+
 use crate::common::*;
 use crate::database;
 use hbb_common::{
@@ -275,6 +286,10 @@ impl PeerMap {
     /// condition again, and only rows really deleted leave memory. Nothing
     /// takes this lock while holding a database connection, so waiting for
     /// one here cannot deadlock.
+    ///
+    /// 清理从没被用过的设备记录（多半是伪造注册留下的）。
+    /// 判断和删除在同一把写锁内完成，设备不可能在两者之间上线；凡是有账号、备注、
+    /// 分组或 API 痕迹的都不删。误删的真设备下次上线会用原 ID 重新注册。
     pub(crate) async fn purge_unused(
         &self,
         min_age_hours: i64,
@@ -372,6 +387,9 @@ impl PeerMap {
     /// (`registrable_id`), or it was already in the table when this process
     /// started (an older server only checked the length; such a device must
     /// keep its ID, not be pushed to a new random one).
+    ///
+    /// 符合 ID 规则，或本进程启动时库里已有的旧 ID 才能注册；旧设备要保住原来的 ID，
+    /// 不能被改成新的随机 ID。
     pub(crate) fn may_register(&self, id: &str) -> bool {
         crate::rendezvous_server::registrable_id(id) || self.legacy_ids.contains(id)
     }
@@ -380,6 +398,9 @@ impl PeerMap {
     /// and IP, plus hostname/platform when the client sent them; inserts the row
     /// if the device has none yet. A changed key on an existing row drops the
     /// account binding (`key_changed`). Returns the RegisterPk result code.
+    ///
+    /// 已有设备换了公钥就解除账号绑定：可能是重装，也可能是别人冒用这个 ID，
+    /// 不能让新密钥继承免密资格。
     #[inline]
     pub(crate) async fn update_pk(
         &mut self,

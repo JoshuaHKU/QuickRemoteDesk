@@ -1206,7 +1206,12 @@ impl VideoQoS {
             self.push_quality_event(QrdQualityEvent {
                 kind: "bandwidth".to_owned(),
                 cap_kbps: new,
-                reason: if was.map_or(true, |w| new < w) { "down" } else { "up" }.to_owned(),
+                reason: if was.map_or(true, |w| new < w) {
+                    "down"
+                } else {
+                    "up"
+                }
+                .to_owned(),
                 ..Default::default()
             });
         }

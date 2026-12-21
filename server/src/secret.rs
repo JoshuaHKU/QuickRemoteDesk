@@ -11,6 +11,11 @@
 //! This keeps provider keys out of a database copied on its own (a support
 //! ticket, a backup restored elsewhere). It does not protect against someone
 //! who can read the whole data directory: they also have `id_ed25519`.
+//!
+//! 只写不读的机密（DNS 服务商密钥等），用 `secret.key` 加密后存进数据库。
+//! 槽位名参与认证，密文不能挪到别的槽位使用；管理台和命令行只能写入，或看到
+//! 末四位，只有服务自己会解开。
+//! 能防：数据库单独外流。不能防：整个数据目录被读走，那时服务器私钥也在里面。
 
 use crate::database::Database;
 use hbb_common::{anyhow::anyhow, bail, ResultType};
@@ -42,6 +47,8 @@ pub fn hint(secret: &str) -> String {
 
 /// The 32-byte secret-box key from `key_path()`; with `create`, a missing
 /// file is created with a fresh random key.
+///
+/// 只有 `create` 为真时才新建密钥文件。读取失败绝不另建新钥，否则旧机密再也解不开。
 fn load_key(create: bool) -> ResultType<aead::Key> {
     let p = key_path();
     match std::fs::read(&p) {
@@ -81,6 +88,8 @@ fn write_new_key(p: &std::path::Path, k: &[u8]) -> ResultType<()> {
 }
 
 /// Seals `plain` for slot `kind` (nonce || ciphertext).
+///
+/// 槽位名 `kind` 作为附加认证数据：同一段密文换个槽位就解不开。
 pub fn seal_with(key: &aead::Key, kind: &str, plain: &str) -> Vec<u8> {
     let n = aead::gen_nonce();
     let mut out = n.0.to_vec();

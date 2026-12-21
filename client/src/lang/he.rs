@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk אינו מצפין את המנהרה הזו: במכשיר השני גרסה ישנה יותר, או שהתחברתם לפי כתובת IP ללא הצפנה."),
         ("qrd_cm_send_message", "שליחת הודעה…"),
         ("qrd_cm_show_window", "הצגת חלון החיבור"),
-        ("qrd_cm_grant_refused", "הצד השני משתמש בעכבר או במקלדת, ולכן ההרשאה לא הופעלה. הפעילו אותה כאן."),
         ("Sharing was stopped manually on the remote device", "השיתוף הופסק ידנית במכשיר המרוחק"),
         ("Remote terminal is not supported by the remote side", "הצד המרוחק אינו תומך במסוף מרוחק"),
         ("Updated successfully!", "העדכון הושלם בהצלחה!"),
+        ("qrd_port_map", "פתיחה אוטומטית של יציאה בנתב"),
+        ("qrd_port_map_tip", "מבקש מהנתב (UPnP, NAT-PMP או PCP) יציאת UDP בזמן שימוש בחיבור ישיר, וסוגר אותה לאחר מכן."),
+        ("qrd_udp_ports", "יציאות UDP מועברות"),
+        ("qrd_udp_ports_tip", "יציאות UDP שמועברות בנתב למכשיר זה, לדוגמה 41130 או 41130-41133. כל חיבור ישיר משתמש באחת."),
+        ("qrd_udp_ports_bad", "הזן יציאה או טווח מ-1024 עד 65535, לכל היותר 64 יציאות."),
     ].iter().cloned().collect();
 }

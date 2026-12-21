@@ -3,6 +3,9 @@
 //! so a caller swaps its import and keeps its calls; a Mutter session (see `super::mutter`) is
 //! recognised by its object path and gets the matching `org.gnome.Mutter.RemoteDesktop.Session`
 //! call, anything else goes to the portal unchanged.
+//!
+//! 两种会话共用的输入函数，名称和参数与 portal 的方法相同。按会话的对象路径区分：Mutter 的
+//! 会话调用 Mutter 的接口，其余原样交给 portal。
 
 use super::mutter;
 use super::remote_desktop_portal::OrgFreedesktopPortalRemoteDesktop as Portal;

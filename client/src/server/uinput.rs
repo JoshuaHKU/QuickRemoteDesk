@@ -134,11 +134,18 @@ pub mod client {
                 .block_on(self.conn.send(&Data::Mouse(DataMouse::Refresh)))?;
             // Wait for the service to confirm it recreated the device, so a
             // failed refresh is distinguishable from a good one.
-            match self.rt.block_on(self.conn.next_timeout(IPC_REQUEST_TIMEOUT)) {
+            match self
+                .rt
+                .block_on(self.conn.next_timeout(IPC_REQUEST_TIMEOUT))
+            {
                 Ok(Some(Data::Empty)) => Ok(()),
                 Ok(Some(resp)) => bail!("unexpected uinput mouse refresh response: {:?}", &resp),
                 Ok(None) => bail!("uinput mouse refresh failed, connection closed"),
-                Err(e) => bail!("uinput mouse refresh timeout {}, {}", IPC_REQUEST_TIMEOUT, e),
+                Err(e) => bail!(
+                    "uinput mouse refresh timeout {}, {}",
+                    IPC_REQUEST_TIMEOUT,
+                    e
+                ),
             }
         }
     }
@@ -937,6 +944,10 @@ pub mod service {
         });
     }
 
+    /// Only root or the user of the active session, looked up afresh, running this same program,
+    /// may inject input.
+    ///
+    /// 只有 root 或当前活动会话的用户（每次重新查询），且运行的是本程序，才能注入输入。
     #[cfg(target_os = "linux")]
     fn authorize_uinput_peer(postfix: &str, stream: &RawIpcConnection) -> bool {
         if !hbb_common::config::is_service_ipc_postfix(postfix) {

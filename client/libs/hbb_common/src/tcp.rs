@@ -30,6 +30,10 @@ pub struct DynTcpStream(pub Box<dyn TcpStreamTrait + Send + Sync>);
 /// Version 1 (upstream) uses one key both ways, so frame n of one direction and
 /// frame n of the other share key and nonce. Version 2 (doc 44) has a key per
 /// direction and refuses frames too short to carry a tag.
+///
+/// 会话加密：XSalsa20-Poly1305，以帧计数作随机数。第 1 版（上游）两个方向共用
+/// 一把密钥，两边第 n 帧的密钥和随机数相同，这会泄露明文的关系。第 2 版（文档 44）
+/// 每个方向各用一把密钥，并拒绝短到放不下校验值的帧。
 #[derive(Clone)]
 pub struct Encrypt {
     /// The key agreed in the handshake. Version 2 only derives keys from it.
@@ -236,6 +240,8 @@ impl FramedStream {
     /// QRD (doc 29c C-2): the largest frame the peer may announce; a bigger
     /// header fails the read with `InvalidData` before anything is buffered.
     /// `usize::MAX` (the default) means no limit.
+    ///
+    /// 限制对端可以声明的帧长，登录前用小值，防止未登录者让本机分配大块内存。
     pub fn set_max_packet_length(&mut self, n: usize) {
         self.0.codec_mut().set_max_packet_length(n);
     }
@@ -411,6 +417,8 @@ impl Encrypt {
 
     /// Version 2 (doc 44 §4.2). `transcript`: the handshake values both ends saw,
     /// in order (`SignedId.id`, the controller's public key, the sealed key).
+    ///
+    /// 由握手内容派生两个方向的密钥：握手中任何一处被改动，两端得到的密钥就不同，会话无法继续。
     pub fn new_v2(key: Key, transcript: &[&[u8]], controller: bool) -> ResultType<Self> {
         // Doc 46 CC-11: the derived bytes are key material; cleared when dropped.
         let hash = |key: Option<&[u8]>, parts: &[&[u8]]| -> ResultType<Zeroizing<Vec<u8>>> {
@@ -454,6 +462,8 @@ impl Encrypt {
 
     /// Empty frames are keep-alives and pass as they are; version 1 let 1-byte frames pass
     /// too, and has to for older peers.
+    ///
+    /// 空帧是保活，原样通过。第 1 版连 1 字节的帧也放行，为兼容旧端只能保留。
     pub fn dec(&mut self, bytes: &mut BytesMut) -> Result<(), Error> {
         if bytes.is_empty() || (bytes.len() == 1 && !self.v2) {
             return Ok(());
@@ -470,6 +480,10 @@ impl Encrypt {
         }
     }
 
+    /// Seals one frame under the next counter value: this side never uses a
+    /// nonce twice (in version 1 the peer's frames share the key, see above).
+    ///
+    /// 计数先加一再使用，本端绝不重复使用随机数（第 1 版两端共用密钥，见上）。
     pub fn enc(&mut self, data: &[u8]) -> Vec<u8> {
         self.sent += 1;
         let nonce = FramedStream::get_nonce(self.sent);

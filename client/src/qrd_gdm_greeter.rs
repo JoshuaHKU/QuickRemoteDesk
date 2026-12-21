@@ -13,6 +13,18 @@
 //!
 //! The root service runs this; GDM's bus policy lets root use the factory. `RemoteLoginEnable`
 //! defaults to true in GDM, so the factory is there without GNOME Remote Login being set up.
+//!
+//! 供远程访问使用的无头登录界面（Linux / GNOME）。
+//!
+//! GNOME Shell 不允许对座位上的登录界面截屏和输入，因此向 GDM 的远程显示工厂另要一个不属于任何
+//! 座位的登录界面，它以无头方式运行，没有这个限制；经它登录后，用户的会话同样是无头的。seat0 上
+//! 的登录界面不受影响。
+//!
+//! GDM 不会自行结束用过的登录界面，留着也不再显示内容，所以这里的每个登录界面只用一次。规则都在
+//! [`plan`] 里。
+//!
+//! 由 root 服务运行。只处理远程 ID 带本程序前缀的显示，绝不结束 GNOME 远程登录的会话，也绝不结
+//! 束用户会话。GDM 拒绝或没有回应时不提供登录界面，按逐步拉长的间隔（30 秒到 10 分钟）重试。
 
 use hbb_common::{
     log,
@@ -76,6 +88,8 @@ pub struct Plan {
 }
 
 /// The state [`plan`] decides from.
+///
+/// [`plan`] 做决定所依据的状态。
 #[derive(Debug, Default)]
 pub struct World {
     /// Our remote displays (remote id has [`REMOTE_ID_PREFIX`]), with their live session if any.
@@ -89,6 +103,9 @@ pub struct World {
 }
 
 /// The rules of doc 36 A.16. `run_tag` marks ids this service process created.
+///
+/// 决定提供哪个登录界面、结束哪些、是否再要一个。不访问系统，便于测试。`run_tag` 标记由本次服务
+/// 进程创建的 ID；只会结束登录界面，不会结束用户会话。
 pub fn plan(world: &World, run_tag: &str) -> Plan {
     let mut p = Plan::default();
     // Remote ids a user session was started from: their greeter has been used.
@@ -143,6 +160,9 @@ static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 /// Whether a headless greeter is on its way; `Desktop::pick_session` then serves nothing on
 /// seat0's greeter.
+///
+/// 无头登录界面是否正在启动。此时 `Desktop::pick_session` 不提供 seat0 的登录界面：GNOME 在那里
+/// 拒绝截屏，对方只会看到一个屏幕共享的询问。
 pub fn waiting() -> bool {
     WAITING.load(Ordering::Relaxed)
 }
@@ -183,6 +203,8 @@ impl Manager {
     }
 
     /// Called by the service loop: ends used or left-over greeters and opens one when needed.
+    ///
+    /// 由服务循环调用：结束用过或遗留的登录界面，需要时再要一个。
     pub fn tick(&mut self) {
         let now = Instant::now();
         if now < self.next_check {
@@ -244,6 +266,8 @@ impl Manager {
 }
 
 /// None when GDM could not be asked; nothing is decided then.
+///
+/// 问不到 GDM 时返回 `None`，这时不做任何决定。
 fn observe() -> Option<World> {
     let displays = remote_displays()?;
     let seat0 = get_values_of_seat0_with_gdm_wayland(&[0, 2]);

@@ -14,7 +14,7 @@
     <div class="logo">QR</div>
     <div>
       <h1>QuickRemoteDesk Installation and Maintenance Guide</h1>
-      <p class="sub">Version 1.0.0 (build 70, GitHub release v1.0.6) · 2026-12</p>
+      <p class="sub">Version 1.0.0 (build 74, GitHub release v1.0.7) · 2026-12</p>
     </div>
   </div>
   <p class="muted">Applies to: client QRDesk 1.0.0 (macOS / Windows / Linux); server QRDeskServer, QRDeskRelay and QRDesk-utils 1.0.0. Audience: administrators who deploy this system themselves and operate it over the long term.</p>
@@ -266,7 +266,7 @@
 <table>
 <tr><th>Port</th><th>Default (P=21116)</th><th>This guide (P=41116)</th><th>Protocol</th><th>Process</th><th>Purpose</th><th>Exposed?</th></tr>
 <tr><td>P−2</td><td>21114</td><td>41114</td><td>TCP</td><td>QRDeskServer</td><td>Plaintext HTTP API, <b>off by default</b> (<code>QRD_PLAIN_API=off</code>)</td><td>Not listening by default; open only if you turn it on</td></tr>
-<tr><td>P−1</td><td>21115</td><td>41115</td><td>TCP</td><td>QRDeskServer</td><td>NAT type test</td><td>Exposed</td></tr>
+<tr><td>P−1</td><td>21115</td><td>41115</td><td>TCP + UDP</td><td>QRDeskServer</td><td>NAT type test</td><td>Exposed</td></tr>
 <tr><td>P</td><td>21116</td><td>41116</td><td>TCP + UDP</td><td>QRDeskServer</td><td>ID registration, signaling, hole punching</td><td>Exposed (both TCP and UDP)</td></tr>
 <tr><td>P+1</td><td>21117</td><td>41117</td><td>TCP + UDP</td><td>QRDeskRelay</td><td>Relay; KCP over UDP</td><td>Exposed (both TCP and UDP)</td></tr>
 <tr><td>P+2</td><td>21118</td><td>41118</td><td>TCP</td><td>QRDeskServer</td><td>WebSocket signaling</td><td><b>Do not</b> expose</td></tr>
@@ -287,7 +287,7 @@
   <rect x="410" y="10" width="480" height="310" rx="10" fill="#fff" stroke="#1A66E0"/>
   <text x="650" y="28" text-anchor="middle" font-weight="700">Server</text>
   <g font-size="12">
-    <rect x="430" y="52" width="200" height="30" rx="6" fill="#E8F0FE" stroke="#1A66E0"/><text x="530" y="72" text-anchor="middle">P−1 TCP&#160;&#160;NAT test</text>
+    <rect x="430" y="52" width="200" height="30" rx="6" fill="#E8F0FE" stroke="#1A66E0"/><text x="530" y="72" text-anchor="middle">P−1 TCP+UDP&#160;&#160;NAT test</text>
     <rect x="430" y="90" width="200" height="30" rx="6" fill="#E8F0FE" stroke="#1A66E0"/><text x="530" y="110" text-anchor="middle">P TCP+UDP&#160;&#160;register/signaling</text>
     <rect x="430" y="128" width="200" height="30" rx="6" fill="#E8F0FE" stroke="#1A66E0"/><text x="530" y="148" text-anchor="middle">P+4 TCP&#160;&#160;HTTPS API</text>
     <rect x="430" y="166" width="200" height="30" rx="6" fill="#f6f7f9" stroke="#8a94a6" stroke-dasharray="4 3"/><text x="530" y="186" text-anchor="middle" fill="#5d6676">P−2 TCP&#160;&#160;plain API (off)</text>
@@ -358,7 +358,7 @@
 <tr><th>Protocol</th><th>Port</th><th>Purpose</th><th>Open to the outside?</th></tr>
 <tr><td>TCP</td><td>41115–41117</td><td>NAT test, signaling, relay</td><td><b>Yes</b></td></tr>
 <tr><td>TCP</td><td>41120</td><td>HTTPS API, web console</td><td><b>Yes</b></td></tr>
-<tr><td>UDP</td><td>41116–41117</td><td>Registration and hole punching, UDP relay</td><td><b>Yes</b> (if relay UDP is blocked it falls back to TCP, but is slower)</td></tr>
+<tr><td>UDP</td><td>41115–41117</td><td>NAT test, registration and hole punching, UDP relay</td><td><b>Yes</b> (if relay UDP is blocked it falls back to TCP, but is slower)</td></tr>
 <tr><td>TCP</td><td>41114</td><td>Plaintext HTTP API</td><td>Not listening by default; needed only if <code>QRD_PLAIN_API=updates|full</code> is set</td></tr>
 <tr><td>TCP</td><td>41118, 41119</td><td>WebSocket signaling / relay</td><td><b>No</b>, do not open</td></tr>
 </table>
@@ -366,7 +366,7 @@
 <p>ufw example:</p>
 <pre><code>sudo ufw allow 41115:41117/tcp
 sudo ufw allow 41120/tcp
-sudo ufw allow 41116:41117/udp
+sudo ufw allow 41115:41117/udp
 # Only needed if the plaintext API is on (QRD_PLAIN_API=updates|full):
 # sudo ufw allow 41114/tcp</code></pre>
 
@@ -576,7 +576,7 @@ sudo systemctl enable --now QRDeskServer QRDeskRelay</code></pre>
 <ol class="steps">
   <li>Service status:
 <pre><code>systemctl status QRDeskServer QRDeskRelay</code></pre></li>
-  <li>Listening ports (with P = 41116 you should see 41115/tcp, 41116/tcp+udp, 41117/tcp+udp, 41118/tcp, 41120/tcp, and 41119/tcp if <code>QRD_RELAY_WS=Y</code>):
+  <li>Listening ports (with P = 41116 you should see 41115/tcp+udp, 41116/tcp+udp, 41117/tcp+udp, 41118/tcp, 41120/tcp, and 41119/tcp if <code>QRD_RELAY_WS=Y</code>):
 <pre><code>sudo ss -lntup | grep -E 'QRDesk'</code></pre></li>
   <li>Startup logs:
 <pre><code>tail -50 /home/QRDServer/logs/QRDeskServer.log
@@ -1839,14 +1839,14 @@ sudo ss -lntup | grep -E ':4111[4-9]|:41120'     # see who holds the port</code>
   <li><b>Relay requests</b>: once every device runs the current 1.0.0, set <code>QRD_RELAY_REQUIRE_KEY=Y</code> (section 4.4).</li>
   <li><b>Backup ID server</b>: it holds a copy of the server private key and all account data; protect it like the primary, and delete the key when it is no longer used (section 4.9).</li>
   <li><b>Direct connections on clients</b>: the clients' “direct IP access” (21118) is plaintext; keep it off (the default). When users need to connect without the server, have them use the encrypted LAN connection (21121). Do not forward either port on routers, and remember that both also listen on IPv6.</li>
-  <li><b>Clients</b>: the controlled side's prompt window cannot be closed and is shown even for same-account connections; users can turn on the “App password” in the client to protect the local interface (it is not encryption; it only guards the interface).</li>
+  <li><b>Clients</b>: something is always visible on the controlled side during a connection (tray icon or connection window), even for same-account connections; users can turn on the “App password” in the client to protect the local interface (it is not encryption; it only guards the interface).</li>
 </ul>
 
 <h3 id="app-ports">Appendix A: Port reference</h3>
 <table>
 <tr><th>Port</th><th>P=21116</th><th>P=41116</th><th>Protocol</th><th>Process</th><th>Purpose</th><th>Exposed</th></tr>
 <tr><td>P−2</td><td>21114</td><td>41114</td><td>TCP</td><td>QRDeskServer</td><td>Plaintext API (off by default)</td><td>No</td></tr>
-<tr><td>P−1</td><td>21115</td><td>41115</td><td>TCP</td><td>QRDeskServer</td><td>NAT test</td><td>Yes</td></tr>
+<tr><td>P−1</td><td>21115</td><td>41115</td><td>TCP+UDP</td><td>QRDeskServer</td><td>NAT test</td><td>Yes</td></tr>
 <tr><td>P</td><td>21116</td><td>41116</td><td>TCP+UDP</td><td>QRDeskServer</td><td>Registration, signaling, hole punching</td><td>Yes</td></tr>
 <tr><td>P+1</td><td>21117</td><td>41117</td><td>TCP+UDP</td><td>QRDeskRelay</td><td>Relay (KCP over UDP)</td><td>Yes</td></tr>
 <tr><td>P+2</td><td>21118</td><td>41118</td><td>TCP</td><td>QRDeskServer</td><td>WebSocket signaling</td><td>No</td></tr>
@@ -2014,7 +2014,7 @@ QRDesk --option qrd-update-channel test
 QRDesk --get-id</code></pre>
 
 <footer>
-QuickRemoteDesk Installation and Maintenance Guide · Version 1.0.0 (build 70, GitHub release v1.0.6) · 2026-12<br>
+QuickRemoteDesk Installation and Maintenance Guide · Version 1.0.0 (build 74, GitHub release v1.0.7) · 2026-12<br>
 QuickRemoteDesk is a modified version of the open-source RustDesk, released under the GNU AGPL-3.0; it is not affiliated with the official RustDesk project.
 </footer>
 

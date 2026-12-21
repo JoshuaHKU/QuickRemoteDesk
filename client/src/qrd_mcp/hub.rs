@@ -1,5 +1,11 @@
 //! Runs in the main window's process (doc 38 B): who may operate which session, and the
 //! tools themselves. The `_mcp` IPC only listens while the user has the feature on.
+//!
+//! 在主窗口的进程里运行：哪个 AI 客户端可以操作哪个会话，以及各个工具本身。`_mcp` 只在
+//! 用户打开这个功能时才监听。
+//!
+//! 两道同意：先由用户放行这个 AI 客户端（主窗口），再逐个会话同意（会话窗口）。断开连接、
+//! 用户按停、换了设备等都会收回，收回只走 `Entry::end` 一个出口。
 
 use super::{
     act,
@@ -128,6 +134,12 @@ pub fn switched() {
     if !crate::is_main() && std::env::args().nth(1).as_deref() != Some("--no-server") {
         return;
     }
+    // Doc 56 §8: turning the switch off forgets the programs the user chose to remember, so
+    // they are asked about again after it is turned back on.
+    // 关闭开关时忘掉“记住此程序”，再打开后重新询问。
+    if !enabled() {
+        hub().remembered.clear();
+    }
     STARTED.call_once(|| {
         std::thread::spawn(run);
     });
@@ -191,6 +203,11 @@ async fn listen() -> hbb_common::ResultType<()> {
     Ok(())
 }
 
+/// One AI client. Its peer has to be this program, run by this user in this login session
+/// (`ipc::authorize_mcp`); frames are limited before the first one is read.
+///
+/// 服务一个 AI 客户端。对方必须是同一用户、同一登录会话里的本程序（`ipc::authorize_mcp`）；
+/// 读第一帧之前就限制帧长；客户端数量和同时进行的调用数都有上限。
 async fn serve(mut conn: ipc::Connection) {
     let pid = match ipc::authorize_mcp(&conn) {
         Ok(pid) => pid,
@@ -304,6 +321,8 @@ async fn serve(mut conn: ipc::Connection) {
 }
 
 /// The pipe of a client closed: its approvals end with it.
+///
+/// 客户端的管道一断，它的所有批准随之结束。
 fn client_gone(id: u64) {
     log::info!("mcp: client {id} gone");
     let mut h = hub();
@@ -373,6 +392,8 @@ impl Entry {
     }
 
     /// Releases a held button where it is; without a connection, as soon as there is one.
+    ///
+    /// 松开还按着的鼠标键；断线时发不出去，等重新连上再松。
     fn let_go(&mut self) {
         if self.held.is_some() && self.seen().live {
             if let Some(h) = self.held.take() {
@@ -392,6 +413,9 @@ impl Entry {
         self.log.push_back((Instant::now(), text));
     }
 
+    /// The user approved the session: frames are copied from now on and the host is told.
+    ///
+    /// 用户同意了这个会话：从此刻起复制画面、放行工具，并告诉被控端有 AI 在操作。
     fn begin(&mut self) {
         self.link.set_asking(false);
         self.link.set_on(true);
@@ -403,6 +427,9 @@ impl Entry {
     }
 
     /// Every way out of an approval goes through here.
+    ///
+    /// 结束批准的唯一出口：停止复制画面、作废截图、松开按着的键、告诉被控端。新增的结束
+    /// 情形也必须走这里。
     fn end(&mut self, why: &'static str) {
         let Some(g) = self.grant.take() else { return };
         self.link.set_asking(false);
@@ -450,6 +477,8 @@ impl Entry {
 
 impl Hub {
     /// Follows the session windows: new ones get an entry, closed ones lose theirs.
+    ///
+    /// 跟随会话窗口：新开的加一条，关掉的结束批准后删除。
     fn sync(&mut self) {
         let open: Vec<FlutterSession> = flutter::sessions::get_sessions()
             .into_iter()
@@ -541,6 +570,8 @@ impl Entry {
 
     /// Takes in what happened since the last look (user input, reconnect, login screen) and
     /// ends the approval when it no longer holds.
+    ///
+    /// 看一眼会话现状（用户操作、重连、登录界面、被控端是否仍允许），不再成立就结束批准。
     fn observe(&mut self) {
         let seen = self.seen();
         let (user_at, stop) = self.link.user();
@@ -642,6 +673,9 @@ fn clients_json(h: &Hub) -> Value {
 // ---- what the user does in the windows ----
 
 /// The session window's bar and question: "" asks for the state, the rest changes it.
+///
+/// 会话窗口的提示条和询问。"allow" 必须带上屏幕上那个问题所问的客户端编号：用户点的是
+/// 这一个，不能放行片刻之后才来问的另一个。
 pub fn window(session_id: &uuid::Uuid, cmd: &str) -> String {
     {
         let mut h = hub();
@@ -691,6 +725,11 @@ pub fn window(session_id: &uuid::Uuid, cmd: &str) -> String {
 
 /// The main window: "" asks for the state; "<id>:once", "<id>:remember", "<id>:deny",
 /// "<id>:revoke" and "stop_all".
+///
+/// "remember" lasts as long as this process; it is not written to disk.
+///
+/// 主窗口的询问。应用锁没有解开时不接受同意；“记住”只在本进程内有效，不写入磁盘；
+/// 撤回会同时忘掉记住的程序，并结束它的所有会话批准。
 pub fn main_window(cmd: &str) -> String {
     if cmd == "config" {
         return config();
@@ -759,6 +798,9 @@ fn translated(key: &str) -> String {
 
 /// Wayland lets no program raise its own window, so the question needs a notification there.
 /// It only says that there is one; it cannot be answered from it.
+///
+/// Wayland 不允许程序自己把窗口提到前面，所以用系统通知提醒。通知里不能作答，只能到
+/// QRDesk 窗口里同意。
 fn notify(_text: &str) {
     #[cfg(target_os = "linux")]
     {
@@ -821,6 +863,9 @@ pub fn ask_to_stop_all() {
     });
 }
 
+/// Ends every approval at once (tray, main window, or the feature being switched off).
+///
+/// 立即结束所有会话的批准（托盘、主窗口、关闭功能时都用它）。
 pub fn stop_all() {
     for e in hub().entries.iter_mut() {
         e.end("stopped_by_user");
@@ -831,6 +876,8 @@ pub fn stop_all() {
 // ---- the tools ----
 
 /// Runs one tool call; the user is asked about a new client first.
+///
+/// 执行一次工具调用。第一步总是确认这个客户端已被用户放行。
 async fn handle(client: u64, call: Call) -> Result<Answer, Fail> {
     let until = TokioInstant::now() + ATTACH_WAIT;
     approve_client(client, until).await?;
@@ -879,6 +926,9 @@ async fn handle(client: u64, call: Call) -> Result<Answer, Fail> {
     r
 }
 
+/// Turns a missing session permission into the error the AI sees.
+///
+/// 会话没有该权限时，返回给 AI 的错误。
 fn allowed(yes: bool, what: &str) -> Result<(), Fail> {
     if yes {
         return Ok(());
@@ -917,6 +967,8 @@ fn refused() -> Fail {
 }
 
 /// The user lets the AI client in once, before it learns anything.
+///
+/// 用户先放行这个 AI 客户端，此前它连有哪些会话都看不到。
 async fn approve_client(client: u64, until: TokioInstant) -> Result<(), Fail> {
     loop {
         let changed = CHANGED.notified();
@@ -989,6 +1041,9 @@ fn describe(e: &Entry, client: u64) -> Value {
 }
 
 /// Waits for the user's answer until `until`; after that the client has to call again.
+///
+/// 等用户回答到 `until` 为止，之后要由客户端再次调用。一次调用只问一次；刚被拒绝的
+/// 客户端要过 `ASK_AGAIN` 才能再问。
 async fn attach(client: u64, id: &str, until: TokioInstant) -> Result<Answer, Fail> {
     // One call asks once, whatever became of the question.
     let mut asked = false;
@@ -1315,6 +1370,9 @@ async fn wait_change(
 }
 
 /// Checks everything that has to hold for every single message that goes out.
+///
+/// 每发一条消息都要重新检查：批准仍有效、会话不是只看模式、有键鼠权限。不能只在一次
+/// 调用开始时查一遍。
 fn acting<'a>(h: &'a mut Hub, client: u64, id: &str) -> Result<&'a mut Entry, Fail> {
     let e = h.seeing(client, id)?;
     let view_only = e.session.lc.read().unwrap().view_only.v;
@@ -1523,6 +1581,8 @@ fn prefix(m: tools::Modifiers) -> String {
 }
 
 /// Like `acting`, for the later messages of a call: the user may have taken over meanwhile.
+///
+/// 用于一次调用里后续的消息：用户可能中途接手，那样就中止。
 fn going_on<'a>(h: &'a mut Hub, client: u64, id: &str) -> Result<&'a mut Entry, Fail> {
     let e = acting(h, client, id)?;
     let now = Instant::now();
@@ -1536,6 +1596,8 @@ fn going_on<'a>(h: &'a mut Hub, client: u64, id: &str) -> Result<&'a mut Entry, 
 }
 
 /// Presses a mouse button. Dropping the result releases it, so a cancelled call leaves none down.
+///
+/// 返回值被丢弃时自动松开，调用中途取消也不会留下按着的键。
 fn press<'a>(
     client: u64,
     id: &'a str,
@@ -1556,6 +1618,9 @@ fn press<'a>(
     Ok(Release(id))
 }
 
+/// Releases what `press` holds down.
+///
+/// 即使批准已经不在，也要把松开发出去；批准结束时 `end` 已经松过就不再发。
 fn release(client: u64, id: &str, at: (i32, i32), m: tools::Modifiers) -> Result<(), Fail> {
     let mut h = hub();
     // Goes out even if nothing else may any more; `end` has done it if the approval is over.

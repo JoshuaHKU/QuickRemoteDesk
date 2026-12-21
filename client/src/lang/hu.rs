@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "A QRDesk nem titkosítja ezt az alagutat: a másik eszközön régebbi verzió fut, vagy IP-címmel, titkosítás nélkül csatlakozott."),
         ("qrd_cm_send_message", "Üzenet küldése…"),
         ("qrd_cm_show_window", "Kapcsolati ablak megjelenítése"),
-        ("qrd_cm_grant_refused", "A másik fél az egeret vagy a billentyűzetet használja, ezért az engedély nem lett bekapcsolva. Itt kapcsolhatja be."),
         ("Sharing was stopped manually on the remote device", "A megosztást kézzel leállították a távoli eszközön"),
         ("Remote terminal is not supported by the remote side", "A távoli oldal nem támogatja a távoli terminált"),
         ("Updated successfully!", "Sikeres frissítés!"),
+        ("qrd_port_map", "Router portjának automatikus megnyitása"),
+        ("qrd_port_map_tip", "UDP-portot kér a routertől (UPnP, NAT-PMP vagy PCP), amíg közvetlen kapcsolat van használatban, majd bezárja."),
+        ("qrd_udp_ports", "Továbbított UDP-portok"),
+        ("qrd_udp_ports_tip", "A routeren erre az eszközre továbbított UDP-portok, például 41130 vagy 41130-41133. Minden közvetlen kapcsolat egyet használ."),
+        ("qrd_udp_ports_bad", "Adjon meg egy portot vagy tartományt 1024 és 65535 között, legfeljebb 64 portot."),
     ].iter().cloned().collect();
 }

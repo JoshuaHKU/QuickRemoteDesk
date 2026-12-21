@@ -872,7 +872,6 @@ class RustdeskImpl {
   }
 
   String mainGetPeerSync({required String id, dynamic hint}) {
-    // TODO:
     throw UnimplementedError("mainGetPeerSync");
   }
 
@@ -1213,12 +1212,10 @@ class RustdeskImpl {
   }
 
   Future<void> mainDeviceId({required String id, dynamic hint}) {
-    // TODO: ?
     throw UnimplementedError("mainDeviceId");
   }
 
   Future<void> mainDeviceName({required String name, dynamic hint}) {
-    // TODO: ?
     throw UnimplementedError("mainDeviceName");
   }
 

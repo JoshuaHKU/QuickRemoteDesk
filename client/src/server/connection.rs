@@ -1,3 +1,72 @@
+//! One incoming session on the controlled computer: login, permissions, message dispatch.
+//!
+//! Entry: `server.rs` accepts a stream (direct, hole-punched, relayed, encrypted LAN port, or
+//! handed over by the session broker), runs the key handshake and calls [`Connection::start`],
+//! which loops until the session ends. Every message from the controller goes through
+//! `on_message`.
+//!
+//! Order of the checks:
+//! 1. The handshake in `server.rs` (session encryption). Before login only small frames are
+//!    read.
+//! 2. `on_open`: IP whitelist, IP blacklist, "main window must be open"; then `Hash` (salt and
+//!    a fresh challenge) goes out.
+//! 3. `LoginRequest`: verify the same-account signature, note a trusted 2FA device, ID
+//!    whitelist and blacklist, the permission for the kind of session, the kind the prompt
+//!    already shows, no shell or files when this process is root.
+//! 4. How it gets in, first match wins: broker hand-over, "click to accept" gate, same
+//!    account / recent session / hand-over ticket, empty password (ask here), password
+//!    (rate-limited).
+//! 5. `send_logon_response_and_keep_alive`: 2FA if set up; only then `authorized` becomes true.
+//!
+//! The ways in without a password, and what each one requires:
+//! - Same account: the ID server vouched for it, and the named device signed our challenge.
+//! - Recent session: same ID, name and session id within `SESSION_TIMEOUT`, and still a proof
+//!   of the temporary password that session logged in with.
+//! - Hand-over ticket: signed by this device for that controller, valid 90 s, used once.
+//! - Session broker: set only by the root broker over its authorized local socket.
+//! - Switch sides: answers a request of ours with its one-time UUID within 10 s.
+//! - "Accept" here: a person at this computer; it also stands in for 2FA.
+//!
+//! All but the last two still need 2FA. "Click to accept" comes before same account, recent
+//! session and tickets, but after the broker.
+//!
+//! Ownership: one tokio task owns the [`Connection`]. Services (video, audio, clipboard) run on
+//! their own threads and only reach it through the channels in [`ConnInner`]; input is injected
+//! on a separate thread; `start_ipc` is the bridge to the connection manager. What outlives a
+//! connection (failure counters, recent sessions, authorized connections) is in this file's
+//! statics, keyed by address or session.
+//!
+//! 被控端的一条入站会话：登录、权限、消息分发。
+//!
+//! 入口：`server.rs` 接收连接（直连、打洞、中继、局域网加密端口，或由会话代理交来），完成密钥握
+//! 手后调用 [`Connection::start`]，循环到会话结束。控制端发来的每条消息都经过 `on_message`。
+//!
+//! 检查顺序：
+//! 1. `server.rs` 里的握手（会话加密）。登录之前只读取小帧。
+//! 2. `on_open`：IP 白名单、IP 黑名单、“主窗口必须打开”；然后发出 `Hash`（盐和新的挑战）。
+//! 3. `LoginRequest`：核对同账号签名、记下受信任的 2FA 设备、ID 白名单和黑名单、该会话类型的权
+//!    限、提示窗已显示的类型；本进程是 root 时不给终端和文件。
+//! 4. 放行方式，先符合者生效：会话代理交接、“点击接受”、同账号 / 最近会话 / 交接票据、空密码
+//!    （在本机询问）、密码（有限速）。
+//! 5. `send_logon_response_and_keep_alive`：设了 2FA 就要求 2FA；通过后 `authorized` 才为真。
+//!
+//! 不要密码的出口，以及各自的前提：
+//! - 同账号：ID 服务器作证，并且它点名的设备对我方挑战签了名。
+//! - 最近会话：ID、名称、会话号相同，在 `SESSION_TIMEOUT` 之内，而且仍要给出那次登录所用临时密
+//!   码的证明。
+//! - 交接票据：由本机为该控制端签发，90 秒内有效，只能用一次。
+//! - 会话代理：只由 root 代理经已核对身份的本机套接字置位。
+//! - 切换控制方向：在 10 秒内带着一次性 UUID 回应我方的请求。
+//! - 在本机点“接受”：由坐在电脑前的人决定，同时代替 2FA。
+//!
+//! 除最后两种外，设了 2FA 的仍要 2FA。“点击接受”排在同账号、最近会话和票据之前，但在会话代理之
+//! 后。
+//!
+//! 所有权：每个 [`Connection`] 由一个 tokio 任务独占。各服务（视频、音频、剪贴板）在自己的线程
+//! 上运行，只能通过 [`ConnInner`] 里的通道送数据；输入在单独的线程上注入；`start_ipc` 负责与连
+//! 接管理进程通信。比连接活得更久的状态（失败计数、最近会话、已授权连接）放在本文件的静态变量
+//! 里，以地址或会话为键。
+
 #[cfg(target_os = "windows")]
 use super::login_failure_check::try_acquire_os_credential_login_gate;
 use super::login_failure_check::{
@@ -10,6 +79,8 @@ use crate::clipboard::try_empty_clipboard_files;
 use crate::clipboard::{update_clipboard, ClipboardSide};
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use crate::clipboard_file::*;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::input::{MOUSE_TYPE_DOWN, MOUSE_TYPE_MASK, MOUSE_TYPE_UP};
 #[cfg(target_os = "android")]
 use crate::keyboard::client::map_key_to_control_key;
 #[cfg(target_os = "linux")]
@@ -18,8 +89,6 @@ use crate::platform::linux_desktop_manager;
 use crate::platform::WallPaperRemover;
 #[cfg(windows)]
 use crate::portable_service::client as portable_client;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-use crate::input::{MOUSE_TYPE_DOWN, MOUSE_TYPE_MASK, MOUSE_TYPE_UP};
 use crate::{
     client::{
         new_voice_call_request, new_voice_call_response, start_audio_thread, MediaData, MediaSender,
@@ -90,6 +159,8 @@ lazy_static::lazy_static! {
     // [0] password, [1] 2FA, [2] ID whitelist.
     // Bucket 2 is separate so its rejections do not touch the password / 2FA budgets. It is
     // decayed in `check_id_whitelist` and cleared on auth, never on a bare id match.
+    // [0] 密码，[1] 2FA，[2] ID 白名单。白名单单独计数，不占用密码和 2FA 的次数；它在
+    // `check_id_whitelist` 里随时间清零，登录成功时清除，仅仅 ID 相符不清。
     static ref LOGIN_FAILURES: [Arc::<Mutex<HashMap<String, (i32, i32, i32)>>>; 3] = Default::default();
     static ref SESSIONS: Arc::<Mutex<HashMap<SessionKey, Session>>> = Default::default();
     static ref ALIVE_CONNS: Arc::<Mutex<Vec<i32>>> = Default::default();
@@ -109,6 +180,10 @@ lazy_static::lazy_static! {
 #[cfg(target_os = "windows")]
 const TERMINAL_OS_LOGIN_FAILED_MSG: &str = "Incorrect username or password.";
 
+/// Compares proofs without stopping at the first difference, so the time taken does not tell
+/// how much of a guess was right. The length is not a secret.
+///
+/// 比较证明时不在第一处不同就停下，以免耗时透露猜对了多少；长度本身不是秘密。
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -144,6 +219,9 @@ fn should_record_linux_headless_os_auth_failure(
 
 /// Terminal and file transfer run with this process's own rights on Linux and
 /// macOS: refused when that is root (doc 43, CP-01).
+///
+/// Linux 和 macOS 上，终端和文件传输以本进程的权限运行；本进程是 root 时一律拒绝（文档 43，
+/// CP-01），否则设备密码就等于 root 权限。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn qrd_refuse_as_root(terminal: bool, file_transfer: bool, root: bool) -> bool {
     root && (terminal || file_transfer)
@@ -168,6 +246,9 @@ lazy_static::lazy_static! {
 
 /// The local user pressed the desktop's "stop sharing" button: end every connection and tell
 /// the controllers, which do not retry (a tunnel just ends). Returns how many there were.
+///
+/// 本机用户按了桌面上的“停止共享”：断开所有连接并告诉控制端，控制端不会重连（隧道则直接结束）。
+/// 返回断开的数量。
 #[cfg(target_os = "linux")]
 pub fn qrd_close_stopped_locally() -> usize {
     QRD_STOPPED_LOCALLY.send(()).unwrap_or(0)
@@ -253,6 +334,12 @@ pub struct SessionKey {
     session_id: u64,
 }
 
+/// What a controller needs to come back shortly after its connection broke; see
+/// `is_recent_session`. Keyed by [`SessionKey`], which the controller reports itself, so having
+/// an entry is never enough on its own.
+///
+/// 控制端断线后短时间内回来所需的记录，见 `is_recent_session`。键 [`SessionKey`] 是控制端自报
+/// 的，所以仅有记录不足以放行。
 #[derive(Clone, Debug)]
 struct Session {
     last_recv_time: Arc<Mutex<Instant>>,
@@ -344,6 +431,8 @@ pub struct Connection {
     server: super::ServerPtrWeak,
     hash: Hash,
     /// Doc 30 (b50): H(handshake) of an encrypted-LAN-port connection.
+    ///
+    /// 局域网加密端口连接的握手散列；登录证明必须与它绑定。
     qrd_lan_bind: Option<[u8; 32]>,
     read_jobs: Vec<fs::TransferJob>,
     timer: crate::RustDeskInterval,
@@ -393,13 +482,21 @@ pub struct Connection {
     server_audit_conn: String,
     server_audit_file: String,
     controlled_context: Option<ControlledContext>,
-    /// LOCAL FORK: 服务端判定「发起方与本机绑定同一个地址簿账号」。
-    /// 见 `server::ConnectionMeta::same_account`。为真时鉴权链跳过密码校验。
+    /// LOCAL FORK: the server found that the requester and this device are bound to the same
+    /// account; see `server::ConnectionMeta::same_account`. The password check is skipped only
+    /// while this is still true after `qrd_check_same_account`.
+    ///
+    /// 服务端判定发起方与本机绑定同一个账号，见 `server::ConnectionMeta::same_account`。只有经
+    /// `qrd_check_same_account` 核对后仍为真，才跳过密码校验。
     same_account: bool,
     /// The device the server vouched for as same-account and its
     /// registered key; see `qrd_check_same_account`.
+    ///
+    /// 服务端作证为同账号的设备及其登记的公钥，见 `qrd_check_same_account`。
     qrd_requester: Option<(String, Vec<u8>)>,
     /// Doc 53: see `server::ConnectionMeta::qrd_broker_resume`.
+    ///
+    /// 会话由代理从另一个图形会话移来，见 `server::ConnectionMeta::qrd_broker_resume`。
     qrd_broker_resume: bool,
     lr: LoginRequest,
     peer_argb: u32,
@@ -410,6 +507,8 @@ pub struct Connection {
     portable: PortableState,
     from_switch: bool,
     /// The session kind the "Accept" prompt on this machine shows (doc 43, CC-03).
+    ///
+    /// 本机“接受”提示上显示的会话类型。之后的登录请求不得换成别的类型（文档 43，CC-03）。
     qrd_prompted_kind: Option<String>,
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
@@ -421,6 +520,8 @@ pub struct Connection {
     closed: bool,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     start_cm_ipc_para: Option<StartCmIpcPara>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    qrd_show_cm_at: Option<Instant>,
     auto_disconnect_timer: Option<(Instant, u64)>,
     authed_conn_id: Option<self::raii::AuthedConnID>,
     file_remove_log_control: FileRemoveLogControl,
@@ -440,12 +541,16 @@ pub struct Connection {
     conn_audit_primary_auth: ConnAuditPrimaryAuth,
     conn_audit_two_factor: ConnAuditTwoFactor,
     /// Doc 38 B.7: an AI assistant of the controller operates this connection.
+    ///
+    /// 控制端的 AI 助手正在操作这个连接。
     qrd_agent: bool,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     qrd_buttons: i32,
     /// What the controller was told last.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     qrd_agent_host: Option<crate::qrd_mcp::host::Host>,
+    /// Merges the "in use" activity; at most one message a second goes to the CM.
+    ///
     /// 合并“正在使用”活动，每秒最多给 CM 发一次。
     qrd_activity: crate::qrd_cm::ActivityThrottle,
     // Tracks read job IDs delegated to CM process.
@@ -534,6 +639,12 @@ const SEND_TIMEOUT_OTHER: u64 = SEND_TIMEOUT_VIDEO * 10;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Connection {
+    /// Runs one session from its first byte to its end. The caller has finished the key
+    /// handshake and set the frame limit; `meta` carries what only the server, the LAN
+    /// handshake or the broker may claim, never anything the controller said.
+    ///
+    /// 一条会话从头到尾都在这里。调用者已完成密钥握手并设好帧长上限；`meta` 只装服务端、局域网
+    /// 握手或会话代理给出的结论，绝不能放入控制端自报的内容。
     pub async fn start(
         addr: SocketAddr,
         stream: super::Stream,
@@ -672,6 +783,8 @@ impl Connection {
             linux_headless_handle,
             closed: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            qrd_show_cm_at: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             start_cm_ipc_para: Some(StartCmIpcPara {
                 rx_to_cm,
                 tx_from_cm,
@@ -789,6 +902,9 @@ impl Connection {
 
                 Some(data) = rx_from_cm.recv() => {
                     match data {
+                        // "Accept" was clicked at this computer. The person here vouches for
+                        // the controller, so 2FA is dropped too.
+                        // 有人在本机点了“接受”。由他为控制端担保，因此也不再要 2FA。
                         ipc::Data::Authorize => {
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.require_2fa.take();
@@ -1112,8 +1228,8 @@ impl Connection {
                 }
                 Ok(conns) = hbbs_rx.recv() => {
                     if conns.contains(&id) {
-                        // legacy 1.6.0: also the "断开" button in the access
-                        // records page (QRDeskServer /api/qrd/disconnect).
+                        // legacy 1.6.0: also the "Disconnect" button of the access records page
+                        // (QRDeskServer /api/qrd/disconnect).
                         conn.post_alarm_audit_raw(QRD_ALARM_REMOTE_DISCONNECT, json!({ "ip": conn.ip.clone() }));
                         conn.send_close_reason_no_retry("Closed manually by web console").await;
                         conn.on_close("web console", true).await;
@@ -1293,6 +1409,11 @@ impl Connection {
         );
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
         video_service::set_conn_video_ack(id, false);
+        // Ending any authorized session renews the temporary password, so one that was read out
+        // to somebody does not stay good. The controller can still reconnect for a short time,
+        // see `is_recent_session`.
+        // 任何已授权的会话结束都会更换临时密码，告诉过别人的密码不会一直有效；之后短时间内控制
+        // 端仍可重连，见 `is_recent_session`。
         if conn.authorized {
             password::update_temporary_password();
         }
@@ -1515,6 +1636,10 @@ impl Connection {
         }
     }
 
+    /// The IP allow list. Empty, or containing `0.0.0.0`, allows everyone; anyone else is refused
+    /// and an alarm is recorded.
+    ///
+    /// IP 白名单：为空或含 `0.0.0.0` 时不限制；不在名单内的拒绝并记告警。
     async fn check_whitelist(&mut self, addr: &SocketAddr) -> bool {
         let whitelist: Vec<String> = Config::get_option("whitelist")
             .split(",")
@@ -1547,6 +1672,9 @@ impl Connection {
     /// legacy 1.6.0: account blacklist (`qrd-blacklist-ips`), pushed by
     /// QRDeskServer or set locally. Same answer as the whitelist, so
     /// the controller cannot tell which list refused it.
+    ///
+    /// 账号黑名单（`qrd-blacklist-ips`），由 QRDeskServer 下发或在本机设置。答复与白名单相同，
+    /// 控制端分不出是哪个名单拒绝了它。
     async fn check_qrd_blacklist_ip(&mut self, addr: &SocketAddr) -> bool {
         if !crate::hbbs_http::qrd_api::ip_blacklisted(addr.ip()) {
             return true;
@@ -1561,14 +1689,17 @@ impl Connection {
         false
     }
 
-    /// `qrd-blacklist-ids`. `my_id` is self-reported, so this only stops
-    /// controllers that tell the truth; the IP list is the real defence.
-    /// 1.0 b35: when the server named the requesting device and its key,
-    /// the password is skipped only if the controller signed our login
-    /// challenge with that key (`LoginRequest.qrd_same_sig`) -- a signalling
-    /// proof captured on the wire is then worth nothing without the device's
-    /// private key. Without a named requester (older server or requester) the
-    /// server's word stands, as before; QRD_RDV_P1=N on the server ends that.
+    /// Whether the server's same-account word holds for this login. Since 1.0 b35 the server
+    /// names the requesting device and its key, and the password is skipped only if the
+    /// controller signed our login challenge with that key (`LoginRequest.qrd_same_sig`): a
+    /// signalling proof captured on the wire is worth nothing without the device's private key.
+    /// If no device is named, the ID differs or the signature is missing or wrong, the grant is
+    /// withdrawn for this connection and the login goes on to the password.
+    ///
+    /// 服务端所说的“同账号”对这次登录是否成立。自 1.0 b35 起，服务端会给出发起设备及其公钥；控
+    /// 制端必须用对应私钥对我方的登录挑战签名（`LoginRequest.qrd_same_sig`）才免密，这样在网络
+    /// 上截获的信令证明离开该设备的私钥就毫无用处。没有给出设备、ID 不符、缺签名或签名不对时，
+    /// 本连接撤回免密，转为校验密码。
     fn qrd_check_same_account(&mut self, lr: &LoginRequest) {
         if !self.same_account {
             return;
@@ -1601,6 +1732,10 @@ impl Connection {
         }
     }
 
+    /// `qrd-blacklist-ids`. `my_id` is self-reported, so this only stops controllers that tell
+    /// the truth; the IP list is the real defence.
+    ///
+    /// `qrd-blacklist-ids`。`my_id` 由控制端自报，只能拦住如实报告的；真正起作用的是 IP 名单。
     async fn check_qrd_blacklist_id(&mut self) -> bool {
         if !crate::hbbs_http::qrd_api::id_blacklisted(&self.lr.my_id) {
             return true;
@@ -1619,6 +1754,10 @@ impl Connection {
         false
     }
 
+    /// Same limit as the blacklist: `my_id` is self-reported. The failure counter below is what
+    /// makes trying out IDs slow.
+    ///
+    /// 与黑名单一样，`my_id` 是自报的；靠下面的失败计数让逐个试 ID 变慢。
     async fn check_id_whitelist(&mut self) -> bool {
         let id_whitelist: Vec<String> = Config::get_option(keys::OPTION_ID_WHITELIST)
             .split(',')
@@ -1677,6 +1816,10 @@ impl Connection {
         );
     }
 
+    /// What an address must pass before it gets our salt and challenge. `false` ends the
+    /// connection.
+    ///
+    /// 对方地址要先通过这里的检查，才能拿到盐和挑战；返回 `false` 即断开。
     async fn on_open(&mut self, addr: SocketAddr) -> bool {
         log::debug!("#{} Connection opened from {}.", self.inner.id, addr);
         if !self.check_whitelist(&addr).await {
@@ -1831,6 +1974,8 @@ impl Connection {
     }
 
     /// legacy 1.6.0 alarm types (>= 1000, outside upstream's enum).
+    ///
+    /// 自有的告警类型（>= 1000，不与上游的枚举冲突）。
     fn post_alarm_audit_raw(&self, typ: i64, info: Value) {
         Self::post_alarm_raw(self.inner.id(), typ, info)
     }
@@ -2100,6 +2245,12 @@ impl Connection {
 
     // Returns whether this connection should be kept alive.
     // `true` does not necessarily mean authorization succeeded (e.g. REQUIRE_2FA case).
+    // The single place that sets `authorized`: whatever way in was used, 2FA is asked here,
+    // except after "switch sides" or for a recent session that already passed it ("Accept" has
+    // dropped it before calling).
+    // 唯一把 `authorized` 置真的地方：不论从哪个出口进来，2FA 都在这里要求；例外是“切换控制方
+    // 向”，以及已通过 2FA 的最近会话（点“接受”时在调用前就已免去）。返回值只表示是否保留连接，
+    // 不表示已授权。
     async fn send_logon_response_and_keep_alive(&mut self) -> bool {
         if self.authorized {
             return true;
@@ -2148,6 +2299,7 @@ impl Connection {
         // QRD (doc 29c C-2): the pre-login frame limit set in
         // `create_tcp_connection` ends here. Clipboard images, files and key
         // frames have no reliable upper bound, so none is set from now on.
+        // 登录前的帧长上限到此解除：剪贴板图片、文件和关键帧没有可靠的上界。
         self.stream.set_max_packet_length(usize::MAX);
         // Releases the budget `check_id_whitelist` charges against this address: only a peer
         // that got this far proved more than a self-reported id.
@@ -2262,6 +2414,15 @@ impl Connection {
                 "supported_privacy_mode_impl".into(),
                 json!(privacy_mode::get_supported_privacy_mode_impl()),
             );
+        }
+        // Doc 58: this host opens its connection window when asked (`Misc.qrd_show_cm`).
+        #[cfg(target_os = "linux")]
+        let qrd_has_cm = !linux_desktop_manager::is_headless();
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
+        let qrd_has_cm = true;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if qrd_has_cm && self.is_remote() {
+            platform_additions.insert("qrd_show_cm".into(), json!(true));
         }
         // QRDesk: macOS virtual displays. Runs before the display list is
         // built so a headless Mac has something to show, and before the additions
@@ -2813,6 +2974,8 @@ impl Connection {
         });
     }
 
+    /// Notes "in use" activity (`qrd_cm::ACT_*`) and sends it to the CM when due.
+    ///
     /// 记下一次“正在使用”活动（`qrd_cm::ACT_*`），到点就发给 CM。
     #[inline]
     fn qrd_note_activity(&mut self, kinds: u8) {
@@ -2823,6 +2986,8 @@ impl Connection {
     }
 
     /// Doc 38 B.7: shown in the CM and recorded; not a security boundary.
+    ///
+    /// 在 CM 里显示并写入记录；这不是安全边界，AI 与人用的是同一个连接、同样的权限。
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn qrd_set_agent(&mut self, on: bool, why: &'static str) {
         if on == self.qrd_agent {
@@ -2937,6 +3102,9 @@ impl Connection {
     }
 
     /// Whether a message has to be dropped: an AI's input, and AIs are not allowed here.
+    ///
+    /// 是否要丢弃这条消息：来自 AI 的输入，而本机不允许 AI 操作。松开按键或鼠标键总是放行，免得
+    /// 卡在按下状态。
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn qrd_agent_refused(&self, msg: &Message) -> bool {
         // What is down may always go up.
@@ -2959,9 +3127,12 @@ impl Connection {
             && !crate::qrd_mcp::host::allowed()
     }
 
-    /// 被控端在提示窗里改了权限，写一条访问记录
-    /// （`/api/audit/alarm`，类型码 perm_change = 1005）。没配置服务器时
-    /// `post_alarm_audit_raw` 自己什么都不做。
+    /// A permission was changed in this computer's connection window: write an access record
+    /// (`/api/audit/alarm`, type perm_change = 1005). Without a server, `post_alarm_audit_raw`
+    /// does nothing.
+    ///
+    /// 被控端在提示窗里改了权限，写一条访问记录（`/api/audit/alarm`，类型码 perm_change =
+    /// 1005）。没配置服务器时 `post_alarm_audit_raw` 自己什么都不做。
     fn qrd_post_perm_change(&self, name: &str, enabled: bool) {
         if !self.authorized || !crate::qrd_cm::is_audited_permission(name) {
             return;
@@ -3057,6 +3228,12 @@ impl Connection {
         self.tx_input.send(MessageInput::Key((msg, press))).ok();
     }
 
+    /// Checks the controller's proof against `h1` = SHA-256(password, salt). The password
+    /// itself never travels; the proof also covers this connection's challenge, so it cannot be
+    /// replayed on another one.
+    ///
+    /// 用 `h1` = SHA-256(密码, 盐) 核对控制端的证明。密码本身从不传输；证明还包含本连接的挑战，
+    /// 不能拿到别的连接重放。
     fn verify_h1(&self, h1: &[u8]) -> bool {
         // Doc 30 (b50) E2: on the encrypted LAN port only the proof bound to
         // this connection's handshake counts, so one relayed by a man in the
@@ -3075,6 +3252,10 @@ impl Connection {
         constant_time_eq(&hasher2.finalize()[..], &self.lr.password[..])
     }
 
+    /// Checks the answer to our challenge against a plain password; an empty password never
+    /// matches.
+    ///
+    /// 用明文密码核对对方对质询的应答；空密码永远不通过。
     fn validate_password_plain(&self, password: &str) -> bool {
         if password.is_empty() {
             return false;
@@ -3087,6 +3268,10 @@ impl Connection {
         self.verify_h1(&h1_plain[..])
     }
 
+    /// Accepts the stored password in either form. The caller has already checked that the
+    /// storage is usable, so a damaged hash is never taken for plain text.
+    ///
+    /// 两种存储形式都能校验。调用者须先确认存储可用，损坏的散列才不会被当成明文密码。
     fn validate_password_storage(&self, storage: &str) -> bool {
         if storage.is_empty() {
             return false;
@@ -3102,6 +3287,9 @@ impl Connection {
         self.validate_password_plain(storage)
     }
 
+    /// Preset password: plain text when it has no salt, else a hash that must decode.
+    ///
+    /// 预设密码：没有盐时是明文，否则必须是能解码的散列。
     fn validate_preset_password_storage(&self, storage: &str, salt: &str) -> bool {
         if salt.is_empty() {
             return self.validate_password_plain(storage);
@@ -3117,6 +3305,8 @@ impl Connection {
     // not whether later authorization steps succeed. A successful temporary-password
     // match clears this state immediately, and the counter also resets whenever the
     // temporary password changes or is rotated.
+    // 临时密码连续输错 10 次就换新，不论来自哪个地址；按地址的限速拦不住分散来源的穷举。输对即
+    // 清零，密码变化时也清零。
     fn check_update_temporary_password(&self, temporary_password_success: bool) {
         const MAX_CONSECUTIVE_FAILURES: i32 = 10;
         #[derive(Default)]
@@ -3164,6 +3354,13 @@ impl Connection {
         state.failures = 0;
     }
 
+    /// The password step proper: the temporary password first, then the permanent one (the
+    /// local one if set, else the preset). `allow_permanent_password` is the login-screen
+    /// exception. The caller must have passed `check_failure` and must count a failure.
+    ///
+    /// 真正的密码校验：先临时密码，再固定密码（本机设了就用本机的，否则用预置的）。
+    /// `allow_permanent_password` 是登录界面的例外。调用者必须先通过 `check_failure`，失败后必
+    /// 须计数。
     fn validate_password(&mut self, allow_permanent_password: bool) -> bool {
         if password::temporary_enabled() {
             let password = password::temporary_password();
@@ -3212,6 +3409,8 @@ impl Connection {
 
     /// QRDesk 1.0 b63 (doc 52): the controller comes back after a login on
     /// this computer with the ticket the login-window side gave it.
+    ///
+    /// 本机登录之后，控制端带着登录界面一侧给它的票据回来。票据只能用一次，核对的同时就作废。
     fn qrd_handover_ok(&mut self) -> bool {
         if self.lr.qrd_handover.is_empty() {
             return false;
@@ -3233,6 +3432,14 @@ impl Connection {
         }
     }
 
+    /// Whether the controller comes back within `SESSION_TIMEOUT` of its last message. With
+    /// `tfa` false it replaces the check against the *current* temporary password, which
+    /// changed when the session ended: the proof must match the one that session used. With
+    /// `tfa` true it only tells that this session has already passed 2FA.
+    ///
+    /// 控制端是否在最后一条消息后的 `SESSION_TIMEOUT` 内回来。`tfa` 为假时，代替对“当前”临时密
+    /// 码的校验（会话结束时它已更换）：证明必须对应那次会话用的密码。`tfa` 为真时，只表示这个会
+    /// 话已通过 2FA。
     fn is_recent_session(&mut self, tfa: bool) -> bool {
         SESSIONS
             .lock()
@@ -3279,6 +3486,11 @@ impl Connection {
         )
     }
 
+    /// What the server's per-connection permissions say, else this device's own options. It is
+    /// asked once at the start; later changes come from the connection window.
+    ///
+    /// 先看服务端为本连接下发的权限，没有规定的才看本机设置。连接开始时取一次，之后的改动来自连
+    /// 接窗口。
     fn permission(
         enable_prefix_option: &str,
         control_permissions: &Option<ControlPermissions>,
@@ -3340,6 +3552,12 @@ impl Connection {
         self.terminal_persistent = false;
     }
 
+    /// Takes over what the login request says. Nothing here has been authenticated yet: the
+    /// caller decides whether to let the controller in. A trusted device only spares the 2FA
+    /// step, never the password.
+    ///
+    /// 记下登录请求里的内容。此时尚未鉴权，是否放行由调用者决定。受信任设备只免去 2FA，不免密
+    /// 码。
     async fn handle_login_request_without_validation(&mut self, lr: &LoginRequest) {
         self.lr = lr.clone();
         self.peer_argb = crate::str2color(&format!("{}{}", &lr.my_id, &lr.my_platform), 0xff);
@@ -3373,13 +3591,14 @@ impl Connection {
     fn try_start_cm_ipc(&mut self) {
         if let Some(p) = self.start_cm_ipc_para.take() {
             tokio::spawn(async move {
-                #[cfg(windows)]
                 let tx_from_cm_clone = p.tx_from_cm.clone();
+                let mut connected = false;
                 if let Err(err) = start_ipc(
                     p.rx_to_cm,
                     p.tx_from_cm,
                     p.rx_desktop_ready,
                     p.tx_cm_stream_ready,
+                    &mut connected,
                 )
                 .await
                 {
@@ -3392,6 +3611,14 @@ impl Connection {
                     {
                         allow_err!(tx_from_cm_clone.send(Data::CmErr(err.to_string())));
                     }
+                    // Doc 58 §4.3: without the connection manager nobody here can see, chat with
+                    // or disconnect the controller. It may come back, with a new one. The wait:
+                    // when the user logs out everything ends, and this process with it.
+                    #[cfg(not(windows))]
+                    if connected && err.to_string() != "expected" {
+                        sleep(2.).await;
+                        tx_from_cm_clone.send(Data::CmErr(err.to_string())).ok();
+                    }
                 }
             });
             #[cfg(all(windows, feature = "flutter"))]
@@ -3403,6 +3630,14 @@ impl Connection {
         }
     }
 
+    /// Every message from the controller. Before `authorized`, only a close reason, login, 2FA,
+    /// delay test and switch-sides answer are acted on; afterwards, messages outside the kind
+    /// of session that was authorized are dropped (or end the session, by option). `false` ends
+    /// the connection.
+    ///
+    /// 控制端的所有消息都从这里进来。`authorized` 之前只处理关闭原因、登录、2FA、延迟测试和切换
+    /// 控制方向的应答；之后，超出已授权会话类型的消息会被丢弃（按设置也可断开）。返回 `false`
+    /// 即断开。
     async fn on_message(&mut self, msg: Message) -> bool {
         if let Some(message::Union::Misc(misc)) = &msg.union {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
@@ -3497,6 +3732,7 @@ impl Connection {
 
             // Doc 43 (CC-03): the user is answering a prompt for one kind of session;
             // a later login request must not turn it into another.
+            // 本机用户正在回答某一种会话的提示，之后的登录请求不得把它换成另一种。
             if let Some(shown) = self.qrd_prompted_kind.as_ref() {
                 let now = self.qrd_session_kind();
                 if *shown != now {
@@ -3522,10 +3758,13 @@ impl Connection {
             // Doc 43 (CP-01): at the macOS login window (and where Linux has no greeter
             // account) this process is root. The device password stands for the rights
             // of the logged-in user, so it must not open a root shell or root's files.
+            // 在 macOS 登录界面（以及没有专用登录界面账号的 Linux）上，本进程是 root。设备密码
+            // 只代表已登录用户的权限，不能打开 root 终端或读取 root 的文件。
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if qrd_refuse_as_root(
                 self.terminal,
                 self.file_transfer.is_some(),
+                // SAFETY: geteuid takes no arguments, touches no memory and cannot fail.
                 unsafe { hbb_common::libc::geteuid() } == 0,
             ) {
                 self.send_login_error(
@@ -3622,6 +3861,10 @@ impl Connection {
             // logged in themselves; asking again would only stall the session.
             // Only the broker sets the flag, over its authorized `_broker`
             // link (`ipc::qrd_authorize_broker_peer`); a controller cannot.
+            // 会话代理把会话从另一个图形会话移到这里（登录、注销或切换用户），控制端先前已获
+            // 准。有意放在审批检查之前（用户 2026-12-19 决定）：坐在这台 Mac 前的人刚刚登录，再
+            // 问一次只会让会话停住。这个标志只有代理能经已核对的 `_broker` 连接置位，控制端做不
+            // 到。设了 2FA 的仍会要求。
             if self.qrd_broker_resume && err_msg.is_empty() {
                 log::info!(
                     "#{} authorized without password: session moved here by the broker, from {}",
@@ -3654,22 +3897,29 @@ impl Connection {
                 }
                 return true;
             } else if self.same_account || self.is_recent_session(false) || self.qrd_handover_ok() {
-                // LOCAL FORK: `same_account` means the rendezvous server matched the
-                // caller's address-book account against this machine's, and both are
-                // bound to the same one. It rides in on PunchHole / FetchLocalAddr /
-                // RequestRelay, which only the server can produce, and the signalling
-                // connection is public-key checked (`-k _`) -- so trusting it is
-                // trusting the server, which we already do for everything else.
+                // LOCAL FORK: `same_account` means the rendezvous server matched the caller's
+                // account against this machine's and both are bound to the same one, and
+                // `qrd_check_same_account` found the login challenge signed by the device the
+                // server named. The server's word rides in on PunchHole / FetchLocalAddr /
+                // RequestRelay, which only the server can produce, over a signalling connection
+                // checked with its public key: trusting it is trusting the server.
                 //
-                // Deliberately placed beside `is_recent_session`: that is upstream's
-                // existing "skip the password" exit, and it is checked *after* the
-                // approve-mode gate above, so an operator who set "click to accept"
-                // still gets asked. Group membership loosens the password, not consent.
+                // Deliberately placed beside `is_recent_session`: that is upstream's existing
+                // "skip the password" exit, and it is checked *after* the approve-mode gate
+                // above, so an operator who set "click to accept" still gets asked. Being in
+                // the same account loosens the password, not consent.
                 //
-                // The trade this makes explicit: the signalling credential (1.8: the
-                // separate rdv token, not the API bearer) still crosses the rendezvous
-                // link unencrypted, and whoever holds it can reach every device in the
-                // group without a password. Acceptable on a private deployment only.
+                // What this rests on: a device bound to the account, or the server itself, can
+                // reach every device in the account without a password. Acceptable on a private
+                // deployment only.
+                // `same_account` 表示 ID 服务器核对过双方绑定同一账号，并且
+                // `qrd_check_same_account` 确认登录挑战由服务器点名的设备签了名。服务器的结论随
+                // PunchHole / FetchLocalAddr / RequestRelay 到达，只有服务器能发出，信令连接又
+                // 用其公钥校验：信任它就是信任服务器。
+                // 有意与 `is_recent_session` 放在一起，排在上面的审批检查之后：设了“点击接受”的
+                // 机器仍会询问。同账号放宽的是密码，不是本人同意。
+                // 代价：绑定该账号的任一设备，或服务器本身，都能免密进入同账号的所有设备，只适
+                // 合私有部署。
                 if self.same_account {
                     log::info!(
                         "#{} authorized without password: same address-book account as {}",
@@ -3739,6 +3989,7 @@ impl Connection {
         } else if let Some(message::Union::Auth2fa(tfa)) = msg.union {
             // A 2FA response may arrive after click authorization has completed.
             // Ignore it unless this connection is still waiting for the response.
+            // 只有仍在等 2FA 时才处理；点“接受”之后才到的应答不理会。
             if !self.awaiting_2fa {
                 return true;
             }
@@ -3801,6 +4052,13 @@ impl Connection {
                     .lock()
                     .unwrap()
                     .retain(|_, v| v.0.elapsed() < Duration::from_secs(10));
+                // Switch sides: the user here was controlling that computer and asked it to
+                // control this one instead, with a one-time UUID. Its answer logs in without a
+                // password, so the UUID is taken out before it is compared, lives 10 s and only
+                // opens a remote desktop session.
+                // 切换控制方向：本机用户原先在控制对方，带着一次性 UUID 请对方反过来控制本机。
+                // 对方的应答不要密码即可登录，所以 UUID 先取出再比对、只留 10 秒，并且只能打开
+                // 远程桌面。
                 let uuid_old = SWITCH_SIDES_UUID.lock().unwrap().remove(&lr.my_id);
                 if let Ok(uuid) = uuid::Uuid::from_slice(_s.uuid.to_vec().as_ref()) {
                     if let Some((_instant, uuid_old)) = uuid_old {
@@ -3817,6 +4075,11 @@ impl Connection {
                             // Switching sides authorizes without a password, so it must not bypass
                             // the whitelist, which can be a locked policy pushed by the server.
                             if !self.check_id_whitelist().await {
+                                return false;
+                            }
+                            // Nor the blacklist (doc 56 §8).
+                            // 切换方向不要密码，所以白名单和黑名单都不能绕过。
+                            if !self.check_qrd_blacklist_id().await {
                                 return false;
                             }
                             self.from_switch = true;
@@ -4540,6 +4803,7 @@ impl Connection {
                     #[cfg(target_os = "macos")]
                     Some(misc::Union::QrdAuthRestart(mut r)) => {
                         // 1.8 (FileVault auth-restart hardening): move the credentials out of the message at once.
+                        // 立刻把凭据移出消息；下面每条不使用它们的分支都要先抹掉。
                         let username = std::mem::take(&mut r.username);
                         let password = std::mem::take(&mut r.password);
                         drop(r);
@@ -4607,6 +4871,9 @@ impl Connection {
                             });
                         }
                     }
+                    // Doc 58: the controller asks for the connection window of this host.
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    Some(misc::Union::QrdShowCm(_)) => self.qrd_show_cm(),
                     // Session-menu log out: log out the user session (qrd_logout.rs). Same
                     // permission as restart.
                     Some(misc::Union::QrdLogout(_)) => {
@@ -4857,6 +5124,10 @@ impl Connection {
         None
     }
 
+    /// Terminal: the given Windows account must log in and be an administrator; every failure gives
+    /// the same message.
+    ///
+    /// 终端：所给 Windows 账号须能登录且是管理员；任何失败都给同一提示。
     #[cfg(target_os = "windows")]
     fn handle_administrator_check(
         &mut self,
@@ -5088,6 +5359,9 @@ impl Connection {
         Some((p64, p56, p48))
     }
 
+    /// An entry is (minute of the last failure, failures in that minute, failures in all).
+    ///
+    /// 每条记录为（最近一次失败的分钟数，该分钟内的次数，总次数）。
     fn bump_failure_entry(mut cur: (i32, i32, i32), time: i32) -> (i32, i32, i32) {
         if cur.0 == time {
             cur.1 += 1;
@@ -5104,6 +5378,12 @@ impl Connection {
         self.update_failure_with_scope(failure, remove, i, FailureScope::Default);
     }
 
+    /// Counts a failed login, or forgets the address after a good one (`remove`). IPv6 also
+    /// counts by /64, /56 and /48, since one host can use many addresses. OS account logins
+    /// have their own global policy.
+    ///
+    /// 登录失败时计数；成功（`remove`）则清掉该地址。IPv6 还按 /64、/56、/48 前缀计数，因为一台
+    /// 机器可以换很多地址。操作系统账号登录另用全局策略。
     fn update_failure_with_scope(
         &self,
         (failure, time): ((i32, i32, i32), i32),
@@ -5191,6 +5471,13 @@ impl Connection {
             .await
     }
 
+    /// Whether this address may try again: refused after more than 30 failures in all, and
+    /// until the next minute after more than 6 within one clock minute. The totals are kept in
+    /// memory only and start over with the process. Call it before looking at any proof, and
+    /// pass the first value on to `update_failure`.
+    ///
+    /// 该地址能否再试：总失败次数超过 30 即拒绝；同一分钟内超过 6 次则要等到下一分钟。总数只在
+    /// 内存里，进程重启即清零。必须在查看证明之前调用，并把第一个返回值交给 `update_failure`。
     async fn check_failure_with_scope(
         &mut self,
         i: usize,
@@ -6578,6 +6865,27 @@ impl Connection {
         }
     }
 
+    /// Opens the connection window on the screen the controller looks at.
+    ///
+    /// 在控制端正在看的那个屏幕上打开连接窗口；只对已授权的远程桌面有效，每秒最多一次。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_show_cm(&mut self) {
+        let now = Instant::now();
+        if !self.is_authed_remote_conn()
+            || self
+                .qrd_show_cm_at
+                .map_or(false, |t| now.duration_since(t) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.qrd_show_cm_at = Some(now);
+        let id = self.inner.id();
+        log::info!("#{id} asks for the connection window");
+        let (x, y) =
+            display_service::get_display_info(self.display_idx).map_or((0, 0), |d| (d.x, d.y));
+        self.send_to_cm(ipc::Data::QrdShowCm { id, x, y });
+    }
+
     fn is_authed_remote_conn(&self) -> bool {
         if let Some(id) = self.authed_conn_id.as_ref() {
             return id.conn_type() == AuthConnType::Remote;
@@ -6616,6 +6924,11 @@ impl Connection {
         self.authed_conn_id.as_ref().map(|id| id.conn_type())
     }
 
+    /// Reports a message outside the session's kind (once each) and, if configured, closes. Returns
+    /// false when closed; the caller must drop the message either way.
+    ///
+    /// 记录超出会话类型的消息（每种一次），按设置可断开；已断开返回 false。无论如何调用者都要丢
+    /// 弃该消息。
     async fn handle_authorized_scope_violation(&mut self, message: &'static str) -> bool {
         let conn_type = self
             .authed_conn_type()
@@ -6647,6 +6960,11 @@ impl Connection {
         true
     }
 
+    /// Whether an authorized session received a message of another kind of session: a login for
+    /// files only must not turn into remote control. `Some` names what was wrong.
+    ///
+    /// 已授权的会话是否收到了别种会话的消息：只为传文件而获准的登录，不能变成远程控制。`Some`
+    /// 给出违规的类别。
     fn authorized_scope_violation(&self, msg: &Message) -> Option<&'static str> {
         let Some(conn_type) = self.authed_conn_type() else {
             return (!Self::is_connection_housekeeping_message(msg)).then_some("session.auth_type");
@@ -6678,6 +6996,9 @@ impl Connection {
         }
     }
 
+    /// The login options this kind of session may set.
+    ///
+    /// 该类会话可以设置的登录选项。
     fn scoped_login_option(
         conn_type: AuthConnType,
         option: &OptionMessage,
@@ -6709,6 +7030,10 @@ impl Connection {
         (scoped, violation.then_some("login.option"))
     }
 
+    /// The allow list of messages per kind of session. A new message type is refused outside remote
+    /// control until it is added here.
+    ///
+    /// 每种会话可收的消息名单。新增消息类型在加进来之前，除远程控制外一律拒绝。
     fn authorized_message_scope_violation(
         conn_type: AuthConnType,
         msg: &Message,
@@ -7113,6 +7438,10 @@ impl Connection {
     }
 }
 
+/// Remembers the UUID we send when we ask `id` to control this computer instead; its answer
+/// must carry it (see `on_message`).
+///
+/// 记下请 `id` 反过来控制本机时发出的 UUID；对方的应答必须带上它（见 `on_message`）。
 #[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn insert_switch_sides_uuid(id: String, uuid: uuid::Uuid) {
@@ -7152,6 +7481,8 @@ async fn start_ipc(
     tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
     mut _rx_desktop_ready: mpsc::Receiver<()>,
     tx_stream_ready: mpsc::Sender<()>,
+    // Set once the connection manager answered.
+    connected: &mut bool,
 ) -> ResultType<()> {
     use hbb_common::anyhow::anyhow;
 
@@ -7167,6 +7498,18 @@ async fn start_ipc(
         && linux_desktop_manager::is_headless();
     #[cfg(not(target_os = "linux"))]
     let headless_cm = false;
+    // One start at a time: connections that arrive together would each start a manager, and
+    // the sessions would end up split between them or without one. Bounded, so that a start
+    // that hangs does not hold up the others for good.
+    // 同一时刻只启动一个：同时到来的几条连接若各启动一个管理进程，会话就会分散在几个进程里，甚至没有
+    // 管理进程。等待有上限，某次启动卡住时不会一直拖住其他连接。
+    static STARTING: hbb_common::tokio::sync::Mutex<()> =
+        hbb_common::tokio::sync::Mutex::const_new(());
+    let starting = if headless_cm {
+        None
+    } else {
+        timeout(10_000, STARTING.lock()).await.ok()
+    };
     let mut stream = None;
     if !headless_cm {
         if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
@@ -7176,6 +7519,11 @@ async fn start_ipc(
     if stream.is_none() {
         #[allow(unused_mut)]
         #[allow(unused_assignments)]
+        #[cfg(feature = "flutter")]
+        let mut args = crate::qrd_cm_split::manager_args();
+        #[allow(unused_mut)]
+        #[allow(unused_assignments)]
+        #[cfg(not(feature = "flutter"))]
         let mut args = vec!["--cm"];
         #[allow(unused_mut)]
         #[cfg(target_os = "linux")]
@@ -7189,24 +7537,23 @@ async fn start_ipc(
                 if !username.is_empty() {
                     break;
                 }
-                // `_rx_desktop_ready` is used as a wake-up signal from desktop/session state changes
-                // (for example wait_desktop_cm_ready paths). It is not itself a proof of CM readiness.
-                // TODO:
-                // When `_rx_desktop_ready` is closed, `recv()` returns
-                // `None` immediately and this loop may spin if `username` remains empty.
-                // Keep behavior unchanged for now; if field reports appear, handle `Ok(None)` by
-                // breaking/returning to avoid hot-looping.
+                // `_rx_desktop_ready` is used as a wake-up signal from desktop/session state
+                // changes (for example wait_desktop_cm_ready paths). It is not itself a proof
+                // of CM readiness.
+                // TODO: when `_rx_desktop_ready` is closed, `recv()` returns `None` immediately
+                // and this loop may spin if `username` remains empty. Keep behavior unchanged
+                // for now; if field reports appear, handle `Ok(None)` by breaking/returning to
+                // avoid hot-looping.
                 let _res = timeout(1_000, _rx_desktop_ready.recv()).await;
                 username = linux_desktop_manager::get_username();
             }
             let uid = {
                 let username_for_cmd = username.clone();
                 let mut uid_cmd = hbb_common::tokio::process::Command::new("id");
-                // TODO:
-                // Keep current behavior for now to minimize change risk.
-                // If usernames starting with '-' are observed in the field, prefer:
-                // `id -u -- <username>` to avoid option-parsing ambiguity.
-                // Already verified that `id -u -- <username>` works as expected on macOS and Ubuntu 24.04.
+                // TODO: keep current behavior for now to minimize change risk. If usernames
+                // starting with '-' are observed in the field, prefer: `id -u -- <username>` to
+                // avoid option-parsing ambiguity. Already verified that `id -u -- <username>`
+                // works as expected on macOS and Ubuntu 24.04.
                 uid_cmd.arg("-u").arg(&username_for_cmd).kill_on_drop(true);
                 let output = timeout(10_000, uid_cmd.output())
                     .await
@@ -7297,10 +7644,12 @@ async fn start_ipc(
             }
         }
     }
+    drop(starting);
     if stream.is_none() {
         bail!("Failed to connect to connection manager");
     }
 
+    *connected = true;
     let _res = tx_stream_ready.send(()).await;
     let mut stream = stream.ok_or(anyhow!("none stream"))?;
     loop {
@@ -7800,6 +8149,9 @@ pub fn get_control_permission_state(
 /// QRDesk 1.0 b63 (doc 52): tell every controller that this side is going
 /// away because a user is logging in, and give each a hand-over ticket so the
 /// desktop side lets it back in. Returns how many were told.
+///
+/// 因为有用户正在登录、这一侧即将退出，通知所有控制端，并各给一张交接票据，让桌面一侧重新放行。
+/// 返回通知到的数量。启用会话代理时不走这里。
 pub fn notify_session_switch(wait_secs: u32) -> usize {
     // Doc 53: with the session broker, sessions move to the next GUI session
     // instead; the broker tells the controllers.
@@ -7930,6 +8282,10 @@ mod raii {
                 .count()
         }
 
+        /// Forgets the recent session, so the controller needs the password again. Called
+        /// whenever a session is ended on purpose.
+        ///
+        /// 清掉最近会话，控制端再来就要密码。凡是有意结束会话时都要调用。
         pub fn check_remove_session(conn_id: i32, key: SessionKey) {
             let mut lock = SESSIONS.lock().unwrap();
             let contains = lock.contains_key(&key);
@@ -7959,6 +8315,11 @@ mod raii {
             }
         }
 
+        /// Remembers which temporary password the session used, or that it passed 2FA; see
+        /// `is_recent_session`. A new password login resets the 2FA mark.
+        ///
+        /// 记下会话用的临时密码，或已通过 2FA，见 `is_recent_session`。重新用密码登录会清掉 2FA
+        /// 标记。
         pub fn update_or_insert_session(
             key: SessionKey,
             password: Option<String>,
@@ -7985,6 +8346,9 @@ mod raii {
             }
         }
 
+        /// Remembers that 2FA was passed, for reconnects of the same recent session.
+        ///
+        /// 记下已通过两步验证，供同一最近会话重连时使用。
         pub fn set_session_2fa(key: SessionKey) {
             let mut lock = SESSIONS.lock().unwrap();
             let session = lock.get_mut(&key);
@@ -8157,6 +8521,9 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 /// has vouched for the login as same-account and named the requesting device
 /// `from` with its registered key `pk`: `None` keeps the password-free grant,
 /// `Some(reason)` withdraws it (the login then needs the password).
+///
+/// `Connection::qrd_check_same_account` 的判断部分：服务端已作证为同账号，并给出发起设备 `from`
+/// 及其登记的公钥 `pk`。返回 `None` 则保留免密，`Some(原因)` 则撤回，登录改为要密码。
 fn qrd_same_account_withdrawal(
     from: &str,
     pk: &[u8],

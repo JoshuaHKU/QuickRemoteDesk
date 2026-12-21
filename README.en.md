@@ -64,9 +64,9 @@ QRDesk has **no built-in public server**: deploy your own before using it. The s
   - with no monitor attached, a virtual monitor is created that follows the controlling side's size and scale; with a monitor, its resolution can be changed during the session and is restored afterwards;
   - you can sign in remotely at the login screen; a locked session is unlocked when you connect and locked again when you disconnect;
   - the remote pointer shape is shown; remote log-out and restart work.
-- **Controlled-side prompt window:**
-  - cannot be closed while a connection is open, and is shown for same-account connections too, so the person at the computer always knows who is using it;
-  - after authorization it hides into the tray icon, whose menu lets you change permissions, send a message or disconnect;
+- **Controlled-side connection window:**
+  - there is always something visible during a connection, the tray icon or the window, for same-account connections too;
+  - after authorization the window steps aside; the tray menu shows who is connected, reopens the window and disconnects everyone; permissions and chat are in the window;
   - shows the remote account, the device name, the authentication method and the input types in use (keyboard, mouse, clipboard, files).
 
 ## 2. macOS host: CPU cut to one fifth of upstream
@@ -257,6 +257,8 @@ An AI program that supports MCP can see and operate remote sessions you have alr
 | [docs/manual/en/user-manual.html](docs/manual/en/user-manual.html) | User manual (illustrated): installation, connecting, remote control, file transfer, settings, AI assistant (MCP), troubleshooting |
 | [docs/manual/en/install-guide.html](docs/manual/en/install-guide.html) | Installation and maintenance guide (illustrated): server deployment, ports and certificates, client distribution, admin console, publishing releases, backup and troubleshooting |
 | [server/docs/environment-variables.md](server/docs/environment-variables.md) | Every server option and environment variable |
+
+"doc NN" in code comments refers to internal design documents that are not published; the comments state their reasons and can be read without them.
 
 The two illustrated manuals are HTML files, which GitHub shows only as source: download the whole `docs/manual/` folder and open them in a browser, or get the PDF versions (Chinese and English) from the assets of a [release](https://github.com/JoshuaHKU/QuickRemoteDesk/releases).
 

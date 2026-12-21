@@ -90,6 +90,14 @@ impl FramedSocket {
     }
 
     #[inline]
+    /// Sends one message.
+    ///
+    /// The plain socket is used directly, not through `UdpFramed`: that keeps a datagram
+    /// the system refused (port 0, no route) and tries it again before every later one, so
+    /// a single bad address would silence the socket for good.
+    ///
+    /// 发送一条消息。直接用底层 socket 而不经 `UdpFramed`：后者会留着系统拒发的数据报（端口 0、
+    /// 没有路由），以后每次发送前都先重试它，一个坏地址就能让整个 socket 再也发不出东西。
     pub async fn send(
         &mut self,
         msg: &impl Message,
@@ -100,7 +108,7 @@ impl FramedSocket {
         match self {
             Self::Direct(f) => {
                 if let TargetAddr::Ip(addr) = addr {
-                    f.send((send_data, addr)).await?
+                    f.get_ref().send_to(&send_data, addr).await?;
                 }
             }
             Self::ProxySocks(f) => f.send((send_data, addr)).await?,
@@ -120,7 +128,7 @@ impl FramedSocket {
         match self {
             Self::Direct(f) => {
                 if let TargetAddr::Ip(addr) = addr {
-                    f.send((Bytes::from(msg), addr)).await?
+                    f.get_ref().send_to(msg, addr).await?;
                 }
             }
             Self::ProxySocks(f) => f.send((Bytes::from(msg), addr)).await?,
@@ -167,5 +175,27 @@ impl FramedSocket {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rendezvous_proto::RendezvousMessage;
+
+    /// A datagram the system refuses must not stop the ones after it.
+    #[tokio::test]
+    async fn a_refused_datagram_does_not_block_the_next() {
+        let mut s = FramedSocket::new("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut msg = RendezvousMessage::new();
+        msg.set_test_nat_request(Default::default());
+        let nowhere: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let _ = s.send(&msg, nowhere).await;
+        s.send(&msg, peer.local_addr().unwrap()).await.unwrap();
+        let mut buf = [0u8; 64];
+        let got =
+            tokio::time::timeout(std::time::Duration::from_secs(2), peer.recv_from(&mut buf)).await;
+        assert!(matches!(got, Ok(Ok(_))));
     }
 }

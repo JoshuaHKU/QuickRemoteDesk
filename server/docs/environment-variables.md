@@ -227,7 +227,7 @@ All ports derive from the base port P (default 21116):
 | Port | Proto | Server | Purpose |
 |---|---|---|---|
 | P-2 (21114) | TCP | QRDeskServer | Account / device HTTP API, plain (scope set by `QRD_PLAIN_API`; off by default, not listening) |
-| P-1 (21115) | TCP | QRDeskServer | NAT type test |
+| P-1 (21115) | TCP + UDP | QRDeskServer | NAT type test |
 | P (21116) | TCP + UDP | QRDeskServer | ID registration / rendezvous / hole punching |
 | P+1 (21117) | TCP + UDP | QRDeskRelay | Relay (`QRDeskRelay -p`); KCP over UDP |
 | P+2 (21118) | TCP | QRDeskServer | WebSocket rendezvous |

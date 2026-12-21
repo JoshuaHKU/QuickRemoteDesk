@@ -20,6 +20,17 @@
 //!
 //! A session pinned to the relay (`qrd-path-prefer=relay`, or a forced-relay
 //! connection) is never moved off it: no rounds are run for it.
+//!
+//! 会话进行中寻找更好的路径，并把会话搬过去（搬帧在 `hbb_common::qrd_mig`）。
+//!
+//! 会话先在最先连通的路径上开始。3 秒后，以及本地网络变化、路径变慢、或不在同一子网时每十分钟，
+//! 控制端经已加密的会话向被控端要候选地址，连上后测丢包、往返时间和瓶颈带宽。候选明显更好，或者
+//! 直连不比中继差，就切换过去；接着观察 15 秒，变差了就切回，并把输掉的地址避让 24 小时。
+//! 始终留一条备用路径保温，会话路径断了就从它续上。胜出的路径类型按“对端 + 网络”记 7 天，下次
+//! 连接直接用。
+//!
+//! 被控端只应答：每次请求开一个短时的候选监听，把收到的连接交给会话。
+//! 固定走中继的会话（`qrd-path-prefer=relay` 或强制中继）绝不搬离中继。
 
 use crate::qrd_diag::{Diag, PathEvent, PathRow};
 use hbb_common::{
@@ -64,6 +75,8 @@ const AVOID_FOR: Duration = Duration::from_secs(24 * 3600);
 /// A quiet session path is asked for a pong after this long ...
 const SILENCE_PING: Duration = Duration::from_millis(1000);
 /// ... and resumed over the spare when even that brings nothing back.
+///
+/// 会话路径安静这么久、连 pong 也没有，就从备用路径续上。
 const SILENCE_RESUME: Duration = Duration::from_millis(3000);
 /// How long a switch may take to complete in both directions.
 const SWITCH_WAIT: Duration = Duration::from_secs(3);
@@ -82,7 +95,9 @@ const TRAINS: u32 = 3;
 /// Most measurement traffic one session may spend.
 const PROBE_BUDGET: u64 = 20 << 20;
 
-/// Path classes, best first.
+/// Path classes, best first. They are compared with `<`, so the order matters.
+///
+/// 路径类别，越靠前越好；比较大小就是比较优劣，顺序不能改。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
     /// A private candidate on one of our own subnets.
@@ -140,6 +155,9 @@ pub fn class_of_label(label: &str) -> Class {
 /// and the address it went to: a private address is same-subnet or routed like
 /// a candidate (this covers the server's `is_local` LAN connection, labelled
 /// `TCP`), a relay stays a relay, anything else is direct.
+///
+/// 会话起始路径的类别，由标签和对端地址得出：内网地址按是否同一子网区分（服务端 `is_local` 的
+/// 局域网连接标签是 `TCP`，也在此列），中继始终是中继，其余为直连。
 pub fn first_class(label: &str, addr: Option<SocketAddr>) -> Class {
     first_class_with(label, addr, crate::qrd_candidates::on_link)
 }
@@ -408,6 +426,9 @@ impl Why {
 }
 
 /// Why the candidate should take over, or None to stay.
+///
+/// 候选是否该接替当前路径，返回理由；`None` 表示不动。先过硬性门槛（丢包、p90 时延），再依次看：
+/// 类别更好且不更慢；往返明显更短且带宽够现在用；带宽明显更大。
 pub fn should_switch(cur: &Current, c: &Cand) -> Option<Why> {
     if c.rtt.got == 0 {
         return None;
@@ -447,6 +468,8 @@ pub fn should_switch(cur: &Current, c: &Cand) -> Option<Why> {
 }
 
 /// Whether the 15 s after a switch were worse than before it.
+///
+/// 切换后的观察期是否比切换前更差，返回理由。判断偏保守：时延要同时超过比例和绝对值，才算变差。
 pub fn worse_after(before: &Rtt, after: &Rtt, max_gap: Duration) -> Option<Why> {
     if max_gap >= Duration::from_millis(1500) {
         return Some(Why::NoData);
@@ -509,6 +532,8 @@ fn mem_path() -> std::path::PathBuf {
 impl MemFile {
     /// Reads `path`; a missing or unreadable file is empty. Avoid entries in
     /// an older format (plain `peer|ip` keys) are dropped.
+    ///
+    /// 读取路径记忆；文件缺失或损坏当作空的，不报错。旧格式的避让条目（明文“对端|IP”）丢弃。
     fn load_from(path: &std::path::Path) -> Self {
         let mut m = std::fs::read(path)
             .ok()
@@ -520,6 +545,9 @@ impl MemFile {
 
     /// Writes `path` atomically (temp file + rename), readable by the owner
     /// only on Unix.
+    ///
+    /// 先写临时文件再改名，保证不留半个文件；Unix 上仅本用户可读。临时文件名带进程号，两个进程同时
+    /// 保存不会互相写坏。
     fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         let data = serde_json::to_vec(self)?;
         // QRD (doc 29c C-14): per process, so two processes saving at once
@@ -601,6 +629,8 @@ fn save_mem() {
 }
 
 /// Fingerprint of the local networks (subnets, not addresses), hashed.
+///
+/// 本机网络的指纹：只取子网，不取具体地址，再做散列；用来判断“还在同一个网络”。
 pub fn net_fingerprint() -> String {
     let mut v: Vec<String> = crate::qrd_ifaces::get()
         .iter()
@@ -649,6 +679,8 @@ pub fn remember(peer: &str, label: &str, class: Class) {
 /// Key of a candidate address in the avoid list: a salted hash of the peer
 /// and the address (like `qrd_candidates::avoid_tag`), so the file names
 /// neither.
+///
+/// 避让名单的键：对端与候选地址的加盐散列，文件里既看不出对端也看不出地址。
 fn avoid_key(peer: &str, addr: &SocketAddr) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -691,6 +723,77 @@ struct Ctl {
     auth: qrd_mig::CtlAuth,
 }
 
+/// What this session learnt about reaching the peer directly (doc 60 step 0). It ends up
+/// in one line of the local log (`path summary:`, read by `tools/pathstats.py`) and
+/// nowhere else: no address, no name of the peer.
+///
+/// 本次会话在寻找直连时了解到的情况（文档 60 第 0 步）。结束时在本机日志写一行 `path summary:`，
+/// 供 `tools/pathstats.py` 汇总；不上传，也不含地址和对端名称。
+#[derive(Default)]
+struct Findings {
+    /// How NATs assign ports, ours and the peer's.
+    nat: (crate::qrd_nat::Mapping, crate::qrd_nat::Mapping),
+    /// A global IPv6 address, ours and the peer's.
+    v6: (bool, bool),
+    /// A port opened on the router, ours and the peer's.
+    mapped: (bool, bool),
+    /// Both behind the same public IPv4 address.
+    same_ip: bool,
+    /// Whether the above was ever filled in.
+    asked: bool,
+    /// What became of each attempt, and how often.
+    tries: std::collections::BTreeMap<String, u32>,
+}
+
+impl Findings {
+    fn exchanged(
+        &mut self,
+        me: &crate::qrd_repunch::Local,
+        peer: &crate::qrd_repunch::Remote,
+        same_ip: bool,
+    ) {
+        self.asked = true;
+        self.nat = (me.nat, peer.nat);
+        self.v6 = (me.v6.is_some(), peer.v6.is_some());
+        self.mapped = (me.v4_mapped.is_some(), peer.v4_mapped.is_some());
+        self.same_ip = same_ip;
+    }
+
+    fn tried(&mut self, what: impl Into<String>) {
+        *self.tries.entry(what.into()).or_default() += 1;
+    }
+
+    /// `key=value` fields; the attempts last, in quotes.
+    fn show(&self) -> String {
+        let yn = |b: bool| if b { "yes" } else { "no" };
+        let mut out = String::new();
+        if self.asked {
+            let (router, behind) = crate::qrd_port_map::known();
+            out = format!(
+                "nat={}/{} v6={}/{} mapped={}/{} same_ip={} router={} ",
+                self.nat.0.name(),
+                self.nat.1.name(),
+                yn(self.v6.0),
+                yn(self.v6.1),
+                yn(self.mapped.0),
+                yn(self.mapped.1),
+                yn(self.same_ip),
+                match (router, behind) {
+                    ("", _) => "unknown".to_owned(),
+                    (r, Some(true)) => format!("{r}-behind-nat"),
+                    (r, _) => r.to_owned(),
+                }
+            );
+        }
+        let tries: Vec<_> = self
+            .tries
+            .iter()
+            .map(|(k, n)| format!("{} x{}", k.replace('"', "'"), n))
+            .collect();
+        format!("{}tries=\"{}\"", out, tries.join("; "))
+    }
+}
+
 struct Spare {
     probe: ProbeHandle,
     class: Class,
@@ -701,6 +804,10 @@ struct Spare {
     rtt: Option<(f32, Instant)>,
 }
 
+/// Controller side: everything known about this session's paths. Owned by the one
+/// task that `spawn_controller` starts, so nothing here needs a lock.
+///
+/// 控制端：本会话各条路径的全部状态。只由 `spawn_controller` 启动的那个任务持有，不需要加锁。
 struct Finder {
     ctl: Ctl,
     /// Probe handle of the path the session is on.
@@ -736,6 +843,34 @@ struct Finder {
     last_publish: Option<Instant>,
     /// Address the session started on, for the diagnostics only.
     first: (u32, Option<SocketAddr>),
+    findings: Findings,
+    /// When, on which kind of path and under which label the session began; set by
+    /// [`Self::run`], used by the summary line.
+    began: Option<(Instant, Class, String)>,
+}
+
+/// The summary line is written here and not after [`Finder::watch`]: a session has a
+/// runtime of its own, which is dropped as soon as the session ends, and this task with it.
+///
+/// 汇总行写在这里，而不是 [`Finder::watch`] 之后：每个会话有自己的运行时，会话一结束就连同本任务一起
+/// 释放，`watch` 后面的代码轮不到执行。
+impl Drop for Finder {
+    fn drop(&mut self) {
+        let Some((t0, start, first_label)) = self.began.take() else {
+            return;
+        };
+        let end = self.current_class.get(&self.session_path());
+        log::info!(
+            "path summary: start=\"{}:{}\" end=\"{}:{}\" secs={} pinned={} {}",
+            start.name(),
+            first_label,
+            end.map(|e| e.0.name()).unwrap_or("?"),
+            end.map(|e| e.1.as_str()).unwrap_or("?"),
+            t0.elapsed().as_secs(),
+            if self.pin_relay { "yes" } else { "no" },
+            self.findings.show()
+        );
+    }
 }
 
 impl Finder {
@@ -797,6 +932,8 @@ impl Finder {
             cur_rtt: None,
             last_publish: None,
             first: (first, first_addr),
+            findings: Findings::default(),
+            began: None,
         }
     }
 
@@ -897,6 +1034,9 @@ impl Finder {
 
     /// Records offers and session pongs, forgets closed spares, and adopts the
     /// spare a resume moved the session to.
+    ///
+    /// 处理迁移层的事件：记下候选应答和会话 pong，忘掉已关闭的备用路径；若已从某条备用续上会话，就把
+    /// 它认作当前路径。
     fn on_event(&mut self, e: MigEvent) {
         match e {
             MigEvent::Ctl(v) => {
@@ -939,6 +1079,11 @@ impl Finder {
     }
 
     /// Waits up to `d` while handling events; false when the session ended.
+    /// Spares may have gone or been adopted meanwhile: callers look them up
+    /// again by path id.
+    ///
+    /// 等待最多 `d`，期间照常处理事件；会话结束时返回 false。等待过后备用路径可能已消失或已成为当前
+    /// 路径，调用者要按路径号重新查找，不能沿用下标。
     async fn idle(&mut self, d: Duration) -> bool {
         let end = Instant::now() + d;
         loop {
@@ -1021,11 +1166,11 @@ impl Finder {
         }
     }
 
-    /// Asks the peer for candidates and connects to the best address; the
-    /// new spare's path id.
     /// Whether this look also punches a new direct path (13 P4): when the
     /// session is on the relay, or the local network changed (a new IPv6
     /// address or NAT mapping may now work).
+    ///
+    /// 这一轮是否顺便重新打洞找直连：会话在中继上，或本地网络变了（可能有了新的 IPv6 地址或 NAT 映射）。
     fn want_punch(&self, why: &str) -> bool {
         crate::qrd_repunch::enabled()
             && (self.cur_class() == Class::Relay || why == WHY_NET_CHANGED)
@@ -1034,9 +1179,14 @@ impl Finder {
     /// Asks the peer for its candidates (and, when re-punching is wanted, its punch
     /// endpoints), connects to the first that answers — private ones before punched
     /// ones — and adds it as a spare path. Returns the spare's probe id.
+    ///
+    /// 向对端要候选地址（需要时连同打洞端点），连上最先应答的一个，作为备用路径加入，返回它的路径号。
+    /// 先试内网候选，再试打洞。对端给的地址仍要过滤：只收内网段、去掉避让中的、限制个数；密钥长度不对
+    /// 就一个都不用。
     async fn new_spare(&mut self, why: &str) -> Option<u32> {
         self.offers.clear();
-        let local = if self.want_punch(why) {
+        let punching = self.want_punch(why);
+        let mut local = if punching {
             crate::qrd_repunch::gather(true, true).await
         } else {
             crate::qrd_repunch::Local::default()
@@ -1055,7 +1205,10 @@ impl Finder {
                 return None;
             }
         }
-        let offer = self.offers.pop()?;
+        let Some(offer) = self.offers.pop() else {
+            self.findings.tried("no offer from the peer");
+            return None;
+        };
         let secret = hex::decode(offer["secret"].as_str().unwrap_or_default()).unwrap_or_default();
         let mut addrs: Vec<SocketAddr> = offer["addrs"]
             .as_array()
@@ -1075,10 +1228,24 @@ impl Finder {
         let p = &offer["p"];
         let punch_secret = hex::decode(p["s"].as_str().unwrap_or_default()).unwrap_or_default();
         let mut remote = crate::qrd_repunch::Remote::from_json(p);
+        if punching {
+            let ip = |a: Option<SocketAddr>| a.map(|a| a.ip());
+            let mine = ip(local.v4.as_ref().map(|x| x.1));
+            let same_ip = mine.is_some() && mine == ip(remote.v4);
+            self.findings.exchanged(&local, &remote, same_ip);
+            if local.is_empty() {
+                self.findings.tried("no public address of our own");
+            } else if remote.is_empty() {
+                self.findings.tried("no public address from the peer");
+            }
+        }
         remote.v4 = remote.v4.filter(|a| !avoided(&avoid_key(&self.peer, a)));
+        remote.v4_mapped = remote
+            .v4_mapped
+            .filter(|a| !avoided(&avoid_key(&self.peer, a)));
         remote.v6 = remote.v6.filter(|a| !avoided(&avoid_key(&self.peer, a)));
         let punches = if punch_secret.len() == crate::qrd_candidates::SECRET_LEN {
-            crate::qrd_repunch::pairs(local, remote)
+            crate::qrd_repunch::pairs(&local, remote)
         } else {
             Vec::new()
         };
@@ -1104,24 +1271,29 @@ impl Finder {
                 .collect();
             match timeout(CONNECT_WAIT, hbb_common::futures::future::select_ok(futs)).await {
                 Ok(Ok((x, _))) => got = Some(x),
-                _ => log::info!(
-                    "path: none of {:?} answered",
-                    addrs
-                        .iter()
-                        .map(|a| crate::qrd_candidates::mask_ip(a.ip()))
-                        .collect::<Vec<_>>()
-                ),
+                _ => {
+                    self.findings.tried("private: no answer");
+                    log::info!(
+                        "path: none of {:?} answered",
+                        addrs
+                            .iter()
+                            .map(|a| crate::qrd_candidates::mask_ip(a.ip()))
+                            .collect::<Vec<_>>()
+                    )
+                }
             }
         }
         if got.is_none() && !punches.is_empty() {
+            let failed = Mutex::new(Vec::new());
             let futs: Vec<_> = punches
                 .into_iter()
-                .map(|(sock, a, label)| {
-                    let s = punch_secret.clone();
+                .map(|pair| {
+                    let (s, failed) = (punch_secret.clone(), &failed);
                     Box::pin(async move {
-                        crate::qrd_repunch::connect(sock, a, s, label)
+                        crate::qrd_repunch::connect(pair, s, remote.auth)
                             .await
-                            .map(|c| (c, a, Class::Direct))
+                            .map(|(c, a)| (c, a, Class::Direct))
+                            .map_err(|e| failed.lock().unwrap().push(e.to_string()))
                     })
                 })
                 .collect();
@@ -1134,11 +1306,17 @@ impl Finder {
                 Ok(Ok((x, _))) => got = Some(x),
                 _ => log::info!("path: re-punching found no direct path"),
             }
+            for e in failed.into_inner().unwrap_or_default() {
+                self.findings.tried(e);
+            }
         }
         let ((stream, kcp, label), addr, class) = got?;
+        self.findings.tried(format!("{label} connected"));
         let (h, probe, done) = self.ctl.auth.spawn_path(stream, label).ok()?;
+        // The router's port stays open as long as the path that may be using it.
+        let guard = local.guard.take().filter(|_| class == Class::Direct);
         tokio::spawn(async move {
-            let _kcp = kcp;
+            let _keep = (kcp, guard);
             let _ = done.await;
         });
         let _ = self.ctl.cmd.send(MigCmd::AddPath(h));
@@ -1162,6 +1340,9 @@ impl Finder {
     }
 
     /// One look for a better path.
+    ///
+    /// 找一次更好的路径：备好一条备用路径，先测当前路径，再测备用，由 `should_switch` 决定。固定走中继
+    /// 或测量流量用完时不找。每次等待之后都按路径号重新查找备用。
     async fn round(&mut self, why: &str) {
         self.last_round = Some(Instant::now());
         if self.pin_relay {
@@ -1278,6 +1459,9 @@ impl Finder {
     /// Waits up to `switch_wait` for both directions to move to `to`;
     /// whether our sends moved (the peer's half may still be on its way).
     /// None when the session ended.
+    ///
+    /// 最多等 `switch_wait`，等两个方向都搬到 `to`。只要我方的发送已搬过去就算成功：会话帧已经走在新
+    /// 路径上，对端那一半只是晚到。会话结束时返回 `None`。
     async fn wait_switch(&mut self, to: u32) -> Option<bool> {
         let end = Instant::now() + self.switch_wait;
         let done = |f: &Self| f.session_path() == to && f.sending_on == Some(to);
@@ -1305,6 +1489,9 @@ impl Finder {
     /// Moves the session to spare `to`, keeps the old path as the spare, and
     /// watches [`OBSERVE_FOR`]; switches back (and avoids the address) if it is
     /// [`worse_after`] than `before`, else remembers the win.
+    ///
+    /// 把会话搬到备用路径 `to`，旧路径留作备用，再观察 [`OBSERVE_FOR`]。比 `before` 差就切回并避让该
+    /// 地址，否则记住这次胜出。观察期间任一条都可能消失，所以切回前要重新确认两条都还在。
     async fn switch_to(&mut self, to: u32, before: Rtt, why: Why) {
         let Some(idx) = self.spare_idx(to) else {
             return;
@@ -1406,6 +1593,9 @@ impl Finder {
     }
 
     /// Keep the spare warm, resume when the session goes quiet.
+    ///
+    /// 给备用路径保温（只留一条），并在会话路径安静过久时从备用续上。空闲的会话本来就可能没有数据，
+    /// 所以先要一个 pong，连它也没有回来才续。
     fn upkeep(&mut self, last_keepalive: &mut Instant) {
         if last_keepalive.elapsed() >= KEEPALIVE_EVERY {
             *last_keepalive = Instant::now();
@@ -1467,6 +1657,8 @@ impl Finder {
 /// Controller: runs for the life of the session. `pin_relay`: the session
 /// must stay on the relay (`qrd-path-prefer=relay` or a forced-relay
 /// connection), so no better path is looked for.
+///
+/// 控制端：随会话一起运行到结束。`pin_relay` 为真时会话必须留在中继上，不找更好的路径。
 pub fn spawn_controller(
     ctl: MigCtl,
     peer: String,
@@ -1483,12 +1675,18 @@ pub fn spawn_controller(
 }
 
 impl Finder {
+    /// Runs [`Self::watch`]; dropping `self` writes the session's summary line.
+    async fn run(mut self, first_label: String) {
+        self.began = Some((Instant::now(), self.cur_class(), first_label.clone()));
+        self.watch(&first_label).await;
+    }
+
     /// The controller's loop for the life of the session: a first round after
     /// the first frame, then a round on a network change, periodically (unless
     /// already on the same subnet) or when the session round trip doubles.
     /// At the end the winning path is remembered (not for relay-pinned sessions).
-    async fn run(mut self, first_label: String) {
-        let f = &mut self;
+    async fn watch(&mut self, first_label: &str) {
+        let f = self;
         if f.pin_relay {
             log::info!(
                 "path: migration on (session on {}, pinned to the relay)",
@@ -1566,7 +1764,13 @@ impl Finder {
 // ---------------------------------------------------------------------------
 // Controlled side
 
-/// Controlled side: answers path requests for the life of the session.
+/// Controlled side: answers path requests for the life of the session. They come
+/// from an authenticated session but are still limited to 3 a minute; a new
+/// connection joins only after presenting this offer's secret, under the
+/// session's own control-frame authentication.
+///
+/// 被控端：会话期间应答控制端的找路请求。请求来自已验证身份的会话，仍限每分钟 3 次；新连接要出示
+/// 本次的密钥，并沿用会话的控制帧认证，才会加入会话。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn spawn_controlled(mut ctl: MigCtl) {
     tokio::spawn(async move {
@@ -1597,7 +1801,8 @@ pub fn spawn_controlled(mut ctl: MigCtl) {
                 if remote.is_empty() {
                     crate::qrd_repunch::Local::default()
                 } else {
-                    crate::qrd_repunch::gather(remote.v4.is_some(), remote.v6.is_some()).await
+                    let v4 = remote.v4.is_some() || remote.v4_mapped.is_some();
+                    crate::qrd_repunch::gather(v4, remote.v6.is_some()).await
                 }
             };
             let cmd = ctl.cmd.clone();
@@ -1626,17 +1831,26 @@ pub fn spawn_controlled(mut ctl: MigCtl) {
                     }
                 }
             });
-            let (offer, local) = hbb_common::futures::join!(offer, gather);
+            let (offer, mut local) = hbb_common::futures::join!(offer, gather);
             let punch = if local.is_empty() {
                 None
             } else {
                 let secret = crate::qrd_repunch::new_secret();
                 let mut p = local.to_json();
                 p["s"] = json!(hex::encode(&secret));
-                for (sock, peer, label) in crate::qrd_repunch::pairs(local, remote) {
+                let mut guard = local.guard.take();
+                for pair in crate::qrd_repunch::pairs(&local, remote) {
+                    let label = pair.2;
+                    // The router's port stays open while its path may be used.
+                    let guard = if pair.0.local_addr().is_ok_and(|a| a.is_ipv4()) {
+                        guard.take()
+                    } else {
+                        None
+                    };
                     let (cmd, auth, secret) = (ctl.cmd.clone(), ctl.auth.clone(), secret.clone());
                     tokio::spawn(async move {
-                        match crate::qrd_repunch::accept(sock, peer, secret, label).await {
+                        let _guard = guard;
+                        match crate::qrd_repunch::accept(pair, secret, remote.auth).await {
                             Ok((s, kcp)) => match auth.spawn_path(s, label) {
                                 Ok((h, _probe, done)) => {
                                     log::info!("path: spare {} path (path {})", label, h.id());
@@ -1717,6 +1931,25 @@ mod tests {
     }
 
     use super::*;
+
+    /// The line `tools/pathstats.py` reads.
+    #[test]
+    fn findings_line() {
+        let mut f = Findings::default();
+        assert_eq!(f.show(), "tries=\"\"");
+        f.tried("UDP nothing back");
+        f.tried("UDP nothing back");
+        f.tried("private: no \"answer\"");
+        assert_eq!(
+            f.show(),
+            "tries=\"UDP nothing back x2; private: no 'answer' x1\""
+        );
+        f.asked = true;
+        f.nat.1 = crate::qrd_nat::Mapping::Varies;
+        assert!(f
+            .show()
+            .starts_with("nat=unknown/varies v6=no/no mapped=no/no same_ip=no router="));
+    }
 
     fn rtt(p50: f32, p90: f32, loss: f32) -> Rtt {
         let sent = 100;

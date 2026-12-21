@@ -87,27 +87,42 @@ type ConnMap = HashMap<i32, ConnInner>;
 pub struct ConnectionMeta {
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
-    /// LOCAL FORK: 服务端判定「发起方与本机绑定同一个地址簿账号」。
+    /// LOCAL FORK: the server found that the requester and this device are bound to the same
+    /// account.
     ///
-    /// 只有服务端能置位，而与服务端的信令连接是用公钥校验过的(`-k _`)，
-    /// 所以这个标志的可信度等同于服务器本身。被控端据此跳过密码校验。
-    /// 它随 PunchHole / FetchLocalAddr / RequestRelay 到达，和
-    /// `controlled_context` 走同一条路。
+    /// Only the server can set it, and the signalling connection to it is checked with its
+    /// public key (`-k _`), so the flag is as trustworthy as the server itself. It arrives with
+    /// PunchHole / FetchLocalAddr / RequestRelay, the same way as `controlled_context`. On its
+    /// own it does not skip the password: the login must also be signed by `qrd_requester`.
+    ///
+    /// 服务端判定发起方与本机绑定同一个账号。
+    ///
+    /// 只有服务端能置位，而与服务端的信令连接用其公钥校验过（`-k _`），所以这个标志的可信度等同
+    /// 于服务器本身。它随 PunchHole / FetchLocalAddr / RequestRelay 到达，和
+    /// `controlled_context` 走同一条路。仅有它不能免密：登录还必须由 `qrd_requester` 签名。
     pub same_account: bool,
-    /// 1.0 b35: with `same_account`, the requesting device and the key the
-    /// server registered for it. When set, the password is skipped only if the
-    /// controller signs the login challenge with that key
-    /// (`LoginRequest.qrd_same_sig`). `None` from an older server or requester.
+    /// 1.0 b35: with `same_account`, the requesting device and the key the server registered
+    /// for it. The password is skipped only if the controller signs the login challenge with
+    /// that key (`LoginRequest.qrd_same_sig`). `None` (an older server or requester) means no
+    /// password-free login.
+    ///
+    /// 与 `same_account` 一起给出：发起设备及服务端登记的公钥。控制端用对应私钥对登录挑战签名
+    /// （`LoginRequest.qrd_same_sig`）才免密。为 `None`（旧服务端或旧控制端）时不免密。
     pub qrd_requester: Option<(String, Vec<u8>)>,
     /// 1.9 routed-path fallback: the session came in over a routed private path (VPN) from
     /// this public address; see `qrd_candidates::on_capture_downscale`.
     pub qrd_routed_peer: Option<std::net::IpAddr>,
     /// Doc 30 (b50): came in on the encrypted LAN port; H(handshake), to
     /// which the login proof must be bound (`Hash.qrd_lan_bind`).
+    ///
+    /// 来自局域网加密端口时的握手散列；登录证明必须与它绑定（`Hash.qrd_lan_bind`），中间人转发
+    /// 的证明因此无效。
     pub qrd_lan_bind: Option<[u8; 32]>,
     /// Doc 53: the session broker moved this session here from another GUI
     /// session, where the controller had logged in; the replayed login is
     /// let in without asking again.
+    ///
+    /// 会话由代理从另一个图形会话移来，控制端在那边已登录，重放的登录不再询问。只能由代理置位。
     pub qrd_broker_resume: bool,
 }
 
@@ -164,6 +179,8 @@ pub fn qrd_is_restarting() -> bool {
 
 /// Tell every connection that this host process is going away to be restarted.
 /// Returns how many were told.
+///
+/// 告诉所有连接本进程即将重启，返回通知到的数量。之后本进程不再接受新连接。
 pub fn qrd_notify_restarting() -> usize {
     QRD_RESTARTING.store(true, std::sync::atomic::Ordering::Relaxed);
     let Some(server) = QRD_HOST_SERVER
@@ -270,8 +287,20 @@ async fn accept_connection_(
 
 /// QRD (doc 29c C-2): the largest frame accepted from a peer that has not
 /// logged in yet. Every pre-login message is a few KB at most.
+///
+/// 未登录的对端能发来的最大一帧。登录前的消息最多几 KB；不设限时，一个声称约 1 GiB 的包头就能让
+/// 本进程为它备好缓冲区。
 pub const PRE_AUTH_MAX_FRAME: usize = 1 << 20;
 
+/// Handshake and session for one incoming stream. With `secure`, we sign a one-time key with
+/// the device key, and the controller answers with a session key sealed to it. The controller
+/// may also answer with an empty key, and the session then stays unencrypted; the encrypted LAN
+/// port ([`create_lan_connection`]) refuses that. Under the session broker the stream goes to
+/// an agent instead.
+///
+/// 一条入站连接的握手与会话。`secure` 为真时，我方用设备密钥给一次性公钥签名，控制端回以密封给
+/// 它的会话密钥。控制端也可以回一个空密钥，此时会话不加密；局域网加密端口
+/// （[`create_lan_connection`]）不接受这种回应。启用会话代理时，连接改交给代理进程处理。
 pub async fn create_tcp_connection(
     server: ServerPtr,
     stream: Stream,
@@ -367,6 +396,11 @@ fn wake_macos() {
 /// in `SignedId`, a plaintext answer is refused, and the login proof is
 /// bound to the handshake (`ConnectionMeta::qrd_lan_bind`). `handshake_done`
 /// runs once the handshake has ended either way.
+///
+/// 局域网加密端口上的连接。与带 `secure` 的 [`create_tcp_connection`] 相似，但设备公钥随
+/// `SignedId` 一起发出，拒绝不加密的应答，并把登录证明绑定到这次握手
+/// （`ConnectionMeta::qrd_lan_bind`）。`handshake_done` 在握手结束时必定执行，不论成败；握手失
+/// 败则连接终止。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub async fn create_lan_connection(
     server: ServerPtr,
@@ -997,6 +1031,12 @@ async fn wait_initial_config_sync() {
     }
 }
 
+/// Keeps this user process's config the same as the root service's: first root's values are
+/// taken over, then local changes are sent to root. It includes the device key and passwords,
+/// so it only runs over the authorized `_service` socket.
+///
+/// 让本用户进程的配置与 root 服务保持一致：先接收 root 的值，之后把本地改动发给 root。内容包括
+/// 设备密钥和密码，因此只走核对过对端的 `_service` 套接字。
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Sender<()>>) {
     let mut cfg0 = (Config::get(), Config2::get());

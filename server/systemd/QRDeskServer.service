@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 LimitNOFILE=1000000
 # -p 21116 是基准端口，其余四个由它派生，不能分别指定：
-#   21115 NAT 类型探测 (port-1)   21116 ID 注册/信令 (tcp+udp)
+#   21115 NAT 类型探测 (port-1, tcp+udp)   21116 ID 注册/信令 (tcp+udp)
 #   21118 WebSocket ID (port+2)   21114 账号 HTTP API (port-2)
 #   21120 账号 HTTPS API (port+4，QRD_TLS_PORT 可改)
 # -r  打洞失败时下发给客户端的中继地址；也是 RequestRelay 唯一允许的中继

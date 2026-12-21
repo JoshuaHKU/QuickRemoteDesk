@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk verschlüsselt diesen Tunnel nicht: Das andere Gerät hat eine ältere Version, oder Sie haben sich unverschlüsselt per IP-Adresse verbunden."),
         ("qrd_cm_send_message", "Nachricht senden…"),
         ("qrd_cm_show_window", "Verbindungsfenster anzeigen"),
-        ("qrd_cm_grant_refused", "Die Gegenseite benutzt gerade Maus oder Tastatur, daher wurde die Berechtigung nicht aktiviert. Aktivieren Sie sie hier."),
         ("Sharing was stopped manually on the remote device", "Die Freigabe wurde auf dem entfernten Gerät manuell beendet"),
         ("Remote terminal is not supported by the remote side", "Die Gegenseite unterstützt kein Remote-Terminal"),
         ("Updated successfully!", "Erfolgreich aktualisiert!"),
+        ("qrd_port_map", "Router-Port automatisch öffnen"),
+        ("qrd_port_map_tip", "Fordert beim Router (UPnP, NAT-PMP oder PCP) einen UDP-Port an, solange eine direkte Verbindung genutzt wird, und schließt ihn danach wieder."),
+        ("qrd_udp_ports", "Weitergeleitete UDP-Ports"),
+        ("qrd_udp_ports_tip", "UDP-Ports, die im Router an dieses Gerät weitergeleitet werden, z. B. 41130 oder 41130-41133. Jede direkte Verbindung belegt einen."),
+        ("qrd_udp_ports_bad", "Geben Sie einen Port oder Bereich von 1024 bis 65535 ein, höchstens 64 Ports."),
     ].iter().cloned().collect();
 }

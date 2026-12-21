@@ -140,13 +140,20 @@ impl Enigo {
     /// NSSecureTextField -- ignore the string and read the keycode, so the
     /// string path types "aaaa" there and a correct password is rejected
     /// (mac-3, 2026-12-06). Root runs `--server` only at the login window.
+    ///
+    /// 是否必须按真实按键输入文字。登录窗口和其他密码框忽略附带的字符串，只看键码；走字符串方式会
+    /// 全部打成“a”，正确的密码也会被拒绝。
     pub fn physical_typing_needed(&self) -> bool {
+        // SAFETY: neither call takes an argument.
         unsafe { geteuid() == 0 || IsSecureEventInputEnabled() != 0 }
     }
 
     /// QRDesk: type `ch` as a key press of the current keyboard layout, with
     /// the Shift/Option flags that layout needs for it. Returns false when the
     /// layout has no key for `ch` (the caller falls back to the string path).
+    ///
+    /// 按当前键盘布局，把 `ch` 作为一次真实按键（带所需的 Shift / Option）输入。布局里没有对应的键时
+    /// 返回 false，由调用方改用字符串方式。
     pub fn key_click_char_physical(&mut self, ch: char) -> bool {
         let Some((keycode, flags)) = self.char_to_key_mod(ch) else {
             return false;
@@ -168,6 +175,10 @@ impl Enigo {
     }
 
     fn char_to_key_mod(&mut self, ch: char) -> Option<(CGKeyCode, CGEventFlags)> {
+        // SAFETY: `layout` points into `keyboard`, which is released on every way out and only after the
+        // last use of `layout`.
+        // SAFETY：`layout` 指向 `keyboard` 内部；每条出路都会释放 `keyboard`，且都在最后一次使用 `layout`
+        // 之后。
         unsafe {
             let (keyboard, layout) = get_layout();
             if keyboard.is_null() || layout.is_null() {
@@ -947,9 +958,15 @@ fn get_map(name: &str, layout: *const u8) -> Map<char, CGKeyCode> {
 /// Option or Shift+Option, mapped to the key and flags that produce it (the
 /// fewest modifiers win). UCKeyTranslate takes the Carbon modifier byte:
 /// shiftKey >> 8 = 0x02, optionKey >> 8 = 0x08.
+///
+/// `layout` must be valid for the whole call (its keyboard not released yet).
+///
+/// 当前布局在无修饰键、Shift、Option、Shift+Option 下能打出的每个字符，对应到按键和修饰键，修饰键
+/// 少的优先。调用期间 `layout` 必须有效（所属的键盘对象尚未释放）。
 fn get_key_mod_map(name: &str, layout: *const u8) -> Map<char, (CGKeyCode, CGEventFlags)> {
     log::info!("Create keyboard map with modifiers for {}", name);
     let mut map = Map::new();
+    // SAFETY: takes no arguments.
     let kb_type = unsafe { LMGetKbdType() };
     let mods: [(u32, CGEventFlags); 4] = [
         (0, CGEventFlags::CGEventFlagNull),
@@ -969,6 +986,8 @@ fn get_key_mod_map(name: &str, layout: *const u8) -> Map<char, (CGKeyCode, CGEve
             let mut keys_down: u32 = 0;
             let mut buff = [0_u16; BUF_LEN];
             let mut length: UniCharCount = 0;
+            // SAFETY: `layout` is valid (see above); `buff` holds `BUF_LEN` units, the length passed.
+            // SAFETY：`layout` 有效（见函数说明）；`buff` 有 `BUF_LEN` 个单元，长度如实传入。
             unsafe {
                 UCKeyTranslate(
                     layout,

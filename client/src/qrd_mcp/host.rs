@@ -1,5 +1,9 @@
 //! The controlled side (doc 38 B.7): says whether AI assistants may operate this computer,
 //! and keeps the record of when one did.
+//!
+//! 被控端一侧：告诉控制端是否允许 AI 助手操作本机（默认允许），并记录何时被 AI 操作过。
+//! 不允许时，`Connection::qrd_agent_refused` 会丢弃 AI 的输入；不过“这是 AI 的输入”由控制端
+//! 自己申报，改动过的控制端可以不报。
 
 use hbb_common::config::Config;
 use serde_json::{json, Map, Value};
@@ -63,6 +67,8 @@ pub fn additions(h: Host) -> Map<String, Value> {
 
 /// An AI operates a connection of `peer`: whether that is news, and not the same approval on
 /// a connection made anew.
+///
+/// `peer` 的连接开始由 AI 操作：返回这是不是新的一次；重连后延续同一次批准不算。
 pub fn started(peer: &str) -> bool {
     let gone = GONE.lock().unwrap_or_else(|e| e.into_inner()).remove(peer);
     !gone.is_some_and(|t| t.elapsed() < AWAY)
@@ -74,6 +80,8 @@ pub const STOPPED: Duration = Duration::from_secs(10);
 
 /// The connection or the AI's work ended. After `AWAY` or `STOPPED`, `ended` tells whether
 /// it did not go on.
+///
+/// 连接断开或 AI 停止时记下时间。过了 `AWAY` 或 `STOPPED` 再用 `ended` 判断是否真的结束。
 pub fn away(peer: &str) -> Instant {
     let now = Instant::now();
     let mut g = GONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -81,6 +89,9 @@ pub fn away(peer: &str) -> Instant {
     now
 }
 
+/// True when nothing took up again what `away` noted at `since`; the record then gets its end.
+///
+/// 从 `since` 起没有再继续，就算结束，记录里写上这次操作的终点。
 pub fn ended(peer: &str, since: Instant) -> bool {
     let mut g = GONE.lock().unwrap_or_else(|e| e.into_inner());
     if g.get(peer) == Some(&since) {

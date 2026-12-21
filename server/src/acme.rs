@@ -20,6 +20,11 @@
 //! This is a small RFC 8555 client written for this purpose (JWS ES256 with
 //! `ring`, requests with `reqwest`), not a dependency: the server builds
 //! offline from crates already in Cargo.lock.
+//!
+//! 用 ACME DNS-01 申请公共 CA 证书，只适合客户端信任公共根证书的部署。
+//! 内部客户端只信私有 CA，启用会让它们全部连不上，所以要管理员先在页面确认三项
+//! 前提。每天检查一次，剩 30 天以内才续；新证书走与手工续期相同的核对、启用、
+//! 自检和回退流程，连续失败三次告警。
 
 use crate::database::Database;
 use crate::ddns::provider::Provider;
@@ -75,7 +80,11 @@ impl Config {
             ddns_id: v["ddns_id"].as_i64().unwrap_or(0),
             names: v["names"]
                 .as_array()
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
                 .unwrap_or_default(),
             email: v["email"].as_str().unwrap_or("").to_owned(),
             confirmed: v["confirmed"].as_bool().unwrap_or(false),
@@ -105,7 +114,12 @@ async fn read_row(db: &Database, key: &'static str) -> Option<Value> {
     .flatten()
 }
 
-async fn write_row(db: &Database, key: &'static str, v: &Value, by: &str) -> hbb_common::ResultType<()> {
+async fn write_row(
+    db: &Database,
+    key: &'static str,
+    v: &Value,
+    by: &str,
+) -> hbb_common::ResultType<()> {
     let (v, by) = (v.to_string(), by.to_owned());
     db.with_conn(|mut c| async move {
         sqlx::query(
@@ -124,11 +138,14 @@ async fn write_row(db: &Database, key: &'static str, v: &Value, by: &str) -> hbb
 }
 
 pub async fn config(db: &Database) -> Config {
-    read_row(db, CONFIG_ROW).await.map(|v| Config::from_json(&v)).unwrap_or_else(|| Config {
-        directory: "staging".into(),
-        dns_wait_secs: DNS_WAIT_SECS,
-        ..Default::default()
-    })
+    read_row(db, CONFIG_ROW)
+        .await
+        .map(|v| Config::from_json(&v))
+        .unwrap_or_else(|| Config {
+            directory: "staging".into(),
+            dns_wait_secs: DNS_WAIT_SECS,
+            ..Default::default()
+        })
 }
 
 /// Validates and saves; public trust follows the confirmation.
@@ -259,14 +276,22 @@ impl AccountKey {
     }
 
     /// A flattened JWS: `kid` once the account exists, else the JWK.
-    fn jws(&self, url: &str, nonce: &str, kid: Option<&str>, payload: Option<&Value>) -> Result<Value, String> {
+    fn jws(
+        &self,
+        url: &str,
+        nonce: &str,
+        kid: Option<&str>,
+        payload: Option<&Value>,
+    ) -> Result<Value, String> {
         let mut prot = json!({"alg": "ES256", "nonce": nonce, "url": url});
         match kid {
             Some(k) => prot["kid"] = json!(k),
             None => prot["jwk"] = self.jwk(),
         }
         let p64 = b64u(prot.to_string().as_bytes());
-        let pl64 = payload.map(|p| b64u(p.to_string().as_bytes())).unwrap_or_default();
+        let pl64 = payload
+            .map(|p| b64u(p.to_string().as_bytes()))
+            .unwrap_or_default();
         let sig = self
             .pair
             .sign(&self.rng, format!("{p64}.{pl64}").as_bytes())
@@ -277,7 +302,13 @@ impl AccountKey {
 
 /// The TXT value for a dns-01 challenge `token`.
 pub fn dns01_value(token: &str, thumbprint: &str) -> String {
-    b64u(ring::digest::digest(&ring::digest::SHA256, format!("{token}.{thumbprint}").as_bytes()).as_ref())
+    b64u(
+        ring::digest::digest(
+            &ring::digest::SHA256,
+            format!("{token}.{thumbprint}").as_bytes(),
+        )
+        .as_ref(),
+    )
 }
 
 // ------------------------------------------------------------------ client
@@ -305,8 +336,13 @@ impl Reply {
 fn problem(r: &Reply) -> String {
     let v = r.json();
     let detail = v["detail"].as_str().unwrap_or("");
-    let typ = v["type"].as_str().unwrap_or("").trim_start_matches("urn:ietf:params:acme:error:");
-    format!("HTTP {} {typ} {detail}", r.status).trim().to_owned()
+    let typ = v["type"]
+        .as_str()
+        .unwrap_or("")
+        .trim_start_matches("urn:ietf:params:acme:error:");
+    format!("HTTP {} {typ} {detail}", r.status)
+        .trim()
+        .to_owned()
 }
 
 impl Client {
@@ -317,7 +353,11 @@ impl Client {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
-        let r = http.get(dir_url).send().await.map_err(|e| format!("directory: {e}"))?;
+        let r = http
+            .get(dir_url)
+            .send()
+            .await
+            .map_err(|e| format!("directory: {e}"))?;
         if !r.status().is_success() {
             return Err(format!("directory: HTTP {}", r.status().as_u16()));
         }
@@ -327,7 +367,13 @@ impl Client {
                 return Err(format!("directory has no {k}"));
             }
         }
-        Ok(Self { http, key, dir, nonce: None, kid: None })
+        Ok(Self {
+            http,
+            key,
+            dir,
+            nonce: None,
+            kid: None,
+        })
     }
 
     async fn fresh_nonce(&mut self) -> Result<String, String> {
@@ -335,7 +381,12 @@ impl Client {
             return Ok(n);
         }
         let url = self.dir["newNonce"].as_str().unwrap_or("").to_owned();
-        let r = self.http.head(&url).send().await.map_err(|e| format!("nonce: {e}"))?;
+        let r = self
+            .http
+            .head(&url)
+            .send()
+            .await
+            .map_err(|e| format!("nonce: {e}"))?;
         r.headers()
             .get("replay-nonce")
             .and_then(|v| v.to_str().ok())
@@ -344,7 +395,12 @@ impl Client {
     }
 
     /// POST a JWS (payload `None` = POST-as-GET); retries once on badNonce.
-    async fn post(&mut self, url: &str, payload: Option<&Value>, accept: Option<&str>) -> Result<Reply, String> {
+    async fn post(
+        &mut self,
+        url: &str,
+        payload: Option<&Value>,
+        accept: Option<&str>,
+    ) -> Result<Reply, String> {
         for attempt in 0..2 {
             let nonce = self.fresh_nonce().await?;
             let body = self.key.jws(url, &nonce, self.kid.as_deref(), payload)?;
@@ -369,8 +425,15 @@ impl Client {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
             let body = r.bytes().await.map_err(|e| e.to_string())?.to_vec();
-            let reply = Reply { status, location, body };
-            if status == 400 && reply.json()["type"].as_str() == Some("urn:ietf:params:acme:error:badNonce") && attempt == 0 {
+            let reply = Reply {
+                status,
+                location,
+                body,
+            };
+            if status == 400
+                && reply.json()["type"].as_str() == Some("urn:ietf:params:acme:error:badNonce")
+                && attempt == 0
+            {
                 continue;
             }
             return Ok(reply);
@@ -412,7 +475,10 @@ impl Client {
 
 /// `_acme-challenge` record for `name` in one of `zones`: (zone, rr).
 pub fn challenge_record(name: &str, zones: &[String]) -> Result<(String, String), String> {
-    let name = name.trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase();
+    let name = name
+        .trim_start_matches("*.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let zone = zones
         .iter()
         .map(|z| z.trim_end_matches('.').to_ascii_lowercase())
@@ -450,32 +516,59 @@ pub async fn obtain(o: Order<'_>) -> Result<Issued, String> {
     let thumb = o.key.thumbprint();
     let mut c = Client::new(&o.directory, o.key).await?;
     let account_url = c.account(&o.email).await?;
-    let ids: Vec<Value> = o.names.iter().map(|n| json!({"type": "dns", "value": n})).collect();
+    let ids: Vec<Value> = o
+        .names
+        .iter()
+        .map(|n| json!({"type": "dns", "value": n}))
+        .collect();
     let url = c.dir["newOrder"].as_str().unwrap_or("").to_owned();
-    let r = c.post(&url, Some(&json!({"identifiers": ids})), None).await?;
+    let r = c
+        .post(&url, Some(&json!({"identifiers": ids})), None)
+        .await?;
     if r.status != 201 {
         return Err(format!("order: {}", problem(&r)));
     }
     let order_url = r.location.clone().ok_or("order: no Location")?;
     let order = r.json();
-    let zones = o.provider.zones().await.map_err(|e| format!("DNS account: {e}"))?;
+    let zones = o
+        .provider
+        .zones()
+        .await
+        .map_err(|e| format!("DNS account: {e}"))?;
     // Authorizations: write every TXT record, then answer the challenges.
     let mut todo: Vec<(String, String, String, String, String)> = Vec::new(); // authz, chal, zone, rr, value
-    for a in order["authorizations"].as_array().cloned().unwrap_or_default() {
+    for a in order["authorizations"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
         let authz_url = a.as_str().unwrap_or("").to_owned();
         let r = c.post(&authz_url, None, None).await?;
         let authz = r.json();
         if authz["status"].as_str() == Some("valid") {
             continue;
         }
-        let name = authz["identifier"]["value"].as_str().unwrap_or("").to_owned();
+        let name = authz["identifier"]["value"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
         let chal = authz["challenges"]
             .as_array()
-            .and_then(|l| l.iter().find(|x| x["type"].as_str() == Some("dns-01")).cloned())
+            .and_then(|l| {
+                l.iter()
+                    .find(|x| x["type"].as_str() == Some("dns-01"))
+                    .cloned()
+            })
             .ok_or_else(|| format!("{name}: no dns-01 challenge offered"))?;
         let (zone, rr) = challenge_record(&name, &zones)?;
         let value = dns01_value(chal["token"].as_str().unwrap_or(""), &thumb);
-        todo.push((authz_url, chal["url"].as_str().unwrap_or("").to_owned(), zone, rr, value));
+        todo.push((
+            authz_url,
+            chal["url"].as_str().unwrap_or("").to_owned(),
+            zone,
+            rr,
+            value,
+        ));
     }
     let mut written: Vec<(String, String, String)> = Vec::new();
     let r = async {
@@ -500,9 +593,15 @@ pub async fn obtain(o: Order<'_>) -> Result<Issued, String> {
             if v["status"].as_str() != Some("valid") {
                 let why = v["challenges"]
                     .as_array()
-                    .and_then(|l| l.iter().find_map(|x| x["error"]["detail"].as_str().map(str::to_owned)))
+                    .and_then(|l| {
+                        l.iter()
+                            .find_map(|x| x["error"]["detail"].as_str().map(str::to_owned))
+                    })
                     .unwrap_or_else(|| v["status"].to_string());
-                return Err(format!("{}: {why}", v["identifier"]["value"].as_str().unwrap_or("")));
+                return Err(format!(
+                    "{}: {why}",
+                    v["identifier"]["value"].as_str().unwrap_or("")
+                ));
             }
         }
         Ok(())
@@ -513,11 +612,16 @@ pub async fn obtain(o: Order<'_>) -> Result<Issued, String> {
     // Finalize with a request whose key stays on this server.
     let csr_pem = crate::certrenew::csr_create(&o.names)?;
     let csr_der = {
-        let b64: String = csr_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let b64: String = csr_pem
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect();
         base64::decode(b64.trim()).map_err(|_| "CSR: not PEM".to_owned())?
     };
     let fin = order["finalize"].as_str().unwrap_or("").to_owned();
-    let r = c.post(&fin, Some(&json!({"csr": b64u(&csr_der)})), None).await?;
+    let r = c
+        .post(&fin, Some(&json!({"csr": b64u(&csr_der)})), None)
+        .await?;
     if r.status != 200 {
         crate::certrenew::discard_pending();
         return Err(format!("finalize: {}", problem(&r)));
@@ -529,17 +633,25 @@ pub async fn obtain(o: Order<'_>) -> Result<Issued, String> {
             return Err(e);
         }
     };
-    let Some(cert_url) = done["certificate"].as_str().filter(|_| done["status"] == "valid") else {
+    let Some(cert_url) = done["certificate"]
+        .as_str()
+        .filter(|_| done["status"] == "valid")
+    else {
         crate::certrenew::discard_pending();
         return Err(format!("order ended {}", done["status"]));
     };
     let cert_url = cert_url.to_owned();
-    let r = c.post(&cert_url, None, Some("application/pem-certificate-chain")).await?;
+    let r = c
+        .post(&cert_url, None, Some("application/pem-certificate-chain"))
+        .await?;
     if r.status != 200 {
         crate::certrenew::discard_pending();
         return Err(format!("certificate: {}", problem(&r)));
     }
-    Ok(Issued { chain_pem: r.body, account_url })
+    Ok(Issued {
+        chain_pem: r.body,
+        account_url,
+    })
 }
 
 async fn cleanup(p: &dyn Provider, written: &[(String, String, String)]) {
@@ -593,11 +705,19 @@ async fn provider(db: &Database, ddns_id: i64) -> Result<std::sync::Arc<dyn Prov
         .into_iter()
         .find(|c| c.id == ddns_id)
         .ok_or("the DDNS configuration was removed")?;
-    crate::ddns::provider_for(db, &c).await.map(std::sync::Arc::from)
+    crate::ddns::provider_for(db, &c)
+        .await
+        .map(std::sync::Arc::from)
 }
 
+/// The ACME account key, kept through `crate::secret` and made on first use.
+///
+/// ACME 账号密钥，经 `crate::secret` 保存，首次使用时生成。
 async fn account_key(db: &Database) -> Result<AccountKey, String> {
-    if let Some(s) = crate::secret::get(db, ACCOUNT_SECRET).await.map_err(|e| e.to_string())? {
+    if let Some(s) = crate::secret::get(db, ACCOUNT_SECRET)
+        .await
+        .map_err(|e| e.to_string())?
+    {
         let raw = base64::decode(s.trim()).map_err(|_| "stored account key unreadable")?;
         return AccountKey::from_pkcs8(&raw);
     }
@@ -634,7 +754,18 @@ pub async fn renew(state: &QrdState, by: &str) -> Result<String, String> {
             st.last_ok = st.last_run;
             st.last_error.clear();
             st.account_url = issued.account_url.clone();
-            crate::certrenew::record_event(db, "acme", "api", &change.from_fp, &change.to_fp, &change.not_after, by, "ok", &change.note).await;
+            crate::certrenew::record_event(
+                db,
+                "acme",
+                "api",
+                &change.from_fp,
+                &change.to_fp,
+                &change.not_after,
+                by,
+                "ok",
+                &change.note,
+            )
+            .await;
             qrd::record_server_alarm(
                 state,
                 crate::certrenew::ALARM_CERT_CHANGED,
@@ -648,13 +779,27 @@ pub async fn renew(state: &QrdState, by: &str) -> Result<String, String> {
         Err(e) => {
             st.fails += 1;
             st.last_error = e.chars().take(500).collect();
-            crate::certrenew::record_event(db, "acme", "api", "", "", "", by, "failed", &st.last_error).await;
+            crate::certrenew::record_event(
+                db,
+                "acme",
+                "api",
+                "",
+                "",
+                "",
+                by,
+                "failed",
+                &st.last_error,
+            )
+            .await;
             if st.fails == FAILS_BEFORE_ALARM {
                 qrd::record_server_alarm(
                     state,
                     ALARM_ACME_FAILED,
                     json!({"fails": st.fails, "error": st.last_error}),
-                    format!("【QRDesk】ACME 证书续签已连续失败 {} 次：{}", st.fails, st.last_error),
+                    format!(
+                        "【QRDesk】ACME 证书续签已连续失败 {} 次：{}",
+                        st.fails, st.last_error
+                    ),
                     String::new(),
                 )
                 .await;
@@ -665,7 +810,14 @@ pub async fn renew(state: &QrdState, by: &str) -> Result<String, String> {
     r.map(|(_, c)| format!("{} {}", c.name, c.to_fp))
 }
 
-async fn renew_inner(db: &Database, cfg: &Config) -> Result<(Issued, crate::certrenew::Change), String> {
+/// Order, check as an upload would be, then publish. A failed check or publish discards the pending
+/// key, so nothing half-made goes live.
+///
+/// 申请证书，按上传的同一套检查，再发布；检查或发布失败就丢弃待用密钥，半成品不会上线。
+async fn renew_inner(
+    db: &Database,
+    cfg: &Config,
+) -> Result<(Issued, crate::certrenew::Change), String> {
     let p = provider(db, cfg.ddns_id).await?;
     let key = account_key(db).await?;
     let issued = obtain(Order {
@@ -675,7 +827,11 @@ async fn renew_inner(db: &Database, cfg: &Config) -> Result<(Issued, crate::cert
         names: cfg.names.clone(),
         provider: p.as_ref(),
         dns_wait: Duration::from_secs(cfg.dns_wait_secs),
-        poll_interval: if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(3) },
+        poll_interval: if cfg!(test) {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_secs(3)
+        },
     })
     .await?;
     if let Err(checks) = crate::certrenew::upload(&issued.chain_pem) {
@@ -685,7 +841,13 @@ async fn renew_inner(db: &Database, cfg: &Config) -> Result<(Issued, crate::cert
             .map(|a| {
                 a.iter()
                     .filter(|c| c["ok"] == false)
-                    .map(|c| format!("{}: {}", c["id"].as_str().unwrap_or(""), c["detail"].as_str().unwrap_or("")))
+                    .map(|c| {
+                        format!(
+                            "{}: {}",
+                            c["id"].as_str().unwrap_or(""),
+                            c["detail"].as_str().unwrap_or("")
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -727,9 +889,18 @@ mod tests {
     #[test]
     fn records_and_values() {
         let z = vec!["example.com".to_owned(), "sub.example.com".to_owned()];
-        assert_eq!(challenge_record("example.com", &z).unwrap(), ("example.com".into(), "_acme-challenge".into()));
-        assert_eq!(challenge_record("*.a.example.com", &z).unwrap(), ("example.com".into(), "_acme-challenge.a".into()));
-        assert_eq!(challenge_record("x.sub.example.com", &z).unwrap(), ("sub.example.com".into(), "_acme-challenge.x".into()));
+        assert_eq!(
+            challenge_record("example.com", &z).unwrap(),
+            ("example.com".into(), "_acme-challenge".into())
+        );
+        assert_eq!(
+            challenge_record("*.a.example.com", &z).unwrap(),
+            ("example.com".into(), "_acme-challenge.a".into())
+        );
+        assert_eq!(
+            challenge_record("x.sub.example.com", &z).unwrap(),
+            ("sub.example.com".into(), "_acme-challenge.x".into())
+        );
         assert!(challenge_record("example.org", &z).is_err());
         // RFC 8555 §8.4: base64url(SHA-256(keyAuthorization)), no padding.
         let v = dns01_value("tok", "thumb");
@@ -740,9 +911,16 @@ mod tests {
     #[test]
     fn jws_verifies() {
         let (k, _) = AccountKey::generate().unwrap();
-        let j = k.jws("https://x/acct", "n1", None, Some(&json!({"a": 1}))).unwrap();
-        let input = format!("{}.{}", j["protected"].as_str().unwrap(), j["payload"].as_str().unwrap());
-        let sig = base64::decode_config(j["signature"].as_str().unwrap(), base64::URL_SAFE_NO_PAD).unwrap();
+        let j = k
+            .jws("https://x/acct", "n1", None, Some(&json!({"a": 1})))
+            .unwrap();
+        let input = format!(
+            "{}.{}",
+            j["protected"].as_str().unwrap(),
+            j["payload"].as_str().unwrap()
+        );
+        let sig = base64::decode_config(j["signature"].as_str().unwrap(), base64::URL_SAFE_NO_PAD)
+            .unwrap();
         let pk = k.pair.public_key().as_ref().to_vec();
         ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, pk)
             .verify(input.as_bytes(), &sig)

@@ -10,6 +10,10 @@
 //! 2010, a written change raises 2011.
 //!
 //! Provider secrets are write-only (`crate::secret`, slot `ddns:<id>`).
+//!
+//! 内置 DDNS：定时算出应发布的地址，有变化时更新服务商的解析记录。
+//! 失败后按 1、2、4……30 分钟退避，连续三次失败告警；没有配置时任务空转。
+//! 服务商密钥只写不读（见 `crate::secret`）。
 
 pub mod addr;
 pub mod aliyun;
@@ -899,7 +903,10 @@ async fn sync_all(
 
 /// The provider client for `c`, with its secret read from `qrd_secret`;
 /// an error when no secret was saved.
-pub async fn provider_for(db: &Database, c: &Config) -> Result<Box<dyn provider::Provider>, String> {
+pub async fn provider_for(
+    db: &Database,
+    c: &Config,
+) -> Result<Box<dyn provider::Provider>, String> {
     let secret = crate::secret::get(db, &c.secret_kind())
         .await
         .map_err(|e| e.to_string())?

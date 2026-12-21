@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk versleutelt deze tunnel niet: het andere apparaat heeft een oudere versie, of u bent zonder versleuteling via een IP-adres verbonden."),
         ("qrd_cm_send_message", "Bericht sturen…"),
         ("qrd_cm_show_window", "Verbindingsvenster tonen"),
-        ("qrd_cm_grant_refused", "De andere kant gebruikt de muis of het toetsenbord, dus de machtiging is niet ingeschakeld. Schakel deze hier in."),
         ("Sharing was stopped manually on the remote device", "Het delen is handmatig gestopt op het externe apparaat"),
         ("Remote terminal is not supported by the remote side", "De externe kant ondersteunt geen externe terminal"),
         ("Updated successfully!", "Bijgewerkt!"),
+        ("qrd_port_map", "Automatisch een routerpoort openen"),
+        ("qrd_port_map_tip", "Vraagt de router (UPnP, NAT-PMP of PCP) om een UDP-poort zolang een directe verbinding in gebruik is en sluit die daarna."),
+        ("qrd_udp_ports", "Doorgestuurde UDP-poorten"),
+        ("qrd_udp_ports_tip", "UDP-poorten die op de router naar dit apparaat zijn doorgestuurd, bijvoorbeeld 41130 of 41130-41133. Elke directe verbinding gebruikt er één."),
+        ("qrd_udp_ports_bad", "Voer een poort of een bereik van 1024 tot 65535 in, maximaal 64 poorten."),
     ].iter().cloned().collect();
 }

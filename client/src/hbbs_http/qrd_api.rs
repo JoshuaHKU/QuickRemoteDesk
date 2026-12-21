@@ -2,7 +2,8 @@
 //!
 //! legacy server 1.6.0 implements the endpoints the upstream client already calls
 //! (`/api/heartbeat`, `/api/sysinfo`, `/api/audit/*`) on the account API port, and
-//! adds `/api/qrd/*`. Its port is plain HTTP, so integrity comes from signatures:
+//! adds `/api/qrd/*`. That port was plain HTTP; the client now derives an HTTPS address, but
+//! integrity still comes from signatures, whatever the transport:
 //!
 //! * requests are signed with this device's own key -- the pair whose public half
 //!   it registered with the rendezvous server through `RegisterPk`;
@@ -11,6 +12,18 @@
 //!
 //! Message formats are shared with the server (`src/qrd.rs` there) and must stay
 //! byte-identical.
+//!
+//! QRDeskServer 设备 API 的客户端一侧。
+//!
+//! * 请求用本设备自己的密钥签名，公钥就是它在 ID 服务器登记的那一把。
+//! * 应答由服务器密钥签名，用每个客户端已有的 `key` 选项核对；核对不过的应答一律不执行。没有配
+//!   置 `key` 就谁都不信。
+//!
+//! 安全边界：即使签名正确，心跳也只能设置 [`ALLOWED_REMOTE_OPTIONS`] 里的选项，因此服务器密钥泄
+//! 露也不能变成对每台设备的控制。心跳和界面接口里的账号令牌只经 HTTPS 发出。不是 QRDeskServer
+//! 或连不上时，设备 API 整体停用，远程连接本身不受影响。
+//!
+//! 消息格式与服务端（那边的 `src/qrd.rs`）共用，必须逐字节一致。
 
 use hbb_common::tokio;
 use hbb_common::{
@@ -35,6 +48,9 @@ const CAPS_FAIL_TTL: Duration = Duration::from_secs(600);
 /// The only `strategy.config_options` a QRDeskServer heartbeat may set. Even a
 /// correctly signed answer cannot touch passwords, approval mode and the like, so
 /// a leaked server key cannot be turned into control over every device.
+///
+/// QRDeskServer 的心跳唯一可以设置的 `strategy.config_options`。即使签名正确，也不能碰密码、接
+/// 受方式等设置。往这里加选项等于扩大服务端对每台设备的权力。
 pub const ALLOWED_REMOTE_OPTIONS: &[&str] = &[OPT_BLACKLIST_IDS, OPT_BLACKLIST_IPS];
 /// Server-pushed list of peer IDs refused by this host.
 pub const OPT_BLACKLIST_IDS: &str = "qrd-blacklist-ids";
@@ -101,6 +117,8 @@ pub fn request_message(method: &str, path: &str, ts: &str, body: &[u8]) -> Vec<u
 
 /// The request message with the nonce inside (`X-Qrd-Sig2`), so the
 /// server can refuse a replay. Byte-identical to the server.
+///
+/// 待签名的请求内容，含随机数（`X-Qrd-Sig2`），让服务端能拒绝重放。与服务端逐字节一致。
 pub fn request_message_v2(method: &str, path: &str, ts: &str, nonce: &str, body: &[u8]) -> Vec<u8> {
     format!(
         "QRD2Q\n{}\n{}\n{}\n{}\n{}",
@@ -119,6 +137,8 @@ pub fn response_message(path: &str, ts: &str, body: &[u8]) -> Vec<u8> {
 }
 
 /// 1.8 (signed caps): a response bound to the request's device id and nonce.
+///
+/// 应答内容，绑定请求的设备 ID 和随机数，因此旧应答或给别的设备的应答都不能冒充。
 pub fn response_message_v2(
     path: &str,
     ts: &str,
@@ -143,8 +163,8 @@ pub fn new_nonce() -> String {
 }
 
 /// The account API base this device talks to, derived the same way upstream
-/// derives it (explicit `api-server`, else rendezvous host with port - 2). Empty
-/// for the public RustDesk servers.
+/// derives it (explicit `api-server`, else HTTPS on the rendezvous host with
+/// port + 4, see `common::get_api_server`). Empty for the public RustDesk servers.
 pub fn base_url() -> String {
     // S6b (doc 17 §3.3): a backup's API while the primary is unreachable.
     let url = crate::qrd_id_servers::active_api(crate::common::get_api_server(
@@ -228,6 +248,9 @@ fn rdv_proof_mode(p1: bool, p2: bool, has_rdv: bool) -> &'static str {
 /// Split signalling credential, step 2: follow the server's signed caps. Sessions signed in before the
 /// server took proofs switch to them here; a server without `p1` (rolled back)
 /// gets the raw rdv token again rather than proofs it cannot read.
+///
+/// 按服务端签名的能力表选用证明格式；服务端不支持 `p1`（回退了版本）时重新发 rdv 令牌原文，而不
+/// 是它读不懂的证明。
 fn note_rdv_proof(p1: bool, p2: bool) {
     use super::qrd_auth::{OPT_RDV_CAPS, OPT_RDV_PROOF, OPT_RDV_TOKEN};
     let caps = super::qrd_auth::proof_caps_value(p1, p2);
@@ -276,8 +299,6 @@ pub fn server_p2p(f: &str) -> bool {
         .any(|x| x == f)
 }
 
-/// Drop the cached capabilities so the next `caps_for` probes again (1.7.0: a
-/// server upgraded in the last hour would otherwise go unnoticed that long).
 /// The server version from the cached caps, empty when not known yet (no
 /// probe: the About page reads what the window-start refresh fetched).
 pub fn cached_server_version() -> String {
@@ -296,7 +317,8 @@ pub fn cached_relays() -> Vec<crate::qrd_relay_probe::RelayInfo> {
     }
 }
 
-/// Drops the cached caps, so the next use fetches them again.
+/// Drops the cached caps, so the next use fetches them again (1.7.0: a server
+/// upgraded in the last hour would otherwise go unnoticed that long).
 pub fn forget_caps() {
     *CAPS.lock().unwrap() = None;
 }
@@ -332,6 +354,9 @@ async fn probe(base: &str) -> Option<Caps> {
 
 /// 1.8 (anti-downgrade): caps count only when signed (QRD1R) by the configured server key,
 /// so a forged answer cannot claim or deny QRDeskServer features.
+///
+/// 能力列表只有用配置的服务器密钥签名（QRD1R）才算数，伪造的应答既不能谎称也不能否认某项功能，
+/// 从而防止被诱导降级。
 fn parse_caps(
     ts: &str,
     sig: &str,
@@ -414,6 +439,8 @@ pub struct RequestSig {
 }
 
 /// Sign a request with this device's key, under a fresh nonce.
+///
+/// 用本设备的密钥签名一个请求，每次都用新的随机数。
 pub fn sign_request_v2(method: &str, path: &str, body: &[u8]) -> ResultType<RequestSig> {
     let kp = Config::get_key_pair();
     let sk = sign::SecretKey::from_slice(&kp.0)
@@ -461,6 +488,9 @@ fn sig_headers(h: &reqwest::header::HeaderMap) -> (String, String) {
 
 /// Signed GET (1.7.0 update download), optionally resuming at `from` bytes.
 /// The payload is checked against the signed release manifest, not here.
+///
+/// 带签名的 GET（下载更新），可从 `from` 字节处续传。内容不在这里核对，由调用者按签名的发布清单
+/// 核对。
 pub async fn get_signed(url: &str, from: u64) -> ResultType<reqwest::Response> {
     let rs = sign_request_v2("GET", &path_of(url), b"")?;
     let client = super::create_api_client_async(url)?;
@@ -478,6 +508,9 @@ pub async fn get_signed(url: &str, from: u64) -> ResultType<reqwest::Response> {
 }
 
 /// POST `body` to `url` with this device's signature.
+///
+/// 用本设备的签名 POST `body`。调用者在按应答行事之前必须检查 `verified`；它只对绑定本次请求的
+/// 签名为真。
 pub async fn post_signed(url: &str, body: String) -> ResultType<SignedResponse> {
     let path = path_of(url);
     let RequestSig {
@@ -526,6 +559,8 @@ pub async fn post_signed(url: &str, body: String) -> ResultType<SignedResponse> 
 
 /// Check a server answer against the configured `key`. No key means no trust:
 /// the public RustDesk key would not match our server anyway.
+///
+/// 用配置的 `key` 核对服务端应答，时间偏差不得超过 5 分钟。没有 `key` 就不信任任何应答。
 pub fn verify_server(path: &str, ts: &str, sig_b64: &str, body: &[u8]) -> bool {
     let key = Config::get_option("key");
     if key.is_empty() || ts.is_empty() || sig_b64.is_empty() {
@@ -550,6 +585,8 @@ pub fn verify_with(key_b64: &str, path: &str, ts: &str, sig_b64: &str, body: &[u
 }
 
 /// Whether `sig_b64` is a valid signature of `msg` by the server key `key_b64`.
+///
+/// `sig_b64` 是否为服务器密钥 `key_b64` 对 `msg` 的有效签名。
 fn verify_message(key_b64: &str, sig_b64: &str, msg: &[u8]) -> bool {
     let Some(pk) = crate::common::get_rs_pk(key_b64) else {
         return false;
@@ -565,6 +602,8 @@ fn verify_message(key_b64: &str, sig_b64: &str, msg: &[u8]) -> bool {
 
 /// Whether a server answer's timestamp is within [`MAX_SKEW_SECS`] of our
 /// clock (stale or replayed answers are refused).
+///
+/// 应答时间与本机相差是否在 [`MAX_SKEW_SECS`] 内，过期或重放的应答不收。
 fn ts_fresh(ts: &str) -> bool {
     let Ok(t) = ts.parse::<i64>() else {
         return false;
@@ -580,6 +619,8 @@ fn ts_fresh(ts: &str) -> bool {
 }
 
 /// QRD2R check against the configured `key`.
+///
+/// 用配置的 `key` 核对 QRD2R 应答；没有随机数或时间过旧都不通过。
 pub fn verify_server_v2(
     path: &str,
     ts: &str,
@@ -596,6 +637,8 @@ pub fn verify_server_v2(
 }
 
 /// Verify a v2 answer signature (bound to this device id and the request nonce).
+///
+/// 校验 v2 应答签名（绑定本机 ID 和请求随机数）。
 pub fn verify_with_v2(
     key_b64: &str,
     path: &str,
@@ -613,6 +656,8 @@ pub fn verify_with_v2(
 }
 
 /// Keep only the options a QRDeskServer may set remotely.
+///
+/// 只保留 QRDeskServer 可以远程设置的选项，其余丢弃并记日志。
 pub fn filter_remote_options(opts: &mut HashMap<String, String>) {
     let before = opts.len();
     opts.retain(|k, _| ALLOWED_REMOTE_OPTIONS.contains(&k.as_str()));
@@ -842,6 +887,9 @@ pub(crate) fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, prefix: u8) -> bool {
 }
 
 /// Run wake commands from a verified heartbeat answer, off the heartbeat task.
+///
+/// 在后台执行已验证的心跳应答里的唤醒命令。同一任务 10 分钟内只执行一次；本机关闭了代唤醒时只报
+/// 告、不发送。
 pub fn run_wake_commands(cmds: Vec<Value>) {
     if Config::get_option(OPT_WAKE_PROXY) == "N" {
         let mut r = WAKE_RESULTS.lock().unwrap();
@@ -989,17 +1037,17 @@ fn send_magic(c: &Value) -> (i64, String) {
 
 // ------------------------------------------------------------------ user API (UI)
 
-/// For the Flutter UI (flutter_ffi.rs `main_get_common("qrd-user-api:<json>")`):
-/// one call to QRDeskServer's `/api/qrd/*` with the signed-in account's token.
-/// `req` = `{"method":"GET"|"POST","path":"/api/qrd/...","body":{...}}`. Answers
-/// `{"status":n,"body":...}` or `{"error":{"code":..,"detail":..}}` (1.8 UI error mapping:
-/// the UI shows a translated message for `code` and only logs `detail`, which
-/// may contain the server URL). Paths outside `/api/qrd/` are refused, so this
-/// cannot be turned into a general HTTP client.
+/// Whether [`user_api`] may request `path`, so that it cannot be turned into a
+/// general HTTP client carrying the account's token.
+///
 /// QRDesk b33: the URL parser resolves `%2e%2e` and `.%2e` to `..`, so
 /// a prefix check alone let `/api/qrd/%2e%2e/x` reach `/api/x` with the token.
 /// No percent escapes, backslashes or dot segments; the path must stay under
 /// `/api/qrd/` after the parser has normalised it.
+///
+/// [`user_api`] 能否请求 `path`，避免它变成带着账号令牌的通用 HTTP 客户端。URL 解析器会把
+/// `%2e%2e` 还原成 `..`，只查前缀会被绕过，所以路径部分不许有百分号转义、反斜杠和点路径段，并且
+/// 规范化之后仍须在 `/api/qrd/` 之下。
 fn user_api_path_ok(path: &str) -> bool {
     // The query may carry percent-encoded values; the path part may not.
     let p = path.split(['?', '#']).next().unwrap_or("");
@@ -1018,9 +1066,16 @@ fn user_api_path_ok(path: &str) -> bool {
     }
 }
 
-/// Account API passthrough for the UI. `req` is JSON `{method, path, body}`;
-/// only `/api/qrd/*` paths are allowed and the Bearer token is sent only over
-/// HTTPS. Returns `{status, body}` or an `api_error` object.
+/// For the Flutter UI (flutter_ffi.rs `main_get_common("qrd-user-api:<json>")`):
+/// one call to QRDeskServer's `/api/qrd/*` with the signed-in account's token.
+/// `req` = `{"method":"GET"|"POST","path":"/api/qrd/...","body":{...}}`. Answers
+/// `{"status":n,"body":...}` or `{"error":{"code":..,"detail":..}}` (1.8 UI error mapping:
+/// the UI shows a translated message for `code` and only logs `detail`, which
+/// may contain the server URL). Only `/api/qrd/*` paths are allowed and the Bearer
+/// token is sent only over HTTPS.
+///
+/// 供 Flutter 界面用已登录账号的令牌调用 `/api/qrd/*`。只允许该路径之下的请求，令牌只经 HTTPS
+/// 发出。界面按 `code` 显示翻译后的提示，`detail` 可能含服务器地址，只写日志。
 pub async fn user_api(req: &str) -> Value {
     let v: Value = match serde_json::from_str(req) {
         Ok(v) => v,
@@ -1127,6 +1182,9 @@ pub fn unavailable_reason() -> &'static str {
 
 /// 1.8 (signed device binding): monotonic per device. Written by the process that owns this
 /// LocalConfig (the UI on desktop, the app on Android); `--server` reads the file.
+///
+/// 绑定序号，每台设备单调递增。由拥有本用户 LocalConfig 的进程写入（桌面端是界面），`--server`
+/// 只读文件。
 pub const OPT_BIND_SEQ: &str = "qrd-bind-seq";
 /// `"<bind|unbind>|<seq>"`, written before the bind call and replayed on the
 /// heartbeat until the server's stored seq reaches it.
@@ -1170,7 +1228,8 @@ lazy_static::lazy_static! {
 /// Highest seq the server confirmed storing (`bind_seq_stored`).
 static BIND_ACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Sequence number for the next account bind / unbind report (monotonic, seconds based).
+/// The last sequence number allocated for a bind / unbind (0: none yet); the next one comes
+/// from `next_seq`.
 pub fn current_bind_seq() -> u64 {
     LocalConfig::get_option_from_file(OPT_BIND_SEQ)
         .parse()
@@ -1180,12 +1239,18 @@ pub fn current_bind_seq() -> u64 {
 /// Unix time as a floor keeps the sequence ahead of the server's stored maximum
 /// even if this LocalConfig was reset; the ceiling keeps a bad value from
 /// running into the server's sanity limit.
+///
+/// 以当前 Unix 时间为下限，即使本地设置被清空，序号也能超过服务端保存的最大值；上限防止异常值越
+/// 跑越远，触到服务端的合理性限制。
 fn next_seq(last: u64, now: u64) -> u64 {
     last.saturating_add(1).max(now).min(now + MAX_SEQ_AHEAD)
 }
 
 /// Owner process: allocate the next seq and record the pending intent, both
 /// persisted before the request is sent.
+///
+/// 由拥有设置的进程调用：分配下一个序号并记下待办，两者都在发请求之前写盘，因此崩溃或断网后心跳
+/// 会接着补报。
 fn begin_bind(action: &str) -> PendingBind {
     let last = LocalConfig::get_option(OPT_BIND_SEQ).parse().unwrap_or(0);
     let p = PendingBind {
@@ -1216,7 +1281,8 @@ pub fn note_bind_stored(stored: u64) {
     clear_pending_if_acked(stored);
 }
 
-/// The binding part of a heartbeat: `(bind_action, bind_seq, account_token)`.
+/// The binding part of a heartbeat: the newest intent the server has not acknowledged yet,
+/// if any, and the sequence number to report.
 fn choose_heartbeat_bind(
     file_pending: Option<PendingBind>,
     mem_pending: Option<PendingBind>,
@@ -1262,6 +1328,8 @@ pub fn heartbeat_bind_fields() -> (Option<String>, u64, String) {
 }
 
 /// Body of `/api/qrd/bind`; the account token travels only with `bind`.
+///
+/// `/api/qrd/bind` 的请求体；账号令牌只随 `bind` 发送，解除绑定时不带。
 fn bind_body(action: &str, token: &str, seq: u64) -> String {
     let token = if action == "bind" { token } else { "" };
     json!({"account_token": token, "action": action, "seq": seq}).to_string()
@@ -1272,8 +1340,19 @@ fn stored_seq_of(body: &str) -> Option<u64> {
     serde_json::from_str::<Value>(body).ok()?["bind_seq_stored"].as_u64()
 }
 
+/// The account token travels in the body of a bind, so it needs HTTPS like everywhere else
+/// (doc 56 §8). Unbinding carries no token.
+///
+/// 绑定请求的正文里有账号令牌，和别处一样只能走 HTTPS（文档 56 §8）；解绑不带令牌，不受限。
+fn bind_may_send(base: &str, token: &str) -> bool {
+    token.is_empty() || super::api_url_is_secure(base)
+}
+
 /// Device-signed `POST /api/qrd/bind`, in the process holding the device key.
 /// Answers `(bound, bind_seq_stored)`.
+///
+/// 用设备签名的 `POST /api/qrd/bind`，由持有设备密钥的进程执行。返回
+/// `(是否已绑定, 服务端保存的序号)`。
 pub async fn bind(action: &str, token: &str, seq: u64) -> ResultType<(bool, u64)> {
     if action != "bind" && action != "unbind" {
         hbb_common::bail!("bad bind action");
@@ -1289,6 +1368,9 @@ pub async fn bind(action: &str, token: &str, seq: u64) -> ResultType<(bool, u64)
         }
     }
     let base = base_url();
+    if !bind_may_send(&base, token) {
+        hbb_common::bail!("the account token is only sent over https");
+    }
     if !caps_for(&base)
         .await
         .map(|c| c.has("bind"))
@@ -1400,6 +1482,8 @@ fn list_option(key: &str) -> Vec<String> {
 }
 
 /// The IP list is the real defence (the address is not self-reported).
+///
+/// 真正起作用的是 IP 名单（地址不是对方自报的）。
 pub fn ip_blacklisted(ip: IpAddr) -> bool {
     use cidr_utils::cidr::IpCidr;
     let ip = match ip {
@@ -1415,6 +1499,8 @@ pub fn ip_blacklisted(ip: IpAddr) -> bool {
 }
 
 /// `my_id` is self-reported by the controller; this only stops honest clients.
+///
+/// `my_id` 由控制端自报，这里只能挡住老实的客户端，不能当作安全边界。
 pub fn id_blacklisted(id: &str) -> bool {
     !id.is_empty() && list_option(OPT_BLACKLIST_IDS).iter().any(|x| x == id)
 }
@@ -1474,6 +1560,10 @@ mod tests {
             "http://rs.example:41114/api/x"
         ));
         assert!(!crate::hbbs_http::api_url_is_secure("not a url"));
+        // The same for a bind, whose body holds the token; an unbind has none.
+        assert!(bind_may_send("https://rs.example:41120", "t"));
+        assert!(!bind_may_send("http://rs.example:41114", "t"));
+        assert!(bind_may_send("http://rs.example:41114", ""));
     }
 
     #[test]

@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk krypterer ikke denne tunnelen: Den andre enheten har en eldre versjon, eller du koblet til via IP-adresse uten kryptering."),
         ("qrd_cm_send_message", "Send en melding…"),
         ("qrd_cm_show_window", "Vis tilkoblingsvinduet"),
-        ("qrd_cm_grant_refused", "Den andre parten bruker musen eller tastaturet, så tillatelsen ble ikke slått på. Slå den på her."),
         ("Sharing was stopped manually on the remote device", "Delingen ble stoppet manuelt på den eksterne enheten"),
         ("Remote terminal is not supported by the remote side", "Den andre siden støtter ikke fjernterminal"),
         ("Updated successfully!", "Oppdateringen er fullført!"),
+        ("qrd_port_map", "Åpne en port i ruteren automatisk"),
+        ("qrd_port_map_tip", "Ber ruteren (UPnP, NAT-PMP eller PCP) om en UDP-port mens en direkte tilkobling er i bruk, og lukker den etterpå."),
+        ("qrd_udp_ports", "Videresendte UDP-porter"),
+        ("qrd_udp_ports_tip", "UDP-porter som er videresendt til denne enheten i ruteren, for eksempel 41130 eller 41130-41133. Hver direkte tilkobling bruker én."),
+        ("qrd_udp_ports_bad", "Angi en port eller et område fra 1024 til 65535, høyst 64 porter."),
     ].iter().cloned().collect();
 }

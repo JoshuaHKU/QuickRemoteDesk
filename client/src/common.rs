@@ -175,6 +175,11 @@ pub fn is_support_multi_ui_session_num(ver: i64) -> bool {
 /// (`protocol_version_covers_every_version_gate` checks that). QRDesk's own
 /// version (`crate::VERSION`) is still what the rendezvous server, the
 /// updater and the UI see.
+///
+/// 本应用在对端协议中声明的版本（LoginRequest 和 PeerInfo 的 `version`）。从上游移植的代码按对
+/// 端版本开关约 40 项功能；QRDesk 自己的版本从 1.0.0 重新编号，会让这些判断全部不通过、功能悄悄
+/// 消失。因此固定为高于上游所有门槛的 1.9.0（有测试核对）。服务端、更新程序和界面看到的仍是
+/// `crate::VERSION`。
 pub const PROTOCOL_VERSION: &str = "1.9.0";
 
 #[inline]
@@ -716,6 +721,8 @@ pub(crate) async fn test_nat_type_() -> ResultType<bool> {
         };
         Config::set_nat_type(t as _);
         log::info!("Tested nat type: {:?} in {:?}", t, start.elapsed());
+        // Doc 60: that was TCP; the same question for UDP, which is what punching uses.
+        crate::qrd_nat::refresh().await;
     }
     Ok(ok)
 }
@@ -1017,8 +1024,6 @@ pub fn check_software_update() {
     }
 }
 
-// No need to check `danger_accept_invalid_cert` for now.
-// Because the url is always `https://api.rustdesk.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
     // LOCAL FORK: the update check is disabled outright.
@@ -1196,6 +1201,9 @@ fn old_plain_api_default(rendezvous: &str) -> String {
 
 /// Whether `api` is just [`old_plain_api_default`] for `rendezvous` (case and
 /// trailing slash ignored), i.e. not a real choice of the user.
+///
+/// `api` 是否只是 [`old_plain_api_default`]（忽略大小写和末尾斜杠），而不是用户真正的选择。旧安
+/// 装包曾把明文 HTTP 的默认地址写成显式设置，不能因此把设备锁在明文上。
 fn is_old_plain_api_default(api: &str, rendezvous: &str) -> bool {
     if rendezvous.is_empty() {
         return false;
@@ -1213,6 +1221,11 @@ fn is_old_plain_api_default(api: &str, rendezvous: &str) -> bool {
     old
 }
 
+/// Compares parsed scheme, host and port, then whole path segments, never plain text: a host
+/// that merely starts like ours must not pass.
+///
+/// 比较解析后的协议、主机和端口，再按完整的路径段比较，绝不做纯文本前缀匹配：只是开头像我们服务
+/// 器的主机名不能通过。
 fn same_origin_prefix(url: &str, base: &str) -> bool {
     if base.is_empty() {
         return false;
@@ -1236,6 +1249,9 @@ fn same_origin_prefix(url: &str, base: &str) -> bool {
 /// go through `hbbs_http::create_api_client_async` only: verified TLS, no
 /// downgrade, no TCP-proxy fallback. Checks both the service-side and the UI-side
 /// view of the options, since only one of them is populated per process.
+///
+/// `url` 是否在账号 API 之下。这类请求只能走 `hbbs_http::create_api_client_async`：校验 TLS，不
+/// 降级，不走 TCP 代理兜底。
 pub fn is_api_url(url: &str) -> bool {
     let mut bases = vec![
         get_api_server(
@@ -1730,6 +1746,8 @@ async fn post_request_(
 }
 
 /// legacy 1.8: POST to the account API over the strict client only.
+///
+/// 向账号 API 发 POST，只走严格的客户端；令牌绝不经明文 HTTP 发出。
 async fn post_request_api(url: &str, body: String, header: &str) -> ResultType<(u16, String)> {
     let mut req = crate::hbbs_http::create_api_client_async(url)?.post(url);
     let mut has_content_type = false;
@@ -1762,6 +1780,8 @@ async fn post_request_api(url: &str, body: String, header: &str) -> ResultType<(
 
 /// legacy 1.8: `mainHttpRequest` for the account API, strict client only. Same JSON
 /// shape as `http_request_http`.
+///
+/// 供界面访问账号 API，只走严格的客户端；令牌绝不经明文 HTTP 发出。
 async fn http_request_api(
     url: &str,
     method: &str,
@@ -2306,6 +2326,12 @@ async fn secure_tcp_impl(conn: &mut Stream, key: &str, log_on_success: bool) -> 
     Ok(())
 }
 
+/// Encrypts the connection to the ID server, using a key it signed. A bad signature is an
+/// error, but any other first message leaves the connection unencrypted without one: callers
+/// must not take `Ok` as "encrypted".
+///
+/// 用 ID 服务器签名过的密钥加密到它的连接。签名不对会报错，但首条消息若是别的内容，连接会保持明
+/// 文且不报错：调用者不能把 `Ok` 当作“已加密”。
 pub async fn secure_tcp(conn: &mut Stream, key: &str) -> ResultType<()> {
     secure_tcp_impl(conn, key, true).await
 }
@@ -2339,6 +2365,8 @@ pub fn decode_id_pk(signed: &[u8], key: &sign::PublicKey) -> ResultType<(String,
 }
 
 /// [`decode_id_pk`] with the session encryption version the device offers.
+///
+/// 与 [`decode_id_pk`] 相同，另外返回设备声明支持的会话加密版本。
 pub fn decode_id_pk_enc(
     signed: &[u8],
     key: &sign::PublicKey,
@@ -2356,6 +2384,10 @@ pub fn decode_id_pk_enc(
 /// Doc 44, the controller's half: makes the session key for the device that sent
 /// `signed_id` (verified; `their_pk` and `offered` come from it). Send the
 /// message as it is, then use the encryption.
+///
+/// 控制端的一半：为发来 `signed_id` 的设备生成会话密钥。`signed_id` 必须已验过签，`their_pk` 和
+/// `offered` 取自其中。返回的消息要原样发出，之后才启用加密。v2 把双方的握手消息都绑进密钥，中
+/// 间人改掉版本号只会让会话无法解密，不会悄悄降级。
 pub fn qrd_session_key(
     signed_id: &[u8],
     their_pk: [u8; 32],
@@ -2380,6 +2412,9 @@ pub fn qrd_session_key(
 }
 
 /// The controlled side's half: `signed_id` is what it sent, `answer` came back.
+///
+/// 被控端的一半：`signed_id` 是本机发出的内容，`answer` 是收到的应答；两者必须与线上传输的字节
+/// 完全一致，否则双方密钥不同。
 pub fn qrd_accept_session_key(
     signed_id: &[u8],
     answer: &PublicKey,
@@ -2394,6 +2429,11 @@ pub fn qrd_accept_session_key(
     }
 }
 
+/// Seals a new session key to `their_pk_b`. The all-zero nonce is safe only because the key
+/// pair is made here and used for this one message.
+///
+/// 把新的会话密钥封装给 `their_pk_b`。全零随机数之所以安全，只因为密钥对在此生成、只用于这一条
+/// 消息。
 pub fn create_symmetric_key_msg(their_pk_b: [u8; 32]) -> (Bytes, Bytes, secretbox::Key) {
     let their_pk_b = box_::PublicKey(their_pk_b);
     let (our_pk_b, out_sk_b) = box_::gen_keypair();
@@ -2557,6 +2597,9 @@ pub fn get_dst_align_rgba() -> usize {
 /// `custom.txt` signed by upstream, put next to the program, could change
 /// QRDesk's server or even its name. QRDesk is configured by its own setup
 /// wizard and installer options instead.
+///
+/// 不接受上游的“自定义客户端”配置。它用上游的签名密钥校验，因此放在程序旁边、由上游签名的
+/// `custom.txt` 就能改掉服务器甚至程序名称。QRDesk 只由自己的向导和安装参数配置。
 pub fn read_custom_client(config: &str) {
     if !config.trim().is_empty() {
         log::warn!("custom client configuration ignored: not supported by QRDesk");
@@ -2642,6 +2685,10 @@ fn read_custom_client_upstream(config: &str) {
 /// does not know it, so the window asks before it opens a link without it.
 /// `create`: make one if there is none (the main window does, whose settings
 /// are the ones compared).
+///
+/// 存在本用户本地设置里的随机码。命令行把它放进交给主窗口的 `qrdesk://` 链接；网页不知道它，所
+/// 以没有它的链接要先经用户确认。`create`：没有时生成一个（由主窗口生成，比对的就是主窗口的设
+/// 置）。
 pub fn qrd_link_code(create: bool) -> String {
     const KEY: &str = "qrd-link-code";
     let code = LocalConfig::get_option(KEY);
@@ -2754,6 +2801,8 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
 }
 
 /// Whether `ip` can be offered to a peer for IPv6 P2P: global unicast only.
+///
+/// 能否把 `ip` 提供给对端做 IPv6 直连：仅限全球单播地址。
 pub fn is_usable_ipv6(ip: &std::net::Ipv6Addr) -> bool {
     !ip.is_loopback()
         && !ip.is_unspecified()
@@ -2800,6 +2849,11 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     None
 }
 
+/// The plain UDP punch: empty datagrams until one comes back (`listen`: until the first real one,
+/// which is returned). Used for connection setup and by peers without authenticated punches.
+///
+/// 普通 UDP 打洞：不断发空包直到有回音（`listen` 时等第一个有内容的包并返回）。用于建立连接，以
+/// 及不支持带验证打洞的旧版。
 pub async fn punch_udp(
     socket: Arc<UdpSocket>,
     listen: bool,

@@ -14,7 +14,7 @@
     <div class="logo">QR</div>
     <div>
       <h1>QuickRemoteDesk 系统安装与维护指南</h1>
-      <p class="sub">版本 1.0.0（build 70，即 GitHub 发布版 v1.0.6）· 2026-12</p>
+      <p class="sub">版本 1.0.0（build 74，即 GitHub 发布版 v1.0.7）· 2026-12</p>
     </div>
   </div>
   <p class="muted">适用于：客户端 QRDesk 1.0.0（macOS / Windows / Linux），服务端 QRDeskServer、QRDeskRelay、QRDesk-utils 1.0.0。读者：自行部署并长期运维这套系统的管理员。</p>
@@ -265,7 +265,7 @@
 <table>
 <tr><th>端口</th><th>默认（P=21116）</th><th>本文示例（P=41116）</th><th>协议</th><th>进程</th><th>用途</th><th>是否对外</th></tr>
 <tr><td>P−2</td><td>21114</td><td>41114</td><td>TCP</td><td>QRDeskServer</td><td>明文 HTTP API，<b>默认关闭</b>（<code>QRD_PLAIN_API=off</code>）</td><td>默认不监听；开启后才需要放行</td></tr>
-<tr><td>P−1</td><td>21115</td><td>41115</td><td>TCP</td><td>QRDeskServer</td><td>NAT 类型探测</td><td>对外</td></tr>
+<tr><td>P−1</td><td>21115</td><td>41115</td><td>TCP + UDP</td><td>QRDeskServer</td><td>NAT 类型探测</td><td>对外</td></tr>
 <tr><td>P</td><td>21116</td><td>41116</td><td>TCP + UDP</td><td>QRDeskServer</td><td>ID 注册、信令、打洞</td><td>对外（TCP 与 UDP 都要）</td></tr>
 <tr><td>P+1</td><td>21117</td><td>41117</td><td>TCP + UDP</td><td>QRDeskRelay</td><td>中继；UDP 上是 KCP</td><td>对外（TCP 与 UDP 都要）</td></tr>
 <tr><td>P+2</td><td>21118</td><td>41118</td><td>TCP</td><td>QRDeskServer</td><td>WebSocket 信令</td><td><b>不要</b>对外</td></tr>
@@ -286,7 +286,7 @@
   <rect x="410" y="10" width="480" height="310" rx="10" fill="#fff" stroke="#1A66E0"/>
   <text x="650" y="28" text-anchor="middle" font-weight="700">服务器</text>
   <g font-size="12">
-    <rect x="430" y="52" width="200" height="30" rx="6" fill="#E8F0FE" stroke="#1A66E0"/><text x="530" y="72" text-anchor="middle">P−1 TCP　NAT 探测</text>
+    <rect x="430" y="52" width="200" height="30" rx="6" fill="#E8F0FE" stroke="#1A66E0"/><text x="530" y="72" text-anchor="middle">P−1 TCP+UDP　NAT 探测</text>
     <rect x="430" y="90" width="200" height="30" rx="6" fill="#E8F0FE" stroke="#1A66E0"/><text x="530" y="110" text-anchor="middle">P TCP+UDP　注册 / 信令</text>
     <rect x="430" y="128" width="200" height="30" rx="6" fill="#E8F0FE" stroke="#1A66E0"/><text x="530" y="148" text-anchor="middle">P+4 TCP　HTTPS API</text>
     <rect x="430" y="166" width="200" height="30" rx="6" fill="#f6f7f9" stroke="#8a94a6" stroke-dasharray="4 3"/><text x="530" y="186" text-anchor="middle" fill="#5d6676">P−2 TCP　明文 API（默认关）</text>
@@ -357,7 +357,7 @@
 <tr><th>协议</th><th>端口</th><th>用途</th><th>要不要对外放行</th></tr>
 <tr><td>TCP</td><td>41115–41117</td><td>NAT 探测、信令、中继</td><td><b>要</b></td></tr>
 <tr><td>TCP</td><td>41120</td><td>HTTPS API、网页管理台</td><td><b>要</b></td></tr>
-<tr><td>UDP</td><td>41116–41117</td><td>注册与打洞、UDP 中继</td><td><b>要</b>（中继 UDP 不通时会退回 TCP，但更慢）</td></tr>
+<tr><td>UDP</td><td>41115–41117</td><td>NAT 探测、注册与打洞、UDP 中继</td><td><b>要</b>（中继 UDP 不通时会退回 TCP，但更慢）</td></tr>
 <tr><td>TCP</td><td>41114</td><td>明文 HTTP API</td><td>默认不监听；只有设了 <code>QRD_PLAIN_API=updates|full</code> 才需要</td></tr>
 <tr><td>TCP</td><td>41118、41119</td><td>WebSocket 信令 / 中继</td><td><b>不要</b>对外放行</td></tr>
 </table>
@@ -365,7 +365,7 @@
 <p>ufw 示例：</p>
 <pre><code>sudo ufw allow 41115:41117/tcp
 sudo ufw allow 41120/tcp
-sudo ufw allow 41116:41117/udp
+sudo ufw allow 41115:41117/udp
 # 只有开启了明文 API（QRD_PLAIN_API=updates|full）时才需要：
 # sudo ufw allow 41114/tcp</code></pre>
 
@@ -575,7 +575,7 @@ sudo systemctl enable --now QRDeskServer QRDeskRelay</code></pre>
 <ol class="steps">
   <li>服务状态：
 <pre><code>systemctl status QRDeskServer QRDeskRelay</code></pre></li>
-  <li>监听端口（P = 41116 时应看到 41115/tcp、41116/tcp+udp、41117/tcp+udp、41118/tcp、41120/tcp；设了 <code>QRD_RELAY_WS=Y</code> 时还有 41119/tcp）：
+  <li>监听端口（P = 41116 时应看到 41115/tcp+udp、41116/tcp+udp、41117/tcp+udp、41118/tcp、41120/tcp；设了 <code>QRD_RELAY_WS=Y</code> 时还有 41119/tcp）：
 <pre><code>sudo ss -lntup | grep -E 'QRDesk'</code></pre></li>
   <li>启动日志：
 <pre><code>tail -50 /home/QRDServer/logs/QRDeskServer.log
@@ -1837,14 +1837,14 @@ sudo ss -lntup | grep -E ':4111[4-9]|:41120'     # 看是谁占了端口</code><
   <li><b>中继请求</b>：所有设备都升级到现行 1.0.0 后，设 <code>QRD_RELAY_REQUIRE_KEY=Y</code>（4.4 节）。</li>
   <li><b>备用 ID 服务器</b>：它保存着服务器私钥的副本和全部账号数据，与主服务器同等保护；不用时删除私钥（4.9 节）。</li>
   <li><b>客户端直连</b>：客户端的“IP 直接访问”（21118）是明文，保持默认关闭；需要不经服务器连接时，让用户改用加密的局域网连接（21121）。两者都不要在路由器上做端口映射，并注意它们也监听 IPv6。</li>
-  <li><b>客户端</b>：被控端提示窗不可关闭，同账号连接也显示；可在客户端开“进入密码”保护本机界面（它不是加密，只挡界面）。</li>
+  <li><b>客户端</b>：连接期间被控端始终有可见提示（托盘图标或连接窗口），同账号连接也一样；可在客户端开“进入密码”保护本机界面（它不是加密，只挡界面）。</li>
 </ul>
 
 <h3 id="app-ports">附录 A　端口速查</h3>
 <table>
 <tr><th>端口</th><th>P=21116</th><th>P=41116</th><th>协议</th><th>进程</th><th>用途</th><th>对外</th></tr>
 <tr><td>P−2</td><td>21114</td><td>41114</td><td>TCP</td><td>QRDeskServer</td><td>明文 API（默认关）</td><td>否</td></tr>
-<tr><td>P−1</td><td>21115</td><td>41115</td><td>TCP</td><td>QRDeskServer</td><td>NAT 探测</td><td>是</td></tr>
+<tr><td>P−1</td><td>21115</td><td>41115</td><td>TCP+UDP</td><td>QRDeskServer</td><td>NAT 探测</td><td>是</td></tr>
 <tr><td>P</td><td>21116</td><td>41116</td><td>TCP+UDP</td><td>QRDeskServer</td><td>注册、信令、打洞</td><td>是</td></tr>
 <tr><td>P+1</td><td>21117</td><td>41117</td><td>TCP+UDP</td><td>QRDeskRelay</td><td>中继（UDP 为 KCP）</td><td>是</td></tr>
 <tr><td>P+2</td><td>21118</td><td>41118</td><td>TCP</td><td>QRDeskServer</td><td>WebSocket 信令</td><td>否</td></tr>
@@ -2012,7 +2012,7 @@ QRDesk --option qrd-update-channel test
 QRDesk --get-id</code></pre>
 
 <footer>
-QuickRemoteDesk 系统安装与维护指南 · 版本 1.0.0（build 70，即 GitHub 发布版 v1.0.6）· 2026-12<br>
+QuickRemoteDesk 系统安装与维护指南 · 版本 1.0.0（build 74，即 GitHub 发布版 v1.0.7）· 2026-12<br>
 QuickRemoteDesk 基于 RustDesk 开源版修改，按 GNU AGPL-3.0 发布；与 RustDesk 官方无关联。
 </footer>
 

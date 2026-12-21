@@ -22,8 +22,11 @@
 //!   (host names only).
 //! * Writes: one `POST /admin/api/action` endpoint. Every call needs
 //!   the session's CSRF token in `X-QRD-CSRF` (derived from the session token,
-//!   handed out by login and `/me`, compared in constant time) and the admin's
-//!   password again in the body, checked like a login (same limiter and lockout).
+//!   handed out by login and `/me`, compared in constant time) and passes the
+//!   level check of `elevate.rs`: a password entered once opens a window of 10
+//!   minutes for L1 writes and 5 minutes for L2; L3 writes always need the
+//!   password and the target typed again. The password is checked like a login
+//!   (same limiter and lockout).
 //!   Each change is recorded as server alarm 2004 and pushed to admins, except
 //!   marking alarms handled, which is only recorded.
 //! * Since 1.0 b31 also: `device_macs` (register a device's NIC MACs
@@ -33,13 +36,18 @@
 //!   signed manifest, signature and password in headers -- which does what
 //!   `QRDesk-utils release add` does, checked against the release public key
 //!   the server is configured with (`QRD_RELEASE_PUBKEY` or `./release.pub`).
-//!   Same session, CSRF, password and audit rules as every other write.
+//!   Same session, CSRF and audit rules as every other write.
 //! * Since 1.0 b44 (doc 17): the DDNS page (`/admin/ddns`, actions `ddns_*`)
 //!   and the settings page (`/admin/settings`) with the console whitelist
 //!   (`allow_add` / `allow_remove`). Whitelisted LAN addresses / ranges reach
 //!   the console like `QRD_ADMIN_WEB_ALLOW` ones; only LAN ranges can be added
 //!   here, and loopback is always allowed, so a bad entry cannot lock the
 //!   admin out. DDNS provider secrets are write-only (`crate::secret`).
+//!
+//! 网页管理台：只在 HTTPS 端口提供，来源地址不在允许名单里的，得到与“没有管理台”
+//! 相同的 404。登录后的会话存在 HttpOnly Cookie 里，绝对 8 小时、空闲 30 分钟失效。
+//! 每次写操作都要核对会话、CSRF 令牌和来源页面，并按操作级别要求再次输入密码
+//! （见 `elevate.rs`）；所有写操作都留记录。接口从不返回密码散列、令牌和密钥。
 
 use crate::api::{db_error, json_err, rate_limited, JSON_LIMIT};
 use crate::database::{self, User};
@@ -64,7 +72,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-
 
 /// The session cookie.
 pub const COOKIE: &str = "qrd_admin";
@@ -180,7 +187,10 @@ pub fn router(st: AdminState) -> Router {
         .route("/admin/access", get(|| async { page("access") }))
         .route("/admin/oplog", get(|| async { page("oplog") }))
         // b51 (doc 34 §3.1): the whitelist moved to "console access".
-        .route("/admin/settings", get(|| async { Redirect::to("/admin/access") }))
+        .route(
+            "/admin/settings",
+            get(|| async { Redirect::to("/admin/access") }),
+        )
         .route(
             "/admin/login",
             get(|| async { asset("text/html; charset=utf-8", LOGIN_HTML) }),
@@ -238,6 +248,8 @@ pub fn router(st: AdminState) -> Router {
 // ------------------------------------------------------------------ gate
 
 /// Whether a client address may reach the console (`QRD_ADMIN_WEB_ALLOW`).
+///
+/// 来源地址是否在允许名单内。不在名单里的一律答 404，不暴露管理台的存在。
 pub fn source_allowed(ip: IpAddr, nets: &[ipnetwork::IpNetwork]) -> bool {
     let ip = switches::canonical_ip(ip);
     nets.iter().any(|n| n.contains(ip))
@@ -440,6 +452,9 @@ pub fn session_cookie(token: &str) -> String {
 /// The CSRF token of a session: sha256 over a label and the session token, so
 /// it is fixed for the session, needs no storage, and cannot be computed by a
 /// page that cannot read the (HttpOnly) cookie.
+///
+/// 由会话令牌推导，不用另外存储。能读到会话 Cookie 的人自然也能算出它，
+/// 所以它只防跨站请求，不能当作第二道身份验证。
 pub fn csrf_for(session_token: &str) -> String {
     let mut m = b"QRD-CSRF\n".to_vec();
     m.extend_from_slice(session_token.as_bytes());
@@ -451,6 +466,8 @@ pub fn csrf_for(session_token: &str) -> String {
 }
 
 /// Constant-time check of the `X-QRD-CSRF` header against the session.
+///
+/// 用固定时间比较请求头与会话推导出的值。
 pub fn csrf_ok(headers: &HeaderMap) -> bool {
     let (Some(tok), Some(given)) = (
         cookie_token(headers),
@@ -505,9 +522,9 @@ macro_rules! signed_in {
 }
 
 mod elevate;
-pub use elevate::{confirm_expected, level as action_level};
 #[cfg(test)]
 pub use elevate::clear_all as clear_windows;
+pub use elevate::{confirm_expected, level as action_level};
 mod ops;
 mod views;
 
@@ -521,6 +538,8 @@ fn alarm_later(st: &AdminState, typ: i64, info: Value, text: String, ip: IpAddr)
 }
 
 /// `POST /admin/api/login`: admin sign-in; sets the session cookie.
+///
+/// 与 `/api/login` 共用同一套限速和锁定；只有启用的管理员能登录。
 async fn login(
     Extension(st): Extension<AdminState>,
     ClientIp(ip): ClientIp,
@@ -1283,6 +1302,8 @@ async fn target_device(st: &AdminState, id: &str) -> Result<(), Response> {
 /// performs -- accounts' passwords and status, update distribution and the
 /// cluster configuration (relays, ID servers). Device binding, alarms, DDNS
 /// and the console whitelist (both per server) work on the backup too.
+///
+/// 这些操作只能在主服务器上做：备用服务器的数据来自镜像，在那里改会被覆盖。
 pub(crate) fn primary_only_action(act: &str) -> bool {
     matches!(
         act,
@@ -1303,12 +1324,7 @@ pub(crate) fn primary_only_action(act: &str) -> bool {
 }
 
 /// One change, already authorised. Returns the target for the record.
-async fn apply_action(
-    st: &AdminState,
-    act: &str,
-    b: &Value,
-    by: &str,
-) -> Result<String, Response> {
+async fn apply_action(st: &AdminState, act: &str, b: &Value, by: &str) -> Result<String, Response> {
     let s = |k: &str| b[k].as_str().unwrap_or("").trim().to_owned();
     let db = &st.qrd.db;
     if crate::cluster::is_backup() && primary_only_action(act) {
@@ -1743,6 +1759,9 @@ async fn mark_handled(st: &AdminState, ids: Vec<i64>, by: &str) -> Result<u64, R
 }
 
 /// `POST /admin/api/action`: `{"action": ..., "password": <admin's>, ...}`.
+///
+/// 管理台写操作的唯一入口：先过会话、CSRF、来源和级别检查，L3 还要再输入一遍
+/// 操作对象；无论成败都写操作记录。
 async fn action(
     Extension(st): Extension<AdminState>,
     ClientIp(ip): ClientIp,
@@ -1770,7 +1789,17 @@ async fn action(
             // The target is not known when the write failed: what L3 named, else nothing.
             let tgt = elevate::confirm_expected(&act, &body);
             let tgt = if tgt == act { String::new() } else { tgt };
-            ops::oplog(&st, &u.name, ip, &headers, &act, level, &tgt, &format!("failed {code}")).await;
+            ops::oplog(
+                &st,
+                &u.name,
+                ip,
+                &headers,
+                &act,
+                level,
+                &tgt,
+                &format!("failed {code}"),
+            )
+            .await;
             return r;
         }
     };
@@ -1830,7 +1859,8 @@ async fn action(
         );
     }
     let (l1, l2) = elevate::remaining(&headers);
-    let mut r = json!({"ok": true, "action": act, "target": target, "windows": {"l1": l1, "l2": l2}});
+    let mut r =
+        json!({"ok": true, "action": act, "target": target, "windows": {"l1": l1, "l2": l2}});
     if let (Some(a), Some(b)) = (r.as_object_mut(), extra.as_object()) {
         a.extend(b.clone());
     }
@@ -1881,9 +1911,9 @@ async fn certs_view(
     let (cert, key) = listener::tls_paths();
     let cert = if cert.exists() { cert } else { st.cert.clone() };
     let items = crate::certmgr::inventory(&cert, &key);
-    let prev = crate::certrenew::has_prev().map(|c| {
-        json!({"fp": c.fp, "names": c.names, "not_after": c.not_after, "issuer": c.issuer})
-    });
+    let prev = crate::certrenew::has_prev().map(
+        |c| json!({"fp": c.fp, "names": c.names, "not_after": c.not_after, "issuer": c.issuer}),
+    );
     let events = crate::certrenew::events(&st.qrd.db, 20).await;
     Json(json!({
         "items": items,
@@ -2032,6 +2062,9 @@ async fn save_body(body: axum::body::Body, path: &Path, want: u64) -> Result<(),
 /// (session, CSRF, password, signature, manifest, build order, size) is
 /// checked before the body is read; the body goes to a temporary file in the
 /// release directory, then through the same steps as `release add`.
+///
+/// 凡是不需要读正文就能查的（会话、CSRF、密码、签名、清单、版本号、大小）都先
+/// 查完，再接收安装包，未获授权的人无法占用磁盘。
 async fn release_upload(
     Extension(st): Extension<AdminState>,
     ClientIp(ip): ClientIp,

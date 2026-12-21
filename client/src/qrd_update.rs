@@ -3,9 +3,11 @@
 //! Trust: every release carries a manifest signed with an offline *release
 //! key*. Its public half is compiled in (env `QRD_RELEASE_PUBKEY` at build
 //! time); without it this whole module is inert, which is how the public
-//! source ships. The server only stores files, so a compromised server or a
-//! man in the middle on the plain-HTTP API port can at worst withhold an
-//! update -- never install one. Before anything is installed:
+//! source ships. As far as trust goes the server only stores and distributes
+//! files: it also answers `check`, relays a controller's `push` and records
+//! `report`, but a compromised server or a man in the middle can at worst
+//! withhold an update or choose when a properly signed one is offered -- never
+//! install anything else. Before anything is installed:
 //!
 //! 1. the manifest signature checks out against the compiled-in key;
 //! 2. platform matches, build is strictly newer (no downgrade/replay), and our
@@ -18,18 +20,36 @@
 //!
 //! The privileged half re-checks everything itself on a root-only copy of the
 //! file: on macOS the user `--server` downloads and asks the root service over the
-//! protected `_service` IPC (like 1.6.0's secure restart); on Windows the
-//! `--server` already runs as SYSTEM.
+//! protected `_service` IPC (like 1.6.0's secure restart), and so it does on
+//! Linux; on Windows the `--server` already runs as SYSTEM.
 //!
 //! Installation reuses upstream's transactional updaters (macOS
 //! `update_from_zip_as_root`, Windows `--update`), with one addition: a health
 //! check. The new build must complete a heartbeat with the server within
 //! `HEALTH_SECS`; it then writes a marker the installer (macOS) or a watchdog
-//! task (Windows) waits for, and without it the old build is put back.
+//! task (Windows) waits for, and without it the old build is put back. Linux
+//! installs the package with apt-get and has no rollback.
 //!
 //! Triggers: the heartbeat answer's `update_hint` (shown as a banner in the main
 //! window), the GUI ("check" / "install"), a controller's push (`update` in the
 //! heartbeat answer, no prompt), and the opt-in unattended mode.
+//!
+//! 由自建服务端分发的更新。
+//!
+//! 信任边界：每个发布都带一份用离线*发布密钥*签名的清单，公钥在编译时写入程序；没有公钥时整个模
+//! 块不工作（公开源码就是这样）。从信任角度看，服务端只负责存放和分发文件；`check`、`push`、
+//! `report` 是控制接口。服务端被攻破或有中间人时，最多是不给更新，或决定何时推送一个签名正确的
+//! 更新，绝不能让设备装上别的东西。
+//!
+//! 安装前依次核对：清单签名；平台相符、build 严格更新（防降级和重放）、不低于
+//! `min_from_build`、签发时间和渠道；文件大小与 sha256；macOS 还核对应用包的版本和代码签名身份
+//! （身份不同会让设备丢失系统授权）。
+//!
+//! 有特权的一侧不采信交来的任何东西，会在只有 root / SYSTEM 能写的副本上把检查重做一遍。
+//!
+//! 新 build 必须在 `HEALTH_SECS` 内完成一次与服务端的心跳，否则 macOS 和 Windows 自动恢复旧
+//! build；Linux 用 apt-get 安装，不能回滚。任何一步失败都保持现有版本，自动安装一天内不再重试该
+//! build。
 
 use crate::hbbs_http::qrd_api;
 use hbb_common::{
@@ -70,6 +90,9 @@ const ROOT_INSTALL_WAIT: Duration = Duration::from_secs(180);
 /// The channel this device accepts, `stable` or `test`. Pinned from
 /// the first verified check answer; afterwards only `--option` changes it, so a
 /// compromised server cannot move a stable device to test builds.
+///
+/// 本设备接受的渠道，`stable` 或 `test`。首次收到经验证的检查应答时固定下来，之后只能由
+/// `--option` 修改，因此被攻破的服务端不能把正式渠道的设备转到测试版。
 pub const OPT_CHANNEL: &str = "qrd-update-channel";
 /// The last build whose manifests were signed without `issued_at`.
 const LAST_BUILD_WITHOUT_ISSUED_AT: i64 = 34;
@@ -104,6 +127,8 @@ pub fn platform() -> Option<&'static str> {
 }
 
 /// The compiled-in release public key, or None when absent or malformed.
+///
+/// 编译时写入的发布公钥；没有或格式不对时为 `None`，更新功能随之停用。
 fn release_pk() -> Option<sign::PublicKey> {
     let raw = crate::decode64(PUBKEY?.trim()).ok()?;
     sign::PublicKey::from_slice(&raw)
@@ -143,6 +168,8 @@ pub struct Manifest {
 }
 
 /// Same message as the server and the release signing tool.
+///
+/// 待签名的内容，与服务端和发布签名工具一致。前缀 `QRD1U` 把它与其他用途的签名区分开。
 pub fn release_message(manifest: &[u8]) -> Vec<u8> {
     let h: String = sha256::hash(manifest)
         .0
@@ -153,6 +180,9 @@ pub fn release_message(manifest: &[u8]) -> Vec<u8> {
 }
 
 /// Whether `sig_b64` is a valid release signature (`QRD1U`) of `manifest` under `pk`.
+///
+/// `sig_b64` 是否是 `pk` 对 `manifest` 的有效发布签名。必须对收到的原始字节验证，不能先解析再重
+/// 新生成。
 pub fn verify_with(pk: &sign::PublicKey, manifest: &[u8], sig_b64: &str) -> bool {
     let Ok(sig) = crate::decode64(sig_b64.trim()) else {
         return false;
@@ -165,6 +195,9 @@ pub fn verify_with(pk: &sign::PublicKey, manifest: &[u8], sig_b64: &str) -> bool
 
 /// A manifest's `file`: a plain name (no path, no leading dot, ASCII
 /// `[A-Za-z0-9._+-]`, at most 128 bytes), safe to join to a directory.
+///
+/// 清单里的 `file` 必须是单纯的文件名（没有路径，不以点开头，只含少数 ASCII 字符，不超过 128 字
+/// 节），这样才能放心拼到目录后面。
 fn valid_file_name(f: &str) -> bool {
     !f.is_empty()
         && f.len() <= 128
@@ -174,6 +207,8 @@ fn valid_file_name(f: &str) -> bool {
 }
 
 /// Parse and check a release manifest (product must be QRDesk).
+///
+/// 解析并检查发布清单（产品必须是 QRDesk）。
 pub fn parse_manifest(raw: &[u8]) -> ResultType<Manifest> {
     let v: Value = serde_json::from_slice(raw)?;
     if v["product"].as_str() != Some("QRDesk") {
@@ -204,6 +239,9 @@ pub fn parse_manifest(raw: &[u8]) -> ResultType<Manifest> {
 }
 
 /// Signature, platform and build rules (steps 1 and 2 above).
+///
+/// 核对签名、平台、build、签发时间和渠道（上文第 1、2 步）。下载方和有特权的安装方都要调用；安
+/// 装方不能依赖下载方已经核对过。
 pub fn verify_release(raw: &[u8], sig: &str, current_build: i64) -> ResultType<Manifest> {
     let Some(pk) = release_pk() else {
         bail!("no release key compiled in");
@@ -225,6 +263,10 @@ pub fn verify_release(raw: &[u8], sig: &str, current_build: i64) -> ResultType<M
 /// installs, from one config). C2-15: an unseen pin counts as `stable`, the
 /// stricter channel, instead of skipping the check; a test device then has
 /// its first test build refused once, until the sync lands.
+///
+/// 核对时采用的渠道。`check()` 先固定渠道再验证，所以只有还没同步到该选项的一侧（macOS 的 root
+/// 服务）才会为空；此时按更严格的 `stable` 处理，而不是跳过检查。代价是测试设备的第一个测试版可
+/// 能被拒绝一次，等同步完成即可。
 fn effective_channel(pin: &str) -> &str {
     if pin.is_empty() {
         "stable"
@@ -235,6 +277,9 @@ fn effective_channel(pin: &str) -> &str {
 
 /// `issued_at` within 180 days back and a day ahead; only manifests of
 /// builds up to 34 may lack it (they are older than any b35+ device anyway).
+///
+/// `issued_at` 须在过去 180 天之内、最多超前一天，免得旧清单被一直拿来重放；只有 build 34 及以
+/// 前的清单可以没有它。
 fn check_issued(m: &Manifest, now: i64) -> ResultType<()> {
     match m.issued_at {
         None if m.build <= LAST_BUILD_WITHOUT_ISSUED_AT => Ok(()),
@@ -250,6 +295,8 @@ fn check_issued(m: &Manifest, now: i64) -> ResultType<()> {
 }
 
 /// A stable device takes only stable releases; a test device takes both.
+///
+/// 正式渠道的设备只接受正式版；测试渠道的设备两种都接受。
 fn check_channel(m: &Manifest, device: &str) -> ResultType<()> {
     match (device, m.channel.as_str()) {
         (_, "stable") | ("test", "test") => Ok(()),
@@ -278,6 +325,12 @@ fn first_channel(server: Option<&str>) -> &'static str {
 /// how a new device is put on the test channel. A compromised server can
 /// therefore move a *new* device to `test`, but installing still needs a
 /// package signed with the release key; pinned devices are not affected.
+///
+/// 首次收到经验证的检查应答时固定渠道（见 `OPT_CHANNEL`）。
+///
+/// 威胁模型：这一步在验证清单之前执行，应答由服务端密钥签名，因此尚未固定渠道的设备由服务端决定
+/// 渠道，新设备就是这样进入测试渠道的。被攻破的服务端因此能把*新*设备转到 `test`，但安装仍需要
+/// 发布密钥签名的包；已固定的设备不受影响。
 fn pin_channel(answer: &Value) {
     if !Config::get_option(OPT_CHANNEL).is_empty() {
         return;
@@ -289,6 +342,8 @@ fn pin_channel(answer: &Value) {
 
 /// Platform matches, the build is strictly newer (no downgrade or replay), and
 /// `current_build` is at least `min_from_build`.
+///
+/// 平台相符，build 严格更新（防降级和重放），且 `current_build` 不低于 `min_from_build`。
 fn check_rules(m: &Manifest, platform: &str, current_build: i64) -> ResultType<()> {
     if m.platform != platform {
         bail!("release is for {}, not {}", m.platform, platform);
@@ -328,6 +383,8 @@ fn sha256_file(p: &Path) -> std::io::Result<(String, u64)> {
 }
 
 /// `p` is a regular file (not a link) whose size and sha256 match `m`.
+///
+/// `p` 是普通文件（不是链接），大小和 sha256 与 `m` 相符。结果只对别人无法改写的文件有意义。
 fn check_file(m: &Manifest, p: &Path) -> ResultType<()> {
     let md = std::fs::symlink_metadata(p)?;
     if !md.file_type().is_file() {
@@ -469,6 +526,9 @@ fn base() -> String {
 }
 
 /// Called with every verified heartbeat answer from a QRDeskServer.
+///
+/// 每次收到经验证的心跳应答时调用。`hint` 和 `push` 只决定是否开始一次运行；装什么由签名的清单
+/// 决定。
 pub fn on_heartbeat(hint: Option<Value>, push: Option<Value>) {
     if !compiled_in() {
         return;
@@ -585,6 +645,8 @@ pub fn health_marker() -> PathBuf {
 
 /// 1.8 (update health marker, macOS): `/var/run/<app>`, root 0755. Only the root service writes
 /// here, and only its own build number, so no user process can fake health.
+///
+/// `/var/run/<app>`，root 0755：只有 root 服务写入自己的 build 号，用户进程不能伪造健康标记。
 #[cfg(target_os = "macos")]
 pub fn root_health_dir() -> PathBuf {
     PathBuf::from(format!("/var/run/{}", crate::get_app_name()))
@@ -600,6 +662,9 @@ pub fn root_health_path() -> PathBuf {
 /// root `--server` at the login window, directly) reports that `build` reached
 /// the server. Accepted only for the root process's own build: a process of the
 /// old build still running during the install cannot vouch for the new one.
+///
+/// root 服务处理 `Data::QrdHealth`：某个 `--server` 报告 `build` 已连上服务端。只接受 root 进程
+/// 自己的 build：安装期间仍在运行的旧 build 不能替新 build 作证。
 #[cfg(target_os = "macos")]
 pub fn write_root_health(b: i64) -> Result<(), String> {
     if !crate::platform::is_root() {
@@ -615,6 +680,9 @@ pub fn write_root_health(b: i64) -> Result<(), String> {
 /// symlink) of mode 0755, owned by root when `root_owner`; anything else at that
 /// path is removed and recreated. The file is written to a fresh temporary name
 /// and renamed into place, so a reader never sees a partial or foreign file.
+///
+/// 写入 `<dir>/health`。目录必须是权限 0755 的真实目录（不是符号链接），`root_owner` 时还须属于
+/// root；否则删除重建。先写新的临时文件再改名，读取方不会看到写了一半或别人放的文件。
 #[cfg(target_os = "macos")]
 fn write_health_in(dir: &Path, b: i64, root_owner: bool) -> Result<(), String> {
     use std::io::Write;
@@ -752,8 +820,6 @@ fn mark_healthy() -> bool {
     false
 }
 
-/// Called with every verified heartbeat: report how the last update went.
-///
 /// Windows (doc 38 B.8): the installer is about to replace the program file. An AI client
 /// starts `--mcp` again as soon as it was ended, which would keep the file in use.
 pub const UPGRADING_FILE: &str = "qrd-upgrading";
@@ -774,12 +840,19 @@ pub fn upgrade_in_progress() -> bool {
     false
 }
 
+/// Called with every verified heartbeat: report how the last update went.
+///
 /// `qrd-update-pending` = `to|from|ts[|ok]`. The new build reports `ok` only
 /// once its health marker is written (that is what the installer waits for),
 /// and keeps the record for 30 minutes: if the installer still rolls back, the
 /// old build finds `to != build()` and reports `rolled_back`, overriding the
 /// `ok` (found in the 80->81 rollback test, where 81 had reported `ok` on its
 /// first heartbeat and the restored 80 had nothing left to report).
+///
+/// 每次收到经验证的心跳时调用，报告上次更新的结果。
+///
+/// 新 build 只有写好健康标记（安装程序等的就是它）之后才报告 `ok`，并把记录再保留 30 分钟：如果
+/// 安装程序仍然回滚，旧 build 会发现 `to != build()`，改报 `rolled_back`。
 fn after_start(healthy: bool) {
     let p = LocalConfig::get_option(OPT_PENDING);
     if p.is_empty() {
@@ -897,6 +970,9 @@ fn published_at(v: &Value) -> Option<i64> {
 /// Asks the server for an update and verifies the answer. Some only for a
 /// release that passes every manifest check for this device; errors when the
 /// server does not distribute updates.
+///
+/// 向服务端查询更新并验证应答。只有对本设备通过清单各项检查的发布才返回 `Some`；服务端不分发更
+/// 新时报错。
 async fn check() -> ResultType<Option<Release>> {
     let base = base();
     let has = |c: Option<qrd_api::Caps>| c.map(|c| c.has("update")).unwrap_or(false);
@@ -983,6 +1059,8 @@ async fn check_only() -> ResultType<()> {
 }
 
 /// A directory only we (and root/SYSTEM) can write, for the download.
+///
+/// 返回只有本用户（以及 root / SYSTEM）能写的下载目录；找不到时报错，绝不退回到共享目录。
 fn download_dir() -> ResultType<PathBuf> {
     #[cfg(windows)]
     {
@@ -995,6 +1073,7 @@ fn download_dir() -> ResultType<PathBuf> {
         // local user could create `/tmp/qrdesk-update` first and keep it,
         // blocking every update. Each candidate must end up owned by us with
         // no group/other bits; one that is not is removed and recreated.
+        // SAFETY: geteuid takes no arguments, touches no memory and cannot fail.
         let uid = unsafe { hbb_common::libc::geteuid() };
         let mut last = String::new();
         for d in download_dir_candidates(uid) {
@@ -1071,6 +1150,10 @@ fn user_cache_candidates(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Vec<Pat
 /// directory of someone else or with a wider mode) is removed first and the
 /// directory recreated with mode 0700. Missing parents are created. CP-11
 /// (doc 46): a directory someone else made first is not trusted, whatever its mode.
+///
+/// 让 `dir` 成为属于 `uid`、组和其他用户没有任何权限的真实目录。该路径上若是别的东西（符号链
+/// 接、文件、他人的或权限过宽的目录），先删除再以 0700 重建。别人先建好的目录无论权限如何都不信
+/// 任。
 #[cfg(unix)]
 fn private_dir_of(dir: &Path, uid: u32) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -1112,6 +1195,9 @@ fn private_dir_of(dir: &Path, uid: u32) -> Result<(), String> {
 /// Opens a file in the download directory without following a symlink as its
 /// last component (CP-11, doc 46), and without blocking on a FIFO. On Windows the
 /// directory is secured and the files' owner checked instead.
+///
+/// 打开下载目录里的文件：末级是符号链接时不跟随，遇到 FIFO 不阻塞，不是普通文件就拒绝。Windows
+/// 上改为加固目录并核对文件所有者。
 fn open_dl_file(p: &Path, o: &mut std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
@@ -1142,6 +1228,9 @@ fn read_dl_tag(tag: &Path) -> String {
 
 /// Starts `p` afresh: whatever is at that path (a symlink included) is removed,
 /// and the file is created exclusively, which never follows a link.
+///
+/// 重新创建 `p`：先删掉该路径上的任何东西（包括符号链接），再以独占方式新建，绝不会跟随链接写到
+/// 别处。
 fn create_dl_file(p: &Path) -> std::io::Result<std::fs::File> {
     match std::fs::remove_file(p) {
         Ok(()) => {}
@@ -1177,6 +1266,9 @@ pub fn update_dir() -> PathBuf {
 /// 1.8 (hardened update directory): `update_dir()` checked on a handle opened without following
 /// reparse points (refused), owned by SYSTEM with a protected DACL for SYSTEM +
 /// Administrators only. If untrusted it is renamed aside and recreated.
+///
+/// 返回加固后的更新目录：以不跟随重解析点的方式打开并核对，所有者为 SYSTEM，只允许 SYSTEM 和管
+/// 理员访问。不可信时改名移开并重建。只能由 SYSTEM 服务调用。
 #[cfg(windows)]
 pub fn secure_update_dir() -> ResultType<PathBuf> {
     use crate::platform::windows::qrd_secure_dir::secure_child_dir;
@@ -1288,6 +1380,8 @@ fn next_tries(tries: u64, before: u64, after: u64) -> u64 {
 
 /// Downloads `rel` into the update directory and checks it against the
 /// manifest; returns the file's path.
+///
+/// 把 `rel` 下载到更新目录并按清单核对，返回文件路径。这里的核对不能代替安装方自己的核对。
 async fn download(rel: &Release) -> ResultType<PathBuf> {
     let url = rel.url.as_str();
     download_to(&download_dir()?, &rel.m, |from| {
@@ -1396,6 +1490,8 @@ fn range_starts_at(content_range: &str, from: u64) -> bool {
 /// Writes one response to `part`: appends on a 206 whose Content-Range starts
 /// at `from`, starts over on a 200, and refuses anything larger than the
 /// manifest's size.
+///
+/// 把一次应答写入 `part`：206 且起点相符才续写，200 则从头来，超过清单大小的拒收。
 async fn download_range(
     m: &Manifest,
     part: &Path,
@@ -1452,6 +1548,9 @@ pub enum Trigger {
 }
 
 /// Start a check / download / install in the background (no-op while one runs).
+///
+/// 在后台开始一次检查 / 下载 / 安装。同一时间只有一次在运行；期间用户点了“立即更新”，会由正在进
+/// 行的那次接手安装。
 pub fn spawn_run(t: Trigger) {
     process_start(); // before any install can write the pending record
     if BUSY.swap(true, Ordering::SeqCst) {
@@ -1480,6 +1579,9 @@ fn idle() -> bool {
 /// One check / download / install run. Push and auto runs wait (up to a day)
 /// for sessions to end before installing; a failure is recorded so automatic
 /// runs skip that build for a day.
+///
+/// 一次完整的检查 / 下载 / 安装。推送和自动运行会等会话结束后再装（推送最多等一天）；失败会记录
+/// 下来，自动运行一天内跳过该 build。
 #[tokio::main(flavor = "current_thread")]
 async fn run_blocking(mut t: Trigger) -> ResultType<()> {
     set_phase("checking", "");
@@ -1628,8 +1730,11 @@ fn take_manual(t: Trigger, asked: &AtomicBool) -> Trigger {
 }
 
 /// Whether a downloaded update installs now: a manual run always does; an
-/// automatic one only inside its window and when the user is idle; a pushed
-/// one when idle, giving up after a day of waiting.
+/// automatic one only inside its window and when no session is connected; a
+/// pushed one when none is, giving up after a day of waiting.
+///
+/// 下载好的更新现在是否安装：手动的立即安装；自动的只在夜间时段内且没有会话时安装；推送的
+/// 等没有会话时安装，等满一天就放弃。
 fn wait_verdict(t: Trigger, idle: bool, waited: Duration, in_window: bool) -> WaitVerdict {
     match t {
         Trigger::Manual => WaitVerdict::Install,
@@ -1656,6 +1761,8 @@ fn pending_undecided(v: &str, b: i64, now: i64) -> bool {
 }
 
 /// Why `install` did not succeed (doc 29c C-8).
+///
+/// `install` 未成功的原因。区分“确定没装”和“不知道结果”：后者不能当作失败，否则会重复安装。
 #[derive(Debug)]
 enum InstallError {
     /// The installer said no, or could not be asked: nothing was installed.
@@ -1683,9 +1790,13 @@ impl std::fmt::Display for InstallError {
 }
 
 /// Hands the verified download to the privileged installer: the root service
-/// on macOS (over the `_service` IPC, or directly when already root), the
-/// SYSTEM process on Windows. `interrupt` lets macOS install while sessions
-/// are active.
+/// on macOS and Linux (over the `_service` IPC, or directly when already
+/// root), the SYSTEM process on Windows. `interrupt` lets macOS install while
+/// sessions are active.
+///
+/// 把核对过的下载文件交给有特权的安装方：macOS 和 Linux 是 root 服务（经 `_service` 通道，本身
+/// 是 root 时直接调用），Windows 是 SYSTEM 进程。`interrupt` 只对 macOS 有效，表示有会话时也安
+/// 装。
 async fn install(rel: &Release, file: &Path, interrupt: bool) -> Result<(), InstallError> {
     use InstallError::*;
     // Linux (doc 36 §10.2) goes the macOS way: the user's `--server` hands the
@@ -1760,6 +1871,8 @@ fn run_out(cmd: &str, args: &[&str]) -> Result<String, String> {
 
 /// macOS: the code-signing designated requirement of `app` (`codesign -dr -`);
 /// the new bundle's must equal the installed one's.
+///
+/// 新包的签名要求必须与已安装的相同。
 #[cfg(target_os = "macos")]
 fn designated_requirement(app: &str) -> Result<String, String> {
     let out = run_out("/usr/bin/codesign", &["-dr", "-", app])?;
@@ -1773,6 +1886,9 @@ fn designated_requirement(app: &str) -> Result<String, String> {
 /// nothing it was handed: re-verifies the manifest, copies the file somewhere only
 /// root can write, re-hashes the copy, checks the bundle, then hands the copy to
 /// upstream's transactional installer with our health check enabled.
+///
+/// root 一侧（macOS）。不采信交来的任何东西：重新验证清单，把文件复制到只有 root 能写的目录，对
+/// 副本重新计算散列，核对应用包的版本和代码签名身份，再交给带健康检查的事务式安装程序。
 #[cfg(target_os = "macos")]
 pub fn install_as_root(raw: &str, sig: &str, path: &str, interrupt: bool) -> Result<(), String> {
     let m = verify_release(raw.as_bytes(), sig, build()).map_err(|e| e.to_string())?;
@@ -1864,6 +1980,8 @@ fn linux_package(drm: bool) -> &'static str {
 
 /// Checks `dpkg-deb -f <deb> Package Version Architecture` output (`Key: value`
 /// lines) against the manifest: the package of this variant, `<version>+<build>`, amd64.
+///
+/// 按清单核对软件包的控制字段：包名必须是本变体，版本为 `<version>+<build>`，架构为 amd64。
 #[cfg(any(test, target_os = "linux"))]
 fn check_deb_fields(out: &str, m: &Manifest, package: &str) -> Result<(), String> {
     let fields: std::collections::HashMap<&str, &str> = out
@@ -1890,6 +2008,9 @@ fn check_deb_fields(out: &str, m: &Manifest, package: &str) -> Result<(), String
 /// unit of its own: the package's postinst restarts qrdesk.service, which would
 /// kill an apt-get started as a child of that service mid-install. apt-get rather
 /// than dpkg -i, so that dependencies a new build adds are installed too.
+///
+/// `systemd-run` 的参数：在独立的临时单元里安装 `deb`。软件包的 postinst 会重启
+/// qrdesk.service，若 apt-get 是该服务的子进程，装到一半就会被结束。
 #[cfg(any(test, target_os = "linux"))]
 fn linux_install_command(deb: &str) -> Vec<String> {
     [
@@ -1913,6 +2034,9 @@ fn linux_install_command(deb: &str) -> Vec<String> {
 
 /// Makes `dir` a real directory owned by root with mode 0700; anything else at
 /// that path (a symlink, a file, a directory others can write) is removed first.
+///
+/// 把 `dir` 建成 root 所有、0700 的真实目录；该路径上的其他东西（链接、文件、别人可写的目录）先
+/// 删除。
 #[cfg(target_os = "linux")]
 fn linux_private_dir(dir: &Path) -> Result<(), String> {
     private_dir_of(dir, 0)
@@ -1930,6 +2054,13 @@ fn linux_private_dir(dir: &Path) -> Result<(), String> {
 ///
 /// One request at a time, none while apt-get runs, and each in a fresh directory with an
 /// unguessable name: a second request must never write to the path the first one verified.
+///
+/// root 一侧（Linux）。不采信交来的任何东西：重新验证清单，把软件包复制到只有 root 能访问的目
+/// 录，对副本重新计算散列，核对控制字段，然后在独立的 systemd 单元里启动 apt-get 并返回；真正的
+/// 安装发生在应答之后。
+///
+/// 一次只处理一个请求，apt-get 运行期间一律拒绝；每次都用名字不可预测的新目录：后来的请求绝不能
+/// 写到前一个请求已核对过的路径上。`interrupt` 在这里不起作用，Linux 也没有备份可恢复。
 #[cfg(target_os = "linux")]
 pub fn install_as_root(raw: &str, sig: &str, path: &str, interrupt: bool) -> Result<(), String> {
     use std::io::Read;
@@ -2007,6 +2138,9 @@ pub fn install_as_root(raw: &str, sig: &str, path: &str, interrupt: bool) -> Res
 /// SYSTEM side on Windows: re-verifies manifest and file, then installs from a
 /// fresh secured run directory with a watchdog that restores the previous
 /// build unless the new one reports healthy in time.
+///
+/// SYSTEM 一侧（Windows）：重新验证清单和文件，在新建的加固目录里运行安装程序；另有看门狗任务，
+/// 新 build 没有按时报告健康就恢复旧文件。
 #[cfg(windows)]
 fn install_windows(raw: &str, sig: &str, file: &Path) -> Result<(), String> {
     use std::process::Command;
@@ -2886,6 +3020,7 @@ mod download_tests {
         assert_eq!(read_dl_tag(&link), "");
         let fifo = dir.join("fifo");
         let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c` is a NUL-terminated string that outlives the call.
         assert_eq!(unsafe { hbb_common::libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         // Returns at once (O_NONBLOCK) and is refused as not a regular file.
         assert_eq!(read_dl_tag(&fifo), "");
@@ -2903,6 +3038,7 @@ mod download_tests {
     #[test]
     fn private_dir_replaces_wrong_mode_symlink_and_foreign_owner() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid takes no arguments, touches no memory and cannot fail.
         let uid = unsafe { hbb_common::libc::geteuid() };
         let base = scratch("private");
         let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().mode() & 0o777;
@@ -3048,6 +3184,7 @@ mod health_tests {
 
     #[test]
     fn root_owner_required_when_asked() {
+        // SAFETY: geteuid takes no arguments, touches no memory and cannot fail.
         if unsafe { hbb_common::libc::geteuid() } == 0 {
             return;
         }

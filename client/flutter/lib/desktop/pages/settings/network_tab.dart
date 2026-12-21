@@ -239,6 +239,38 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                       'Enable IPv6 P2P connection', kOptionEnableIpv6Punch),
                   divider,
                 ],
+                listTile(
+                  icon: Icons.router_outlined,
+                  title: 'qrd_port_map',
+                  showTooltip: true,
+                  tooltipMessage: 'qrd_port_map_tip',
+                  trailing: Switch(
+                    value:
+                        bind.mainGetOptionSync(key: kOptionQrdPortMap) == 'Y',
+                    onChanged: locked || isOptionFixed(kOptionQrdPortMap)
+                        ? null
+                        : (value) async {
+                            await bind.mainSetOption(
+                                key: kOptionQrdPortMap,
+                                value: value ? 'Y' : '');
+                            setState(() {});
+                          },
+                  ),
+                ),
+                divider,
+                listTile(
+                  icon: Icons.settings_ethernet_outlined,
+                  title: 'qrd_udp_ports',
+                  showTooltip: true,
+                  tooltipMessage: 'qrd_udp_ports_tip',
+                  trailing: Text(
+                      bind.mainGetOptionSync(key: kOptionQrdUdpPorts),
+                      style: const TextStyle(fontSize: _kContentFontSize)),
+                  onTap: locked || isOptionFixed(kOptionQrdUdpPorts)
+                      ? null
+                      : () => _qrdEditUdpPorts(() => setState(() {})),
+                ),
+                divider,
                 switchWidget(
                     Icons.no_encryption_outlined,
                     'Allow insecure TLS fallback',
@@ -253,6 +285,58 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
 }
 
 //#region dialogs
+
+/// Whether [s] is a port or a range `qrd_port_map::parse_ports` accepts.
+bool qrdUdpPortsValid(String s) {
+  final m = RegExp(r'^(\d{4,5})(?:\s*-\s*(\d{4,5}))?$').firstMatch(s.trim());
+  if (m == null) return false;
+  final a = int.parse(m[1]!);
+  final b = int.parse(m[2] ?? m[1]!);
+  return a >= 1024 && a <= b && b <= 65535 && b - a < 64;
+}
+
+/// Edits the UDP ports forwarded to this device; empty turns them off.
+void _qrdEditUdpPorts(VoidCallback onChanged) {
+  final controller = TextEditingController(
+      text: bind.mainGetOptionSync(key: kOptionQrdUdpPorts));
+  String? error;
+  gFFI.dialogManager.show((setState, close, context) {
+    submit() async {
+      final v = controller.text.trim();
+      if (v.isNotEmpty && !qrdUdpPortsValid(v)) {
+        setState(() => error = translate('qrd_udp_ports_bad'));
+        return;
+      }
+      await bind.mainSetOption(key: kOptionQrdUdpPorts, value: v);
+      onChanged();
+      close();
+    }
+
+    return CustomAlertDialog(
+      title: Text(translate('qrd_udp_ports')),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(minWidth: 400, maxWidth: 500),
+        child: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: InputDecoration(
+            hintText: '41130-41133',
+            helperText: translate('qrd_udp_ports_tip'),
+            helperMaxLines: 4,
+            errorText: error,
+            errorMaxLines: 3,
+          ),
+        ).workaroundFreezeLinuxMint(),
+      ),
+      actions: [
+        dialogButton('Cancel', onPressed: close, isOutline: true),
+        dialogButton('OK', onPressed: submit),
+      ],
+      onSubmit: submit,
+      onCancel: close,
+    );
+  });
+}
 
 void changeSocks5Proxy() async {
   var socks = await bind.mainGetSocks();

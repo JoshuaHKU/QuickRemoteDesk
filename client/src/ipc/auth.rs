@@ -6,12 +6,14 @@
 //! check here answers one of two questions:
 //!
 //!   * **Who is the peer?** `peer_uid_from_fd` / `peer_pid_from_fd` read the
-//!     credentials off the socket itself (`SO_PEERCRED` on Linux, `LOCAL_PEERPID`
-//!     on macOS) rather than trusting anything the peer says. For the
-//!     service-scoped channels that uid must be the one owning `/dev/console`
-//!     (`console_owner_uid` stats it), i.e. the user holding the graphical
-//!     session, so a second logged-in or SSH user cannot reach its daemon. On Windows the listener is instead narrowed at
-//!     creation time with an SDDL ACL (`portable_service_listener_security_attributes`).
+//!     credentials off the socket itself (`SO_PEERCRED` on Linux, `getpeereid` and
+//!     `LOCAL_PEERPID` on macOS) rather than trusting anything the peer says. For
+//!     the service-scoped channels that uid must be root or the user holding the
+//!     graphical session (on macOS the owner of `/dev/console`), so a second
+//!     logged-in or SSH user cannot reach its daemon. On Windows the
+//!     `_portable_service` listener is narrowed at creation time with an SDDL ACL
+//!     (`portable_service_listener_security_attributes`), and the main channel
+//!     checks the login session of the peer.
 //!
 //!   * **Is the peer our own binary?** `ensure_peer_executable_matches_current_by_pid`
 //!     resolves the peer's executable by pid and requires it to be the *same file*
@@ -19,7 +21,7 @@
 //!
 //! Two deliberate exceptions exist, both kept as narrow as the deployment allows:
 //!
-//!   * macOS, `_service` only: the listener is the `service` binary inside the app
+//!   * macOS, `_service` and `_broker` only: the listener is the `service` binary inside the app
 //!     bundle while the connecting GUI is the app executable, so the two differ by
 //!     name. `macos_service_ipc_allows_gui_and_service_binaries` accepts that pair
 //!     **only** when both live in the same directory and both names are one of the
@@ -38,6 +40,27 @@
 //! `Err` on anything it cannot positively verify — an unreadable `/proc` entry, a
 //! missing parent directory, a pid that has already exited. That is why the
 //! failure paths look repetitive; they are the safe side, not oversight.
+//!
+//! 本机 IPC 通道的对端核对（LOCAL FORK）。
+//!
+//! 上游的 IPC 套接字本机任何程序都能连，连上 `<app>_service` 就能指挥 macOS 上的 root 或
+//! Windows 上的 LocalSystem 守护进程；本模块就是挡在前面的关口。每项检查只回答两个问题：
+//!
+//!   * **对方是谁**：从套接字本身读取凭据（Linux 用 `SO_PEERCRED`，macOS 用 `getpeereid` /
+//!     `LOCAL_PEERPID`），不听对方自报。服务类通道要求 uid 为 root 或正在使用图形会话的用户。
+//!     Windows 的 `_portable_service` 在创建监听时用 SDDL 收窄权限，主通道则核对对方所在的登录
+//!     会话。
+//!
+//!   * **对方是不是我们自己的程序**：按 pid 取得对方的可执行文件，必须与本程序是同一个文件。
+//!
+//! 有意保留的例外有两个，都已收到最窄：macOS 的 `_service` 和 `_broker` 上，应用包内同一目录的
+//! 主程序与 `service` 互认；Windows 非 flutter 版的 `_portable_service` 上，路径和 SHA-256 都相
+//! 符的登录辅助程序。另外，Windows `_portable_service` 在读不到对方身份时只记日志，由管道权限和
+//! 一次性令牌把关。
+//!
+//! 被拒绝的连接只限速记录日志，免得反复重试把日志写满。
+//!
+//! **修改时必须保持默认拒绝**：任何无法确认的情况都返回 `false` / `Err`。
 
 use crate::ipc::{Connection, ConnectionTmpl};
 #[cfg(all(windows, not(feature = "flutter")))]
@@ -79,6 +102,9 @@ pub(crate) fn should_allow_everyone_create_on_windows(postfix: &str) -> bool {
     postfix.is_empty() || hbb_common::config::is_service_ipc_postfix(postfix)
 }
 
+/// Only SYSTEM and the current user may open the pipe. The caller must not listen without it.
+///
+/// 只有 SYSTEM 和当前用户能打开这个管道。取不到时调用者不得开始监听。
 #[cfg(windows)]
 #[inline]
 pub(crate) fn portable_service_listener_security_attributes() -> io::Result<SecurityAttributes> {
@@ -115,6 +141,10 @@ pub(crate) fn portable_service_listener_security_attributes() -> io::Result<Secu
     })
 }
 
+/// Accepts the app executable and `service` for each other, only from the same folder and under
+/// exactly these names.
+///
+/// 让主程序与 `service` 互认，仅限同一目录下且名字正是这两个。
 #[cfg(target_os = "macos")]
 #[inline]
 fn macos_service_ipc_allows_gui_and_service_binaries(
@@ -182,6 +212,9 @@ fn windows_portable_service_ipc_allows_logon_helper_executable(
     }
 }
 
+/// SYSTEM, or a process of the expected session; an unknown session on either side means no.
+///
+/// 只允许 SYSTEM 或指定会话内的进程；任一方会话未知都判“否”。
 #[cfg(windows)]
 #[inline]
 pub(crate) fn is_allowed_windows_session_scoped_peer(
@@ -196,6 +229,9 @@ pub(crate) fn is_allowed_windows_session_scoped_peer(
         )
 }
 
+/// SYSTEM only; an unknown identity is refused.
+///
+/// 只允许 SYSTEM；身份不明则拒绝。
 #[cfg(windows)]
 #[inline]
 fn is_allowed_windows_portable_service_peer(
@@ -209,6 +245,9 @@ fn is_allowed_windows_portable_service_peer(
     matches!(client_is_system, Some(true))
 }
 
+/// Root or the user of the graphical session. No session user known means root only.
+///
+/// 只允许 root 或图形会话的用户；不知道会话用户时只允许 root。
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[inline]
 pub(crate) fn is_allowed_service_peer_uid(peer_uid: u32, active_uid: Option<u32>) -> bool {
@@ -265,6 +304,19 @@ pub(crate) fn active_uid_cached() -> Option<u32> {
     crate::platform::linux::get_active_userid_cached()
 }
 
+/// Whether the far end of a `_service` connection is the root service. Credentials that cannot
+/// be read count as "no".
+///
+/// `_service` 连接的对端是否为 root 服务；读不到凭据按“不是”处理。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[inline]
+pub(super) fn is_root_service_uid(peer_uid: Option<u32>) -> bool {
+    peer_uid == Some(0)
+}
+
+/// The peer's uid as the kernel reports it, not as the peer claims.
+///
+/// 由内核报告的对端 uid，不采信对端自称。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[inline]
 pub(crate) fn peer_uid_from_fd(fd: RawFd) -> Option<u32> {
@@ -479,6 +531,9 @@ fn file_sha256(path: &Path) -> ResultType<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
+/// The helper must be at the expected path and have the same SHA-256 as this program.
+///
+/// 辅助程序必须在预期路径，且 SHA-256 与本程序相同。
 #[cfg(all(windows, not(feature = "flutter")))]
 #[inline]
 fn portable_service_helper_is_trusted(
@@ -514,6 +569,11 @@ fn portable_service_helper_is_trusted(
     peer_hash == current_hash
 }
 
+/// The peer must run the same file as this process, or one of the module's two exceptions. A
+/// pid that has exited or cannot be read is a refusal.
+///
+/// 对方运行的必须与本进程是同一个文件，或属于模块说明中的两个例外。进程已退出或读不到时一律拒
+/// 绝。
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[inline]
 fn ensure_peer_executable_matches_current_by_pid(peer_pid: u32, postfix: &str) -> ResultType<()> {
@@ -693,6 +753,10 @@ pub(crate) fn log_rejected_windows_ipc_connection(
     });
 }
 
+/// The gate of the root service's channels: uid first, then the executable. Must be called
+/// before reading anything from the peer.
+///
+/// root 服务各通道的关口：先核对 uid，再核对可执行文件。必须在读取对方任何数据之前调用。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn authorize_service_scoped_ipc_connection(stream: &Connection, postfix: &str) -> bool {
     let peer_pid = stream.peer_pid();
@@ -713,6 +777,11 @@ pub(crate) fn authorize_service_scoped_ipc_connection(stream: &Connection, postf
     true
 }
 
+/// For root when it connects to a user's `--server`: the listener must belong to that user and
+/// be the installed app, not something else holding the socket name.
+///
+/// 供 root 连接某用户的 `--server` 时使用：监听者必须属于该用户，并且是已安装的本应用，而不是占
+/// 用了套接字名字的别的程序。
 #[cfg(target_os = "macos")]
 pub(crate) fn authorize_user_server_process(
     peer_uid: Option<u32>,
@@ -739,6 +808,11 @@ pub(crate) fn authorize_user_server_process(
     paths_refer_to_same_file(&peer_exe, &expected_path)
 }
 
+/// The gate of the main channel on Windows, whose pipe anybody may open: the same login
+/// session, SYSTEM or an elevated administrator, and the same executable.
+///
+/// Windows 主通道的关口（管道本身谁都能打开）：必须是同一登录会话、SYSTEM 或已提权的管理员，并
+/// 且是同一个可执行文件。
 #[cfg(windows)]
 pub(crate) fn authorize_windows_main_ipc_connection(stream: &Connection, postfix: &str) -> bool {
     let (
@@ -774,12 +848,17 @@ pub(crate) fn authorize_windows_main_ipc_connection(stream: &Connection, postfix
 
 /// `_mcp` (doc 38 B.2): only this program, run by this user in this login session. The pid,
 /// or whether it is another build of it: Linux, after the package was upgraded.
+///
+/// `_mcp`：只允许本用户在本登录会话中运行的本程序。返回对方 pid；失败时的布尔值表示对方是否只是
+/// 另一个版本的本程序（Linux 升级软件包之后）。
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(crate) fn authorize_mcp(stream: &Connection) -> Result<u32, bool> {
     authorize_same_app(stream, crate::qrd_mcp::IPC_POSTFIX)
 }
 
 /// This program, run by this user in this login session; see `authorize_mcp`.
+///
+/// 只允许本用户在本登录会话中运行的本程序，见 `authorize_mcp`。
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(crate) fn authorize_same_app(stream: &Connection, postfix: &str) -> Result<u32, bool> {
     let pid = stream.peer_pid();
@@ -790,6 +869,7 @@ pub(crate) fn authorize_same_app(stream: &Connection, postfix: &str) -> Result<u
     #[cfg(not(windows))]
     {
         let uid = stream.peer_uid();
+        // SAFETY: geteuid takes no arguments, touches no memory and cannot fail.
         if uid != Some(unsafe { libc::geteuid() }) {
             log::warn!("ipc{postfix}: refused a connection of uid {uid:?}");
             return Err(false);
@@ -813,6 +893,8 @@ pub(crate) fn authorize_same_app(stream: &Connection, postfix: &str) -> Result<u
 
 /// The other way round: that `--mcp` talks to this user's QRDesk, not to a program of another
 /// user that took the name first.
+///
+/// 反方向的核对：确认 `--mcp` 连到的是本用户的 QRDesk，而不是别的用户抢先占了名字的程序。
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(crate) fn authorize_mcp_server(
     conn: &super::ConnectionTmpl<super::ConnClient>,
@@ -820,6 +902,7 @@ pub(crate) fn authorize_mcp_server(
     #[cfg(not(windows))]
     let pid = {
         let uid = conn.peer_uid();
+        // SAFETY: geteuid takes no arguments, touches no memory and cannot fail.
         if uid != Some(unsafe { libc::geteuid() }) {
             bail!("it runs as uid {uid:?}");
         }
@@ -829,6 +912,8 @@ pub(crate) fn authorize_mcp_server(
     let pid = {
         let mut pid = 0u32;
         let pipe = HANDLE(conn.inner.get_ref().as_raw_handle());
+        // SAFETY: `pipe` is the open handle owned by `conn`, which outlives the call; `pid` is
+        // a valid u32 to write to.
         unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) }?;
         let session = crate::platform::windows::get_session_id_of_process(pid);
         if session.is_none()
@@ -841,6 +926,11 @@ pub(crate) fn authorize_mcp_server(
     ensure_peer_executable_matches_current_by_pid_opt(pid, crate::qrd_mcp::IPC_POSTFIX)
 }
 
+/// `true` does not finish the authorization: when the peer's identity cannot be read it only
+/// means "go on to the token handshake", which the caller must still require.
+///
+/// 返回 `true` 并不代表授权完成：读不到对方身份时只表示“继续做令牌握手”，调用者仍必须要求握手通
+/// 过。
 #[cfg(windows)]
 pub(crate) fn authorize_windows_portable_service_ipc_connection(
     stream: &Connection,
@@ -936,6 +1026,10 @@ impl ConnectionTmpl<parity_tokio_ipc::Connection> {
         }
     }
 
+    /// Main IPC: same-session peers, SYSTEM and elevated administrators. Service channels have
+    /// their own, stricter check.
+    ///
+    /// 主 IPC 允许同会话进程、SYSTEM 和已提权的管理员；服务通道另有更严的检查。
     fn server_authorization_status(
         &self,
     ) -> (
@@ -1061,6 +1155,14 @@ impl ConnectionTmpl<parity_tokio_ipc::Connection> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn qrd_only_root_is_the_service() {
+        assert!(super::is_root_service_uid(Some(0)));
+        assert!(!super::is_root_service_uid(Some(501)));
+        assert!(!super::is_root_service_uid(None));
+    }
+
     #[test]
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn test_service_peer_uid_policy() {

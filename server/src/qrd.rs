@@ -1,4 +1,6 @@
-//! LOCAL FORK (legacy 1.6.0): the device API.
+//! The device API.
+//!
+//! Since legacy server 1.6.0 (before 1.0); current as of 1.0 b71.
 //!
 //! Everything here rides the account API: plain HTTP on `<port>-2` and, from
 //! legacy 1.8.0, HTTPS on `QRD_TLS_PORT` (see listener.rs):
@@ -22,6 +24,11 @@
 //! instead of the token in the registration message; signed answers bind to the
 //! request's nonce when it sends one (QRD2R); queued commands survive a restart
 //! (`qrd_pending`); caps is signed.
+//!
+//! 设备 API：心跳、系统信息、访问审计、通知、唤醒与账号绑定。
+//! 设备接口用设备自己注册过的密钥签名，服务器按 `peer.pk` 验证；回应再由
+//! 服务器密钥签名，所以心跳里带的命令（断开、更新、唤醒）即使走明文 HTTP 也
+//! 无法伪造。用户接口用 Bearer 令牌，只能操作绑定在自己账号下的设备。
 
 use crate::api::{bearer, DEVICE_LIMIT, JSON_LIMIT};
 use crate::database::{Database, TokenKind, TokenLookup, User};
@@ -673,6 +680,8 @@ pub fn request_message(method: &str, path: &str, ts: &str, body: &[u8]) -> Vec<u
 /// Since 1.0 b35: the request message with the `X-Qrd-Nonce` inside the
 /// signature (`X-Qrd-Sig2`), so a request cannot be replayed with the nonce
 /// stripped or changed. Byte-identical to the client.
+///
+/// b35 起：把 `X-Qrd-Nonce` 也签进去，去掉或改换随机数后请求不能重放。必须与客户端逐字节一致。
 pub fn request_message_v2(method: &str, path: &str, ts: &str, nonce: &str, body: &[u8]) -> Vec<u8> {
     format!(
         "QRD2Q\n{}\n{}\n{}\n{}\n{}",
@@ -693,6 +702,9 @@ pub fn response_message(path: &str, ts: &str, body: &[u8]) -> Vec<u8> {
 /// legacy 1.8.0 (against downgrade by a man in the middle): the answer to a request that sent `X-Qrd-Nonce` is bound to
 /// that request -- device id and nonce are signed with it, so an answer cannot
 /// be replayed to another device or to a later request.
+///
+/// 带随机数的请求，其应答把设备 ID 和随机数一并签名，不能重放给别的设备或以后的请求（防中间人降
+/// 级）。
 pub fn response_message_v2(
     path: &str,
     ts: &str,
@@ -733,6 +745,8 @@ pub(crate) struct Device {
 
 /// Whether `sig_b64` is a valid detached Ed25519 signature of `msg` by the
 /// raw public key `pk`; any malformed input is simply `false`.
+///
+/// `sig_b64` 是否为 `pk` 对 `msg` 的有效 Ed25519 签名；格式不对一律为否。
 fn verify_sig(pk: &[u8], sig_b64: &str, msg: &[u8]) -> bool {
     let Some(pk) = sign::PublicKey::from_slice(pk) else {
         return false;
@@ -755,6 +769,10 @@ fn verify_sig(pk: &[u8], sig_b64: &str, msg: &[u8]) -> bool {
 ///
 /// Order: signature, then the per-device limit, then the nonce cache -- a
 /// request refused by the limit never takes a slot in the cache.
+///
+/// 校验设备签名请求：设备已注册、时间新鲜、签名正确、未超限速、随机数没用过。
+/// 顺序不能换：先验签再计限速，最后才占用随机数缓存，被拒的请求因此
+/// 既耗不掉别人的额度，也占不满缓存。
 pub(crate) async fn verify_device(
     state: &QrdState,
     headers: &HeaderMap,
@@ -893,6 +911,9 @@ async fn note_api_origin(state: &QrdState, id: &str, host: &str) {
 /// in which case the client ignores any commands in it. With a device that sent
 /// a valid nonce the signature is QRD2R and `X-Qrd-Sig-V: 2` is set; without
 /// one it is QRD1R, which is what legacy 1.7 clients verify.
+///
+/// 应答体加签名头。服务端没有密钥时不签，客户端会忽略其中的命令；设备带了有效随机数时用 QRD2R，
+/// 否则 QRD1R。
 pub(crate) fn signed(state: &QrdState, path: &str, body: String, dev: Option<&Device>) -> Response {
     let mut resp = (StatusCode::OK, body.clone()).into_response();
     resp.headers_mut()
@@ -935,6 +956,8 @@ pub(crate) async fn user_from(
 }
 
 /// The device row, if the caller may act on it (bound to them, or they are admin).
+///
+/// 只有设备绑定的账号本人或管理员能操作这台设备；查不到和无权都返回 `None`。
 pub(crate) async fn owned_peer(
     state: &QrdState,
     user: &User,
@@ -1006,6 +1029,8 @@ fn device_label(id: &str, info: &Value) -> String {
 /// Signed with QRD1R: a legacy 1.8 client accepts caps only with a valid
 /// signature from the configured server key, so a man in the middle cannot
 /// strip features to force a downgrade.
+///
+/// 用 QRD1R 签名：客户端只认配置的服务器密钥签过的能力表，中间人不能删减功能来迫使降级。
 pub async fn caps(Extension(state): Extension<QrdState>, uri: Uri) -> Response {
     let mut f = vec![
         "audit",
@@ -1080,6 +1105,9 @@ pub async fn caps(Extension(state): Extension<QrdState>, uri: Uri) -> Response {
 /// plain listener never routes it). Unknown tokens count against the
 /// client IP like unknown account tokens and are recorded as alarm 2013 (at
 /// most once per IP per 10 minutes).
+///
+/// 已登记的中继凭登记令牌报到，只走 HTTPS；未知令牌计入来源 IP 的限速并记告警 2013（每 IP 10 分
+/// 钟最多一次）。
 pub async fn relay_hb(
     Extension(state): Extension<QrdState>,
     ClientIp(ip): ClientIp,
@@ -1348,6 +1376,8 @@ pub enum BindError {
 
 /// What a bind request does to the device's account, given the token's state.
 /// `None` = leave it; `Some(None)` = clear; `Some(Some(g))` = bind to `g`.
+///
+/// 绑定请求按令牌状态得出的结果：`None` 不变，`Some(None)` 解绑，`Some(Some(g))` 绑定到 `g`。
 pub fn binding_outcome(
     action: BindAction,
     token_empty: bool,
@@ -1372,6 +1402,8 @@ pub fn binding_outcome(
 pub const MAX_SEQ_AHEAD: u64 = 86400;
 
 /// A bind sequence number is accepted only if it is not further in the future than `MAX_SEQ_AHEAD`.
+///
+/// 太超前的序号要拒绝，否则设备时钟错一次，之后的正常绑定都会被当成过期。
 pub fn seq_plausible(seq: u64) -> bool {
     seq <= (now_secs().max(0) as u64).saturating_add(MAX_SEQ_AHEAD)
 }
@@ -1395,6 +1427,8 @@ pub(crate) async fn stored_seq(db: &Database, id: &str) -> i64 {
 /// Raise the device's stored `bind_seq` to `seq` if it is higher; false when
 /// it is not (the request is stale). One statement, so two racing requests
 /// cannot both win.
+///
+/// 用一条 SQL 完成比较和更新，两个并发请求不可能同时成功。
 async fn advance_seq(db: &Database, id: &str, seq: u64) -> hbb_common::ResultType<bool> {
     // Callers check seq_plausible(); the clamp only keeps the cast lossless.
     let seq = seq.min(i64::MAX as u64) as i64;
@@ -1468,6 +1502,9 @@ async fn bind_with_seq(
 /// `POST /api/qrd/bind` (device-signed): `{"account_token", "action": "bind"|"unbind", "seq"}`.
 /// Sent by a legacy 1.8 client right after sign-in / sign-out, so grouping follows
 /// immediately instead of on the next heartbeat.
+///
+/// 绑定要同时满足：设备自己签名、账号令牌有效、序号比上次新。
+/// 旧请求即使被截获重放，也改不了归属。
 pub async fn bind(
     Extension(state): Extension<QrdState>,
     headers: HeaderMap,
@@ -1570,6 +1607,8 @@ pub fn clip(mut x: String, max: usize) -> String {
 
 /// Device- or user-supplied text made safe for one log line: control
 /// characters (newlines included) become spaces, and it is cut to `max` characters.
+///
+/// 外部传入的文字写日志前必须经过这里：去掉换行等控制字符，防止伪造日志行。
 pub fn log_safe(x: &str, max: usize) -> String {
     let mut out: String = x
         .chars()
@@ -1593,6 +1632,8 @@ pub fn cli_safe(x: &str) -> String {
 /// A record nonce a device may choose. Never one with `:` -- server
 /// alarms (device "") use `kind:...` nonces, and a device must not be able to
 /// pre-empt one (the unique index is also per device since schema v3).
+///
+/// 设备自选的记录随机数不得含 `:`——服务器告警用 `kind:...`，设备不能抢占。
 pub fn valid_audit_nonce(n: &str) -> bool {
     !n.is_empty()
         && n.len() <= AUDIT_NONCE_MAX
@@ -1633,6 +1674,9 @@ lazy_static::lazy_static! {
 /// * a device-chosen nonce must pass `valid_audit_nonce`.
 ///
 /// Refusals are 4xx, which the client does not retry.
+///
+/// 未绑定账号的设备不收审计记录：没人看得到，还会成为免费的磁盘空间。
+/// 每台设备每天有条数上限；拒绝一律用 4xx，客户端不会重试。
 async fn audit_admit(state: &QrdState, dev: &Device, v: &Value) -> Result<String, Response> {
     if dev.user.is_none() {
         return Err(err(StatusCode::FORBIDDEN, "unbound"));
@@ -1715,7 +1759,8 @@ pub async fn audit_conn(
         .and_then(|r| r.try_get::<Option<String>, _>("ip").ok().flatten());
     }
     let r = sqlx::query(
-        "insert or ignore into audit_conn(device_id, conn_id, session_id, action, peer_id, peer_name, ip, conn_type, primary_auth, two_factor, same_account, extra, nonce)
+        "insert or ignore into audit_conn(device_id, conn_id, session_id, action, peer_id,
+         peer_name, ip, conn_type, primary_auth, two_factor, same_account, extra, nonce)
          values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&dev.id)
@@ -2236,6 +2281,8 @@ pub(crate) async fn peers_full_alarm(rows: i64, max: u32) {
 }
 
 /// Records alarm 2005 for `id` and notifies `user`, the account it was bound to.
+///
+/// 记录告警 2005（设备公钥变了），并通知原先绑定的账号。
 pub(crate) async fn device_key_changed(
     db: &Database,
     id: &str,
@@ -2472,6 +2519,8 @@ pub(crate) async fn set_wake_status(
 }
 
 /// `POST /api/qrd/wake`: wake a device of the same account through a proxy device on its LAN.
+///
+/// 只能唤醒自己账号下的设备，并由同账号、同一局域网内在线的设备代发唤醒包。
 pub async fn wake(
     Extension(state): Extension<QrdState>,
     ClientIp(ip): ClientIp,
@@ -2605,7 +2654,9 @@ pub async fn wake_status(
         return err(StatusCode::INTERNAL_SERVER_ERROR, "db");
     };
     let row = sqlx::query(
-        "select target_id, proxies, status, detail, user_guid, cast(strftime('%s','now') - strftime('%s', created_at) as integer) as age from wake_task where task=?",
+        "select target_id, proxies, status, detail, user_guid,
+         cast(strftime('%s','now') - strftime('%s', created_at) as integer) as age
+         from wake_task where task=?",
     )
     .bind(&task)
     .fetch_optional(c.deref_mut())
@@ -2873,7 +2924,9 @@ pub async fn audit_list(
         "conn" => {
             // Fetch enough events to fill `limit` sessions (about three each).
             let sql = format!(
-                "select id, device_id, conn_id, session_id, action, peer_id, peer_name, ip, conn_type, primary_auth, same_account, created_at from audit_conn where {scope}id < ? order by id desc limit ?"
+                "select id, device_id, conn_id, session_id, action, peer_id, peer_name, ip,
+                 conn_type, primary_auth, same_account, created_at
+                 from audit_conn where {scope}id < ? order by id desc limit ?"
             );
             let mut qq = sqlx::query(&sql);
             for w in wanted {
@@ -3217,6 +3270,8 @@ pub(crate) async fn refresh_device_users(db: &Database) {
 }
 
 /// Hot path (every punch-hole / relay request): memory only.
+///
+/// 每次打洞 / 中继请求都会走到，只查内存。
 pub fn ip_blocked_for(target_id: &str, ip: IpAddr) -> bool {
     // A poisoned lock must not turn every signalling request into a panic.
     let guid = match DEVICE_USER

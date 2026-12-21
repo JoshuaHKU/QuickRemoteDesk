@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk non tzifrat custu tunnel: s'àteru dispositivu tenet una versione betza o ti ses connètidu cun s'indiritzu IP sena tzifradura."),
         ("qrd_cm_send_message", "Imbia unu messàgiu…"),
         ("qrd_cm_show_window", "Ammustra sa ventana de connessione"),
-        ("qrd_cm_grant_refused", "S'àtera parte est impreende su mouse o sa tastiera, duncas su permissu no est istadu ativadu. Ativa·lu inoghe."),
         ("Sharing was stopped manually on the remote device", "Sa cumpartzidura est istada firmada a manu in su dispositivu remotu"),
         ("Remote terminal is not supported by the remote side", "Su dispositivu remotu non suportat su terminale remotu"),
         ("Updated successfully!", "Agiornadu cun sutzessu!"),
+        ("qrd_port_map", "Aberi in automàticu una porta de su router"),
+        ("qrd_port_map_tip", "Pedit a su router (UPnP, NAT-PMP o PCP) una porta UDP cando una connessione dereta est in impreu, e a pustis dda serrat."),
+        ("qrd_udp_ports", "Portas UDP torradas a imbiare"),
+        ("qrd_udp_ports_tip", "Portas UDP torradas a imbiare a custu dispositivu in su router, pro esempru 41130 o 41130-41133. Cada connessione dereta nd'impreat una."),
+        ("qrd_udp_ports_bad", "Inserta una porta o un'intervallu dae 1024 a 65535, a su màssimu 64 portas."),
     ].iter().cloned().collect();
 }

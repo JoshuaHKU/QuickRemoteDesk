@@ -1,3 +1,23 @@
+//! The ID server: device registration and signalling.
+//!
+//! Devices register their ID, address and public key over UDP (or WebSocket)
+//! and keep the entry alive with heartbeats. A controller asks for a target by
+//! ID; the server answers with the target's signed key and passes the hole
+//! punching and relay requests between the two. It never sees session content.
+//!
+//! Everything that arrives here is untrusted: signalling is not encrypted and
+//! UDP sources can be forged. IDs are checked before they are stored, requests
+//! are counted per source, and "same account" (no password needed) is decided
+//! here only from a proof bound to the target, then handed to the target as a
+//! grant signed with the server key.
+//!
+//! ID 服务器：设备注册与信令。
+//! 设备用 UDP（或 WebSocket）登记 ID、地址和公钥，并靠心跳保持在线。控制端按 ID 请求
+//! 目标，服务器给出目标的签名公钥，并在双方之间传递打洞和中继请求；会话内容不经过这里。
+//! 这里收到的一切都不可信：信令没有加密，UDP 来源可以伪造。所以 ID 要先校验再入库，
+//! 请求按来源限速；“同账号免密”只凭绑定到目标设备的证明来判断，再以服务器密钥签名的
+//! 授权交给目标设备核对。
+
 use crate::common::*;
 use crate::peer::*;
 use hbb_common::{
@@ -230,6 +250,10 @@ fn new_id_per_min() -> u32 {
 /// silently takes a new random ID, losing its binding and name. Spaces,
 /// control characters and other format characters (bidi overrides, zero-width
 /// space) are not `\w`, so they stay out of the logs and the table.
+///
+/// 可以注册的设备 ID：6–64 字节，首字符是 ASCII 字母或数字，其余与客户端自定义
+/// ID 的规则一致。规则必须与客户端相同：被拒的设备会悄悄换成随机 ID，丢掉绑定和
+/// 名称。空格、控制字符和不可见字符进不了日志和数据表。
 pub(crate) fn registrable_id(id: &str) -> bool {
     // Doc 49 R-6: the first character is an ASCII letter or digit, as in
     // every ID a client takes (custom: `^[a-zA-Z]`, generated: digits), so
@@ -285,10 +309,10 @@ fn relay_endpoint(s: &str) -> Option<(String, u16)> {
     Some((host, port))
 }
 
-/// Whether `requested` names one of `configured` (or `local_ip`, which clients
-/// get for LAN peers when `--mask` is set).
 /// b45: fallback relays for the requester at `addr_a` (picked with its
 /// punch request), never the relay it is being sent to.
+///
+/// b45：给 `addr_a` 处请求方的备用中继（打洞请求时已选好），不含本次要它去的那台。
 fn relay_alts_for(addr_a: SocketAddr, relay_server: &str) -> Vec<String> {
     let mut alts = crate::relays::take_alts(addr_a);
     alts.retain(|a| a != relay_server);
@@ -298,6 +322,8 @@ fn relay_alts_for(addr_a: SocketAddr, relay_server: &str) -> Vec<String> {
 /// Whether `requested` names one of this server's relays (the configured list
 /// or this host's own address), compared as normalised `host:port`. Guards
 /// relay requests and failure reports against arbitrary third-party hosts.
+///
+/// `requested` 是否为本服务器的中继（按规范化的 host:port 比较），防止把请求引向任意第三方主机。
 fn relay_is_ours(requested: &str, configured: &[String], local_ip: &str) -> bool {
     let Some(want) = relay_endpoint(requested) else {
         return false;
@@ -430,6 +456,9 @@ fn note_ip_blocker_full(max: usize) {
 /// requester's `request_relay` reads nothing from it but `refuse_reason`, so
 /// whatever such an answer could steer is cleared: a refusal text shown as the
 /// connection error, a relay, private candidates, an IPv6 address.
+///
+/// 没有写明设备 ID 的中继应答，无法确认是谁发的，所以清掉其中所有能影响发起方
+/// 的内容（拒绝理由、中继地址、候选地址、密钥等），只留会话编号。
 fn strip_anonymous_relay_answer(rr: &mut RelayResponse) {
     rr.refuse_reason.clear();
     rr.relay_server.clear();
@@ -610,7 +639,7 @@ impl RendezvousServer {
 
     /// Runs QRDeskServer until a termination signal or a fatal error: opens the
     /// database (see `peer::db_open_mode`), loads or creates the server key, and
-    /// serves signalling on `port` (UDP and TCP), the NAT test on `port - 1`,
+    /// serves signalling on `port` (UDP and TCP), the NAT test on `port - 1` (UDP and TCP),
     /// WebSocket on `port + 2` and the HTTP APIs (`api::serve`). `serial` is the
     /// configuration serial sent to clients; `rmem` the UDP receive buffer size.
     #[tokio::main(flavor = "multi_thread")]
@@ -679,6 +708,15 @@ impl RendezvousServer {
         }
         let mut listener = create_tcp_listener(bind_addr, port).await?;
         let mut listener2 = create_tcp_listener(bind_addr, nat_port).await?;
+        // Doc 60: a second UDP port, so a client can tell whether its NAT keeps one
+        // public port for every destination. Optional: without it that stays unknown.
+        match create_udp_listener(bind_addr, nat_port, 0).await {
+            Ok(s) => {
+                tokio::spawn(udp_nat_port_loop(s));
+                log::info!("Listening on udp {nat_port}, extra port for NAT test");
+            }
+            Err(e) => log::warn!("udp {nat_port} (NAT test) not available: {e}"),
+        }
         let mut listener3 = create_tcp_listener(bind_addr, ws_port).await?;
         let mut listener_console = listen_console(bind_addr, nat_port as _).await?;
         log::info!("Listening on tcp/udp {}", listener.local_addr()?);
@@ -1308,6 +1346,7 @@ impl RendezvousServer {
                     {
                         let mut msg_out = RendezvousMessage::new();
                         rf.socket_addr = AddrMangle::encode(addr).into();
+                        // Same account: no password; decided as for PunchHole.
                         // 同账号则免密，判定同 PunchHole 那条路。
                         let sa = self
                             .same_account_of(&rf.account_token, &rf.id, addr.ip())
@@ -1317,6 +1356,9 @@ impl RendezvousServer {
                         rf.qrd_grant = self.qrd_grant(&sa, &rf.id);
                         rf.qrd_requester_id = sa.requester_id;
                         rf.qrd_requester_pk = sa.requester_pk.into();
+                        // This message is forwarded as it is, so the token goes
+                        // here: whoever holds it can use it, and the target has
+                        // no need for it.
                         // 这个消息是**原样转发**给被控端的，所以令牌必须在这里清掉 ——
                         // 它是持有即可用的凭证，没有理由让被控端拿到。
                         rf.account_token = Default::default();
@@ -1587,9 +1629,14 @@ impl RendezvousServer {
         Ok(())
     }
 
-    /// LOCAL FORK: 请求方与目标设备是否绑定同一个地址簿账号。
+    /// LOCAL FORK: whether the requester and the target device are bound to the
+    /// same account. If so, the forwarded PunchHole / FetchLocalAddr /
+    /// RequestRelay carries `same_account` and the target may skip the password
+    /// (see the authentication chain in the client's server/connection.rs).
+    /// No token, a token that does not resolve, or a target bound to no
+    /// account all answer "no": one more password prompt, never a wrong grant.
     ///
-    /// 为真时，转发给被控端的 PunchHole / FetchLocalAddr / RequestRelay 会带上
+    /// 请求方与目标设备是否绑定同一个地址簿账号。为真时，转发给被控端的 PunchHole / FetchLocalAddr / RequestRelay 会带上
     /// `same_account`，被控端据此免密放行(见客户端 server/connection.rs 的鉴权链)。
     ///
     /// 三种情况一律判否，宁可多要一次密码也不放错人：
@@ -1610,6 +1657,8 @@ impl RendezvousServer {
 
     /// `same_account` with the requesting device it was granted for; `ip` is
     /// the requester's address (failed proofs count against its budget).
+    ///
+    /// 同 `same_account`，并给出凭证所属的发起设备；失败次数计入来源 IP 的额度。
     async fn same_account_of(
         &self,
         account_token: &str,
@@ -1626,6 +1675,10 @@ impl RendezvousServer {
     /// stale token) counts against the source's bad-token budget, the one
     /// ListPeers uses; once that is spent the answer is "no" without a
     /// database lookup or a log line.
+    ///
+    /// 判断能否同账号免密。必须全部成立：凭证有效、目标设备绑定同一账号、发起设备
+    /// 自己也属于该账号且有密钥。凭证无效或账号不符都计入来源的错误额度，额度用完
+    /// 直接答“否”，不查库也不写日志。数据库出错同样答“否”：最多多要一次密码。
     async fn same_account_with(
         &self,
         account_token: &str,
@@ -1652,6 +1705,7 @@ impl RendezvousServer {
         let Ok(Some(peer)) = self.pm.db.get_peer(target_id).await else {
             return SameAccount::default();
         };
+        // A target bound to no account has `peer.user` None and never matches.
         // 目标未绑定账号时 peer.user 是 None，下面的比较自然为假。
         if peer.user.as_deref() != Some(user.guid.as_slice()) {
             // Doc 29 (29b B5): probing which devices belong to an account
@@ -1713,6 +1767,9 @@ impl RendezvousServer {
     /// `hbb_common::qrd_grant`): empty unless the grant names the requesting
     /// device and its key, and this server has a signing key. Targets from b48
     /// skip the password only with a grant that verifies against their `key=`.
+    ///
+    /// 给目标设备的同账号授权，由服务器签名，写明发起设备及其公钥。b48 起的被控端
+    /// 只认能用自己的 `key=` 验过的授权，信令链路上的人改不了。
     fn qrd_grant(&self, sa: &SameAccount, target: &str) -> Bytes {
         match &self.inner.sk {
             Some(sk)
@@ -1764,6 +1821,8 @@ impl RendezvousServer {
     /// names (see `relay_is_ours`; an empty one is filled with this server's)
     /// and the target's online state, as for PunchHoleRequest. `Ok`: the
     /// target; `Err`: the reason to send back.
+    ///
+    /// 转发中继请求前核对密钥、所指定的中继（只能是本服务器名单里的）和目标是否在线。
     async fn check_request_relay(
         &self,
         rf: &mut RequestRelay,
@@ -1822,6 +1881,8 @@ impl RendezvousServer {
     /// state and any same-account grant, then either answers directly (offline,
     /// unknown ID, ...) or forwards the request to the target. Returns the answer
     /// for the requester, if any, and the target's address to forward to.
+    ///
+    /// 处理“我要连某设备”：核对密钥、在线状态和同账号资格，再直接答复或转发给目标。
     #[inline]
     async fn handle_punch_hole_request(
         &mut self,
@@ -1949,6 +2010,8 @@ impl RendezvousServer {
             } else {
                 forwardable_v6(&ph.socket_addr_v6)
             };
+            // Decided before the message is built: both branches (FetchLocalAddr
+            // on the same LAN, PunchHole otherwise) carry it.
             // 同账号判定要在构造转发消息之前做：两条分支(局域网 FetchLocalAddr /
             // 广域网 PunchHole)都要带上它。
             let sa = self
@@ -2265,6 +2328,9 @@ impl RendezvousServer {
     /// address is not compared with `id`'s registration, and an answer with
     /// no ID passes while the requester waits for a relay (b35-b58 send none;
     /// `strip_anonymous_relay_answer` removes what it could steer).
+    ///
+    /// 应答者声称的设备 ID，必须是发起方正在等的那一台。这里只防止一台设备替别人
+    /// 应答，并不能证明身份，身份由会话的密钥交换证明。
     async fn may_answer(&self, to: SocketAddr, id: &str, from: SocketAddr) -> bool {
         let m = self.tcp_punch.lock().await;
         let ok = match m.get(&try_into_v4(to)) {
@@ -2843,6 +2909,57 @@ async fn create_udp_listener(
     let s = FramedSocket::new_reuse(&addr, true, rmem).await?;
     log::debug!("listen on udp {:?}", s.local_addr());
     Ok(s)
+}
+
+/// Doc 60: UDP on the NAT-test port. It answers `TestNatRequest` with the address it
+/// came from and nothing else; the per-source budget is the main port's, so asking both
+/// ports gives nobody more answers.
+///
+/// 文档 60：NAT 检测端口上的 UDP。只应答 `TestNatRequest`（告知来源地址），其余一律不理；
+/// 每个来源的次数限制与主端口共用，问两个端口不会多得应答。
+async fn udp_nat_port_loop(mut socket: FramedSocket) {
+    loop {
+        match socket.next().await {
+            Some(Ok((bytes, addr))) => {
+                let addr: SocketAddr = addr.into();
+                let Some(msg) = nat_port_answer(&bytes, addr).await else {
+                    continue;
+                };
+                if let Err(err) = socket.send(&msg, addr).await {
+                    note_udp_send_error(&err);
+                }
+            }
+            Some(Err(err)) => {
+                log::error!("udp (NAT test port) failure: {err}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            None => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
+}
+
+/// The answer to one datagram on the UDP NAT-test port, if it gets one.
+///
+/// 对 UDP NAT 检测端口上一个数据报的应答；不该应答的返回 `None`（UDP 打洞关闭、不是 NAT 检测、
+/// 超出次数）。
+async fn nat_port_answer(bytes: &[u8], addr: SocketAddr) -> Option<RendezvousMessage> {
+    if addr.port() == 0 || !UDP_PUNCH.load(Ordering::SeqCst) {
+        return None; // nothing can be sent to port 0
+    }
+    let msg = RendezvousMessage::parse_from_bytes(bytes).ok()?;
+    let Some(rendezvous_message::Union::TestNatRequest(_)) = msg.union else {
+        return None;
+    };
+    if !udp_nat_test_allowed(addr.ip()).await {
+        return None;
+    }
+    let mut out = RendezvousMessage::new();
+    out.set_test_nat_response(TestNatResponse {
+        port: addr.port() as _,
+        qrd_addr: AddrMangle::encode(try_into_v4(addr)).into(),
+        ..Default::default()
+    });
+    Some(out)
 }
 
 #[inline]
@@ -3988,6 +4105,40 @@ mod tests {
         );
         let end = timeout(3000, c.next()).await.expect("closed");
         assert!(!matches!(end, Some(Ok(_))));
+    }
+
+    /// Doc 60: the NAT-test port tells the source address and serves nothing else.
+    #[hbb_common::tokio::test]
+    async fn nat_port_answers_only_the_nat_test() {
+        let from: SocketAddr = "[::ffff:198.51.100.61]:40123".parse().unwrap();
+        let mut m = RendezvousMessage::new();
+        m.set_test_nat_request(TestNatRequest::default());
+        let b = m.write_to_bytes().unwrap();
+        let Some(rendezvous_message::Union::TestNatResponse(r)) =
+            nat_port_answer(&b, from).await.and_then(|m| m.union)
+        else {
+            panic!("no answer");
+        };
+        assert_eq!(r.port, 40123);
+        assert_eq!(
+            AddrMangle::decode(&r.qrd_addr),
+            "198.51.100.61:40123".parse().unwrap()
+        );
+        let mut m = RendezvousMessage::new();
+        m.set_register_peer(RegisterPeer {
+            id: "330000032".to_owned(),
+            ..Default::default()
+        });
+        assert!(nat_port_answer(&m.write_to_bytes().unwrap(), from)
+            .await
+            .is_none());
+        assert!(nat_port_answer(b"junk", from).await.is_none());
+        let nowhere = SocketAddr::new(from.ip(), 0);
+        assert!(nat_port_answer(&b, nowhere).await.is_none());
+        for _ in 1..UDP_NAT_TEST_BUDGET {
+            assert!(nat_port_answer(&b, from).await.is_some());
+        }
+        assert!(nat_port_answer(&b, from).await.is_none());
     }
 
     /// Doc 43 SC-05: a packet that cannot be answered is dropped, and SC-04: the

@@ -83,6 +83,8 @@ pub fn is_rdp_session_hold() -> bool {
 }
 
 /// QRDesk: how the current session stands, when it is one of Mutter's.
+///
+/// 当前会话属于 Mutter 时，它的状态如何。
 pub fn mutter_session_state() -> super::mutter::SessionState {
     let (conn, nodes) = match &*RDP_SESSION_INFO.lock().unwrap() {
         Some(i) if super::mutter::is_mutter_session(&i.session) => (
@@ -133,6 +135,9 @@ pub struct PwStreamInfo {
 /// QRDesk (doc 36 A.11): how a recorder reaches a Mutter stream: through the session's
 /// default PipeWire remote, by node serial, and for a virtual monitor with the size to
 /// negotiate (Mutter sizes the monitor after its consumer).
+///
+/// 怎样连到 Mutter 的流：走会话默认的 PipeWire，按节点序号找；虚拟显示器还要带上协商的尺寸，
+/// Mutter 按使用者要的尺寸确定它的大小。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MutterTarget {
     pub serial: u64,
@@ -738,10 +743,15 @@ fn gst_init() -> ResultType<()> {
 
 /// QRDesk (doc 36 A.12): a Mutter session in the shape of a portal one. The fd is a
 /// placeholder (/dev/null): the recorder does not use it for Mutter streams.
+///
+/// 把 Mutter 会话装成 portal 会话的样子；fd 只是占位，录制 Mutter 的流时不用它。
 fn request_mutter_session() -> ResultType<RdpSessionInfo> {
     gst_init()?;
     let (conn, streams, session) = super::mutter::request_session()?;
     let null = std::fs::File::open("/dev/null")?;
+    // SAFETY: the fd was just taken out of `null`, which no longer owns it; `OwnedFd` is its only
+    // owner.
+    // SAFETY：fd 刚从 `null` 取出，`null` 不再拥有它，`OwnedFd` 是唯一的所有者。
     let fd = unsafe { OwnedFd::new(std::os::unix::io::IntoRawFd::into_raw_fd(null)) };
     Ok(RdpSessionInfo {
         conn: Arc::new(conn),

@@ -1343,7 +1343,8 @@ async fn unknown_bearer_tokens_limited_per_ip() {
 async fn early_sigusr1_is_queued() {
     crate::api::install_signal_handlers();
     crate::api::install_signal_handlers(); // idempotent
-                                           // SAFETY: signalling our own process, handler installed above.
+
+    // SAFETY: signalling our own process, handler installed above.
     unsafe {
         libc::kill(std::process::id() as i32, libc::SIGUSR1);
     }

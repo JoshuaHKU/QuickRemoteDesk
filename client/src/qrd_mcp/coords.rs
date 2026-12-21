@@ -1,4 +1,7 @@
 //! From the pixels of a screenshot to the remote desktop's coordinates (doc 38 B.4.2).
+//!
+//! 把截图里的像素位置换算成远程桌面坐标。截图带着当时的显示器布局，布局变了旧截图就
+//! 不能再用，免得点到别处。
 
 use super::Fail;
 
@@ -25,6 +28,8 @@ pub struct Layout {
 impl Layout {
     /// `img` is the size of the picture given to the AI. The size of the received frame does
     /// not matter: a macOS host may capture smaller than the display.
+    ///
+    /// `img` 是交给 AI 的图片尺寸，不是收到的帧的尺寸：macOS 被控端可能按缩小的尺寸采集。
     pub fn to_remote(
         &self,
         display: usize,

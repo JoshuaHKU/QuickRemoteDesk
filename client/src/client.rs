@@ -1,3 +1,44 @@
+//! The controller's side of a session: making the connection, logging in, and the shared pieces
+//! of video, audio and input.
+//!
+//! Making a connection, [`Client::start`]:
+//! - An IP or domain:port goes straight to the device: the encrypted LAN port first, then the
+//!   plaintext port, and the user is asked before going on in plaintext.
+//! - An ID goes to the ID server (`_start_inner`). Its answer is either a punched address
+//!   (`connect`: direct TCP, UDP, IPv6 and private candidates race, the relay is the fallback)
+//!   or an offer of a relay, which private candidates and IPv6 may still beat
+//!   (`qrd_candidates::choose_path`). A second TCP-only attempt starts when the first is slow
+//!   or fails.
+//! - `secure_connection` then agrees on the session key with the device whose key the ID server
+//!   signed. If that cannot be verified the stream stays unencrypted and
+//!   [`confirm_insecure_connection`] asks the user.
+//! - `qrd_pathfinder` measures and switches paths while the session runs.
+//!
+//! Logging in: the device sends `Hash`; [`handle_hash`] picks a password and answers with a
+//! proof bound to its challenge, never the password.
+//!
+//! Reconnecting: [`check_if_retry`] decides whether an error is worth another try,
+//! `Session::reconnect` (ui_session_interface.rs) starts a new round. What makes it quiet is
+//! kept in [`LoginConfigHandler`]: the session id, the password hash and a hand-over ticket.
+//!
+//! 控制端的会话：建立连接、登录，以及视频、音频、输入的公用部分。
+//!
+//! 建立连接，入口 [`Client::start`]：
+//! - IP 或 域名:端口 直接连设备：先试局域网加密端口，再试明文端口，明文连接会先询问用户。
+//! - ID 则问 ID 服务器（`_start_inner`）。答复要么是打洞地址（`connect`：直连 TCP、UDP、IPv6 和
+//!   内网候选同时尝试，都不通再走中继），要么是给出一个中继，此时内网候选和 IPv6 仍可抢先
+//!   （`qrd_candidates::choose_path`）。第一次尝试太慢或失败时，再加一次只用 TCP 的尝试。
+//! - 随后 `secure_connection` 与 ID 服务器签名担保了公钥的设备协商会话密钥。无法核实时连接不加
+//!   密，由 [`confirm_insecure_connection`] 询问用户。
+//! - 会话进行中由 `qrd_pathfinder` 测量并切换路径。
+//!
+//! 登录：设备发来 `Hash`，[`handle_hash`] 选定密码，回一个与其挑战绑定的证明，从不发送密码本
+//! 身。
+//!
+//! 重连：[`check_if_retry`] 判断某个错误是否值得再试，`Session::reconnect`
+//! （ui_session_interface.rs）发起新的一轮。能安静重连所需的会话号、密码散列和交接票据都存在
+//! [`LoginConfigHandler`] 里。
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::clipboard::clipboard_listener;
 use async_trait::async_trait;
@@ -96,20 +137,26 @@ pub mod screenshot;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);
-// Empirical restart reconnect grace window.
 /// b45: prefix of a `request_relay` error meaning the relay could not be
 /// reached (as opposed to the server refusing), so another relay may work.
+///
+/// `request_relay` 错误的前缀，表示中继本身连不上（不是服务器拒绝），可以换下一个中继。
 const RELAY_UNREACHABLE: &str = "relay unreachable";
 /// b50 (doc 17 §2.5): how long a relay may take to pair us with the peer
 /// (the peer's first frame arriving) before the next relay the server
 /// offered is tried. Only used while there is a next one; the last relay
 /// keeps the handshake's own `READ_TIMEOUT`.
 const RELAY_PAIR_TIMEOUT_MS: u64 = 30_000;
+// Empirical restart reconnect grace window.
 const RESTART_REMOTE_DEVICE_GRACE: Duration = Duration::from_secs(5 * 60);
 /// A hand-over ticket is good for 90 s on the host (qrd_handover::TICKET_SECS);
 /// stop sending it a little before that.
+///
+/// 交接票据在被控端有效 90 秒（qrd_handover::TICKET_SECS），这里稍早停止发送。
 const QRD_HANDOVER_KEEP: Duration = Duration::from_secs(85);
 /// `LoginRequest.qrd_caps` bit: we follow a moved session (doc 53).
+///
+/// `LoginRequest.qrd_caps` 的位：本端能跟随被移走的会话（文档 53）。
 pub const QRD_CAP_SESSION_RESUME: u32 = 1;
 pub const VIDEO_QUEUE_SIZE: usize = 120;
 const MAX_DECODE_FAIL_COUNTER: usize = 3;
@@ -388,6 +435,10 @@ impl Client {
         // no need to care about multiple rendezvous servers case, since it is acutally not used any more.
         // Shared state for UDP NAT test result
         if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
+            // Doc 60: normally done before our request goes out; else the TCP result is used.
+            if crate::qrd_nat::current() == crate::qrd_nat::Mapping::Unknown {
+                tokio::spawn(crate::qrd_nat::refresh());
+            }
             if let Ok((socket, addr)) = new_direct_udp_for(&rendezvous_server).await {
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
@@ -483,6 +534,12 @@ impl Client {
         res
     }
 
+    /// One attempt through the ID server: asks for the peer, sends a fresh account proof with
+    /// each try, and connects by punching or relay. `progress_tx` fires when the server has
+    /// answered, so that the second attempt no longer starts on its timer.
+    ///
+    /// 经 ID 服务器的一次尝试：查询对端，每次重试都带新的账号证明，再打洞或走中继。服务器一答复
+    /// 就触发 `progress_tx`，第二次尝试便不再按定时启动。
     async fn _start_inner(
         peer: String,
         key: String,
@@ -633,6 +690,13 @@ impl Client {
         }
         let udp_nat_port = udp.1.map(|x| *x.lock().unwrap()).unwrap_or(0);
         let punch_type = if udp_nat_port > 0 { "UDP" } else { "TCP" };
+        // Doc 60: a UDP punch depends on how our NAT treats UDP, not TCP.
+        let (my_nat_type, nat_type) = if udp_nat_port > 0 && !interface.is_force_relay() {
+            let t = crate::qrd_nat::for_udp(my_nat_type);
+            (t, NatType::from_i32(t).unwrap_or(nat_type))
+        } else {
+            (my_nat_type, nat_type)
+        };
         msg_out.set_punch_hole_request(PunchHoleRequest {
             id: peer.to_owned(),
             token: token.to_owned(),
@@ -644,10 +708,14 @@ impl Client {
             force_relay: interface.is_force_relay(),
             socket_addr_v6: ipv6.1.unwrap_or_default(),
             switch_code,
-            // LOCAL FORK: 服务端用它判断请求方与目标是否同一个地址簿账号，
-            // 是则在转发给被控端的 PunchHole 上置 same_account，被控端免密放行。
-            // 注意这和上面的 `token` 不是一回事 —— 那个是 Pro 的 access token，
-            // 开源服务端根本不读，带上它反而会触发做不到的 KeyExchange 握手。
+            // LOCAL FORK: from this the server tells whether the requester and the target are
+            // bound to the same account; if so it sets same_account on the PunchHole it
+            // forwards, and the target may skip the password. Not the same thing as `token`
+            // above: that one is the Pro access token, which the open-source server never reads
+            // and whose presence only triggers a KeyExchange handshake it cannot do.
+            // 服务端用它判断请求方与目标是否绑定同一账号，是则在转发给被控端的 PunchHole 上置
+            // same_account，被控端可以免密。注意这和上面的 `token` 不是一回事：那个是 Pro 的
+            // access token，开源服务端根本不读，带上它反而会触发做不到的 KeyExchange 握手。
             // Filled per attempt below.
             account_token: String::new(),
             // b45 (doc 17 §2.4): our relay round trips; the server picks by both ends.
@@ -976,6 +1044,7 @@ impl Client {
         let start = std::time::Instant::now();
         // QRD: a LAN address that could not be reached recently is not
         // tried again; go to the relay straight away.
+        // 最近连不上的局域网地址不再尝试，直接走中继。
         let lan_key = crate::qrd_candidates::lan_direct_key(peer_id, &peer);
         let skip_lan = is_local
             && !relay_server.is_empty()
@@ -1046,7 +1115,12 @@ impl Client {
         }
         // Run all connection attempts concurrently, return the first successful one
         let (mut conn, mut kcp, mut typ, mut first_addr) = if skip_lan {
-            (Err(anyhow!("LAN address unreachable recently")), None, "", None)
+            (
+                Err(anyhow!("LAN address unreachable recently")),
+                None,
+                "",
+                None,
+            )
         } else {
             match select_ok(connect_futures).await {
                 Ok(conn) => (Ok(conn.0 .0), conn.0 .1, conn.0 .2, conn.0 .3),
@@ -1070,7 +1144,9 @@ impl Client {
                 let alts = crate::qrd_relay_probe::take_alts(peer_id);
                 #[cfg(target_os = "ios")]
                 let alts: Vec<String> = Vec::new();
-                let mut tries = std::iter::once(relay_server.to_owned()).chain(alts).peekable();
+                let mut tries = std::iter::once(relay_server.to_owned())
+                    .chain(alts)
+                    .peekable();
                 let mut res = Err(anyhow!("no relay"));
                 // b50: the relay given up on last, reported with the next
                 // request (server alarm 2016).
@@ -1165,6 +1241,16 @@ impl Client {
 
     /// [`Self::secure_connection`]; `first`: the peer's first frame, if the
     /// caller has already read it from `conn`.
+    ///
+    /// The controller's half of the handshake. Returns the peer's key as signed by the ID
+    /// server, or `None` without a valid one. Success does *not* mean encrypted: a peer that
+    /// signs with another key, or an answer that makes no sense, leaves the stream in plaintext
+    /// (upstream behaviour). The caller must look at `Stream::is_secured` and ask the user, see
+    /// [`confirm_insecure_connection`].
+    ///
+    /// 握手的控制端一半。返回由 ID 服务器签名的对端公钥，没有有效签名则为 `None`。返回成功**不
+    /// 等于**已加密：对端用别的密钥签名，或应答不合规时，连接保持明文（上游行为）。调用者必须查
+    /// 看 `Stream::is_secured` 并询问用户，见 [`confirm_insecure_connection`]。
     async fn secure_connection_with(
         peer_id: &str,
         signed_id_pk: Vec<u8>,
@@ -1292,7 +1378,9 @@ impl Client {
                 relay_server: relay_server.clone(),
                 secure,
                 switch_code: switch_code.to_owned(),
-                // 见上：打洞失败改走中继时，同组判定同样要成立
+                // As above: the same-account decision must also hold when punching failed and
+                // the relay is used.
+                // 见上：打洞失败改走中继时，同账号判定同样要成立。
                 account_token: crate::hbbs_http::qrd_auth::rdv_credential(peer),
                 // Doc 29 (29c): from b48 the key goes with this request too,
                 // so the server can later refuse ones without it.
@@ -2297,6 +2385,9 @@ pub struct LoginConfigHandler {
     restart_remote_device_at: Option<Instant>,
     /// 1.0 b63 (doc 52): the hand-over ticket a macOS host gave us when a login
     /// ended its login-window side, and when; sent with the reconnect's login.
+    ///
+    /// macOS 被控端因有人登录而换进程时给的交接票据及收到的时间，随重连的登录一起发出，登录成功
+    /// 即清掉。
     pub qrd_handover: Option<(Vec<u8>, Instant)>,
     /// legacy 1.8 (FileVault restart): "" | "pending" | "accepted" | "failed:<code>",
     /// polled by the restart dialog.
@@ -2350,6 +2441,8 @@ pub struct LoginConfigHandler {
     pub record_permission: bool,
     /// Doc 30 (b50): this round came up over the encrypted LAN port: the
     /// device's key, its pin state and H(handshake) for the login proof.
+    ///
+    /// 本轮走的是局域网加密端口：设备公钥、它的绑定状态，以及登录证明要用的握手散列。
     pub qrd_lan: Option<crate::qrd_lan::LanSession>,
 }
 
@@ -3381,6 +3474,7 @@ impl LoginConfigHandler {
             hwid,
             avatar,
             video_ack_required: self.video_ack_enabled(),
+            // Shown as the controller's device name in the target's connection window.
             // 被控端提示窗显示“对方设备名称”。
             qrd_device_name: {
                 let n = crate::common::qrd_device_name();
@@ -3405,6 +3499,9 @@ impl LoginConfigHandler {
         // same-account target our registered key; prove we hold it by signing
         // the target's login challenge. Sent on every login attempt (it reveals
         // nothing secret); a target that was not told our key ignores it.
+        // 我方证明里写明了本设备（p2），服务端据此把登记的公钥告诉同账号的目标；这里对目标的登
+        // 录挑战签名，证明私钥确实在本机。每次登录都带上，不泄露任何秘密；目标没有收到我方公钥
+        // 时会忽略它。
         if crate::hbbs_http::qrd_auth::proofs_name_this_device() && !self.hash.challenge.is_empty()
         {
             let kp = Config::get_key_pair();
@@ -4222,6 +4319,11 @@ pub fn handle_login_error(
     }
 }
 
+/// Asks `--server` whether it really received this switch-sides code from `id`, and uses it up.
+/// Any doubt means no: such a code opens a session without asking.
+///
+/// 向 `--server` 核实它确实从 `id` 收到过这个切换控制方向的代码，并用掉它。有任何疑问都判“否”，
+/// 因为凭这个代码打开会话时不会再询问。
 #[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn consume_local_switch_sides_uuid(id: &str, uuid: &Uuid) -> bool {
@@ -4280,6 +4382,8 @@ pub async fn handle_hash(
                     // Doc 43 FL-03: only a link made by somebody else (or one
                     // that took over 10 s) carries such a code. Those are opened
                     // without asking, so do not go on to log in.
+                    // 只有别人伪造的链接（或已超过 10 秒的）才会带着无效代码。这类会话打开时不
+                    // 询问，所以不再继续登录。
                     log::warn!("Refused an untrusted switch_uuid");
                     interface.msgbox("error", "Connection Error", "Connection not allowed", "");
                     return;
@@ -4393,6 +4497,9 @@ pub async fn handle_hash(
 /// The login proof from h1: sha256(h1 ‖ challenge), or on the encrypted LAN
 /// port when the peer asks for it, the proof bound to the handshake
 /// (doc 30 §2.2 E2).
+///
+/// 由 h1 算登录证明：sha256(h1 ‖ 挑战)；走局域网加密端口且对端要求时，改用与握手绑定的证明（文
+/// 档 30 §2.2 E2）。
 fn qrd_h2(lc: &LoginConfigHandler, h1: &[u8], hash: &Hash) -> Vec<u8> {
     if let (Some(lan), true) = (lc.qrd_lan.as_ref(), hash.qrd_lan_bind) {
         return crate::qrd_lan::bound_h2(h1, hash.challenge.as_bytes(), &lan.bind).to_vec();
@@ -4403,6 +4510,10 @@ fn qrd_h2(lc: &LoginConfigHandler, h1: &[u8], hash: &Hash) -> Vec<u8> {
     hasher.finalize()[..].into()
 }
 
+/// Uses the password hash kept in the personal address book, only while the book on disk
+/// belongs to the account signed in now.
+///
+/// 使用个人地址簿里保存的密码散列；仅当磁盘上的地址簿属于当前登录的账号时才用。
 #[inline]
 fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, password: &mut Vec<u8>) {
     let access_token = LocalConfig::get_option("access_token");
@@ -4461,6 +4572,10 @@ async fn send_login(
 /// `--server` only when it starts, while `--server` follows the root service --
 /// and a stale key turns every same-account login into a password prompt. So
 /// ask `--server` to sign; keep our own signature when it does not answer.
+///
+/// 同账号签名必须用 ID 服务器登记的本设备密钥，也就是 `--server` 的密钥（由它登记）。本进程的副
+/// 本可能过期：macOS 的主窗口只在启动时从 `--server` 同步配置，而 `--server` 跟随 root 服务；用
+/// 过期密钥会让每次同账号登录都变成要密码。所以请 `--server` 来签，它没有回应时才用自己的签名。
 async fn qrd_same_sig_from_server(msg: &mut Message, challenge: &str) {
     let Some(message::Union::LoginRequest(lr)) = msg.union.as_mut() else {
         return;
@@ -4634,7 +4749,12 @@ pub trait Interface: Send + Clone + 'static + Sized {
             if let Some(addr) = crate::qrd_lan::offer_for(&self.get_id()) {
                 log::info!("qrd_lan: connection by ID failed ({err}); offering {addr}");
                 let why = err.replace(['{', '}'], "");
-                self.msgbox("qrd-lan-offer", title, &format!("qrd_lan_offer_text {{{why}}}"), &addr);
+                self.msgbox(
+                    "qrd-lan-offer",
+                    title,
+                    &format!("qrd_lan_offer_text {{{why}}}"),
+                    &addr,
+                );
                 return;
             }
         }
@@ -4700,13 +4820,20 @@ pub enum Data {
 }
 
 /// QRD (doc 29c C-1, decision 2): why a session has no end-to-end encryption.
+///
+/// 会话为什么没有端到端加密。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QrdInsecure {
     /// Connected by IP or domain:port, without the server: never encrypted.
+    ///
+    /// 用 IP 或 域名:端口 直连，不经服务器，从不加密。
     DirectIp,
     /// Through the server with its key set, but the peer's key could not be
     /// verified (no signed key from the server, a bad signature, or a peer
     /// that signed with another key): a man-in-the-middle is possible.
+    ///
+    /// 经服务器连接且设了服务器公钥，但无法核实对端公钥（服务器没给签名、签名不对，或对端用了别
+    /// 的密钥）：可能存在中间人。
     Unverified,
 }
 
@@ -4736,6 +4863,9 @@ static QRD_UNVERIFIED_COUNT: std::sync::atomic::AtomicUsize =
 /// Ask whether to go on without end-to-end encryption. The Flutter dialog's
 /// default (Enter, Esc, closing it) is "Disconnect"; "Continue" is the
 /// outlined secondary button.
+///
+/// 询问是否在没有端到端加密的情况下继续。对话框的默认动作（回车、Esc、关闭）是“断开”。会话被关
+/// 闭或通道断开也按“不继续”处理。
 pub async fn confirm_insecure_connection(
     interface: &impl Interface,
     receiver: &mut UnboundedReceiver<Data>,
@@ -4780,9 +4910,6 @@ pub async fn confirm_insecure_connection(
     go_on
 }
 
-/// QRD (doc 29c C-3): connecting through a server needs its key; without one
-/// there is no way to verify the peer and the connection would be plaintext.
-/// Direct IP connections never reach the server and are not affected.
 /// Error key shown when a direct IP (or host:port) connection gets no answer.
 pub const QRD_DIRECT_UNREACHABLE: &str = "qrd_direct_ip_unreachable";
 
@@ -4800,6 +4927,8 @@ pub fn qrd_direct_unreachable(addr: &str, e: impl std::fmt::Display) -> hbb_comm
 pub const QRD_LAN_UNREACHABLE: &str = "qrd_lan_unreachable";
 /// Doc 30 (b50): the device presented another key than the one pinned for
 /// its ID; `{id}` follows.
+///
+/// 设备出示的公钥与该 ID 已绑定的不同；后面跟 `{id}`。
 pub const QRD_LAN_KEY_CHANGED: &str = "qrd_lan_key_changed";
 
 pub fn qrd_lan_unreachable(addr: &str, e: impl std::fmt::Display) -> hbb_common::anyhow::Error {
@@ -4810,6 +4939,9 @@ pub fn qrd_lan_unreachable(addr: &str, e: impl std::fmt::Display) -> hbb_common:
 /// Doc 30 (b50) TOFU: a LAN device seen for the first time is used only
 /// after the user compared its fingerprint (default: disconnect); a known
 /// one is refreshed. True to go on.
+///
+/// 首次见到的局域网设备，要用户比对指纹后才使用（默认断开），认可后记下它的公钥；已知设备只刷新
+/// 记录；公钥变了一律拒绝。返回真才继续。
 pub async fn confirm_lan_device(
     interface: &impl Interface,
     receiver: &mut UnboundedReceiver<Data>,
@@ -4854,11 +4986,21 @@ pub async fn confirm_lan_device(
     log::info!(
         "qrd_lan: device {} {}",
         lan.id,
-        if go_on { "pinned" } else { "not trusted, disconnected" }
+        if go_on {
+            "pinned"
+        } else {
+            "not trusted, disconnected"
+        }
     );
     go_on
 }
 
+/// QRD (doc 29c C-3): connecting through a server needs its key; without one there is no way to
+/// verify the peer and the connection would be plaintext. Direct IP connections never reach the
+/// server and are not affected.
+///
+/// 经服务器连接必须有服务器公钥，否则无法核实对端，连接会是明文。直连 IP 不经过服务器，不受影
+/// 响。
 pub fn qrd_server_key_missing(direct_ip: bool, key: &str) -> bool {
     !direct_ip && key.trim().is_empty()
 }
@@ -5227,13 +5369,18 @@ pub mod peer_online {
         msg_out.set_list_peers_request(ListPeersRequest {
             id: Config::get_id(),
             licence_key: Config::get_option("key"),
-            // When signed in, the server narrows the answer to this account's
-            // devices; when not, it returns everything as before.
-            // 必须走 LocalConfig：登录是用 LocalConfig::set_option 写的
-            // (hbbs_http/account.rs)，落在 <APP_NAME>_local.toml；
-            // Config::get_option 读的是 <APP_NAME>2.toml，是另一个文件。
-            // 读错存储的后果是这里永远拿到空串，设备从来没绑定过账号，
-            // 分组过滤形同虚设(服务端日志里一直是 "N peers (all)")。
+            // When signed in, the server narrows the answer to this account's devices; when
+            // not, it returns everything as before, unless it asks for a login.
+            // The credential must be read from LocalConfig: signing in writes it with
+            // LocalConfig::set_option (hbbs_http/account.rs), to <APP_NAME>_local.toml, while
+            // Config::get_option reads <APP_NAME>2.toml, another file. Reading the wrong one
+            // always gives an empty string: the device never counts as bound to an account and
+            // the grouping silently does nothing.
+            // 登录后服务端只返回本账号的设备；未登录时照旧全部返回，除非它要求登录。
+            // 凭据必须从 LocalConfig 读：登录是用 LocalConfig::set_option 写的
+            // （hbbs_http/account.rs），落在 <APP_NAME>_local.toml；Config::get_option 读的是
+            // <APP_NAME>2.toml，是另一个文件。读错的后果是永远拿到空串，设备从来不算绑定过账
+            // 号，分组过滤形同虚设。
             account_token: crate::hbbs_http::qrd_auth::rdv_credential(
                 crate::hbbs_http::qrd_auth::LIST_TARGET,
             ),
@@ -5445,7 +5592,10 @@ mod qrd_udp_uat_tests {
         let e = qrd_direct_unreachable("192.168.1.9:21118", "Failed to connect");
         let text = e.to_string();
         assert_eq!(text, "qrd_direct_ip_unreachable {192.168.1.9:21118}");
-        assert!(!text.starts_with("Failed"), "must not get the generic 'Please try later'");
+        assert!(
+            !text.starts_with("Failed"),
+            "must not get the generic 'Please try later'"
+        );
         assert!(!check_if_retry("error", title, &text, false));
         assert!(!check_if_retry("error", title, &text, true));
         assert!(check_if_retry("error", title, "Timeout", false));
@@ -5556,7 +5706,6 @@ async fn udp_nat_connect(
     Ok((res.1, Some(res.0), typ))
 }
 
-/// QRDesk: this machine's main display as logical points plus backing scale,
 /// legacy 1.6.0: placement from a fresh `qrd-second-screen` peer option.
 pub fn qrd_second_screen_request(v: &str) -> Option<i32> {
     let mut it = v.split('|');
@@ -5573,7 +5722,8 @@ pub fn qrd_second_screen_request(v: &str) -> Option<i32> {
     }
 }
 
-/// sent in `LoginRequest.qrd_client_display`.
+/// QRDesk: this machine's main display as logical points plus backing scale, sent in
+/// `LoginRequest.qrd_client_display`.
 #[cfg(target_os = "macos")]
 fn qrd_client_display_info() -> Option<ClientDisplayInfo> {
     let d = scrap::Display::primary().ok()?;
@@ -5596,6 +5746,9 @@ fn qrd_client_display_info() -> Option<ClientDisplayInfo> {
         },
     };
     unsafe {
+        // SAFETY: plain Win32 queries. The only pointers are to locals that outlive the calls;
+        // MONITORINFO is plain data, valid when zeroed, and cbSize is set as the API requires;
+        // `mon` was checked for null.
         let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         if mon.is_null() {
             return None;

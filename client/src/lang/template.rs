@@ -1339,9 +1339,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", ""),
         ("qrd_cm_send_message", ""),
         ("qrd_cm_show_window", ""),
-        ("qrd_cm_grant_refused", ""),
         ("Sharing was stopped manually on the remote device", ""),
         ("Remote terminal is not supported by the remote side", ""),
         ("Updated successfully!", ""),
+        ("qrd_port_map", ""),
+        ("qrd_port_map_tip", ""),
+        ("qrd_udp_ports", ""),
+        ("qrd_udp_ports_tip", ""),
+        ("qrd_udp_ports_bad", ""),
     ].iter().cloned().collect();
 }

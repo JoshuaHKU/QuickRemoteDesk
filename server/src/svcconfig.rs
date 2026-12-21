@@ -16,6 +16,11 @@
 //! service restarts; the console offers "save and restart" (L3, at most once
 //! in 10 minutes). If the service then fails to come up three times in a
 //! row, the settings changed before that restart are put back.
+//!
+//! 在管理台修改服务设置。优先级从高到低：服务文件与命令行（锁定，只读显示）、
+//! 管理台设置、`data/.env`、内置默认值。
+//! 会降低安全性的开关，在这里只能设成严格值。修改在重启后生效；如果重启后连续
+//! 三次起不来，自动撤回上次重启前改动的设置。
 
 use hbb_common::{log, tokio};
 use serde_json::{json, Value};
@@ -38,7 +43,10 @@ pub enum Policy {
 pub enum Type {
     /// Y or N.
     YesNo,
-    Int { min: i64, max: i64 },
+    Int {
+        min: i64,
+        max: i64,
+    },
     Text,
 }
 
@@ -52,31 +60,142 @@ pub struct Key {
     pub policy: Policy,
 }
 
-const fn k(name: &'static str, group: &'static str, typ: Type, default: &'static str, policy: Policy) -> Key {
-    Key { name, group, typ, default, policy }
+const fn k(
+    name: &'static str,
+    group: &'static str,
+    typ: Type,
+    default: &'static str,
+    policy: Policy,
+) -> Key {
+    Key {
+        name,
+        group,
+        typ,
+        default,
+        policy,
+    }
 }
 
 /// The console's settings (doc 33 §6.8).
 pub const KEYS: &[Key] = &[
-    k("QRD_RELAY_REQUIRE_KEY", "conn", Type::YesNo, "N", Policy::StrictOnly("Y")),
-    k("QRD_SIGNAL_MAX_CONN", "conn", Type::Int { min: 64, max: 1_000_000 }, "8192", Policy::Edit),
-    k("QRD_SIGNAL_CONN_PER_MIN", "conn", Type::Int { min: 10, max: 100_000 }, "240", Policy::Edit),
-    k("QRD_HTTP_MAX_CONN", "conn", Type::Int { min: 64, max: 100_000 }, "2048", Policy::Edit),
+    k(
+        "QRD_RELAY_REQUIRE_KEY",
+        "conn",
+        Type::YesNo,
+        "N",
+        Policy::StrictOnly("Y"),
+    ),
+    k(
+        "QRD_SIGNAL_MAX_CONN",
+        "conn",
+        Type::Int {
+            min: 64,
+            max: 1_000_000,
+        },
+        "8192",
+        Policy::Edit,
+    ),
+    k(
+        "QRD_SIGNAL_CONN_PER_MIN",
+        "conn",
+        Type::Int {
+            min: 10,
+            max: 100_000,
+        },
+        "240",
+        Policy::Edit,
+    ),
+    k(
+        "QRD_HTTP_MAX_CONN",
+        "conn",
+        Type::Int {
+            min: 64,
+            max: 100_000,
+        },
+        "2048",
+        Policy::Edit,
+    ),
     k("QRD_IPV6_PUNCH", "conn", Type::YesNo, "Y", Policy::Edit),
     k("QRD_HEARTBEAT", "conn", Type::YesNo, "Y", Policy::Edit),
-    k("QRD_SIG_NONCE", "security", Type::YesNo, "Y", Policy::StrictOnly("Y")),
-    k("QRD_RDV_ONLY", "security", Type::YesNo, "Y", Policy::StrictOnly("Y")),
-    k("QRD_RDV_RAW", "security", Type::YesNo, "N", Policy::StrictOnly("N")),
-    k("QRD_RDV_P1", "security", Type::YesNo, "N", Policy::StrictOnly("N")),
-    k("QRD_LISTPEERS_TOKEN", "security", Type::YesNo, "Y", Policy::StrictOnly("Y")),
-    k("QRD_LOGIN_PLAIN", "security", Type::Text, "N", Policy::ReadOnly),
-    k("QRD_PLAIN_API", "security", Type::Text, "off", Policy::ReadOnly),
-    k("QRD_RUNTIME_CONSOLE", "security", Type::Text, "N", Policy::ReadOnly),
-    k("QRD_CLUSTER_PUBLIC_CA", "security", Type::Text, "N", Policy::ReadOnly),
-    k("QRD_ADMIN_WEB_ALLOW", "security", Type::Text, "", Policy::ReadOnly),
+    k(
+        "QRD_SIG_NONCE",
+        "security",
+        Type::YesNo,
+        "Y",
+        Policy::StrictOnly("Y"),
+    ),
+    k(
+        "QRD_RDV_ONLY",
+        "security",
+        Type::YesNo,
+        "Y",
+        Policy::StrictOnly("Y"),
+    ),
+    k(
+        "QRD_RDV_RAW",
+        "security",
+        Type::YesNo,
+        "N",
+        Policy::StrictOnly("N"),
+    ),
+    k(
+        "QRD_RDV_P1",
+        "security",
+        Type::YesNo,
+        "N",
+        Policy::StrictOnly("N"),
+    ),
+    k(
+        "QRD_LISTPEERS_TOKEN",
+        "security",
+        Type::YesNo,
+        "Y",
+        Policy::StrictOnly("Y"),
+    ),
+    k(
+        "QRD_LOGIN_PLAIN",
+        "security",
+        Type::Text,
+        "N",
+        Policy::ReadOnly,
+    ),
+    k(
+        "QRD_PLAIN_API",
+        "security",
+        Type::Text,
+        "off",
+        Policy::ReadOnly,
+    ),
+    k(
+        "QRD_RUNTIME_CONSOLE",
+        "security",
+        Type::Text,
+        "N",
+        Policy::ReadOnly,
+    ),
+    k(
+        "QRD_CLUSTER_PUBLIC_CA",
+        "security",
+        Type::Text,
+        "N",
+        Policy::ReadOnly,
+    ),
+    k(
+        "QRD_ADMIN_WEB_ALLOW",
+        "security",
+        Type::Text,
+        "",
+        Policy::ReadOnly,
+    ),
     k("QRD_UPDATE", "features", Type::YesNo, "Y", Policy::Edit),
     k("QRD_TLS_PINNED", "features", Type::YesNo, "Y", Policy::Edit),
-    k("AUDIT_RETENTION_DAYS", "records", Type::Int { min: 30, max: 3650 }, "180", Policy::Edit),
+    k(
+        "AUDIT_RETENTION_DAYS",
+        "records",
+        Type::Int { min: 30, max: 3650 },
+        "180",
+        Policy::Edit,
+    ),
 ];
 
 pub fn key(name: &str) -> Option<&'static Key> {
@@ -156,7 +275,13 @@ pub fn note_service(name: &str) {
 
 fn db_path() -> PathBuf {
     let url = crate::peer::db_url();
-    PathBuf::from(url.trim_start_matches("sqlite://").split('?').next().unwrap_or("").to_owned())
+    PathBuf::from(
+        url.trim_start_matches("sqlite://")
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .to_owned(),
+    )
 }
 
 /// End of `init_args` (still one thread): applies the console's settings
@@ -167,7 +292,10 @@ pub fn apply_at_startup() {
     if !path.is_file() {
         return;
     }
-    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             log::error!("console settings not applied: {e}");
@@ -214,15 +342,21 @@ async fn connect(path: &std::path::Path) -> Result<sqlx::SqliteConnection, sqlx:
 
 async fn read_rows(path: &std::path::Path) -> Result<Vec<(String, String)>, sqlx::Error> {
     let mut c = connect(path).await?;
-    let rows: Vec<(String, String)> = sqlx::query_as("select key, value from qrd_config where key not like '@%'")
-        .fetch_all(&mut c)
-        .await?;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("select key, value from qrd_config where key not like '@%'")
+            .fetch_all(&mut c)
+            .await?;
     Ok(rows)
 }
 
 /// A start-up after a console restart: count it; on the third failed one,
 /// put back the values the restart brought in.
-async fn check_marker(path: &std::path::Path, m: &std::path::Path) -> Vec<(String, Option<String>)> {
+///
+/// 管理台重启后的启动计数；第三次失败时退回重启前的设置。
+async fn check_marker(
+    path: &std::path::Path,
+    m: &std::path::Path,
+) -> Vec<(String, Option<String>)> {
     let Ok(raw) = std::fs::read(m) else {
         return Vec::new();
     };
@@ -237,7 +371,12 @@ async fn check_marker(path: &std::path::Path, m: &std::path::Path) -> Vec<(Strin
         .as_array()
         .map(|a| {
             a.iter()
-                .filter_map(|r| Some((r["key"].as_str()?.to_owned(), r["prev"].as_str().map(str::to_owned))))
+                .filter_map(|r| {
+                    Some((
+                        r["key"].as_str()?.to_owned(),
+                        r["prev"].as_str().map(str::to_owned),
+                    ))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -263,7 +402,9 @@ async fn check_marker(path: &std::path::Path, m: &std::path::Path) -> Vec<(Strin
 }
 
 fn marker_path() -> PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(MARKER)
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(MARKER)
 }
 
 /// After [`GOOD_AFTER_SECS`] of running: this start-up was good.
@@ -276,10 +417,15 @@ pub fn spawn_good_start() {
 
 /// Settings put back at this start-up (for the alarm).
 pub fn reverted() -> Vec<(String, Option<String>)> {
-    ORIGIN.read().map(|o| o.reverted.clone()).unwrap_or_default()
+    ORIGIN
+        .read()
+        .map(|o| o.reverted.clone())
+        .unwrap_or_default()
 }
 
 /// Checks a value for `k` as the console would store it (Y/N normalised).
+///
+/// 核对取值；只读项和会放松安全的取值一律拒绝。
 pub fn validate(k: &Key, value: &str) -> Result<String, &'static str> {
     let v = value.trim();
     let v = match k.typ {
@@ -321,9 +467,18 @@ pub async fn save(
                 }
                 plan.push((k.name, None));
             }
-            Value::String(s) => plan.push((k.name, Some(validate(k, s).map_err(|e| (k.name.to_owned(), e))?))),
-            Value::Number(n) => plan.push((k.name, Some(validate(k, &n.to_string()).map_err(|e| (k.name.to_owned(), e))?))),
-            Value::Bool(b) => plan.push((k.name, Some(validate(k, if *b { "Y" } else { "N" }).map_err(|e| (k.name.to_owned(), e))?))),
+            Value::String(s) => plan.push((
+                k.name,
+                Some(validate(k, s).map_err(|e| (k.name.to_owned(), e))?),
+            )),
+            Value::Number(n) => plan.push((
+                k.name,
+                Some(validate(k, &n.to_string()).map_err(|e| (k.name.to_owned(), e))?),
+            )),
+            Value::Bool(b) => plan.push((
+                k.name,
+                Some(validate(k, if *b { "Y" } else { "N" }).map_err(|e| (k.name.to_owned(), e))?),
+            )),
             _ => return Err((k.name.to_owned(), "bad_value")),
         }
     }
@@ -452,6 +607,8 @@ pub async fn view(db: &crate::database::Database) -> Value {
 /// the last one, notes the settings changed since this process started (so
 /// a start-up that keeps failing puts them back), then exits after the
 /// reply; systemd (`Restart=always`) starts the service again.
+///
+/// “保存并重启”有最短间隔；先记下本次改了哪些设置，起不来时好自动撤回。
 pub async fn restart(db: &crate::database::Database, by: &str) -> Result<(), &'static str> {
     let saved = rows(db).await;
     if let Some((_, _, at)) = saved.get(RESTART_ROW) {
@@ -522,7 +679,10 @@ mod tests {
         assert_eq!(validate(k, "n"), Ok("N".to_owned()));
         let k = key("QRD_LOGIN_PLAIN").unwrap();
         assert_eq!(validate(k, "N"), Err("read_only"));
-        assert!(key("QRD_ADMIN_WEB").is_none(), "the console's own switch is not settable");
+        assert!(
+            key("QRD_ADMIN_WEB").is_none(),
+            "the console's own switch is not settable"
+        );
     }
 
     #[tokio::test]
@@ -552,7 +712,10 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert!(!marker.exists());
         let rows = read_rows(&db).await.unwrap();
-        assert_eq!(rows, vec![("QRD_SIGNAL_MAX_CONN".to_owned(), "8000".to_owned())]);
+        assert_eq!(
+            rows,
+            vec![("QRD_SIGNAL_MAX_CONN".to_owned(), "8000".to_owned())]
+        );
         // No marker: nothing happens.
         assert!(check_marker(&db, &marker).await.is_empty());
     }

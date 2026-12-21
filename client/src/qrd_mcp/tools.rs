@@ -1,4 +1,7 @@
 //! The tools: their description for the AI and the checks on their arguments (doc 38 B.4).
+//!
+//! 工具清单：给 AI 看的说明，以及参数检查。参数一律来自 AI，不可信，检查通过才变成
+//! `Call`。
 
 use super::Fail;
 use serde_json::{json, Map, Value};
@@ -96,6 +99,8 @@ pub enum Call {
 
 /// Reads arguments, remembering which ones exist so that a misspelt one is an error and not
 /// silently ignored.
+///
+/// 读取参数并记下有哪些：写错名字的参数报错，而不是悄悄忽略。
 struct Args<'a> {
     map: &'a Map<String, Value>,
     known: Vec<&'static str>,
@@ -225,6 +230,8 @@ impl<'a> Args<'a> {
 }
 
 /// `None` when there is no such tool.
+///
+/// 把一次工具调用变成检查过的 `Call`；没有这个工具时返回 `None`。
 pub fn parse(name: &str, args: &Value) -> Option<Result<Call, Fail>> {
     let empty = Map::new();
     let map = match args {
@@ -404,10 +411,14 @@ pub fn list() -> Value {
     };
     json!([
         tool("list_sessions",
-            "Lists the remote desktop sessions that the user has open in QRDesk. This cannot open a connection: if the list is empty, ask the user to connect to the computer in QRDesk first.",
+            "Lists the remote desktop sessions that the user has open in QRDesk. This cannot open \
+                a connection: if the list is empty, ask the user to connect to the computer in \
+                QRDesk first.",
             json!({}), &[], true),
         tool("attach_session",
-            "Asks the user to let you operate a session. Waits up to 25 seconds; on approval_pending call it again, which keeps waiting for the same question. Everything else needs this first. Call detach_session when done.",
+            "Asks the user to let you operate a session. Waits up to 25 seconds; on \
+                approval_pending call it again, which keeps waiting for the same question. \
+                Everything else needs this first. Call detach_session when done.",
             json!({"session": session}), &["session"], false),
         tool("detach_session", "Stops operating a session. The connection stays open for the user.",
             json!({"session": session}), &["session"], false),
@@ -415,7 +426,9 @@ pub fn list() -> Value {
             "State of a session, its displays, permissions, and the age of the last picture.",
             json!({"session": session}), &["session"], true),
         tool("screenshot",
-            "The current picture of a remote display, with the frame_id that mouse tools need. A high age_ms is normal: the remote computer sends no new pictures while nothing on its screen changes, so do not retry with `fresh` because of it.",
+            "The current picture of a remote display, with the frame_id that mouse tools need. A \
+                high age_ms is normal: the remote computer sends no new pictures while nothing on \
+                its screen changes, so do not retry with `fresh` because of it.",
             json!({"session": session, "display": display,
                 "max_width": {"type": "integer", "minimum": 320, "maximum": 3840, "default": 1280},
                 "format": {"type": "string", "enum": ["jpeg", "png"], "default": "jpeg"},
@@ -424,7 +437,8 @@ pub fn list() -> Value {
                     "description": "Makes the remote computer send a new picture. Only to check that the picture is not stuck; at most once in 5 seconds."}}),
             &["session"], true),
         tool("wait_for_screen_change",
-            "Waits until the picture of a display differs from your last screenshot of it, for example after a click that opens a program. Answers changed=false after timeout_ms.",
+            "Waits until the picture of a display differs from your last screenshot of it, for \
+                example after a click that opens a program. Answers changed=false after timeout_ms.",
             json!({"session": session, "display": display,
                 "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 20000, "default": 10000},
                 "threshold": {"type": "number", "minimum": 0.0005, "maximum": 1, "default": 0.002,
@@ -451,11 +465,17 @@ pub fn list() -> Value {
                     "description": "Steps down."}}),
             &["session", "frame_id", "x", "y"], false),
         tool("key_press",
-            "Presses a key or a key combination. `key` is one character or one of enter, tab, escape, backspace, delete, space, up, down, left, right, home, end, page_up, page_down, insert, f1 to f12.",
+            "Presses a key or a key combination. `key` is one character or one of enter, tab, \
+                escape, backspace, delete, space, up, down, left, right, home, end, page_up, \
+                page_down, insert, f1 to f12.",
             json!({"session": session, "key": {"type": "string"}, "modifiers": modifiers}),
             &["session", "key"], false),
         tool("type_text",
-            "Types text where the remote keyboard focus is. Never use it for passwords: ask the user to enter them. On a Linux computer `auto` is subject to the input method that is switched on there (with a Chinese one, letters become candidates): use `paste` then. `paste` replaces the remote clipboard, as does `auto` for text that is not plain ASCII on Linux; the answer says so in clipboard_replaced.",
+            "Types text where the remote keyboard focus is. Never use it for passwords: ask the \
+                user to enter them. On a Linux computer `auto` is subject to the input method that \
+                is switched on there (with a Chinese one, letters become candidates): use `paste` \
+                then. `paste` replaces the remote clipboard, as does `auto` for text that is not \
+                plain ASCII on Linux; the answer says so in clipboard_replaced.",
             json!({"session": session, "text": {"type": "string", "maxLength": MAX_TEXT},
                 "mode": {"type": "string", "enum": ["auto", "paste"], "default": "auto"}}),
             &["session", "text"], false),

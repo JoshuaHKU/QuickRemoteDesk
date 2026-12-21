@@ -7,6 +7,12 @@
 //! A change is temporary (not written to monitors.xml). The layout from before the first change
 //! is kept and put back when the last controller has gone, unless somebody changed the modes at
 //! the machine meanwhile.
+//!
+//! 经 `org.gnome.Mutter.DisplayConfig` 读取和设置真实显示器的分辨率；xrandr 只对着 Xwayland，
+//! 改不了真实显示器。
+//!
+//! 修改是临时的，不写入 monitors.xml。第一次修改前的布局会记下来，最后一个控制端离开时恢复；
+//! 期间有人在机器上改过，就不恢复。
 
 use super::{
     display::clear_wayland_displays_cache,
@@ -169,6 +175,8 @@ impl State {
 
     /// The layout with `w` x `h` on the monitor at `connector`: everything right of it and below
     /// it moves along.
+    ///
+    /// 只换一个显示器的分辨率时的新布局：它右边和下边的显示器跟着移动。
     fn with_mode(&self, connector: &str, w: i32, h: i32) -> ResultType<Vec<Place>> {
         let i = self
             .index_of(connector)
@@ -224,6 +232,8 @@ impl State {
 
     /// Temporary (method 1): monitors.xml stays as it is, and the desktop does not ask whether
     /// to keep the change.
+    ///
+    /// 只临时生效：不写入 monitors.xml，桌面也不会弹出“是否保留更改”。
     fn apply(&self, conn: &SyncConnection, layout: &[Place]) -> ResultType<()> {
         let config: Vec<_> = layout
             .iter()
@@ -329,6 +339,9 @@ pub(super) fn set_pending(connector: &str, w: usize, h: usize) {
 
 /// Set the mode asked for, if any, and wait until it is there. After a failure capture goes on
 /// with the mode the monitor has.
+///
+/// 设置等待中的分辨率并等它生效。先让指针读取放开显示器，否则旧版 Mutter 可能崩溃。失败时
+/// 继续用原来的分辨率采集。
 pub(super) fn apply_pending() {
     let mut modes = MODES.lock().unwrap();
     let Some((connector, w, h)) = modes.pending.take() else {
@@ -343,6 +356,8 @@ pub(super) fn apply_pending() {
 }
 
 /// Sets the mode and, on the first change, keeps the layout from before it.
+///
+/// 第一次修改时保存修改前的布局，供 `restore` 恢复。
 fn change(modes: &mut Modes, connector: &str, w: i32, h: i32) -> ResultType<()> {
     let conn = SyncConnection::new_session()?;
     let before = state(&conn)?;
@@ -370,6 +385,8 @@ fn change(modes: &mut Modes, connector: &str, w: i32, h: i32) -> ResultType<()> 
 }
 
 /// Put back the layout from before the first change. True when something was changed.
+///
+/// 恢复第一次修改前的布局；期间有人在机器上改过就不动。真的改了才返回 true。
 pub(super) fn restore() -> bool {
     let mut modes = MODES.lock().unwrap();
     modes.pending = None;

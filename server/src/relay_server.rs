@@ -1,3 +1,20 @@
+//! The relay: joins two TCP or WebSocket legs that name the same session uuid
+//! and copies bytes between them.
+//!
+//! The relay never holds a session key: what it forwards is encrypted between
+//! the two devices. A leg has to give the server's public key as licence key,
+//! but that key is no secret, so until two legs are paired every peer counts as
+//! unauthenticated and is limited (see `conngate.rs`): connections per source,
+//! frame size and waiting time. Bandwidth per session and in total, the
+//! blacklist and the blocklist are enforced here; KCP legs come in through
+//! `relay_udp.rs` and are paired by the same code.
+//!
+//! 中继：把报出同一会话 uuid 的两段连接（TCP 或 WebSocket）接在一起，来回转发数据。
+//! 中继没有会话密钥，转发的内容在两台设备之间已经加密。连接要给出服务器公钥作为
+//! 密钥，但公钥不是秘密，所以配对之前一律按未验证身份对待，限制连接数、帧长和等待
+//! 时间（见 `conngate.rs`）。带宽限制和黑名单也在这里执行；KCP 连接从 `relay_udp.rs`
+//! 进来，走同一套配对代码。
+
 use async_speed_limit::Limiter;
 use async_trait::async_trait;
 use hbb_common::{
@@ -681,6 +698,10 @@ async fn make_pair(
 /// Reads the leg's RequestRelay (30 s at most) and checks the licence key.
 /// The first leg with a given uuid waits in `PEERS`; the second is paired
 /// with it and the two are relayed until either side closes.
+///
+/// 读取本段的 RequestRelay（最多等 30 秒）并核对密钥；同一 uuid 的第一段先等待，
+/// 第二段到达后配对转发。密钥是公开的，配对前的对端等于没有验证过身份，
+/// 所以此时只接受小帧。
 async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limiter: Limiter) {
     let mut stream = stream;
     // Doc 29 (29b A1): before pairing a leg has proven nothing (the key is

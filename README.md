@@ -64,9 +64,9 @@ QRDesk **不内置任何公共服务器**，使用前需要先部署自己的服
   - 没接显示器时自动建一块虚拟屏，尺寸和缩放跟随控制端；接了显示器时可以在会话中切换它的分辨率，断开后恢复；
   - 可以在登录界面远程登录；锁屏时连接会解锁，断开后重新锁上；
   - 能显示远端真实的指针形状；可以远程注销和重启。
-- **被控端提示窗**：
-  - 有连接时不能关闭，同账号连接也会显示，被控端的人始终知道谁在用这台电脑；
-  - 授权后自动收进托盘图标，从图标菜单里可以改权限、发消息、断开连接；
+- **被控端连接窗口**：
+  - 连接期间始终看得到提示：托盘图标或连接窗口，同账号连接也一样；
+  - 授权后窗口自动让开，托盘菜单里可以看到谁连着、重新打开窗口或断开所有连接；权限和聊天在窗口里；
   - 显示对方账号、设备名、认证方式，以及对方正在用的输入类型（键盘、鼠标、剪贴板等）。
 
 ## 二、macOS 被控端：CPU 降到上游的 1/5
@@ -257,6 +257,8 @@ RustDesk 在 macOS 上没有虚拟显示屏。QRDesk 用系统自带的 CGVirtua
 | [docs/manual/zh/user-manual.html](docs/manual/zh/user-manual.html) | 用户手册（图文版）：安装、连接、远程控制、文件传输、设置、AI 助手（MCP）、常见问题 |
 | [docs/manual/zh/install-guide.html](docs/manual/zh/install-guide.html) | 系统安装与维护指南（图文版）：服务端部署、端口与证书、客户端分发、管理台、版本发布、备份与排障 |
 | [server/docs/environment-variables.md](server/docs/environment-variables.md) | 服务端全部配置项与环境变量 |
+
+代码注释里的 “doc NN” 指项目内部的设计文档，没有公开；注释本身已写明理由，不需要它们也能读懂。
 
 两份图文手册是 HTML 文件，GitHub 网页上只显示源码：请下载 `docs/manual/` 整个目录后用浏览器打开，或在 [Releases](https://github.com/JoshuaHKU/QuickRemoteDesk/releases) 的附件里下载 PDF 版（中英文各两份）。
 

@@ -1,6 +1,10 @@
 //! legacy 1.8 (hardened update directory): directories and files the SYSTEM updater writes to and
 //! runs from. Every check works on a handle opened without following reparse
 //! points, so what is checked is what gets used.
+//!
+//! 以 SYSTEM 身份运行的更新程序在这里写文件、并从这里启动安装包，所以普通用户绝不能写入
+//! 或替换这些目录。每项检查都在“不跟随重解析点”打开的句柄上做，检查的对象就是之后使用的
+//! 对象；拿不准的一律当作不可信。
 
 use super::ResultType;
 use hbb_common::{anyhow::anyhow, bail, log};
@@ -39,6 +43,9 @@ const PROTECTED_SDDL: &str = "O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 /// Rights that let a principal plant, replace or re-permission something here.
+///
+/// 能让人在这里放入、替换文件或改权限的权利；SYSTEM / Administrators 以外的人有任何一项，
+/// 就不可信。
 const WRITE_MASK: u32 = 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
     | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
     | 0x0000_0010 // FILE_WRITE_EA
@@ -55,6 +62,8 @@ pub struct OwnedHandle(HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
+        // SAFETY: this type owns the handle; it is closed here, once.
+        // SAFETY：句柄归本类型所有，只在这里关闭一次。
         unsafe {
             let _ = CloseHandle(self.0);
         }
@@ -66,6 +75,8 @@ struct LocalMem(*mut std::ffi::c_void);
 impl Drop for LocalMem {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: the memory came from a Win32 call that says to free it with `LocalFree`; once.
+            // SAFETY：内存来自要求用 `LocalFree` 释放的 Win32 调用，只释放一次。
             unsafe {
                 let _ = LocalFree(Some(HLOCAL(self.0)));
             }
@@ -82,6 +93,8 @@ fn wide(p: &Path) -> Vec<u16> {
 /// `path` itself (the handle is to the link, so it can be detected).
 fn open_no_follow(path: &Path, access: u32, share: FILE_SHARE_MODE) -> ResultType<OwnedHandle> {
     let w = wide(path);
+    // SAFETY: `w` is NUL-terminated and outlives the call.
+    // SAFETY：`w` 以 NUL 结尾，调用期间有效。
     let h = unsafe {
         CreateFileW(
             PCWSTR::from_raw(w.as_ptr()),
@@ -100,6 +113,7 @@ fn open_no_follow(path: &Path, access: u32, share: FILE_SHARE_MODE) -> ResultTyp
 /// `dwFileAttributes` of an open handle.
 fn attributes(h: &OwnedHandle) -> ResultType<u32> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `h` is an open handle and `info` a live local.
     unsafe { GetFileInformationByHandle(h.0, &mut info) }
         .map_err(|e| anyhow!("GetFileInformationByHandle: {}", e))?;
     Ok(info.dwFileAttributes)
@@ -107,6 +121,8 @@ fn attributes(h: &OwnedHandle) -> ResultType<u32> {
 
 /// SYSTEM or the built-in Administrators group.
 fn is_trusted_sid(sid: PSID) -> bool {
+    // SAFETY: the callers pass a SID inside a security descriptor that is still allocated.
+    // SAFETY：调用方传入的 SID 位于尚未释放的安全描述符内。
     unsafe {
         IsWellKnownSid(sid, WinLocalSystemSid).as_bool()
             || IsWellKnownSid(sid, WinBuiltinAdministratorsSid).as_bool()
@@ -115,10 +131,18 @@ fn is_trusted_sid(sid: PSID) -> bool {
 
 /// Owner is SYSTEM or Administrators and no allow-ACE grants anyone else a
 /// write-type right. Read from the handle, not the path.
+///
+/// Fails closed: a NULL DACL and any kind of ACE not known here count as untrusted.
+///
+/// 所有者必须是 SYSTEM 或 Administrators，且没有给别人写入类权利。拿不准就不信任：空 DACL
+/// （等于人人可写）和不认识的 ACE 类型都算不可信。
 fn is_trusted(h: &OwnedHandle, check_dacl: bool) -> ResultType<bool> {
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the out pointers are live locals. `owner` and `dacl` point into `sd`, which `_sd`
+    // frees at the end of this function.
+    // SAFETY：输出指针都是有效的局部变量；`owner`、`dacl` 指向 `sd` 内部，`_sd` 到函数结束才释放。
     let r = unsafe {
         GetSecurityInfo(
             h.0,
@@ -146,6 +170,7 @@ fn is_trusted(h: &OwnedHandle, check_dacl: bool) -> ResultType<bool> {
         return Ok(false);
     }
     let mut size = ACL_SIZE_INFORMATION::default();
+    // SAFETY: `dacl` is not null and lives in `sd`; the size of the output structure is passed.
     unsafe {
         GetAclInformation(
             dacl,
@@ -157,11 +182,15 @@ fn is_trusted(h: &OwnedHandle, check_dacl: bool) -> ResultType<bool> {
     .map_err(|e| anyhow!("GetAclInformation: {}", e))?;
     for i in 0..size.AceCount {
         let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `i` is below the ACL's own `AceCount`.
         unsafe { GetAce(dacl, i, &mut ace) }.map_err(|e| anyhow!("GetAce: {}", e))?;
         // SAFETY: GetAce returned a pointer into the DACL, which `_sd` keeps alive.
         let header = unsafe { &*(ace as *const ACE_HEADER) };
         match header.AceType {
             ACCESS_ALLOWED_ACE_TYPE => {
+                // SAFETY: as for `header`; the type says it is an ACCESS_ALLOWED_ACE, whose SID starts at
+                // `SidStart`.
+                // SAFETY：同 `header`；类型已确认是 ACCESS_ALLOWED_ACE，其 SID 从 `SidStart` 开始。
                 let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
                 let sid = PSID(&allowed.SidStart as *const u32 as *mut std::ffi::c_void);
                 if allowed.Mask & WRITE_MASK != 0 && !is_trusted_sid(sid) {
@@ -182,6 +211,7 @@ impl ProtectedSd {
     fn new() -> ResultType<Self> {
         let sddl: Vec<u16> = PROTECTED_SDDL.encode_utf16().chain(Some(0)).collect();
         let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl` is NUL-terminated and outlives the call; the result is freed by `LocalMem`.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 PCWSTR::from_raw(sddl.as_ptr()),
@@ -205,17 +235,22 @@ impl ProtectedSd {
 }
 
 /// Owner SYSTEM, protected DACL for SYSTEM + Administrators, then read back.
+///
+/// 设为 SYSTEM 所有、关闭继承、只有 SYSTEM 和 Administrators 可访问，再读回来确认确实生效。
 fn protect(h: &OwnedHandle) -> ResultType<()> {
     let psd = ProtectedSd::new()?;
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let (mut present, mut defaulted) = (BOOL::default(), BOOL::default());
+    // SAFETY: `psd` owns the descriptor and outlives `owner` and `dacl`, which point into it.
+    // SAFETY：`owner`、`dacl` 指向 `psd` 拥有的描述符内部，`psd` 活得更久。
     unsafe {
         GetSecurityDescriptorOwner(psd.sd(), &mut owner, &mut defaulted)
             .map_err(|e| anyhow!("GetSecurityDescriptorOwner: {}", e))?;
         GetSecurityDescriptorDacl(psd.sd(), &mut present, &mut dacl, &mut defaulted)
             .map_err(|e| anyhow!("GetSecurityDescriptorDacl: {}", e))?;
     }
+    // SAFETY: `h` was opened with WRITE_DAC and WRITE_OWNER; `psd` is still alive.
     let r = unsafe {
         SetSecurityInfo(
             h.0,
@@ -240,6 +275,8 @@ fn protect(h: &OwnedHandle) -> ResultType<()> {
 
 /// Creates `path` with the protected descriptor from the start, so there is no
 /// window with inherited permissions.
+///
+/// 创建时就带上受保护的权限，中间没有沿用继承权限的空档。
 fn create_protected_dir(path: &Path) -> ResultType<()> {
     let psd = ProtectedSd::new()?;
     let sa = SECURITY_ATTRIBUTES {
@@ -248,12 +285,15 @@ fn create_protected_dir(path: &Path) -> ResultType<()> {
         bInheritHandle: BOOL::from(false),
     };
     let w = wide(path);
+    // SAFETY: `w` is NUL-terminated; `sa` points to the descriptor `psd` owns; all outlive the call.
     unsafe { CreateDirectoryW(PCWSTR::from_raw(w.as_ptr()), Some(&sa)) }
         .map_err(|e| anyhow!("create '{}': {}", path.display(), e))
 }
 
 /// Renames an untrusted `path` aside to `<name>.untrusted-<unix ts>` and
 /// returns the new path.
+///
+/// 把不可信的目录改名搁置，不删除也不跟随：里面可能是指向别处的链接。
 fn quarantine(path: &Path) -> ResultType<PathBuf> {
     let name = path
         .file_name()
@@ -265,6 +305,7 @@ fn quarantine(path: &Path) -> ResultType<PathBuf> {
         .unwrap_or_default();
     let to = path.with_file_name(format!("{name}.untrusted-{ts}"));
     let (wf, wt) = (wide(path), wide(&to));
+    // SAFETY: both paths are NUL-terminated and outlive the call.
     unsafe {
         MoveFileExW(
             PCWSTR::from_raw(wf.as_ptr()),
@@ -281,6 +322,13 @@ fn quarantine(path: &Path) -> ResultType<PathBuf> {
 /// or a directory with a foreign owner or write grant is renamed to
 /// `<name>.untrusted-<ts>` and recreated. `MoveFileExW` moves a link itself,
 /// never its target, so nothing is written through it.
+///
+/// An error after three rounds means somebody keeps putting it back: the caller must not
+/// install.
+///
+/// 得到一个只有 SYSTEM 和 Administrators 能改的 `parent\name`，没有就创建。链接、不是目录、
+/// 所有者或权限不对的，一律改名搁置后重建。三轮仍不行说明有人在反复替换，返回错误，
+/// 调用方必须放弃安装。
 pub fn secure_child_dir(parent: &Path, name: &str) -> ResultType<PathBuf> {
     let path = parent.join(name);
     for _ in 0..3 {
@@ -329,6 +377,8 @@ pub fn secure_child_dir(parent: &Path, name: &str) -> ResultType<PathBuf> {
 
 /// Removes `parent\<name>.untrusted-<ts>` left by `secure_child_dir` once older
 /// than `max_age_secs`. Links are removed as links, never followed.
+///
+/// 清理过期的搁置目录。链接只删链接本身，绝不跟随到目标里去删。
 pub fn remove_stale_quarantine(parent: &Path, name: &str, max_age_secs: u64) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -372,6 +422,9 @@ pub fn remove_stale_quarantine(parent: &Path, name: &str, max_age_secs: u64) {
 
 /// Writes `data` to `path`, first removing a link planted under that name, so
 /// the write cannot be redirected. `path`'s directory must already be secured.
+///
+/// 先删掉同名的链接再写，写入不会被引到别处。所在目录必须已经由 `secure_child_dir` 保护，
+/// 否则检查之后仍可能被替换。
 pub fn write_no_follow(path: &Path, data: &[u8]) -> ResultType<()> {
     if let Ok(md) = std::fs::symlink_metadata(path) {
         if is_reparse_md(&md) || md.is_dir() {
@@ -401,6 +454,10 @@ pub fn is_plain_dir(path: &Path) -> bool {
 }
 
 /// A file that is not a reparse point and is owned by SYSTEM or Administrators.
+///
+/// Looks at the owner only, not at who may write.
+///
+/// 只看所有者，不看谁有写权限。
 pub fn file_owner_trusted(path: &Path) -> bool {
     let Ok(h) = open_no_follow(path, READ_CONTROL.0, FILE_SHARE_READ | FILE_SHARE_WRITE) else {
         return false;
@@ -411,6 +468,11 @@ pub fn file_owner_trusted(path: &Path) -> bool {
 
 /// Read handle that lets others read but not write, rename or delete the file
 /// while it is held (the installer between its hash check and its launch).
+///
+/// The caller has to keep the handle until the process has been started.
+///
+/// 持有期间别人只能读，不能写、改名或删除。用在校验散列与启动安装包之间，调用方必须把
+/// 句柄保留到进程启动之后，否则校验过的文件可能被换掉。
 pub fn lock_for_execution(path: &Path) -> ResultType<OwnedHandle> {
     let h = open_no_follow(path, GENERIC_READ.0, FILE_SHARE_READ)?;
     let attrs = attributes(&h)?;
@@ -421,6 +483,8 @@ pub fn lock_for_execution(path: &Path) -> ResultType<OwnedHandle> {
 }
 
 /// `run-<16 hex>` under `parent`, fresh for every install.
+///
+/// 每次安装用一个全新的随机目录名，`create_protected_dir` 遇到已存在的目录会失败。
 pub fn new_run_dir(parent: &Path) -> ResultType<PathBuf> {
     let suffix: String = (0..8)
         .map(|_| format!("{:02x}", hbb_common::rand::random::<u8>()))

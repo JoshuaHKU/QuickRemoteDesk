@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk không mã hóa đường hầm này: thiết bị kia dùng phiên bản cũ, hoặc bạn đã kết nối bằng địa chỉ IP mà không mã hóa."),
         ("qrd_cm_send_message", "Gửi tin nhắn…"),
         ("qrd_cm_show_window", "Hiện cửa sổ kết nối"),
-        ("qrd_cm_grant_refused", "Phía bên kia đang dùng chuột hoặc bàn phím nên quyền chưa được bật. Hãy bật tại đây."),
         ("Sharing was stopped manually on the remote device", "Việc chia sẻ đã bị dừng thủ công trên thiết bị từ xa"),
         ("Remote terminal is not supported by the remote side", "Thiết bị từ xa không hỗ trợ terminal từ xa"),
         ("Updated successfully!", "Cập nhật thành công!"),
+        ("qrd_port_map", "Tự động mở cổng trên bộ định tuyến"),
+        ("qrd_port_map_tip", "Yêu cầu bộ định tuyến (UPnP, NAT-PMP hoặc PCP) một cổng UDP trong khi dùng kết nối trực tiếp, sau đó đóng lại."),
+        ("qrd_udp_ports", "Cổng UDP đã chuyển tiếp"),
+        ("qrd_udp_ports_tip", "Các cổng UDP được chuyển tiếp đến thiết bị này trên bộ định tuyến, ví dụ 41130 hoặc 41130-41133. Mỗi kết nối trực tiếp dùng một cổng."),
+        ("qrd_udp_ports_bad", "Nhập một cổng hoặc dải cổng từ 1024 đến 65535, tối đa 64 cổng."),
     ].iter().cloned().collect();
 }

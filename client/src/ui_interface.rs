@@ -823,11 +823,20 @@ pub fn get_lan_peers() -> Vec<HashMap<&'static str, String>> {
                 ("qrd_lan_target", crate::qrd_lan::target_of(peer)),
                 (
                     "qrd_lan_cap",
-                    if cap.is_some() { "enc" } else if peer.qrd_manual { "" } else { "plain" }
-                        .to_owned(),
+                    if cap.is_some() {
+                        "enc"
+                    } else if peer.qrd_manual {
+                        ""
+                    } else {
+                        "plain"
+                    }
+                    .to_owned(),
                 ),
                 ("qrd_lan_pinned", if pinned { "Y" } else { "" }.to_owned()),
-                ("qrd_manual", if peer.qrd_manual { "Y" } else { "" }.to_owned()),
+                (
+                    "qrd_manual",
+                    if peer.qrd_manual { "Y" } else { "" }.to_owned(),
+                ),
                 ("qrd_online", if peer.online { "Y" } else { "" }.to_owned()),
             ])
         })
@@ -1333,6 +1342,9 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                             }
                             #[cfg(target_os = "windows")]
                             Ok(Some(ipc::Data::FileTransferEnabledState(v))) => {
+                                // Doc 58: the file clipboard belongs to the backend.
+                                #[cfg(feature = "flutter")]
+                                let v = v.filter(|_| !crate::qrd_cm_split::is_window());
                                 if let Some(enabled) = v {
                                     let mut lock = IS_FILE_TRANSFER_ENABLED.lock().unwrap();
                                     if *lock != v {

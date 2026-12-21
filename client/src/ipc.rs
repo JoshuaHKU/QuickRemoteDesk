@@ -50,11 +50,6 @@ use hbb_common::{
 };
 #[cfg(target_os = "macos")]
 use ipc_auth::authorize_user_server_process;
-#[cfg(all(
-    feature = "flutter",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
-pub(crate) use ipc_auth::{authorize_mcp, authorize_mcp_server, authorize_same_app};
 #[cfg(windows)]
 pub(crate) use ipc_auth::authorize_windows_portable_service_ipc_connection;
 #[cfg(windows)]
@@ -63,6 +58,11 @@ pub(crate) use ipc_auth::ensure_peer_executable_matches_current_by_pid_opt;
 pub(crate) use ipc_auth::log_rejected_windows_ipc_connection;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ipc_auth::{active_uid, authorize_service_scoped_ipc_connection};
+#[cfg(all(
+    feature = "flutter",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub(crate) use ipc_auth::{authorize_mcp, authorize_mcp_server, authorize_same_app};
 #[cfg(windows)]
 use ipc_auth::{
     authorize_windows_main_ipc_connection, portable_service_listener_security_attributes,
@@ -139,12 +139,25 @@ impl Drop for UserMainIpcScope {
     }
 }
 
+/// Connects to the root service (`_service`). Its other end checks who we are; on macOS and
+/// Linux this side checks that the socket was opened by root, because what goes through it
+/// includes the FileVault password and the device's configuration (doc 56 §8).
+///
+/// 连接 root 服务（`_service`）。对方会核对我方身份；在 macOS 和 Linux 上，本端也核对这个套接字
+/// 是 root 打开的，因为经过它的内容包括 FileVault 密码和本机配置（文档 56 §8）。
 #[inline]
 pub async fn connect_service(ms_timeout: u64) -> ResultType<ConnectionTmpl<ConnClient>> {
-    connect(ms_timeout, crate::POSTFIX_SERVICE).await
+    let conn = connect(ms_timeout, crate::POSTFIX_SERVICE).await?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !ipc_auth::is_root_service_uid(conn.peer_uid()) {
+        bail!("the service socket does not belong to root");
+    }
+    Ok(conn)
 }
 
 /// A string that never shows up in `{:?}` output (Data derives Debug and is logged).
+///
+/// 在 `{:?}` 输出中不会现形的字符串（Data 派生了 Debug，会写进日志），释放时抹掉。
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(transparent)]
 pub struct Secret(pub String);
@@ -357,21 +370,37 @@ pub enum Data {
         block_input: bool,
         privacy_mode: bool,
         from_switch: bool,
+        /// How the controller was let in, see `qrd_cm::auth_kind`; empty while not authorized.
+        ///
         /// 认证方式，见 `qrd_cm::auth_kind`；未授权时为空。
         #[serde(default)]
         auth_kind: String,
+        /// Name of the controller's device (LoginRequest.qrd_device_name); empty from older
+        /// controllers.
+        ///
         /// 对方设备名称（LoginRequest.qrd_device_name），旧控制端为空。
         #[serde(default)]
         peer_device_name: String,
     },
-    /// 服务进程 -> CM，某连接最近 1 秒内的“正在使用”位集
-    /// （`qrd_cm::ACT_*`），每连接每秒最多一条。
+    /// Server -> CM: what a connection was used for in the last second (bits of
+    /// `qrd_cm::ACT_*`), at most one a second for each connection.
+    ///
+    /// 服务进程 -> CM，某连接最近 1 秒内的“正在使用”位集（`qrd_cm::ACT_*`），每连接每秒最多一
+    /// 条。
     QrdInputActivity {
         id: i32,
         kinds: u8,
     },
     /// Tray <-> CM (doc 45): `qrd_cm_tray::ToCm`, answered with `qrd_cm_tray::State`; JSON.
     QrdCmTray(String),
+    /// Connection manager <-> its window (doc 58): `qrd_cm_split::Msg`, JSON.
+    QrdCmUi(String),
+    /// Server -> CM: the controller of `id` asks for the window, on the screen with this point.
+    QrdShowCm {
+        id: i32,
+        x: i32,
+        y: i32,
+    },
     ChatMessage {
         text: String,
     },
@@ -402,6 +431,9 @@ pub enum Data {
     SyncConfig(Option<Box<(Config, Config2)>>),
     /// legacy 1.6.0 (macOS): user `--server` -> root service, arm a one-time
     /// FileVault unlock and restart (qrd_restart.rs). Only accepted on `_service`.
+    ///
+    /// 用户 `--server` -> root 服务：准备一次性的 FileVault 解锁并重启。只在 `_service` 上接
+    /// 受。
     QrdAuthRestart {
         username: Secret,
         password: Secret,
@@ -412,6 +444,8 @@ pub enum Data {
     },
     /// Session-menu log out (macOS): user `--server` -> root service, log out the console user
     /// (qrd_logout.rs). Only accepted on `_service`.
+    ///
+    /// 用户 `--server` -> root 服务：注销控制台用户。只在 `_service` 上接受。
     QrdLogout,
     QrdLogoutResult {
         ok: bool,
@@ -419,6 +453,8 @@ pub enum Data {
     },
     /// Restart (Linux, doc 36 §5.2): user `--server` -> root service, `systemctl reboot`
     /// (qrd_reboot_linux::linux_reboot_as_root). Only accepted on `_service`.
+    ///
+    /// 用户 `--server` -> root 服务：重启（Linux）。只在 `_service` 上接受。
     QrdReboot,
     /// `--mcp` <-> main window (doc 38 B). Only on `_mcp`; JSON, kept out of `{:?}` because
     /// it carries typed text and pictures.
@@ -443,6 +479,9 @@ pub enum Data {
     /// `--server` registered with the ID server. The main window's own copy of
     /// the key can be stale (macOS: synced from root once, at start). Sent with
     /// `sig` empty; answered with `sig` filled in (empty: no usable key).
+    ///
+    /// 主窗口 -> `--server`：用 `--server` 在 ID 服务器登记的设备密钥签名同账号登录挑战；主窗口
+    /// 自己的密钥副本可能过期。请求时 `sig` 为空，应答时填好（仍为空表示没有可用密钥）。
     QrdSameSig {
         target: String,
         challenge: String,
@@ -451,6 +490,9 @@ pub enum Data {
     /// legacy 1.7.0 (macOS): user `--server` -> root service, install a
     /// downloaded release. The root side re-verifies everything
     /// (qrd_update::install_as_root). Only accepted on `_service`.
+    ///
+    /// 用户 `--server` -> root 服务：安装已下载的发布包。root 一侧会把所有检查重做一遍。只在
+    /// `_service` 上接受。
     QrdUpdateInstall {
         manifest: String,
         sig: String,
@@ -467,6 +509,9 @@ pub enum Data {
     /// legacy 1.8 (update health marker, macOS): user `--server` -> root service, "this build
     /// reached the server". Root writes the update health marker under /var/run
     /// (qrd_update::write_root_health). Only accepted on `_service`.
+    ///
+    /// 用户 `--server` -> root 服务：“这个 build 已连上服务器”，由 root 写入更新的健康标记。只
+    /// 在 `_service` 上接受。
     QrdHealth {
         build: i64,
     },
@@ -476,6 +521,8 @@ pub enum Data {
     },
     /// legacy 1.8 (signed device binding): main window -> `--server`, bind / unbind this
     /// device to the signed-in account (qrd_api::bind). Answered with QrdBindResult.
+    ///
+    /// 主窗口 -> `--server`：把本设备绑定到当前登录的账号，或解除绑定。
     QrdBind {
         action: String,
         token: Secret,
@@ -678,6 +725,15 @@ pub enum Data {
     },
 }
 
+/// Serves one IPC channel. Who may use it is settled once, when the peer connects: by an
+/// explicit check on the service channels and on Windows' main channel, elsewhere by the
+/// socket's permissions (this user, or root). Messages are not checked again, so a handler may
+/// assume no more than "sent by this user". `_service` additionally accepts only the messages
+/// listed below.
+///
+/// 提供一个 IPC 通道。谁能使用在对方连接时就已确定：服务类通道和 Windows 主通道做显式核对，其余
+/// 靠套接字权限（本用户或 root）。之后不再逐条核对，因此处理函数最多只能认为“来自本用户”。
+/// `_service` 另外只接受下面列出的几种消息。
 #[tokio::main(flavor = "current_thread")]
 pub async fn start(postfix: &str) -> ResultType<()> {
     let mut incoming = new_listener(postfix).await?;
@@ -711,17 +767,27 @@ pub async fn start(postfix: &str) -> ResultType<()> {
                                     break;
                                 }
                                 Ok(Some(data)) => {
-                                    // On Linux/macOS, the protected `_service` channel is used only for
-                                    // syncing config between root service and the active user process.
+                                    // On Linux/macOS, the protected `_service` channel carries
+                                    // config sync between the root service and the active user
+                                    // process, and the few requests below that need root:
+                                    // installing an update, its health marker, restart, sleep
+                                    // block, log-out. Everything else ends the connection.
                                     //
-                                    // NOTE: `is_service_ipc_postfix()` also includes `_uinput_*`, but those
-                                    // channels are handled by the dedicated uinput listener/protocol in
-                                    // `src/server/uinput.rs` and therefore do not share this Data enum
-                                    // allowlist. The SyncConfig allowlist here is intentionally scoped to the
-                                    // `_service` channel only.
+                                    // NOTE: `is_service_ipc_postfix()` also includes
+                                    // `_uinput_*`, but those channels are handled by the
+                                    // dedicated uinput listener/protocol in
+                                    // `src/server/uinput.rs` and therefore do not share this
+                                    // allowlist.
                                     //
-                                    // Keep this explicit branch to avoid policy drift between `_service` and
-                                    // uinput IPC paths while still minimizing exposed message surface here.
+                                    // Keep this explicit branch to avoid policy drift between
+                                    // `_service` and uinput IPC paths while still minimizing
+                                    // exposed message surface here. What a request does as root
+                                    // must check its own input again.
+                                    // 在 Linux / macOS 上，受保护的 `_service` 通道只用于 root
+                                    // 服务与当前用户进程之间的配置同步，以及下面几种需要 root
+                                    // 的请求：安装更新及其健康标记、重启、阻止睡眠、注销。收到
+                                    // 别的消息就断开。以 root 执行的每种请求都必须自己重新核对
+                                    // 输入。
                                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                                     if postfix == crate::POSTFIX_SERVICE {
                                         if matches!(&data, Data::SyncConfig(_)) {
@@ -963,8 +1029,11 @@ pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
             log::error!("Failed to set ipc{} security: {}", postfix, err);
             #[cfg(windows)]
             if postfix == "_portable_service" || postfix == crate::qrd_mcp::IPC_POSTFIX {
-                // Fail closed for `_portable_service` (and `_mcp`) when SDDL construction fails.
-                // This endpoint is security-critical and must not start with default ACLs.
+                // Fail closed for `_portable_service` (and `_mcp`) when SDDL construction
+                // fails. This endpoint is security-critical and must not start with default
+                // ACLs.
+                // 构造访问控制失败时，`_portable_service` 和 `_mcp` 直接不启动：绝不能带着默认
+                // 权限运行。
                 return Err(err.into());
             }
         }
@@ -981,8 +1050,11 @@ pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
                 // NOTE: On Linux/macOS, some IPC sockets are intentionally world-connectable
                 // (0666) so the active (non-root) user process can connect. Authorization is
                 // enforced at accept-time for these channels, and the protected `_service`
-                // channel is further restricted by an explicit message allowlist (SyncConfig
-                // only).
+                // channel is further restricted by an explicit message allowlist (see `start`).
+                // All others are 0600: only the user who owns the socket, and root.
+                // 有些套接字有意让所有用户都能连接（0666），好让当前的非 root 用户进程连上；这
+                // 些通道在接受连接时核对对方，`_service` 还有消息白名单（见 `start`）。其余通道
+                // 为 0600，只有所属用户和 root 能连。
                 let socket_mode = if config::is_service_ipc_postfix(postfix) {
                     0o0666
                 } else {
@@ -1016,10 +1088,17 @@ pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
     }
 }
 
-/// Unix: the files of a listener that has ended.
+/// Unix: removes the files of a listener of this process that has ended. Those of another
+/// process stay: it is still listening, and without them nobody could reach it.
+///
+/// Unix：删除本进程已结束的监听留下的文件。属于其他进程的不删：它还在监听，文件没了就再也连不上它。
 pub fn qrd_remove_listener(_postfix: &str) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
+        let pid_file = std::path::PathBuf::from(ipc_fs::get_pid_file(_postfix));
+        if ipc_fs::read_pid_file_secure(&pid_file) != Some(std::process::id() as usize) {
+            return;
+        }
         std::fs::remove_file(Config::ipc_path(_postfix)).ok();
         std::fs::remove_file(ipc_fs::get_pid_file(_postfix)).ok();
     }
@@ -1088,6 +1167,10 @@ impl Drop for CheckIfRestart {
 /// logged-in user's own processes, the same audience that can already change any
 /// option through it, so no further authorisation is applied. Runs blocking work
 /// (display creation takes ~0.7 s) off the IPC task.
+///
+/// 在 `--server` 进程里处理 `vdisplay-status` / `vdisplay-cmd:<json>`。信任边界：这个套接字只有
+/// 已登录用户自己的进程能连上，它们本来就能经此改任何设置，所以不再另做授权。耗时操作不占用 IPC
+/// 任务。
 #[cfg(target_os = "macos")]
 async fn vdisplay_ipc(name: &str) -> Option<String> {
     let name = name.to_owned();
@@ -1130,6 +1213,9 @@ async fn handle(data: Data, stream: &mut Connection) {
         // one-time challenge (qrd_auth::same_login_sig), so an answer only
         // proves "this device logs in to that target now"; the target still
         // checks the server-registered key and the account (b35 B1, doc 15).
+        // 凡能连上本用户 `""` 套接字的程序都可请求签名。签名内容绑定本设备 ID、指定的目标和目标
+        // 的一次性挑战，所以只能证明“本设备现在要登录那台目标”；目标仍会核对服务端登记的公钥和
+        // 账号。
         Data::QrdSameSig {
             target, challenge, ..
         } => {
@@ -1622,6 +1708,9 @@ async fn handle(data: Data, stream: &mut Connection) {
     };
 }
 
+/// A one-time token from the OS random source for the portable service's IPC.
+///
+/// 便携服务 IPC 的一次性令牌，取自系统随机源。
 #[cfg(target_os = "windows")]
 pub(crate) fn generate_one_time_ipc_token() -> ResultType<String> {
     use hbb_common::rand::{rngs::OsRng, RngCore as _};
@@ -1643,6 +1732,9 @@ pub(crate) fn generate_one_time_ipc_token() -> ResultType<String> {
     Ok(token)
 }
 
+/// Compares without stopping at the first difference; a wrong length is always a mismatch.
+///
+/// 比较时不在第一处不同就停下；长度不对一律判为不符。
 #[cfg(target_os = "windows")]
 pub(crate) fn constant_time_ipc_token_eq(expected: &str, candidate: &str) -> bool {
     if expected.len() != IPC_TOKEN_LEN || candidate.len() != IPC_TOKEN_LEN {
@@ -1681,6 +1773,10 @@ where
     }
 }
 
+/// The privileged side's check of the one-time token: anything but a correct token as the first
+/// message, or silence for 3 s, refuses the peer.
+///
+/// 特权一侧核对一次性令牌：第一条消息不是正确的令牌，或 3 秒内没有消息，都拒绝对方。
 #[cfg(target_os = "windows")]
 pub(crate) async fn portable_service_ipc_handshake_as_server<T, F>(
     stream: &mut ConnectionTmpl<T>,
@@ -1815,6 +1911,10 @@ pub async fn connect(ms_timeout: u64, postfix: &str) -> ResultType<ConnectionTmp
     }
 }
 
+/// Connects to another user's channel, from root. On macOS the main channel's owner is
+/// verified, because that user decides what listens there.
+///
+/// root 连接另一个用户的通道。macOS 上会核实主通道的监听者，因为在那里监听什么由该用户决定。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn connect_for_uid(
     ms_timeout: u64,
@@ -1950,6 +2050,8 @@ where
     }
 
     /// Refuses larger messages from the other side.
+    ///
+    /// 拒收对方发来的更大的消息。
     pub fn qrd_limit_frames(&mut self, n: usize) {
         self.inner.codec_mut().set_max_packet_length(n);
     }
@@ -1964,6 +2066,9 @@ where
     /// (legacy 1.8 FileVault restart hardening). Not wipeable from here: the frame copy inside the
     /// codec's write buffer (consumed bytes are advanced past, never exposed) and
     /// the kernel pipe buffer.
+    ///
+    /// 与 `send` 相同，但序列化后的副本在编解码器丢弃时会被抹掉。编解码器写缓冲里的那份和内核管
+    /// 道缓冲无法从这里抹除。
     pub async fn send_secret(&mut self, data: &Data) -> ResultType<()> {
         let v = zeroize::Zeroizing::new(serde_json::to_vec(data)?);
         self.inner.send(Bytes::from_owner(v)).await?;
@@ -2053,6 +2158,8 @@ async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<Stri
 }
 
 /// 1.0 b60: `QrdSameSig` from `--server`; `None` when it does not answer.
+///
+/// 向 `--server` 请求 `QrdSameSig`；它没有回应则为 `None`，调用者改用自己的签名。
 pub async fn qrd_same_sig(target: &str, challenge: &str) -> Option<Vec<u8>> {
     let mut c = connect(1000, "").await.ok()?;
     c.send(&Data::QrdSameSig {
@@ -2159,6 +2266,11 @@ pub fn set_permanent_password(v: String) -> ResultType<()> {
     }
 }
 
+/// Sends the new password to `--server`, which stores its hash; `false` if it refused.
+/// Afterwards the hash is copied to this process's config.
+///
+/// 把新密码交给 `--server`，由它存成散列；被拒绝则返回 `false`。成功后把散列同步到本进程的配
+/// 置。
 #[tokio::main(flavor = "current_thread")]
 pub async fn set_permanent_password_with_ack(v: String) -> ResultType<bool> {
     set_permanent_password_with_ack_async(v).await
@@ -2674,6 +2786,23 @@ pub async fn set_install_option(k: String, v: String) -> ResultType<()> {
 mod test {
     use super::*;
 
+    /// Only the process that made a listener may remove its files.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn qrd_listener_files_of_another_process_stay() {
+        let postfix = "_qrd_test_owner";
+        let sock = std::path::PathBuf::from(Config::ipc_path(postfix));
+        let pid = std::path::PathBuf::from(ipc_fs::get_pid_file(postfix));
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        std::fs::write(&sock, "").unwrap();
+        std::fs::write(&pid, "1").unwrap();
+        qrd_remove_listener(postfix);
+        assert!(sock.exists() && pid.exists());
+        std::fs::write(&pid, std::process::id().to_string()).unwrap();
+        qrd_remove_listener(postfix);
+        assert!(!sock.exists() && !pid.exists());
+    }
+
     #[test]
     fn verify_ffi_enum_data_size() {
         println!("{}", std::mem::size_of::<Data>());
@@ -2759,6 +2888,10 @@ mod test {
 /// (same executable), as root (the login window's agent) or as the console
 /// user (a desktop agent; `qrd_broker` checks the check-in against the uid).
 /// Returns the peer's uid.
+///
+/// 谁能使用会话代理的套接字：必须是本程序（同一个可执行文件），并且是 root（登录界面的代理进
+/// 程）或控制台用户（桌面的代理进程，`qrd_broker` 会再用 uid 核对它的登记）。返回对方的 uid；有
+/// 任何疑问都拒绝。
 #[cfg(target_os = "macos")]
 pub(crate) fn qrd_authorize_broker_peer(conn: &Connection) -> Option<u32> {
     let uid = conn.peer_uid()?;

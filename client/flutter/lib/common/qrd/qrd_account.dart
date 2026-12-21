@@ -3,6 +3,8 @@
 
 /// Same as QRDeskServer `account::MIN_PASSWORD_LEN` (`/api/password` refuses
 /// anything shorter with "New password is too short").
+///
+/// 与 QRDeskServer 的 `account::MIN_PASSWORD_LEN` 相同；更短的会被 `/api/password` 拒绝。
 const kQrdMinPasswordLen = 10;
 
 /// Checks the change-password form. Returns the translation key of the first
@@ -35,6 +37,8 @@ enum QrdPasswordResult {
 
 /// Maps the answer of `/api/password` -- `{"status": <http>, "ok": true}` or
 /// `{"status": <http>, "error": "..."}`, status 0 = no answer -- to a result.
+///
+/// 把 `/api/password` 的回答归类；status 0 表示没有收到回答。401 一律当作已退出登录。
 QrdPasswordResult classifyPasswordReply(Map<String, dynamic> r) {
   final status = r['status'] is num ? (r['status'] as num).toInt() : -1;
   final error = (r['error'] ?? '').toString();

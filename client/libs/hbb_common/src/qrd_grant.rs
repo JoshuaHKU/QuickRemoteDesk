@@ -17,6 +17,11 @@
 //! Wire form: 8 bytes big-endian seconds since the epoch, then the 64-byte
 //! detached ed25519 signature over [`message`]. This file is kept identical in
 //! the client's and the server's copy of hbb_common.
+//!
+//! 同账号免密的授权，由 ID 服务器签名（文档 29 P0-1）。信令消息本身没有认证，UDP 可以
+//! 伪造，伪造者能填上自己的公钥冒充同账号设备。所以服务器用自己的密钥对“目标设备、
+//! 发起设备、发起设备公钥、时间”签名，被控端用配置的 `key=` 核对；没有有效授权就改为
+//! 要求输入密码。本文件在两份 hbb_common 中必须保持一致。
 
 use crate::base64::{self, Engine as _};
 use sodiumoxide::crypto::sign;
@@ -38,6 +43,8 @@ pub fn message(target: &str, requester_id: &str, requester_pk: &[u8], ts: i64) -
 }
 
 /// Signs a grant (server side).
+///
+/// 服务端签发授权。
 pub fn sign_grant(
     sk: &sign::SecretKey,
     target: &str,
@@ -53,6 +60,8 @@ pub fn sign_grant(
 }
 
 /// Checks a grant (target side). `server_pk` is the raw 32-byte server key.
+///
+/// 被控端核对授权：签名、目标是本机、发起设备及其公钥一致，且时间在允许误差内。
 pub fn verify_grant(
     server_pk: &[u8],
     grant: &[u8],

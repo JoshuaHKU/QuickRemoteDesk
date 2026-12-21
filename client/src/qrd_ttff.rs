@@ -10,6 +10,9 @@
 //! - login: path up -> peer info received;
 //! - frame: peer info -> first video frame received (its size in bytes);
 //! - decode: first frame received -> first frame decoded and handed over.
+//!
+//! 控制端：从点“连接”到看见第一帧画面用了多久，按阶段拆开。每轮连接写一行日志
+//! （`qrd_ttff: ...`，不含地址），总时长显示在会话的数据栏里。只用于观察，不影响连接过程。
 
 use std::{
     collections::HashMap,

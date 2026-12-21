@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk ei krüpti seda tunnelit: teises seadmes on vanem versioon või ühendusite IP-aadressi kaudu ilma krüptimiseta."),
         ("qrd_cm_send_message", "Saada sõnum…"),
         ("qrd_cm_show_window", "Näita ühenduse akent"),
-        ("qrd_cm_grant_refused", "Teine pool kasutab hiirt või klaviatuuri, seega luba ei lülitatud sisse. Lülitage see sisse siin."),
         ("Sharing was stopped manually on the remote device", "Jagamine peatati kaugseadmes käsitsi"),
         ("Remote terminal is not supported by the remote side", "Kaugseade ei toeta kaugterminali"),
         ("Updated successfully!", "Uuendamine õnnestus!"),
+        ("qrd_port_map", "Ava ruuteris port automaatselt"),
+        ("qrd_port_map_tip", "Küsib ruuterilt (UPnP, NAT-PMP või PCP) UDP-porti otseühenduse kasutamise ajaks ja sulgeb selle pärast."),
+        ("qrd_udp_ports", "Edastatud UDP-pordid"),
+        ("qrd_udp_ports_tip", "UDP-pordid, mis on ruuteris sellele seadmele edastatud, näiteks 41130 või 41130-41133. Iga otseühendus kasutab ühte."),
+        ("qrd_udp_ports_bad", "Sisestage port või vahemik 1024 kuni 65535, kõige rohkem 64 porti."),
     ].iter().cloned().collect();
 }

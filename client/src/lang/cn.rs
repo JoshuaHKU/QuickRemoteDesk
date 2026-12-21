@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk 没有加密这个隧道：对方版本较旧，或者是凭 IP 地址的不加密连接。"),
         ("qrd_cm_send_message", "发消息…"),
         ("qrd_cm_show_window", "显示连接窗口"),
-        ("qrd_cm_grant_refused", "对方正在操作鼠标或键盘，权限没有打开。请在这里打开。"),
         ("Sharing was stopped manually on the remote device", "对方在本机停止了共享"),
         ("Remote terminal is not supported by the remote side", "对方不支持远程终端"),
         ("Updated successfully!", "更新成功！"),
+        ("qrd_port_map", "自动在路由器上开端口"),
+        ("qrd_port_map_tip", "直连期间向路由器申请一个 UDP 端口（UPnP、NAT-PMP 或 PCP），用完即关闭。"),
+        ("qrd_udp_ports", "已转发的 UDP 端口"),
+        ("qrd_udp_ports_tip", "你在路由器上转发到本机的 UDP 端口，例如 41130 或 41130-41133。每个直连会话占用一个。"),
+        ("qrd_udp_ports_bad", "请输入 1024 到 65535 之间的端口或范围，最多 64 个端口。"),
     ].iter().cloned().collect();
 }

@@ -1513,6 +1513,10 @@ fn get_install_info_with_subkey(subkey: String) -> (String, String, String, Stri
 ///
 /// Only the folder itself is changed; Windows passes the new inherited rights
 /// on to what is in it. No `/T`: it would follow a junction planted inside.
+///
+/// 装在 Program Files 以外时，新文件夹通常继承“已登录用户可修改”，而服务以 SYSTEM 运行其中
+/// 的程序，普通用户换掉文件就能提权。这里生成收紧权限的命令；不像是我们自己的文件夹
+/// （盘符根目录、放着别人文件的）不动。不加 `/T`：它会顺着里面埋的链接改到别处。
 fn qrd_protect_install_dir_cmd(path: &str) -> String {
     let program_files: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
         .iter()
@@ -1543,6 +1547,8 @@ icacls \"{path}\" /setowner \"*S-1-5-32-544\" /Q
 
 /// Outside Program Files a folder may inherit write access for every user; a drive or share
 /// root is left alone.
+///
+/// 是否需要自己设权限：Program Files 之内不用，盘符或共享的根目录不动。
 fn qrd_needs_own_acl(path: &str, program_files: &[String]) -> bool {
     let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_lowercase();
     let p = norm(path);
@@ -3719,6 +3725,9 @@ pub(crate) fn is_main_gui_cmdline<S: AsRef<str>>(args: &[S]) -> bool {
 /// QRDesk: ends this session's main GUI processes (tray "Quit"). The service,
 /// tray and connection manager keep running, so this device stays reachable;
 /// the app password unlock, which lives in the GUI process, ends with it.
+///
+/// 托盘“退出”：只结束本登录会话里的主窗口进程。服务、托盘和连接管理器继续运行，设备仍可
+/// 被连接；应用密码的解锁状态随主窗口进程一起消失。
 pub fn quit_main_gui_in_session() -> ResultType<usize> {
     let Some(cur_sid) = get_current_process_session_id() else {
         bail!("Can't get current process session id");
@@ -3740,6 +3749,7 @@ pub fn quit_main_gui_in_session() -> ResultType<usize> {
             continue;
         }
         let mut sid = 0;
+        // SAFETY: the out pointer is a live local.
         if unsafe { ProcessIdToSessionId(pid.as_u32(), &mut sid) } != TRUE || sid != cur_sid {
             continue;
         }
@@ -4735,7 +4745,14 @@ mod tests {
         let none: [&str; 0] = [];
         assert!(is_main_gui_cmdline(&none));
         assert!(is_main_gui_cmdline(&["--no-server"]));
-        for helper in ["--tray", "--cm", "--server", "--service", "--connect"] {
+        for helper in [
+            "--tray",
+            "--cm",
+            "--cm-no-ui",
+            "--server",
+            "--service",
+            "--connect",
+        ] {
             assert!(!is_main_gui_cmdline(&[helper]), "{helper}");
         }
         assert!(!is_main_gui_cmdline(&["--no-server", "--connect"]));

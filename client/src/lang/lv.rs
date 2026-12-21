@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk nešifrē šo tuneli: otrā ierīcē ir vecāka versija vai arī savienojāties ar IP adresi bez šifrēšanas."),
         ("qrd_cm_send_message", "Sūtīt ziņojumu…"),
         ("qrd_cm_show_window", "Rādīt savienojuma logu"),
-        ("qrd_cm_grant_refused", "Otra puse izmanto peli vai tastatūru, tāpēc atļauja netika ieslēgta. Ieslēdziet to šeit."),
         ("Sharing was stopped manually on the remote device", "Koplietošana attālajā ierīcē tika apturēta manuāli"),
         ("Remote terminal is not supported by the remote side", "Attālā puse neatbalsta attālo termināli"),
         ("Updated successfully!", "Veiksmīgi atjaunināts!"),
+        ("qrd_port_map", "Automātiski atvērt portu maršrutētājā"),
+        ("qrd_port_map_tip", "Pieprasa maršrutētājam (UPnP, NAT-PMP vai PCP) UDP portu, kamēr tiek lietots tiešais savienojums, un pēc tam to aizver."),
+        ("qrd_udp_ports", "Pāradresētie UDP porti"),
+        ("qrd_udp_ports_tip", "UDP porti, kas maršrutētājā pāradresēti uz šo ierīci, piemēram, 41130 vai 41130-41133. Katrs tiešais savienojums izmanto vienu."),
+        ("qrd_udp_ports_bad", "Ievadiet portu vai diapazonu no 1024 līdz 65535, ne vairāk kā 64 portus."),
     ].iter().cloned().collect();
 }

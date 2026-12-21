@@ -10,7 +10,7 @@ Using Ubuntu 22.04 / 24.04 (x86_64, systemd) as an example. Replace `rd.example.
 |---|---|
 | Server address | A domain or an IP address. With an IP address only, the account API (HTTPS) uses the "key-bound certificate" the server generates itself; clients verify it with the Key, so **the Key is required** (section 4) |
 | TLS certificate | Optional. If you use a domain and want browsers to open the admin console without a warning, get a certificate covering that domain. Clients built from the public source trust only the system root certificates, so use a certificate issued by a public CA such as Let's Encrypt; with your own private CA, the client must be built with `QRD_API_CA` (see [build.en.md](build.en.md)). Without a CA certificate only the key-bound certificate is used |
-| Ports | Open TCP 21115–21117 and 21120, UDP 21116–21117 (plus TCP 21114 only if the plain API is on); set up port forwarding when behind a home router. Do **not** expose the WebSocket ports 21118/21119 (see section 8) |
+| Ports | Open TCP 21115–21117 and 21120, UDP 21115–21117 (plus TCP 21114 only if the plain API is on); set up port forwarding when behind a home router. Do **not** expose the WebSocket ports 21118/21119 (see section 8) |
 | Software | `age` (for encrypted backups, optional), `logrotate` |
 
 ## 2. Building
@@ -150,10 +150,12 @@ Optional:
 ```bash
 sudo ufw allow 21115:21117/tcp
 sudo ufw allow 21120/tcp
-sudo ufw allow 21116:21117/udp
+sudo ufw allow 21115:21117/udp
 # Only if the plain API is on (QRD_PLAIN_API=updates|full):
 # sudo ufw allow 21114/tcp
 ```
+
+UDP 21115 is only used to detect the UDP NAT type; nothing else is affected when it is closed.
 
 Do **not** open the WebSocket ports 21118/21119 to the internet (QRDesk clients do not use WebSocket; the WebSocket relay on 21119 is not even listening unless `QRD_RELAY_WS=Y`): they are for a reverse proxy (WSS) on this host or the LAN only, and the proxy's address must be in `TRUSTED_PROXIES` for `X-Real-IP` / `X-Forwarded-For` to count. This matches the port list `install.sh` prints when it finishes.
 

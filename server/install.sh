@@ -217,7 +217,7 @@ Done. Next:
   First admin password: sudo cat $ROOT/data/initial-admin-password
   Change it:           sudo -u $USER_NAME bash -c 'cd $ROOT/data && $ROOT/bin/QRDesk-utils user passwd admin'
   Self-check:          sudo -u $USER_NAME bash -c 'cd $ROOT/data && $ROOT/bin/QRDesk-utils doctor --host $DOMAIN'
-  Firewall:            TCP $((PORT - 1))-$((PORT + 1)) and $((PORT + 4)) (+$((PORT - 2)) if the plain API is on), UDP $PORT-$((PORT + 1))
+  Firewall:            TCP $((PORT - 1))-$((PORT + 1)) and $((PORT + 4)) (+$((PORT - 2)) if the plain API is on), UDP $((PORT - 1))-$((PORT + 1))
                        Do NOT open the WebSocket ports $((PORT + 2))/$((PORT + 3)) to the internet: they
                        are for a reverse proxy (WSS) on this host or LAN only, and its
                        address must be in TRUSTED_PROXIES for X-Real-IP/X-Forwarded-For to count.

@@ -20,6 +20,10 @@
 //! the signature only: the index, the release text and a mirror can withhold
 //! versions but not forge an installer. Requests carry no information about
 //! the server beyond `User-Agent: QRDeskServer/<version>`.
+//!
+//! 定期查看 GitHub 发布页的新版本。清单和签名用本服务器的发布公钥核对，与
+//! `release add` 是同一套检查；没有管理员点“接受”，绝不会自动发布。
+//! 信任只来自签名：索引、发布说明和镜像站最多能隐瞒新版本，不能伪造安装包。
 
 use crate::database::Database;
 use crate::qrd::{self, QrdState};
@@ -90,7 +94,8 @@ pub fn valid_repo(r: &str) -> bool {
             !p.is_empty()
                 && p.len() <= 100
                 && !p.starts_with('.')
-                && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         })
     };
     ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
@@ -102,7 +107,10 @@ pub fn valid_mirror(m: &str) -> bool {
 }
 
 fn url_host(u: &str) -> Option<String> {
-    reqwest::Url::parse(u).ok()?.host_str().map(|h| h.to_ascii_lowercase())
+    reqwest::Url::parse(u)
+        .ok()?
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
 }
 
 /// Hex SHA-256 prefix of a release public key, as the index names it.
@@ -127,7 +135,11 @@ pub async fn source(db: &Database) -> Source {
         Ok(Some(r)) => Source {
             id: r.get("id"),
             repo: r.get("repo"),
-            mirror: r.try_get::<Option<String>, _>("mirror").ok().flatten().filter(|m| !m.is_empty()),
+            mirror: r
+                .try_get::<Option<String>, _>("mirror")
+                .ok()
+                .flatten()
+                .filter(|m| !m.is_empty()),
             include_pre: r.get::<i64, _>("include_pre") != 0,
             interval_h: r.get("interval_h"),
             enabled: r.get::<i64, _>("enabled") != 0,
@@ -182,7 +194,10 @@ pub async fn save_source(db: &Database, s: &Source) -> hbb_common::ResultType<i6
 }
 
 async fn note_checked(db: &Database, id: i64, etag: Option<&str>, err: Option<&str>) {
-    let (etag, err) = (etag.map(str::to_owned), err.map(|e| e.chars().take(300).collect::<String>()));
+    let (etag, err) = (
+        etag.map(str::to_owned),
+        err.map(|e| e.chars().take(300).collect::<String>()),
+    );
     let _ = db
         .with_conn(|mut c| async move {
             sqlx::query(
@@ -308,7 +323,11 @@ pub async fn offers(db: &Database) -> Vec<Value> {
 }
 
 async fn set_state(db: &Database, id: i64, state: &str, reason: Option<&str>, by: Option<&str>) {
-    let (state, reason, by) = (state.to_owned(), reason.map(str::to_owned), by.map(str::to_owned));
+    let (state, reason, by) = (
+        state.to_owned(),
+        reason.map(str::to_owned),
+        by.map(str::to_owned),
+    );
     let _ = db
         .with_conn(|mut c| async move {
             sqlx::query(
@@ -363,6 +382,10 @@ fn via_mirror(s: &Source, url: &str) -> String {
     }
 }
 
+/// Hosts an update may be fetched from: the built-in list or the configured mirror (SSRF guard,
+/// also applied to redirects).
+///
+/// 允许下载更新的主机：内置名单或配置的镜像（防 SSRF，重定向也检查）。
 fn host_allowed(host: &str, mirror_host: Option<&str>) -> bool {
     #[cfg(test)]
     if host == "127.0.0.1" {
@@ -374,7 +397,10 @@ fn host_allowed(host: &str, mirror_host: Option<&str>) -> bool {
 fn client(s: &Source, timeout: Duration) -> Result<reqwest::Client, String> {
     let mirror_host = s.mirror.as_deref().and_then(url_host);
     let policy = reqwest::redirect::Policy::custom(move |a| {
-        let ok = a.url().host_str().is_some_and(|h| host_allowed(&h.to_ascii_lowercase(), mirror_host.as_deref()))
+        let ok = a
+            .url()
+            .host_str()
+            .is_some_and(|h| host_allowed(&h.to_ascii_lowercase(), mirror_host.as_deref()))
             && (a.url().scheme() == "https" || cfg!(test));
         if !ok {
             a.error("redirect to a host that is not allowed")
@@ -392,6 +418,10 @@ fn client(s: &Source, timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Only HTTPS to an allowed host (GitHub's or the configured mirror's), so an index
+/// cannot point the server somewhere else.
+///
+/// 只许用 HTTPS 访问允许的主机（GitHub 或所配置的镜像），索引不能把服务器引到别处。
 fn check_url(s: &Source, u: &str) -> Result<(), String> {
     let mirror_host = s.mirror.as_deref().and_then(url_host);
     let host = url_host(u).ok_or_else(|| format!("bad URL {u}"))?;
@@ -438,10 +468,11 @@ pub struct CheckResult {
 /// Platforms this server distributes, with the newest build per channel.
 async fn local_builds(db: &Database) -> HashMap<String, HashMap<String, i64>> {
     db.with_conn(|mut c| async move {
-        let rows: Vec<(String, String, i64)> =
-            sqlx::query_as("select platform, channel, max(build) from qrd_release group by platform, channel")
-                .fetch_all(c.deref_mut())
-                .await?;
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "select platform, channel, max(build) from qrd_release group by platform, channel",
+        )
+        .fetch_all(c.deref_mut())
+        .await?;
         let mut m: HashMap<String, HashMap<String, i64>> = HashMap::new();
         for (p, ch, b) in rows {
             m.entry(p).or_default().insert(ch, b);
@@ -498,7 +529,8 @@ async fn check_inner(db: &Database, s: &Source) -> Result<CheckResult, String> {
     if body.len() > 4 * 1024 * 1024 {
         return Err("release list too large".to_owned());
     }
-    let list: Vec<Value> = serde_json::from_slice(&body).map_err(|e| format!("release list: {e}"))?;
+    let list: Vec<Value> =
+        serde_json::from_slice(&body).map_err(|e| format!("release list: {e}"))?;
     let pk = qrd_update::server_release_pubkey().ok();
     let local_kid = pk.as_ref().map(|k| key_id(&k.0));
     let local = local_builds(db).await;
@@ -514,7 +546,12 @@ async fn check_inner(db: &Database, s: &Source) -> Result<CheckResult, String> {
         out.releases += 1;
         let tag = rel["tag_name"].as_str().unwrap_or("").to_owned();
         let published = rel["published_at"].as_str().unwrap_or("").to_owned();
-        let notes: String = rel["body"].as_str().unwrap_or("").chars().take(4000).collect();
+        let notes: String = rel["body"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(4000)
+            .collect();
         let assets: HashMap<String, (String, i64)> = rel["assets"]
             .as_array()
             .map(|a| {
@@ -522,20 +559,29 @@ async fn check_inner(db: &Database, s: &Source) -> Result<CheckResult, String> {
                     .filter_map(|x| {
                         Some((
                             x["name"].as_str()?.to_owned(),
-                            (x["browser_download_url"].as_str()?.to_owned(), x["size"].as_i64().unwrap_or(0)),
+                            (
+                                x["browser_download_url"].as_str()?.to_owned(),
+                                x["size"].as_i64().unwrap_or(0),
+                            ),
                         ))
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let has_server = assets.keys().any(|n| n.contains("server") && n.ends_with(".tar.gz"));
+        let has_server = assets
+            .keys()
+            .any(|n| n.contains("server") && n.ends_with(".tar.gz"));
         let mut rs = json!({"tag": tag, "published_at": published, "prerelease": pre, "server_asset": has_server});
-        let Some((_, (index_url, _))) = assets.iter().find(|(n, _)| n.ends_with("-update.json")) else {
+        let Some((_, (index_url, _))) = assets.iter().find(|(n, _)| n.ends_with("-update.json"))
+        else {
             rs["status"] = json!("no_index");
             summary.push(rs);
             continue;
         };
-        let index: Value = match get_small(s, index_url).await.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+        let index: Value = match get_small(s, index_url)
+            .await
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+        {
             Ok(v) => v,
             Err(e) => {
                 rs["status"] = json!("index_error");
@@ -558,7 +604,9 @@ async fn check_inner(db: &Database, s: &Source) -> Result<CheckResult, String> {
             let build = p["build"].as_i64().unwrap_or(0);
             let channel = p["channel"].as_str().unwrap_or("").to_owned();
             platforms.push(json!({"platform": platform, "build": build, "channel": channel}));
-            let Some(have) = local.get(&platform) else { continue };
+            let Some(have) = local.get(&platform) else {
+                continue;
+            };
             // Newer than this channel's latest; or the stable manifest of a
             // build published on test (promotion, applied as a reissue).
             let newest_any = have.values().copied().max().unwrap_or(0);
@@ -598,7 +646,9 @@ async fn check_inner(db: &Database, s: &Source) -> Result<CheckResult, String> {
                 }
                 (None, Some(pk)) => {
                     let fetched = match (get_small(s, murl).await, get_small(s, surl).await) {
-                        (Ok(m), Ok(sig)) => Ok((m, String::from_utf8_lossy(&sig).trim().to_owned())),
+                        (Ok(m), Ok(sig)) => {
+                            Ok((m, String::from_utf8_lossy(&sig).trim().to_owned()))
+                        }
                         (Err(e), _) | (_, Err(e)) => Err(e),
                     };
                     match fetched {
@@ -609,7 +659,11 @@ async fn check_inner(db: &Database, s: &Source) -> Result<CheckResult, String> {
                         Ok((raw, sig)) => match classify(pk, &raw, &sig, &o) {
                             Ok(m) => {
                                 o.usable = "ok".into();
-                                o.reason = if promote { "promote".into() } else { String::new() };
+                                o.reason = if promote {
+                                    "promote".into()
+                                } else {
+                                    String::new()
+                                };
                                 o.sha256 = m.sha256;
                                 o.size = m.size;
                                 o.version = m.version;
@@ -649,7 +703,8 @@ fn classify(
         return Err(("bad_sig", "signature does not verify".into()));
     }
     let m = qrd_update::parse_manifest(raw).map_err(|e| ("bad_sig", e))?;
-    if m.platform != o.platform || m.build != o.build || m.channel != o.channel || m.file != o.file {
+    if m.platform != o.platform || m.build != o.build || m.channel != o.channel || m.file != o.file
+    {
         return Err(("bad_sig", "manifest does not match the index".into()));
     }
     if let Err(e) = qrd_update::check_issued(&m, chrono::Utc::now().timestamp()) {
@@ -702,7 +757,9 @@ pub fn spawn(state: QrdState) {
             let due = s.enabled
                 && qrd_update::enabled()
                 && !crate::cluster::is_backup()
-                && s.checked_at.map_or(true, |t| chrono::Utc::now().timestamp() - t >= s.interval_h * 3600);
+                && s.checked_at.map_or(true, |t| {
+                    chrono::Utc::now().timestamp() - t >= s.interval_h * 3600
+                });
             if due {
                 if let Ok(r) = check(&state.db).await {
                     alarms(&state, &r).await;
@@ -792,6 +849,8 @@ pub async fn ignore(db: &Database, id: i64, by: &str) -> Result<String, &'static
 }
 
 /// "Download and publish" (L2): starts the background task.
+///
+/// 只有签名核对通过（`ok`）的版本才能接受；同一时间只下载一个，备用服务器只读。
 pub async fn accept(state: &QrdState, id: i64, by: &str) -> Result<String, &'static str> {
     if crate::cluster::is_backup() {
         return Err("backup_readonly");
@@ -830,7 +889,11 @@ pub async fn accept(state: &QrdState, id: i64, by: &str) -> Result<String, &'sta
                 .await;
             }
             Err(e) => {
-                log::warn!("update from GitHub failed ({} build {}): {e}", o.platform, o.build);
+                log::warn!(
+                    "update from GitHub failed ({} build {}): {e}",
+                    o.platform,
+                    o.build
+                );
                 set_state(&state.db, id, "failed", Some(&e), None).await;
             }
         }
@@ -843,7 +906,9 @@ async fn run_task(state: &QrdState, id: i64, o: &Offer) -> Result<String, String
     let pk = qrd_update::server_release_pubkey().map_err(|e| e.to_string())?;
     // The manifest again: it may have been replaced since the check.
     let raw = get_small(&s, &o.manifest_url).await?;
-    let sig = String::from_utf8_lossy(&get_small(&s, &o.sig_url).await?).trim().to_owned();
+    let sig = String::from_utf8_lossy(&get_small(&s, &o.sig_url).await?)
+        .trim()
+        .to_owned();
     let m = classify(&pk, &raw, &sig, o).map_err(|(_, e)| e)?;
     if o.reason == "promote" {
         set_state(&state.db, id, "verifying", None, None).await;
@@ -867,7 +932,17 @@ async fn run_task(state: &QrdState, id: i64, o: &Offer) -> Result<String, String
     r
 }
 
-async fn download(s: &Source, id: i64, url: &str, to: &std::path::Path, size: u64) -> Result<(), String> {
+/// Downloads to `to`, never more than the manifest's `size`; a short file is an error too. The hash
+/// and signature are checked by the caller.
+///
+/// 下载到 `to`，不超过清单声明的 `size`，不足也算错；散列和签名由调用者校验。
+async fn download(
+    s: &Source,
+    id: i64,
+    url: &str,
+    to: &std::path::Path,
+    size: u64,
+) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
     let url = via_mirror(s, url);
     check_url(s, &url)?;
@@ -879,16 +954,24 @@ async fn download(s: &Source, id: i64, url: &str, to: &std::path::Path, size: u6
     if !r.status().is_success() {
         return Err(format!("HTTP {}", r.status().as_u16()));
     }
-    let mut f = tokio::fs::File::create(to).await.map_err(|e| e.to_string())?;
+    let mut f = tokio::fs::File::create(to)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut done: u64 = 0;
-    TASKS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (0, size));
+    TASKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, (0, size));
     while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
         done += chunk.len() as u64;
         if done > size {
             return Err("larger than the manifest says".to_owned());
         }
         f.write_all(&chunk).await.map_err(|e| e.to_string())?;
-        TASKS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (done, size));
+        TASKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, (done, size));
     }
     f.flush().await.map_err(|e| e.to_string())?;
     f.sync_all().await.map_err(|e| e.to_string())?;
@@ -941,10 +1024,18 @@ mod tests {
                 "issued_at": issued})
             .to_string()
             .into_bytes();
-            let sig = base64::encode(sign::sign_detached(&qrd_update::release_message(&m), &sk).to_bytes());
+            let sig = base64::encode(
+                sign::sign_detached(&qrd_update::release_message(&m), &sk).to_bytes(),
+            );
             (m, sig)
         };
-        let o = Offer { platform: "windows-x64".into(), build: 40, channel: "test".into(), file: "a.exe".into(), ..Default::default() };
+        let o = Offer {
+            platform: "windows-x64".into(),
+            build: 40,
+            channel: "test".into(),
+            file: "a.exe".into(),
+            ..Default::default()
+        };
         let now = chrono::Utc::now().timestamp();
         let (m, sig) = mk(now, 40);
         assert!(classify(&pk, &m, &sig, &o).is_ok());
@@ -963,7 +1054,13 @@ mod tests {
         assert!(host_allowed("objects.githubusercontent.com", None));
         assert!(!host_allowed("evil.example", None));
         assert!(host_allowed("m.example", Some("m.example")));
-        let s = Source { mirror: Some("https://m.example/p".into()), ..Default::default() };
-        assert_eq!(via_mirror(&s, "https://github.com/a"), "https://m.example/p/https://github.com/a");
+        let s = Source {
+            mirror: Some("https://m.example/p".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            via_mirror(&s, "https://github.com/a"),
+            "https://m.example/p/https://github.com/a"
+        );
     }
 }

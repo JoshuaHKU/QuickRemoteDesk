@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk nešifruoja šio tunelio: kitame įrenginyje senesnė versija arba prisijungėte IP adresu be šifravimo."),
         ("qrd_cm_send_message", "Siųsti žinutę…"),
         ("qrd_cm_show_window", "Rodyti ryšio langą"),
-        ("qrd_cm_grant_refused", "Kita pusė naudoja pelę arba klaviatūrą, todėl leidimas neįjungtas. Įjunkite jį čia."),
         ("Sharing was stopped manually on the remote device", "Bendrinimas nuotoliniame įrenginyje sustabdytas rankiniu būdu"),
         ("Remote terminal is not supported by the remote side", "Nuotolinė pusė nepalaiko nuotolinio terminalo"),
         ("Updated successfully!", "Sėkmingai atnaujinta!"),
+        ("qrd_port_map", "Automatiškai atidaryti prievadą maršrutizatoriuje"),
+        ("qrd_port_map_tip", "Paprašo maršrutizatoriaus (UPnP, NAT-PMP arba PCP) UDP prievado, kol naudojamas tiesioginis ryšys, ir po to jį uždaro."),
+        ("qrd_udp_ports", "Peradresuoti UDP prievadai"),
+        ("qrd_udp_ports_tip", "UDP prievadai, maršrutizatoriuje peradresuoti į šį įrenginį, pavyzdžiui, 41130 arba 41130-41133. Kiekvienas tiesioginis ryšys naudoja vieną."),
+        ("qrd_udp_ports_bad", "Įveskite prievadą arba intervalą nuo 1024 iki 65535, ne daugiau kaip 64 prievadus."),
     ].iter().cloned().collect();
 }

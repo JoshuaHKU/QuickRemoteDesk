@@ -15,6 +15,13 @@
 //! for that listing (`prime()` starts it at process start) -- up to
 //! `FIRST_WAIT`, then it lists by itself. QRD (doc 29c C-13): callers that
 //! came early each ran their own (4 s) listing at the same time.
+//!
+//! 不阻塞调用者的本机网卡列表（b29 起）。Windows 上 `default_net` 取网关 MAC 要同步发 ARP，
+//! 网关不应答（VPN、虚拟网卡）时每次约 4 秒，而调用者都在异步路径上：被控端来不及回应打洞请求，
+//! 控制端的中继腿也要晚 4 秒才开始。
+//!
+//! 所以这里保存一份快照：调用者立即拿到上一份，过旧时由后台线程刷新，给下一个调用者用。
+//! 第一次列举完成前的调用者等正在进行的那一次，超过 `FIRST_WAIT` 才自己列举。
 
 use std::{
     sync::{
@@ -101,6 +108,9 @@ impl Cache {
 
     /// The snapshot (refreshed in the background when stale); before the first
     /// listing, waits up to `first_wait` for one already running, else lists itself.
+    ///
+    /// 返回快照，过旧时后台刷新；还没有快照时，有人在列举就最多等 `first_wait`，否则自己列举。
+    /// 锁只保护状态，列举网卡时不持有。
     fn get(&'static self) -> Arc<Vec<Interface>> {
         let mut st = self.state.lock().unwrap();
         if let Some((v, at)) = st.snap.clone() {
@@ -139,6 +149,8 @@ impl Cache {
 /// The interfaces as of the last listing (at most a couple of seconds old
 /// while the network is being watched). Never waits on ARP except before
 /// the first listing of the process has finished.
+///
+/// 上次列举得到的网卡。可能略旧；除进程内第一次列举完成之前，不会因 ARP 而等待。
 pub fn get() -> Arc<Vec<Interface>> {
     CACHE.get()
 }

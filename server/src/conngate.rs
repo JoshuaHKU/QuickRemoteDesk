@@ -17,6 +17,11 @@
 //!
 //! Self-contained: QRDeskRelay compiles this file into its own binary, which
 //! has no database and so cannot use `ratelimit`.
+//!
+//! 限制未验证身份的 TCP 对端能占用多少资源。
+//! 信令端口和中继端口谁都能连（中继密钥就是公开的服务器公钥），不限制的话，
+//! 一台主机就能耗尽文件描述符，或声明超大的帧。这里限制总连接数、每个来源
+//! 每分钟的新连接数和同时连接数，以及验证之前的帧长。回环地址不受限。
 
 use hbb_common::{
     log,
@@ -238,6 +243,8 @@ impl ConnGate {
     /// Admits a connection from `ip`: `Ok(Some(permit))` to hold for the
     /// connection's life, `Ok(None)` for loopback (not counted, unless
     /// `counting_loopback`), `Err` when it must be closed at once.
+    ///
+    /// 返回的许可必须随连接一直持有，丢弃即归还名额；返回 `Err` 时应立即关闭连接。
     pub fn try_admit(&self, ip: IpAddr) -> Result<Option<Permit>, Refused> {
         let ip = canonical(ip);
         let local = ip.is_loopback();

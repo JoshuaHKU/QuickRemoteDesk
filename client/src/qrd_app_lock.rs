@@ -1,8 +1,16 @@
+//! App entry password: the desktop main window asks for a local password when it starts.
+//!
+//! It protects the GUI on this computer only and encrypts nothing; the background service and
+//! the host's connection window are not affected. Anyone who can write this user's files can
+//! remove it. All rules are enforced here (Dart only displays them). The state is kept in a file
+//! of its own in this user's config directory (`<APP_NAME>_applock.json`); a damaged file keeps
+//! the window locked.
+//!
 //! 进入密码（app entry password）：桌面主窗口启动后先验证本地密码。
 //!
-//! 只保护本机 GUI，不加密任何数据；后台服务与被控端提示窗不受影响。
-//! 规则全部在这里执行（Dart 只负责显示），状态存在本用户配置目录下的
-//! 独立文件里（`<APP_NAME>_applock.json`）。
+//! 只保护本机 GUI，不加密任何数据；后台服务与被控端提示窗不受影响。能改写本用户文件的人
+//! 可以把它去掉。规则全部在这里执行（Dart 只负责显示），状态存在本用户配置目录下的
+//! 独立文件里（`<APP_NAME>_applock.json`）；文件损坏时保持锁定。
 
 use hbb_common::{log, serde_json, sodiumoxide::crypto::pwhash::argon2id13};
 use serde_derive::{Deserialize, Serialize};
@@ -71,6 +79,8 @@ impl Outcome {
 
 /// Argon2id (interactive limits) hash of `pw` as a string without the
 /// trailing NULs; None if hashing fails.
+///
+/// `pw` 的 Argon2id 散列字符串（已去掉末尾的 NUL）；失败时为 `None`，此时不得保存。
 pub fn hash_password(pw: &[u8]) -> Option<String> {
     let _ = hbb_common::sodiumoxide::init();
     let hp = argon2id13::pwhash(
@@ -85,6 +95,8 @@ pub fn hash_password(pw: &[u8]) -> Option<String> {
 
 /// Whether `pw` matches `hash` (as made by [`hash_password`]). Empty,
 /// oversized or malformed hashes (such as the `"!"` placeholder) never match.
+///
+/// `pw` 是否与 `hash` 相符。空的、过长的或格式不对的散列（例如占位的 `"!"`）一律不符。
 pub fn verify_hash(hash: &str, pw: &[u8]) -> bool {
     let mut buf = [0u8; argon2id13::HASHEDPASSWORDBYTES];
     let b = hash.as_bytes();
@@ -100,6 +112,8 @@ pub fn verify_hash(hash: &str, pw: &[u8]) -> bool {
 
 /// Remaining lock seconds. Clamps a lock pushed too far ahead by a clock
 /// rollback, and clears an expired one.
+///
+/// 剩余的锁定秒数。系统时钟被往回调时，把锁定时长限制在 [`LOCK_SECS`] 以内；已过期的清掉。
 pub fn locked_remaining(s: &mut State, now: i64) -> i64 {
     if s.locked_until - now > LOCK_SECS {
         s.locked_until = now + LOCK_SECS;
@@ -118,6 +132,8 @@ fn fails_left(s: &State) -> u32 {
 
 /// Checks `pw` against the stored hash, counting failures. Refuses without
 /// touching the hash while locked.
+///
+/// 核对 `pw` 并累计失败次数。锁定期间直接拒绝，不核对密码，因此输对也没用。
 pub fn check(s: &mut State, pw: &[u8], now: i64) -> Outcome {
     let remaining = locked_remaining(s, now);
     if remaining > 0 {
@@ -164,6 +180,8 @@ pub fn check(s: &mut State, pw: &[u8], now: i64) -> Outcome {
 }
 
 /// Enables the lock or changes the password; needs `old` when enabled.
+///
+/// 启用或修改密码；已启用时必须给出旧密码，失败与验证共用同一个计数。
 pub fn set(s: &mut State, old: &[u8], new: &str, now: i64) -> Outcome {
     let remaining = locked_remaining(s, now);
     if remaining > 0 {
@@ -203,6 +221,8 @@ pub fn set(s: &mut State, old: &[u8], new: &str, now: i64) -> Outcome {
 }
 
 /// Turns the lock off; needs the current password.
+///
+/// 关闭进入密码；必须给出当前密码。
 pub fn disable(s: &mut State, old: &[u8], now: i64) -> Outcome {
     let o = check(s, old, now);
     if o.ok {
@@ -228,6 +248,8 @@ pub fn status_json(s: &mut State, now: i64, unlocked: bool) -> String {
 
 /// A file that exists but cannot be read keeps the lock on (fail closed);
 /// only a missing file means "no password".
+///
+/// 文件存在但读不出来时保持锁定；只有文件不存在才表示“没有密码”。
 pub fn load_from(path: &Path) -> State {
     // Doc 29c C-18: say where the file is, so it can be removed by hand
     // (installation and operations manual 09); there is no way around it in
@@ -247,6 +269,8 @@ pub fn load_from(path: &Path) -> State {
 }
 
 /// A state no password can match, so a damaged file keeps the GUI locked.
+///
+/// 损坏的文件视为任何密码都不匹配的状态，界面保持锁定。
 fn corrupt_state() -> State {
     State {
         hash: "!".to_owned(),
@@ -256,6 +280,9 @@ fn corrupt_state() -> State {
 
 /// Writes `s` atomically (temp file + rename, 0600 on unix); a disabled state
 /// deletes the file instead. Returns false on any I/O error.
+///
+/// 原子写入（临时文件加改名，unix 上权限 0600）；关闭状态则删除文件。任何 I/O 错误都返回
+/// `false`。
 pub fn save_to(path: &Path, s: &State) -> bool {
     if !s.enabled() {
         return match std::fs::remove_file(path) {
@@ -310,6 +337,9 @@ fn now() -> i64 {
 
 /// Loads the state, runs `f`, and saves if it changed, all under `IO`. A
 /// successful outcome turns into `save_failed` if the change cannot be saved.
+///
+/// 在 `IO` 锁内读取状态、执行 `f`、有变化就保存。保存失败时，原本成功的结果改报 `save_failed`，
+/// 免得界面以为已生效。
 fn with_state<F: FnOnce(&mut State) -> Outcome>(f: F) -> Outcome {
     let _g = IO.lock().unwrap();
     let path = state_path();
@@ -347,6 +377,8 @@ pub fn status() -> String {
 
 /// Checks `pw`, persists the failure count, and unlocks this process on
 /// success. Returns [`Outcome`] JSON; `pw` is wiped.
+///
+/// 核对 `pw`，保存失败次数，成功则解锁本进程。返回 [`Outcome`] 的 JSON；`pw` 会被抹掉。
 pub fn verify(mut pw: String) -> String {
     let o = with_state(|s| check(s, pw.as_bytes(), now()));
     pw.zeroize();
@@ -359,6 +391,8 @@ pub fn verify(mut pw: String) -> String {
 /// Enables the lock or changes the password (`old` is ignored when none is
 /// set) and unlocks this process on success. Returns [`Outcome`] JSON; both
 /// strings are wiped.
+///
+/// 启用或修改密码，成功后解锁本进程。返回 [`Outcome`] 的 JSON；两个字符串都会被抹掉。
 pub fn set_password(mut old: String, mut new: String) -> String {
     let o = with_state(|s| set(s, old.as_bytes(), &new, now()));
     old.zeroize();
@@ -371,6 +405,8 @@ pub fn set_password(mut old: String, mut new: String) -> String {
 
 /// Removes the password after checking `old`. Returns [`Outcome`] JSON; `old`
 /// is wiped.
+///
+/// 核对 `old` 后去掉密码。返回 [`Outcome`] 的 JSON；`old` 会被抹掉。
 pub fn disable_password(mut old: String) -> String {
     let o = with_state(|s| disable(s, old.as_bytes(), now()));
     old.zeroize();

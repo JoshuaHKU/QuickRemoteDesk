@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk не шыфруе гэты тунэль: на іншай прыладзе старая версія або вы падключыліся па IP-адрасе без шыфравання."),
         ("qrd_cm_send_message", "Адправіць паведамленне…"),
         ("qrd_cm_show_window", "Паказаць акно падключэння"),
-        ("qrd_cm_grant_refused", "Іншы бок карыстаецца мышшу або клавіятурай, таму дазвол не ўключаны. Уключыце яго тут."),
         ("Sharing was stopped manually on the remote device", "Доступ спынены ўручную на аддаленай прыладзе"),
         ("Remote terminal is not supported by the remote side", "Аддалены бок не падтрымлівае тэрмінал"),
         ("Updated successfully!", "Паспяхова абноўлена!"),
+        ("qrd_port_map", "Аўтаматычна адкрываць порт на роўтары"),
+        ("qrd_port_map_tip", "Запытвае ў роўтара (UPnP, NAT-PMP або PCP) порт UDP на час прамога падключэння і потым закрывае яго."),
+        ("qrd_udp_ports", "Перанакіраваныя парты UDP"),
+        ("qrd_udp_ports_tip", "Парты UDP, перанакіраваныя на роўтары да гэтай прылады, напрыклад 41130 або 41130-41133. Кожнае прамое падключэнне займае адзін."),
+        ("qrd_udp_ports_bad", "Увядзіце порт або дыяпазон ад 1024 да 65535, не больш за 64 парты."),
     ].iter().cloned().collect();
 }

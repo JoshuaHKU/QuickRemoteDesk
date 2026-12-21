@@ -1,4 +1,6 @@
-//! LOCAL FORK (legacy server 1.8.0): how the HTTP API is served.
+//! How the HTTP API is served.
+//!
+//! Since legacy server 1.8.0 (before 1.0); current as of 1.0 b71.
 //!
 //! * a plain listener on `API_BIND:<port-2>` (as before), limited by
 //!   `QRD_PLAIN_API` through [`PlainScopeLayer`], and
@@ -14,6 +16,11 @@
 //! failed reload -- typically a half-written file -- keeps the old certificate
 //! and retries every 30 seconds, and only a *successful* reload records the new
 //! file state.
+//!
+//! HTTP API 的监听方式：明文端口（范围由 `QRD_PLAIN_API` 限制）和 TLS 端口，
+//! TLS 直接在这里终结，不经反向代理，所以看到的对端地址就是真实客户端——
+//! 登录防重放、“仅限本机”的管理密码和限速都依赖这一点。
+//! 证书在收到 SIGHUP 或文件变化时重新加载；加载失败继续用旧证书并重试。
 
 use crate::switches::{self, PlainApi};
 use axum::{
@@ -70,19 +77,28 @@ pub fn tls_key_path() -> String {
 /// `QRD_TLS_KEY` when set (the service file locks them), else the pair the
 /// console published under `<data>/tls/live/` when both files are there,
 /// else the install.sh pair under `/home/QRDServer/tls/`.
+///
+/// 正在使用的证书对：先看环境变量（服务文件锁定），再看管理台发布的 `<data>/tls/live/`，最后是
+/// install.sh 装的。
 pub fn tls_paths() -> (std::path::PathBuf, std::path::PathBuf) {
     use std::path::PathBuf;
     let env_cert = crate::common::get_arg_opt("QRD_TLS_CERT");
     let env_key = crate::common::get_arg_opt("QRD_TLS_KEY");
     if env_cert.is_some() || env_key.is_some() {
-        return (PathBuf::from(tls_cert_path()), PathBuf::from(tls_key_path()));
+        return (
+            PathBuf::from(tls_cert_path()),
+            PathBuf::from(tls_key_path()),
+        );
     }
     let live = crate::certmgr::managed_dir().join("live");
     let (c, k) = (live.join("fullchain.pem"), live.join("key.pem"));
     if c.is_file() && k.is_file() {
         return (c, k);
     }
-    (PathBuf::from(DEFAULT_TLS_CERT), PathBuf::from(DEFAULT_TLS_KEY))
+    (
+        PathBuf::from(DEFAULT_TLS_CERT),
+        PathBuf::from(DEFAULT_TLS_KEY),
+    )
 }
 
 lazy_static::lazy_static! {
@@ -117,6 +133,9 @@ impl Connected<&AddrStream> for PeerAddr {
 pub struct ClientIp(pub IpAddr);
 
 /// Computes [`ClientIp`] from the TCP peer and the request headers.
+///
+/// 只有直接对端是受信代理时才看 `X-Forwarded-For`，并取最后一个（由该代理
+/// 写入的）地址；其余情况忽略这个头，否则任何人都能伪造来源 IP 绕过限速。
 pub fn real_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[ipnetwork::IpNetwork]) -> IpAddr {
     let peer = switches::canonical_ip(peer);
     if !trusted.iter().any(|n| n.contains(peer)) {
@@ -156,6 +175,9 @@ impl<B: Send> FromRequest<B> for ClientIp {
 /// What the plain listener still serves under `QRD_PLAIN_API=updates`: the
 /// device-signed endpoints a not-yet-upgraded device needs to keep receiving
 /// updates, plus health. Every Bearer endpoint is HTTPS-only.
+///
+/// 只放行设备签名的接口和健康检查，让尚未升级的设备还能收到更新；
+/// 凡是带令牌的接口都只走 HTTPS。
 pub fn plain_allowed(method: &Method, path: &str) -> bool {
     let get = method == Method::GET;
     let post = method == Method::POST;
@@ -438,6 +460,9 @@ pub fn server_config(cert: &Path, key: &Path) -> Result<rustls::ServerConfig, St
 /// checks the signature with the certificate's public key. rustls 0.20 does
 /// not check this itself, so a mismatched pair would load and then fail every
 /// handshake.
+///
+/// 私钥是否与证书配对：签一段固定文字再用证书公钥验证。rustls 0.20 自己不查，不配对也能加载，然
+/// 后每次握手都失败。
 pub fn key_matches(cert_der: &[u8], key: &[u8]) -> Result<(), String> {
     use rustls::SignatureScheme as S;
     let signer = rustls::sign::any_supported_type(&rustls::PrivateKey(key.to_vec()))
@@ -1265,7 +1290,10 @@ pub async fn run_tls(
                         Ok(p) => match set2.set_pinned(p.cert.clone(), p.key.clone()) {
                             Ok(()) => {
                                 crate::tls_pinned::set_fingerprint(p.fingerprint());
-                                log::warn!("key-bound TLS certificate replaced on request, SHA-256 {}", p.fingerprint());
+                                log::warn!(
+                                    "key-bound TLS certificate replaced on request, SHA-256 {}",
+                                    p.fingerprint()
+                                );
                             }
                             Err(e) => log::error!("new key-bound TLS certificate rejected: {e}"),
                         },

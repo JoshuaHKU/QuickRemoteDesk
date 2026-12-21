@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk ne šifrira ovaj tunel: drugi uređaj ima stariju verziju ili ste se povezali putem IP adrese bez šifriranja."),
         ("qrd_cm_send_message", "Pošalji poruku…"),
         ("qrd_cm_show_window", "Prikaži prozor veze"),
-        ("qrd_cm_grant_refused", "Druga strana koristi miš ili tipkovnicu pa dopuštenje nije uključeno. Uključite ga ovdje."),
         ("Sharing was stopped manually on the remote device", "Dijeljenje je ručno zaustavljeno na udaljenom uređaju"),
         ("Remote terminal is not supported by the remote side", "Udaljena strana ne podržava udaljeni terminal"),
         ("Updated successfully!", "Uspješno ažurirano!"),
+        ("qrd_port_map", "Automatski otvori port na usmjerivaču"),
+        ("qrd_port_map_tip", "Traži od usmjerivača (UPnP, NAT-PMP ili PCP) UDP port dok se koristi izravna veza, a zatim ga zatvara."),
+        ("qrd_udp_ports", "Proslijeđeni UDP portovi"),
+        ("qrd_udp_ports_tip", "UDP portovi proslijeđeni na usmjerivaču prema ovom uređaju, na primjer 41130 ili 41130-41133. Svaka izravna veza koristi jedan."),
+        ("qrd_udp_ports_bad", "Unesite port ili raspon od 1024 do 65535, najviše 64 porta."),
     ].iter().cloned().collect();
 }

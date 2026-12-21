@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{
     client::{
-        SCRAP_OTHER_VERSION_OR_X11_REQUIRED, SCRAP_UBUNTU_HIGHER_REQUIRED,
-        SCRAP_X11_REQUIRED, SCRAP_XDP_PORTAL_UNAVAILABLE,
+        SCRAP_OTHER_VERSION_OR_X11_REQUIRED, SCRAP_UBUNTU_HIGHER_REQUIRED, SCRAP_X11_REQUIRED,
+        SCRAP_XDP_PORTAL_UNAVAILABLE,
     },
     platform::linux::is_x11,
 };
@@ -114,6 +114,11 @@ impl Clone for CapturerPtr {
     }
 }
 
+// SAFETY: the pointer is a boxed `Capturer` owned by `CAP_DISPLAY_INFO` and freed only in
+// `clear()`, which the video service calls when it ends. A caller must not use its copy later.
+//
+// SAFETY：指针是 `CAP_DISPLAY_INFO` 持有的 `Capturer`，只在视频服务结束时由 `clear()` 释放；此后调用者
+// 不得再用手里的副本。
 impl TraitCapturer for CapturerPtr {
     fn frame<'a>(&'a mut self, timeout: std::time::Duration) -> std::io::Result<Frame<'a>> {
         unsafe { (*self.0).frame(timeout) }

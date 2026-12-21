@@ -315,6 +315,8 @@ static bool g_privacyModeActive = false;
 static bool g_privacyModeShutdownRequested = false;
 // Doc 43 CP-04: privacy mode ended by itself (a display that cannot be blacked
 // out was plugged in); the Rust side asks with MacPrivacyModeTakeLost.
+//
+// 隐私模式自己结束了（接上了一个无法变黑的显示器）；Rust 一侧用 MacPrivacyModeTakeLost 来问。
 static bool g_privacyModeLost = false;
 
 // Timestamp of the last display reconfiguration event (in milliseconds).
@@ -487,6 +489,9 @@ static void ScheduleAsyncPrivacyModeShutdown(const char* reason) {
     });
 }
 
+// macos_qrd.m: cover every physical display with the notice; main thread only.
+extern "C" int32_t fr_notice_refresh(void);
+
 // Helper function to apply blackout to all online displays.
 // Must be called while holding g_privacyModeMutex.
 static void ApplyBlackoutToAllDisplays() {
@@ -556,6 +561,15 @@ static void RunBlackoutMonitor() {
             NSLog(@"Gamma was restored by system, reapplying blackout");
             ApplyBlackoutToAllDisplays();
         }
+
+        // Doc 56 §8, notice mode: windows cover the screens instead of gamma. If one is still not
+        // covered at the end of the period, privacy mode ends and the controller is told, as in
+        // black mode when a display cannot be blacked out.
+        // 提示文字方式靠窗口而不是伽马遮挡屏幕。检查期结束时仍有屏幕没遮住，就结束隐私模式并告诉
+        // 控制端，与变黑方式遇到无法变黑的显示器时相同。
+        if (!g_privacyUseGamma && fr_notice_refresh() == 0 && now >= effectiveEndTime) {
+            ScheduleAsyncPrivacyModeShutdown("A display could not be covered by the notice");
+        }
         
         // Continue monitoring if we haven't reached the end time
         if (now < effectiveEndTime) {
@@ -614,6 +628,18 @@ static void DisplayReconfigurationCallback(CGDirectDisplayID display, CGDisplayC
         return;
     }
     
+    if (!g_privacyUseGamma) {
+        // Notice mode: any change (added, removed, moved, resized, mirrored) can leave a screen
+        // without its window. Fixed outside the callback, then checked by the monitor.
+        // 提示文字方式：任何变化（增、减、移动、改分辨率、镜像）都可能让某块屏幕没有窗口。离开回调后
+        // 马上补，再由定时检查确认。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            fr_notice_refresh();
+        });
+        ScheduleDelayedBlackoutReapplication("notice mode, displays changed");
+        return;
+    }
+
     if (flags & kCGDisplayAddFlag) {
         // A display was added - apply blackout to it
         NSLog(@"Display %u added during privacy mode, applying blackout", (unsigned)display);
@@ -751,13 +777,8 @@ static bool SetupEventTapOnMainThread() {
     // Execute on main thread to ensure CFRunLoop operations are safe.
     // Use dispatch_sync if not on main thread, otherwise execute directly to avoid deadlock.
     //
-    // IMPORTANT: Potential deadlock consideration:
-    // Using dispatch_sync while holding g_privacyModeMutex could deadlock if the main thread
-    // tries to acquire g_privacyModeMutex. Currently this is safe because:
-    // 1. MacSetPrivacyMode (which holds the mutex) is only called from background threads
-    // 2. The main thread never directly calls MacSetPrivacyMode
-    // If this assumption changes in the future, consider releasing the mutex before dispatch_sync
-    // or restructuring the locking strategy.
+    // No deadlock with g_privacyModeMutex: its holder (MacSetPrivacyMode) is already on the main
+    // thread, so the block runs in place.
     if ([NSThread isMainThread]) {
         setupBlock();
     } else {
@@ -787,13 +808,8 @@ static void TeardownEventTapOnMainThread() {
     //    proceeding with gamma restoration - using async would cause race conditions.
     // 2. The caller (MacSetPrivacyMode) needs deterministic cleanup order.
     //
-    // IMPORTANT: Potential deadlock consideration (same as SetupEventTapOnMainThread):
-    // Using dispatch_sync while holding g_privacyModeMutex could deadlock if the main thread
-    // tries to acquire g_privacyModeMutex. Currently this is safe because:
-    // 1. MacSetPrivacyMode (which holds the mutex) is only called from background threads
-    // 2. The main thread never directly calls MacSetPrivacyMode
-    // If this assumption changes in the future, consider releasing the mutex before dispatch_sync
-    // or restructuring the locking strategy.
+    // No deadlock with g_privacyModeMutex: its holder (MacSetPrivacyMode) is already on the main
+    // thread, so the block runs in place.
     if ([NSThread isMainThread]) {
         teardownBlock();
     } else {
@@ -833,6 +849,8 @@ static bool TurnOffPrivacyModeInternal() {
 }
 
 // Whether privacy mode ended by itself since the last call.
+//
+// 自上次询问以来隐私模式是否自己结束过；问过即清除。
 extern "C" bool MacPrivacyModeTakeLost() {
     std::lock_guard<std::mutex> lock(g_privacyModeMutex);
     bool lost = g_privacyModeLost;
@@ -840,7 +858,8 @@ extern "C" bool MacPrivacyModeTakeLost() {
     return lost;
 }
 
-extern "C" bool MacSetPrivacyMode(bool on) {
+// Main thread only, see MacSetPrivacyMode.
+static bool SetPrivacyModeOnMainThread(bool on) {
     std::lock_guard<std::mutex> lock(g_privacyModeMutex);
     if (on) {
         // Already in privacy mode
@@ -941,9 +960,43 @@ extern "C" bool MacSetPrivacyMode(bool on) {
         
         g_privacyModeActive = true;
         g_privacyModeLost = false;
+        if (!g_privacyUseGamma) {
+            // The notice went up before the callback was registered: check that nothing changed
+            // in between.
+            // 提示窗口先于回调注册显示，补查这中间有没有变化。
+            ScheduleDelayedBlackoutReapplication("notice mode on");
+        }
         return true;
 
     } else {
         return TurnOffPrivacyModeInternal();
     }
+}
+
+// Turns privacy mode on or off, from any thread. All of the work happens on the main thread: the
+// display callback and the monitor take g_privacyModeMutex there, so a background thread that
+// held it while waiting for the main thread (for the event tap) would hang both when a display
+// changed at that moment. Off the main thread the mutex may only be held briefly, never while
+// waiting (doc 56 §8.1).
+//
+// 开关隐私模式，任何线程都可调用，但全部工作都在主线程上做。显示器回调和定时检查会在主线程上拿
+// g_privacyModeMutex；如果后台线程拿着锁等主线程（安装或拆除输入拦截），恰好显示器又有变化，两边
+// 就会互相等死。主线程以外只能短暂持锁，不能拿着锁等待（文档 56 §8.1）。
+extern "C" bool MacSetPrivacyMode(bool on) {
+    if ([NSThread isMainThread]) {
+        return SetPrivacyModeOnMainThread(on);
+    }
+    {
+        // Nothing to do: answer without the main thread, which may no longer run at exit.
+        // 状态已经相同就直接返回，不等主线程；退出时主线程可能已不再处理事件。
+        std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+        if (g_privacyModeActive == on) {
+            return true;
+        }
+    }
+    __block bool success = false;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        success = SetPrivacyModeOnMainThread(on);
+    });
+    return success;
 }

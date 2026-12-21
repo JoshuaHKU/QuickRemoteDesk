@@ -4,9 +4,22 @@
 //!   to a one-shot reply key. Rust-side copies of the password are zeroized. Not
 //!   wipeable: the Dart string, the FFI transfer buffer, and serde_json's internal
 //!   scratch while parsing escaped strings.
-//! * Split signalling credential: signalling carries the separate `rdv_token`, never the API bearer.
+//! * Split signalling credential: signalling carries the separate `rdv_token`, never the API bearer
+//!   (except for sessions signed in before 1.8, see [`rdv_credential`]).
 //!
 //! Compiled on every platform (unlike qrd_api.rs), since iOS logs in too.
+//!
+//! 客户端的账号凭据。
+//!
+//! * 加密登录：登录请求用服务器公钥封装，应答再封装给一次性的应答密钥，因此能改动 HTTPS 内容的
+//!   人既读不到密码，也伪造不出登录成功。Rust 一侧的密码副本都会抹掉；Dart 字符串、FFI 传输缓冲
+//!   和 serde_json 解析时的内部缓冲无法抹除。
+//! * 独立的信令凭据：信令携带单独的 `rdv_token`，绝不携带 API 令牌（1.8 之前登录的会话例外，见
+//!   [`rdv_credential`]）。服务端支持时改发一次性证明，不发令牌本身。
+//!
+//! 没有配置服务器公钥时登录直接失败，绝不改用未封装的方式。
+//!
+//! 与 qrd_api.rs 不同，本文件在所有平台上编译，因为 iOS 也要登录。
 
 use hbb_common::{
     bail,
@@ -36,6 +49,10 @@ pub const OPT_RDV_PROOF: &str = "qrd-rdv-proof";
 /// in again kept sending p1 proofs -- which do not name it, so a server with
 /// QRD_RDV_P1=N refused same-account and asked for the password -- until the
 /// cached caps expired (b50 fix).
+///
+/// 服务器接受的证明格式，来自其签名的能力列表（"p1"、"p1,p2" 或 "none"）。发送时才据此决定用哪
+/// 种格式（`effective_proof_mode`），不保存结论：登录应答只知道 "p1"，若照存，重新登录后会一直
+/// 发不含本设备名的 p1，同账号就会被要求输入密码。
 pub const OPT_RDV_CAPS: &str = "qrd-rdv-caps";
 /// ListPeers proofs name this target.
 pub const LIST_TARGET: &str = "*list";
@@ -46,6 +63,10 @@ pub const LIST_TARGET: &str = "*list";
 /// good for one use, for that device, for two minutes. Otherwise the raw rdv
 /// token, or the API token for sessions signed in before 1.8. Call it for
 /// every message sent: a proof must not be resent.
+///
+/// PunchHole / RequestRelay / ListPeers 为 `target` 携带的凭据。服务端支持时用绑定 `target` 的
+/// 一次性证明：被截获也只能对那台设备用一次，两分钟内有效。否则用原始的信令令牌；1.8 之前登录的
+/// 会话只有 API 令牌。每发一条消息都要重新调用，证明不能重复使用。
 pub fn rdv_credential(target: &str) -> String {
     let rdv = LocalConfig::get_option(OPT_RDV_TOKEN);
     let mode = effective_proof_mode(&rdv);
@@ -65,6 +86,8 @@ pub fn rdv_credential(target: &str) -> String {
 
 /// Whether this controller is signed in, so a target in the same account may let it in
 /// without a password (doc 36 A.17: the password box then waits for the login's outcome).
+///
+/// 本控制端是否已登录账号。已登录时同账号的被控端可能免密放行，因此密码框先等登录结果。
 pub fn signed_in() -> bool {
     !LocalConfig::get_option(OPT_RDV_TOKEN).is_empty()
         || !LocalConfig::get_option(OPT_ACCESS_TOKEN).is_empty()
@@ -72,6 +95,8 @@ pub fn signed_in() -> bool {
 
 /// Whether this controller's proofs name it (p2), so a target may require
 /// `same_login_sig` before it skips the password.
+///
+/// 本控制端的证明是否写明自己（p2）。被控端据此可以要求 `same_login_sig` 之后才免密。
 pub fn proofs_name_this_device() -> bool {
     let rdv = LocalConfig::get_option(OPT_RDV_TOKEN);
     !rdv.is_empty() && effective_proof_mode(&rdv) == "p2"
@@ -133,6 +158,9 @@ fn hex(b: &[u8]) -> String {
 /// `p1:<kid>:<ts>:<nonce>:<mac>` (QRDeskServer src/rdvproof.rs has the spec):
 /// h = sha256(rdv), kid = hex(h[0..8]), k = sha256("QRD1K" || h),
 /// mac = HMAC-SHA256(k, "QRD1P\n" target "\n" ts "\n" nonce).
+///
+/// `p1` 证明。只含令牌散列的前 8 字节和 HMAC，不含令牌本身。格式与服务端逐字节一致，不能单方面
+/// 改动。
 pub fn make_proof(rdv: &str, target: &str, ts: i64, nonce: &str) -> String {
     let (kid, mac) = proof_mac(rdv, format!("QRD1P\n{target}\n{ts}\n{nonce}").as_bytes());
     format!("p1:{kid}:{ts}:{nonce}:{mac}")
@@ -141,6 +169,8 @@ pub fn make_proof(rdv: &str, target: &str, ts: i64, nonce: &str) -> String {
 /// `p2:<kid>:<ts>:<nonce>:<from>:<mac>` (1.0 b35): as p1, but the mac also covers
 /// `from`, this device's ID: mac = HMAC-SHA256(k, "QRD2P\n" from "\n" target
 /// "\n" ts "\n" nonce).
+///
+/// `p2` 证明：与 p1 相同，但 MAC 还覆盖 `from`（本设备 ID），因此不能拿到别的设备上用。
 pub fn make_proof2(rdv: &str, from: &str, target: &str, ts: i64, nonce: &str) -> String {
     let (kid, mac) = proof_mac(
         rdv,
@@ -151,6 +181,8 @@ pub fn make_proof2(rdv: &str, from: &str, target: &str, ts: i64, nonce: &str) ->
 
 /// `(kid, mac)` for a proof: kid is the first 8 bytes of sha256(rdv) in hex;
 /// mac is HMAC-SHA256 of `input` under sha256("QRD1K" || sha256(rdv)).
+///
+/// kid 是 sha256(rdv) 前 8 字节；mac 是以 sha256("QRD1K" || sha256(rdv)) 为密钥的 HMAC-SHA256。
 fn proof_mac(rdv: &str, input: &[u8]) -> (String, String) {
     use hbb_common::sodiumoxide::crypto::{auth::hmacsha256, hash::sha256};
     let h = sha256::hash(rdv.as_bytes()).0;
@@ -163,6 +195,8 @@ fn proof_mac(rdv: &str, input: &[u8]) -> (String, String) {
 }
 
 /// The bytes signed for `LoginRequest.qrd_same_sig` (`QRD1L`...).
+///
+/// 待签名的内容。写明请求方、目标和目标的挑战，一次签名不能用于别的设备或别的会话。
 fn same_login_message(from: &str, target: &str, challenge: &str) -> Vec<u8> {
     format!("QRD1L\n{from}\n{target}\n{challenge}").into_bytes()
 }
@@ -170,6 +204,9 @@ fn same_login_message(from: &str, target: &str, challenge: &str) -> Vec<u8> {
 /// `LoginRequest.qrd_same_sig` -- this device (`from`) signs the target's
 /// login challenge with its registered key, proving it is the device the
 /// server vouched for as same-account. `None` without a usable key.
+///
+/// `LoginRequest.qrd_same_sig`：本设备（`from`）用已登记的密钥签名目标给出的登录挑战，证明自己
+/// 就是服务端认定为同账号的那台设备。没有可用密钥时为 `None`。
 pub fn same_login_sig(sk: &[u8], from: &str, target: &str, challenge: &str) -> Option<Vec<u8>> {
     use hbb_common::sodiumoxide::crypto::sign;
     let sk = sign::SecretKey::from_slice(sk)?;
@@ -192,6 +229,9 @@ pub fn same_login_sig_here(target: &str, challenge: &str) -> Option<Vec<u8>> {
 
 /// On the target: does `sig` prove the requester holds the key the server
 /// registered for it?
+///
+/// 在被控端：`sig` 是否证明请求方持有服务端为它登记的密钥。`pk` 必须取自服务端签名的授权，绝不
+/// 能取自请求方。
 pub fn same_login_sig_ok(pk: &[u8], sig: &[u8], from: &str, target: &str, challenge: &str) -> bool {
     use hbb_common::sodiumoxide::crypto::sign;
     let (Some(pk), Ok(sig)) = (
@@ -216,6 +256,9 @@ fn wipe_strings(v: &mut Value) {
 
 /// `{"sealed": ...}` body for `/api/login`: the request fields plus `ts` and
 /// `reply_pk`, sealed to the server's box key. Consumes and wipes `req_json`.
+///
+/// 生成 `/api/login` 的 `{"sealed": ...}` 请求体：把请求字段连同 `ts`、`reply_pk` 封装给服务器
+/// 公钥。每条路径上都会抹掉 `req_json`。
 pub fn seal_login_request(
     req_json: &mut String,
     server_key_b64: &str,
@@ -255,6 +298,10 @@ pub fn seal_login_request(
 /// A success is accepted only sealed to our one-shot key: a plain object is
 /// passed through only when it is an error (has `error`, carries no token or
 /// user fields), so whoever can alter the HTTPS answer cannot forge a login.
+///
+/// 把服务端应答还原成平常的明文形式。登录成功只接受封装给我们一次性密钥的应答；明文对象只有在确
+/// 实是错误（有 `error`，且不带令牌或用户字段）时才放行，因此能改动 HTTPS 应答的人伪造不出登录
+/// 成功。
 pub fn open_login_reply(
     status: u16,
     text: &str,
@@ -291,6 +338,8 @@ fn is_plain_error(v: &Value) -> bool {
 
 /// Encrypted login: `main_qrd_login`. Answers the same JSON the plain `/api/login` would
 /// (including `rdv_token`), or `{"error": ...}`.
+///
+/// 把加密的登录请求发给 API 并解开应答；无论成败都清除 `req_json`。
 pub async fn login_sealed(mut req_json: String) -> String {
     match login_sealed_(&mut req_json).await {
         Ok(s) => s,

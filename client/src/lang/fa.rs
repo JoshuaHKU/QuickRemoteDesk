@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk این تونل را رمزگذاری نمی‌کند: دستگاه دیگر نسخه قدیمی‌تری دارد یا با نشانی IP و بدون رمزگذاری متصل شده‌اید."),
         ("qrd_cm_send_message", "ارسال پیام…"),
         ("qrd_cm_show_window", "نمایش پنجره اتصال"),
-        ("qrd_cm_grant_refused", "طرف مقابل در حال استفاده از ماوس یا صفحه‌کلید است، بنابراین مجوز فعال نشد. آن را از اینجا فعال کنید."),
         ("Sharing was stopped manually on the remote device", "اشتراک‌گذاری به‌صورت دستی در دستگاه راه دور متوقف شد"),
         ("Remote terminal is not supported by the remote side", "طرف مقابل از ترمینال راه دور پشتیبانی نمی‌کند"),
         ("Updated successfully!", "با موفقیت به‌روزرسانی شد!"),
+        ("qrd_port_map", "باز کردن خودکار درگاه در مسیریاب"),
+        ("qrd_port_map_tip", "هنگام استفاده از اتصال مستقیم، یک درگاه UDP از مسیریاب (UPnP، NAT-PMP یا PCP) درخواست می‌کند و سپس آن را می‌بندد."),
+        ("qrd_udp_ports", "درگاه‌های UDP هدایت‌شده"),
+        ("qrd_udp_ports_tip", "درگاه‌های UDP که در مسیریاب به این دستگاه هدایت شده‌اند، مانند 41130 یا 41130-41133. هر اتصال مستقیم یکی را به کار می‌برد."),
+        ("qrd_udp_ports_bad", "یک درگاه یا بازه از 1024 تا 65535 وارد کنید، حداکثر 64 درگاه."),
     ].iter().cloned().collect();
 }

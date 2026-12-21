@@ -149,6 +149,16 @@ class _ControlMenuState extends State<_ControlMenu> {
           return [
             ..._qrdDivided([
               [
+                // The host's own connection window, on the screen shown here (doc 58).
+                if (ffi.connType == ConnType.defaultConn &&
+                    ffi.ffiModel.pi.qrdShowCm)
+                  MenuButton(
+                      child: Text(translate('qrd_cm_show_window')),
+                      ffi: ffi,
+                      onPressed: () => bind.sessionSetCommon(
+                          sessionId: ffi.sessionId,
+                          key: 'qrd-show-cm',
+                          value: '')),
                 MenuButton(
                     child: Text(translate('Text chat')),
                     ffi: ffi,

@@ -1,5 +1,7 @@
-//! LOCAL FORK (legacy server 1.8.0): SSRF guard for user-configured
+//! SSRF guard for user-configured
 //! notification URLs (WeCom / Bark / webhook).
+//!
+//! Since legacy server 1.8.0 (before 1.0); current as of 1.0 b71.
 //!
 //! A signed-in user chooses where the server POSTs. Without a guard that is a
 //! way to make the server reach its own plain ports, the router's admin page
@@ -15,6 +17,11 @@
 //! - the request goes to exactly the checked addresses (`resolve_to_addrs`, so
 //!   no DNS rebinding between check and use), with no proxy, no redirects and
 //!   a 5 s timeout.
+//!
+//! 防 SSRF：通知地址由用户填写，不能让服务器借此去访问自己的端口、路由器、
+//! 云元数据或局域网。规则：只许 http / https；解析出的每个地址都必须是公网
+//! 地址，有一个不是就整条拒绝；不许指向本服务自己；实际请求只连检查过的
+//! 地址（防止检查后 DNS 改指向），不走代理、不跟随跳转、5 秒超时。
 
 use crate::common::get_arg_or;
 use hbb_common::{log, tokio};
@@ -69,6 +76,8 @@ pub struct Checked {
 
 /// IPv4 addresses a notification may not be sent to: anything not globally
 /// routable (private, loopback, link-local, CGNAT, reserved, ...).
+///
+/// 通知不得发往的 IPv4：一切非公网可路由的地址（私网、回环、链路本地、CGNAT、保留等），防 SSRF。
 fn blocked_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     ip.is_unspecified()
@@ -87,6 +96,8 @@ fn blocked_v4(ip: Ipv4Addr) -> bool {
 
 /// IPv6 counterpart of `blocked_ip` (also used by the rendezvous server's
 /// IPv6 forwarding filter).
+///
+/// IPv6 版本（信令服务转发 IPv6 地址时也用它过滤）；内嵌 IPv4 的地址按其中的 IPv4 判断。
 pub(crate) fn blocked_v6(ip: Ipv6Addr) -> bool {
     let s = ip.segments();
     if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
@@ -114,6 +125,8 @@ pub(crate) fn blocked_v6(ip: Ipv6Addr) -> bool {
 
 /// Private, loopback, link-local, CGNAT, reserved, multicast or otherwise not
 /// a public unicast address.
+///
+/// 私网、回环、链路本地、运营商 NAT、保留、组播等，凡不是公网单播地址都算。
 pub fn blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => blocked_v4(v4),
@@ -157,6 +170,9 @@ fn host_of(r: &str) -> Option<String> {
 /// 29b C3) of the relay list in the database (where they are now, for `auto`
 /// ones), and the cluster peer. Since 252 dropped `-r` the database list is
 /// where its own relay host is named.
+///
+/// 本机自己的主机名（`QRD_SELF_HOSTS`、`-r` 与数据库里的中继、集群对端），同样不允许作为通知目
+/// 标。
 fn self_hosts() -> HashSet<String> {
     let mut out = host_list(&get_arg_or("QRD_SELF_HOSTS", String::new()));
     for r in crate::common::get_arg("relay-servers").split(',') {
@@ -245,6 +261,8 @@ fn parse(raw: &str) -> Result<(url::Url, String, u16), Refused> {
 }
 
 /// Judges resolved addresses; split out so the rules are testable without DNS.
+///
+/// 只要有一个地址不合规就拒绝整个 URL，不会挑“好的”那个去连。
 fn judge(
     host: &str,
     addrs: &[SocketAddr],
@@ -274,6 +292,8 @@ fn judge(
 }
 
 /// Parses `raw`, resolves its host and checks every answer.
+///
+/// 解析 `raw` 的主机名并检查每个结果；请求必须使用返回的地址，防止二次解析被换掉。
 pub async fn check(raw: &str) -> Result<Checked, Refused> {
     let (url, host, port) = parse(raw)?;
     let addrs: Vec<SocketAddr> = match host.parse::<IpAddr>() {
@@ -292,6 +312,8 @@ pub async fn check(raw: &str) -> Result<Checked, Refused> {
 
 /// A client bound to the checked addresses: no proxy, no redirects, 5 s.
 /// Built per send because `resolve` is a whole-client setting.
+///
+/// 把连接钉在刚检查过的地址上，避免检查与使用之间 DNS 被换掉。
 pub fn client_for(c: &Checked) -> reqwest::Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .no_proxy()

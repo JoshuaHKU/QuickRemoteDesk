@@ -1340,9 +1340,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_tunnel_plain", "QRDesk ne ĉifras ĉi tiun tunelon: la alia aparato havas malnovan version, aŭ vi konektiĝis per IP-adreso sen ĉifrado."),
         ("qrd_cm_send_message", "Sendi mesaĝon…"),
         ("qrd_cm_show_window", "Montri la konektan fenestron"),
-        ("qrd_cm_grant_refused", "La alia flanko uzas la muson aŭ klavaron, do la permeso ne estis ŝaltita. Ŝaltu ĝin ĉi tie."),
         ("Sharing was stopped manually on the remote device", "La kunhavigo estis mane haltigita ĉe la fora aparato"),
         ("Remote terminal is not supported by the remote side", "La fora flanko ne subtenas foran terminalon"),
         ("Updated successfully!", "Sukcese ĝisdatigita!"),
+        ("qrd_port_map", "Aŭtomate malfermi pordon de la enkursigilo"),
+        ("qrd_port_map_tip", "Petas de la enkursigilo (UPnP, NAT-PMP aŭ PCP) UDP-pordon dum rekta konekto estas uzata, kaj poste fermas ĝin."),
+        ("qrd_udp_ports", "Plusenditaj UDP-pordoj"),
+        ("qrd_udp_ports_tip", "UDP-pordoj plusenditaj al ĉi tiu aparato en via enkursigilo, ekzemple 41130 aŭ 41130-41133. Ĉiu rekta konekto uzas unu."),
+        ("qrd_udp_ports_bad", "Enigu pordon aŭ intervalon de 1024 ĝis 65535, maksimume 64 pordojn."),
     ].iter().cloned().collect();
 }

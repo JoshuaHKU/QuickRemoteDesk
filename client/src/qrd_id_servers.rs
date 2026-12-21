@@ -12,6 +12,14 @@
 //!   failed (connection error or 5xx) and a backup answers; then the backup's,
 //!   until the primary answers again (checked every 60 s). Tokens are mirrored
 //!   between the two servers, so nobody signs in again.
+//!
+//! 客户端的主、备 ID 服务器（文档 17 §3.3）。`custom-rendezvous-server` 始终是主；选项
+//! `QRD_ID_SERVERS` 列出备用，来源有两种：服务端签名过的能力应答（`src: "s"`）和设置页手工添加
+//! （`src: "m"`）。
+//!
+//! - 登记：后台服务向每台都登记，一台挂掉不影响其他；连接时先试主 3 秒，再试备用。
+//! - 账号接口：主服务器连不上或答 5xx、且某个备用能应答时，才换到备用，主恢复后换回（每 60 秒
+//!   检查一次）；都不应答时仍用主。登录令牌在两台服务器间同步，所以不用重新登录。
 
 use hbb_common::{
     config::{qrd_addr_key, qrd_parse_id_servers, Config, QrdIdServer, QRD_ID_SERVERS},
@@ -82,7 +90,12 @@ pub fn backup_api_bases() -> Vec<String> {
     backups().iter().map(api_of).collect()
 }
 
-/// The account API base to use now for `primary` (the configured one).
+/// The account API base to use now for `primary` (the configured one). A backup
+/// that has been removed from the options is no longer used, so tokens do not
+/// go to it.
+///
+/// `primary` 对应的账号接口现在该用哪个地址。备用已从配置里删掉时立即改回主，不会把令牌发给
+/// 已移除的服务器。
 pub fn active_api(primary: String) -> String {
     if primary.is_empty() {
         return primary;
@@ -104,6 +117,9 @@ pub fn using_backup() -> Option<String> {
 
 /// An account API request to `url` failed to connect or got a 5xx: check
 /// whether to switch servers (no-op without backups).
+///
+/// 账号接口请求连不上或得到 5xx 时调用：让监视线程检查要不要换服务器。没有备用时什么都不做。
+/// 这里不直接切换，切换与否由健康检查决定。
 pub fn note_api_failure(url: &str) {
     if backups().is_empty() {
         return;
@@ -137,6 +153,9 @@ fn ensure_monitor() {
 
 /// Monitor thread: waits for a reported failure (or, while on a backup, for
 /// the next primary retry) and runs `check`, at most once per `MIN_CHECK_GAP`.
+///
+/// 监视线程：等失败上报（正在用备用时还会定时醒来检查主服务器），醒来就运行 `check`；两次检查
+/// 至少间隔 `MIN_CHECK_GAP`，失败再多也不会打爆服务器。
 fn monitor() {
     let rt = match hbb_common::tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -189,6 +208,8 @@ fn monitor() {
 }
 
 /// Primary answers: use it. Otherwise the first backup that answers.
+///
+/// 主服务器有应答就用主；否则用第一个有应答的备用；都没有应答也回到主。
 async fn check() {
     let primary = primary_api();
     if primary.is_empty() {
@@ -246,6 +267,9 @@ pub fn is_server_failure(status: Option<u16>) -> bool {
 /// Merges the server's `id_servers` (signed caps) into the stored list:
 /// entries from the server are replaced, hand-added ones kept. `None` when
 /// nothing changes.
+///
+/// 把服务端给的 `id_servers` 并入已存的列表：来自服务端的旧条目整体替换，手工添加的保留；主服务器
+/// 和重复地址不收。没有变化时返回 `None`（调用者不必写配置）。
 pub fn merge_caps(stored: &str, from_caps: &[QrdIdServer], primary: &str) -> Option<String> {
     let old = qrd_parse_id_servers(stored);
     let pk = qrd_addr_key(primary);
@@ -293,7 +317,10 @@ pub fn parse_caps(v: &serde_json::Value) -> Vec<QrdIdServer> {
         .unwrap_or_default()
 }
 
-/// The service process stores the server's list (from signed caps).
+/// The service process stores the server's list. Callers pass only caps whose
+/// signature was checked; without a primary server nothing is stored.
+///
+/// 后台服务进程保存服务端给的名单。调用者必须只传已验过签名的能力应答；没设主服务器时不保存。
 pub fn note_caps(list: &[QrdIdServer]) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if !crate::is_server() {

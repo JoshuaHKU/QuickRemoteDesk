@@ -132,9 +132,15 @@ pub struct Remote<T: InvokeUiSession> {
     last_record_state: bool,
     sent_close_reason: bool,
     /// `ClipboardRelaySkip` bits already logged for this session.
-    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    #[cfg(all(
+        feature = "flutter",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
     qrd_relay_logged: u8,
-    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    #[cfg(all(
+        feature = "flutter",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
     qrd_relay_logged_targets: std::collections::HashSet<String>,
 }
 
@@ -164,7 +170,10 @@ impl<T: InvokeUiSession> Remote<T> {
     /// stops the controller's own watcher from sending it on, so it is
     /// forwarded here, once, and never back to the session it came from.
     /// Text and images only; file copy-paste stays per session.
-    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    #[cfg(all(
+        feature = "flutter",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
     fn qrd_relay_clipboard(&mut self, union: message::Union) {
         use crate::flutter::ClipboardRelaySkip;
         if !crate::flutter::qrd_clipboard_relay_enabled() {
@@ -219,8 +228,15 @@ impl<T: InvokeUiSession> Remote<T> {
 
     /// Logs (no content) why this session's clipboard was not forwarded, once
     /// per reason, and for a target once per target.
-    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-    fn qrd_relay_skipped(&mut self, why: crate::flutter::ClipboardRelaySkip, target: Option<String>) {
+    #[cfg(all(
+        feature = "flutter",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    fn qrd_relay_skipped(
+        &mut self,
+        why: crate::flutter::ClipboardRelaySkip,
+        target: Option<String>,
+    ) {
         let first = match target {
             Some(t) => {
                 let line = format!(" to {t}");
@@ -275,9 +291,15 @@ impl<T: InvokeUiSession> Remote<T> {
             chroma: Default::default(),
             last_record_state: false,
             sent_close_reason: false,
-            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+            #[cfg(all(
+                feature = "flutter",
+                not(any(target_os = "android", target_os = "ios"))
+            ))]
             qrd_relay_logged: 0,
-            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+            #[cfg(all(
+                feature = "flutter",
+                not(any(target_os = "android", target_os = "ios"))
+            ))]
             qrd_relay_logged_targets: Default::default(),
         }
     }
@@ -379,8 +401,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 };
                 // Doc 30 (b50): a LAN device seen for the first time.
-                let go_on = go_on
-                    && client::confirm_lan_device(&self.handler, &mut self.receiver).await;
+                let go_on =
+                    go_on && client::confirm_lan_device(&self.handler, &mut self.receiver).await;
                 if !go_on {
                     self.send_close_reason(&mut peer, "").await;
                     if kcp.is_some() {
@@ -1791,7 +1813,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         !lc.disable_clipboard.v && !lc.view_only.v
                     };
                     if clipboard_allowed {
-                        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+                        #[cfg(all(
+                            feature = "flutter",
+                            not(any(target_os = "android", target_os = "ios"))
+                        ))]
                         self.qrd_relay_clipboard(message::Union::Clipboard(cb.clone()));
                         #[cfg(all(
                             feature = "flutter",
@@ -1821,7 +1846,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         !lc.disable_clipboard.v && !lc.view_only.v
                     };
                     if clipboard_allowed {
-                        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+                        #[cfg(all(
+                            feature = "flutter",
+                            not(any(target_os = "android", target_os = "ios"))
+                        ))]
                         self.qrd_relay_clipboard(message::Union::MultiClipboards(_mcb.clone()));
                         #[cfg(all(
                             feature = "flutter",

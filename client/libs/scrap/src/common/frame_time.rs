@@ -1,5 +1,7 @@
 //! When the system delivered a frame (doc 38 A.3.2). Pure parts, kept apart from the
 //! platform code so that they can be tested anywhere.
+//!
+//! 系统交付一帧的时刻。这里只有纯计算，与平台代码分开，任何平台上都能测试。
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -30,6 +32,8 @@ impl ArrivalRing {
 
 /// How long ago a QueryPerformanceCounter value was. `None` when it lies in the future or
 /// more than a second back: such a value says nothing about this frame's delay.
+///
+/// 某个 QueryPerformanceCounter 值距现在多久；在将来或超过一秒的值不可信，返回 `None`。
 pub fn qpc_age(then: i64, now: i64, freq: i64) -> Option<Duration> {
     let d = now.checked_sub(then)?;
     if freq <= 0 || d < 0 || d > freq {

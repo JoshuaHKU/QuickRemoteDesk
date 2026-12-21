@@ -640,6 +640,10 @@ impl Config2 {
     }
 }
 
+/// Keeps the stored ciphertext when the plain text is the same, so saving does not rewrite it with
+/// a new nonce each time.
+///
+/// 明文没变就保留原密文，免得每次保存都重写。
 fn keep_encrypted_storage_if_plaintext_unchanged(plain: &str, stored: &str) -> String {
     let (stored_plain, encrypted, _) = decrypt_str_or_original(stored, PASSWORD_ENC_VERSION);
     if encrypted && stored_plain == plain {
@@ -746,6 +750,12 @@ impl Config {
         config
     }
 
+    /// Checks the stored permanent password at load: old encrypted plain text is decrypted, a hash
+    /// must decode and have its salt. Damaged storage is an error, never treated as a plain
+    /// password.
+    ///
+    /// 加载时检查固定密码的存储：旧的加密明文解密；散列必须能解码且有盐。损坏的存储报错，绝不当
+    /// 作明文密码。
     fn validate_or_decrypt_permanent_password_storage(config: &mut Config) -> Result<()> {
         if config.password.is_empty() {
             return Ok(());
@@ -1402,6 +1412,9 @@ impl Config {
     /// Returns `true` when the password is accepted or already matches the effective
     /// preset password. Returns `false` when changing the password is disabled or
     /// the new password cannot be prepared for storage.
+    ///
+    /// 设置本机固定密码。已接受或与生效的预设密码相同时返回 `true`；禁止修改或无法生成存储时返
+    /// 回 `false`。改密码会清空受信任设备。
     pub fn set_permanent_password(password: &str) -> bool {
         if Self::is_disable_change_permanent_password() {
             return false;
@@ -1470,6 +1483,10 @@ impl Config {
         Ok(true)
     }
 
+    /// Takes storage and salt as a pair from the service; storage without salt, or not in the
+    /// current format, is refused. Returns whether anything changed.
+    ///
+    /// 从服务同步过来的存储和盐必须成对；没有盐或格式不对的一律拒绝。返回是否有变化。
     fn apply_permanent_password_storage_for_sync(
         config: &mut Config,
         storage: &str,
@@ -1503,6 +1520,10 @@ impl Config {
         Ok(true)
     }
 
+    /// A usable local password, else a usable preset one. An unusable local hash does not fall back
+    /// to the preset.
+    ///
+    /// 本机密码可用，否则看预设密码；本机散列损坏时不会退回预设密码。
     pub fn has_permanent_password() -> bool {
         let (local_storage, local_salt) = Self::get_local_permanent_password_storage_and_salt();
         if !local_storage.is_empty() {
@@ -1531,6 +1552,10 @@ impl Config {
         (storage, salt)
     }
 
+    /// The salt sent in the login challenge; empty when the stored hash is unusable, so no password
+    /// can match.
+    ///
+    /// 登录质询里的盐；存储的散列不可用时为空，任何密码都不会通过。
     pub fn get_effective_permanent_password_salt() -> String {
         let (local_storage, local_salt) = Self::get_local_permanent_password_storage_and_salt();
         if !local_storage.is_empty() {
@@ -3469,11 +3494,21 @@ mod qrd_id_server_tests {
                    {"addr":"[2409::1]:41116","api":"https://[2409::1]:41120","src":"m"},{"addr":""}]"#;
         assert_eq!(
             qrd_rendezvous_list("rd.example.com:41116", j),
-            vec!["rd.example.com:41116", "rd2.example.com:41116", "[2409::1]:41116"]
+            vec![
+                "rd.example.com:41116",
+                "rd2.example.com:41116",
+                "[2409::1]:41116"
+            ]
         );
         // Single-server configurations are unchanged.
-        assert_eq!(qrd_rendezvous_list("rd.example.com", ""), vec!["rd.example.com"]);
-        assert_eq!(qrd_rendezvous_list("rd.example.com", "not json"), vec!["rd.example.com"]);
+        assert_eq!(
+            qrd_rendezvous_list("rd.example.com", ""),
+            vec!["rd.example.com"]
+        );
+        assert_eq!(
+            qrd_rendezvous_list("rd.example.com", "not json"),
+            vec!["rd.example.com"]
+        );
         assert_eq!(qrd_addr_key("h"), format!("h:{RENDEZVOUS_PORT}"));
         assert_eq!(qrd_addr_key("[::1]"), format!("[::1]:{RENDEZVOUS_PORT}"));
         assert_eq!(qrd_addr_key("[::1]:5"), "[::1]:5");

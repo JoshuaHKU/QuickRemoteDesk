@@ -993,6 +993,12 @@ pub fn start_os_service() {
 //     launchd ends it about 5 s after the SIGTERM, and the user's agent
 //     cannot start before the desktop shows (measured 2026-12-18: SIGTERM at
 //     +0.3 s, desktop at +7.1 s, agent at +8.7 s).
+//
+// 有人登录时不让远程访问中断。登录窗口里的 `--server` 以 root 运行，用户一登录就被
+// launchd 结束，而用户桌面里的同一个 agent 可能被压住约一分钟才启动。两处配合：
+//   * root 服务盯着控制台用户，一有人登录就用 `launchctl kickstart` 启动该用户的 agent；
+//   * 登录窗口的 `--server` 在退出前通知控制端保留窗口，凭交接票据重连。不能等桌面一侧
+//     就绪再退出：launchd 在 SIGTERM 后约 5 秒就强行结束它，而那时桌面还没有出现。
 // ---------------------------------------------------------------------------
 
 /// How long the controller should expect to wait, for its message.
@@ -1024,8 +1030,7 @@ fn desktop_agent_running(uid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// The uid of the logged-in console user; `None` at the login window.
-/// QRDesk doc 53: the console user's uid (None at the login window).
+/// The uid of the logged-in console user; `None` at the login window (doc 53).
 pub fn qrd_console_uid() -> Option<u32> {
     console_uid()
 }
@@ -1038,6 +1043,8 @@ fn console_uid() -> Option<u32> {
 
 /// Root service thread: on every change of console user, make sure that
 /// user's agent runs (a kickstart does not restart one that already does).
+///
+/// root 服务的线程：控制台用户一变化，就确保该用户的 agent 在运行；已在运行的不会被重启。
 fn start_desktop_agent_on_login() {
     let mut last: Option<u32> = None;
     loop {
@@ -1052,6 +1059,9 @@ fn start_desktop_agent_on_login() {
     }
 }
 
+/// Retries until the agent runs, for at most `DESKTOP_AGENT_START_TIMEOUT`.
+///
+/// 反复尝试直到该用户的 agent 运行起来，最多等 `DESKTOP_AGENT_START_TIMEOUT`。
 fn bring_up_desktop_agent(uid: u32) {
     let target = format!("gui/{uid}/{}", server_agent_label());
     let started = std::time::Instant::now();
@@ -1090,6 +1100,10 @@ fn bring_up_desktop_agent(uid: u32) {
 /// (see above) before exiting. A SIGTERM while nobody is logged in (shutdown,
 /// restart of the agent) exits at once. Must be called within a tokio runtime
 /// that lives as long as the process.
+///
+/// 只用于登录窗口里的 `--server`（root，还没有人登录）：一发现有人登录就通知控制端交接，
+/// 收到 SIGTERM 时再补发一次；没有人登录时的 SIGTERM（关机、重启 agent）直接退出。必须在
+/// 与进程同寿命的 tokio 运行时里调用。
 pub fn hand_over_at_login() {
     if !is_root() || console_uid().is_some() {
         return;
@@ -1147,6 +1161,8 @@ pub fn toggle_blank_screen(_v: bool) {
 /// report success, so the controller showed keyboard and mouse as blocked while
 /// nothing was. As on Linux: turning blocking on fails, turning it off (nothing
 /// held) succeeds.
+///
+/// macOS 上没有实现拦截本地输入，如实报告失败；以前报告成功，控制端会误以为已经锁住。
 pub fn block_input(v: bool) -> (bool, String) {
     if v {
         (
@@ -1225,6 +1241,9 @@ end run
         "#;
         // Doc 43 CP-02: root's, as after a self-update: the LaunchDaemon runs
         // code from this bundle.
+        //
+        // 应用必须归 root 所有：LaunchDaemon 以 root 运行其中的程序，普通用户若能改写它，
+        // 就等于拿到 root 权限。
         let status = Command::new("osascript")
             .arg("-e")
             .arg(update_body)
@@ -1287,6 +1306,10 @@ fn backup_update_plist(source: &str, backup: &str) -> ResultType<()> {
     }
 }
 
+/// Root update: only plain files and directories; a symlink may exist only inside a framework and
+/// must stay in it.
+///
+/// 以 root 更新前的检查：只允许普通文件和目录；符号链接只能在 framework 内且不得指向其外。
 fn validate_update_tree(path: &Path, framework_root: Option<&Path>) -> ResultType<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
@@ -1347,6 +1370,10 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
 /// qrd_update::HEALTH_SECS, or the EXIT trap rolls back to the old bundle.
 /// `interrupt`: the user chose "update now" knowing sessions will close, so the
 /// active-session guards are skipped (push / unattended installs keep them).
+///
+/// 压缩包必须已由 qrd_update.rs 验过签名和散列，这里以 root 替换应用。新版本要在限定时间内
+/// 由 root 服务写出健康标记，否则退回旧版本；备份在确认健康之后才删除。`interrupt` 表示
+/// 用户明知会断开会话仍要更新，只有这时才跳过“有会话就不装”的检查。
 pub fn update_from_zip_as_root(
     zip_path: &str,
     expected_version: &str,
@@ -1356,6 +1383,11 @@ pub fn update_from_zip_as_root(
     update_bundle_as_root(zip_path, true, expected_version, Some(build), interrupt)
 }
 
+/// The root update transaction: unpack, verify, back up, replace, restart, and roll back on any
+/// failure. Refused while sessions are open unless `interrupt`.
+///
+/// 以 root 执行的更新事务：解包、校验、备份、替换、重启，出错即回滚。有会话时不执行，除非
+/// `interrupt`。
 fn update_bundle_as_root(
     dmg_path: &str,
     is_zip: bool,
@@ -2551,6 +2583,9 @@ extern "C" fn handle_open_urls(
     urls: id,
 ) {
     use cocoa::foundation::{NSArray, NSString, NSURL};
+    // SAFETY: AppKit calls this with an NSArray of NSURL that lives for the whole call; each UTF-8
+    // string is copied before the next one is asked for.
+    // SAFETY：由 AppKit 调用，`urls` 是 NSURL 数组，调用期间有效；每个字符串取到后立即复制。
     unsafe {
         for i in 0..NSArray::count(urls) {
             let url = std::ffi::CStr::from_ptr(urls.objectAtIndex(i).absoluteString().UTF8String())

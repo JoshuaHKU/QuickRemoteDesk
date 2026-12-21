@@ -13,6 +13,13 @@
 //!
 //! The geometry helpers below are plain Rust and built on every platform so
 //! they are unit-tested on the Mac too.
+//!
+//! Windows 隐私模式，由 `--server` 进程自己画：每个显示器一个置顶、鼠标可穿透的全屏窗口，
+//! 排除在屏幕采集之外，全黑或带提示文字；本地输入由 `win_input` 拦截。窗口在单独的线程上，
+//! 每 0.5 秒重新置顶，显示器变化时重建。
+//!
+//! 普通置顶窗口的层级低于开始菜单和任务管理器，它们可能短暂盖在上面；但本地输入已被
+//! 拦截，机器旁的人打不开它们。
 
 /// A screen rectangle in physical pixels (right / bottom exclusive, as `RECT`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -150,6 +157,9 @@ mod imp {
     impl Worker {
         /// Starts the window thread and waits (up to `START_TIMEOUT`) until its
         /// windows are up; `notice` is the text to show, `None` for black.
+        ///
+        /// 启动窗口线程并等到窗口真的显示出来才返回；超时时丢掉接收端，迟到的线程会自己收拾
+        /// 窗口，不会留下没人管的黑屏。
         fn start(notice: Option<String>) -> ResultType<Self> {
             let (tx, rx) = channel();
             let handle = std::thread::Builder::new()
@@ -171,7 +181,11 @@ mod imp {
         }
 
         /// Tells the window thread to quit and joins it.
+        ///
+        /// 让窗口线程退出并等它结束，返回时窗口已经消失。
         fn stop(&mut self) {
+            // SAFETY: only a thread id and numbers are passed; if the thread has gone, the call fails.
+            // SAFETY：只传线程号和数值；线程已退出时调用失败，没有别的后果。
             unsafe {
                 if FALSE == PostThreadMessageW(self.thread_id, WM_QRD_QUIT, 0, 0) {
                     log::error!(
@@ -234,6 +248,10 @@ mod imp {
             self.stop_windows();
         }
 
+        /// Windows first, input hook second; if the hook fails the windows go down again, so the mode
+        /// is never half on.
+        ///
+        /// 先显示窗口，再装输入钩子；钩子失败就把窗口收掉，不会只开一半。
         fn turn_on_privacy(&mut self, conn_id: i32) -> ResultType<bool> {
             if self.check_on_conn_id(conn_id)? {
                 return Ok(true);
@@ -268,6 +286,9 @@ mod imp {
             Ok(true)
         }
 
+        /// May run on the hook thread itself (Ctrl+P at the machine), so it must not wait for it.
+        ///
+        /// 可能就运行在钩子线程上（本地按 Ctrl+P），所以不能等钩子线程退出，否则会等待自己。
         fn turn_off_privacy(
             &mut self,
             conn_id: i32,
@@ -312,6 +333,12 @@ mod imp {
     /// Physical pixels on mixed-DPI setups. Looked up at run time:
     /// SetThreadDpiAwarenessContext is Win10 1607+, and a static import would
     /// stop the exe from loading on older systems.
+    ///
+    /// # Safety
+    /// Changes the calling thread only. `F` has to match the signature of
+    /// `SetThreadDpiAwarenessContext`.
+    ///
+    /// 只影响调用它的线程；`F` 的签名必须与该系统函数一致。
     unsafe fn set_per_monitor_dpi_aware() {
         let user32 = wide("user32.dll");
         let m = GetModuleHandleW(user32.as_ptr());
@@ -330,6 +357,11 @@ mod imp {
 
     /// `EnumDisplayMonitors` callback: appends each monitor's rectangle to the
     /// `Vec<Rect>` passed in `lparam`.
+    ///
+    /// # Safety
+    /// `lparam` must be a `*mut Vec<Rect>` that nothing else uses during `EnumDisplayMonitors`.
+    ///
+    /// `lparam` 必须是 `*mut Vec<Rect>`，枚举期间没有别处使用它。
     unsafe extern "system" fn enum_monitor_proc(
         hmon: HMONITOR,
         _hdc: HDC,
@@ -349,6 +381,9 @@ mod imp {
     /// The rectangles to cover, one per distinct monitor.
     fn monitor_rects() -> Vec<Rect> {
         let mut rects: Vec<Rect> = Vec::new();
+        // SAFETY: the callback runs during this call only, and `rects` is a live local not used
+        // otherwise meanwhile.
+        // SAFETY：回调只在本次调用期间运行，`rects` 有效且没有别处使用。
         unsafe {
             EnumDisplayMonitors(
                 null_mut(),
@@ -362,6 +397,11 @@ mod imp {
 
     /// `WM_PAINT`: fills the window black and, in notice mode, draws the notice
     /// centred in its text box.
+    ///
+    /// # Safety
+    /// Only from `wnd_proc`, for a `WM_PAINT` of `hwnd`, on the thread that owns it.
+    ///
+    /// 只能由 `wnd_proc` 在处理 `hwnd` 的 `WM_PAINT` 时、在窗口所属线程上调用。
     unsafe fn paint(hwnd: HWND) {
         let mut ps: PAINTSTRUCT = zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
@@ -428,6 +468,11 @@ mod imp {
 
     /// Window procedure: paints, never activates, ignores `WM_CLOSE`, and asks
     /// the thread to rebuild on a display change.
+    ///
+    /// # Safety
+    /// Called by Windows only, on the window's thread.
+    ///
+    /// 只由 Windows 在窗口所属线程上调用。忽略 `WM_CLOSE`：只有我们自己能销毁它。
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: UINT,
@@ -452,6 +497,11 @@ mod imp {
     }
 
     /// Puts the window back on top of the topmost band, without activating it.
+    ///
+    /// # Safety
+    /// `hwnd` must be a window of this thread.
+    ///
+    /// `hwnd` 必须是本线程的窗口。
     unsafe fn bring_to_top(hwnd: HWND) {
         SetWindowPos(
             hwnd,
@@ -465,6 +515,11 @@ mod imp {
     }
 
     /// Destroys every window in `windows` and empties it.
+    ///
+    /// # Safety
+    /// On the window thread: Windows lets only the owner destroy a window.
+    ///
+    /// 必须在窗口线程上调用：Windows 只允许所属线程销毁窗口。
     unsafe fn destroy_all(windows: &mut Vec<HWND>) {
         for hwnd in windows.drain(..) {
             DestroyWindow(hwnd);
@@ -473,6 +528,12 @@ mod imp {
 
     /// One window per monitor. The capture exclusion is set before the window
     /// is shown; a window it cannot be set on is not shown at all.
+    ///
+    /// # Safety
+    /// On the window thread, after the class was registered.
+    ///
+    /// 每个显示器一个窗口。先设置“排除采集”再显示；设置失败的窗口一律不显示，否则远程画面会
+    /// 变黑。只能在窗口线程上、注册窗口类之后调用。
     unsafe fn create_windows(rects: &[Rect]) -> ResultType<Vec<HWND>> {
         if rects.is_empty() {
             bail!("No monitor found");
@@ -526,7 +587,14 @@ mod imp {
     /// The window thread: registers the class, creates the windows, reports its
     /// thread id on `ready`, then runs the message loop (re-asserting topmost,
     /// rebuilding on monitor changes) until `WM_QRD_QUIT`.
+    ///
+    /// 窗口线程：任何时候结束都先收掉窗口；调用方已经放弃等待时也自行退出。
     fn run(notice: Option<String>, ready: Sender<ResultType<DWORD>>) {
+        // SAFETY: everything here runs on this thread, which owns the windows; `class` and `wc` outlive
+        // the registration call and the class is unregistered before they go; messages are read into
+        // the local `msg`.
+        // SAFETY：这里的调用都在拥有窗口的本线程上；`class`、`wc` 在注册期间有效，退出前注销窗口类；
+        // 消息读入局部变量 `msg`。
         unsafe {
             set_per_monitor_dpi_aware();
             NOTICE.with(|n| *n.borrow_mut() = notice.as_deref().map(wide));
