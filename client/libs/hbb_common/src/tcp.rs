@@ -22,7 +22,10 @@ use tokio_socks::IntoTargetAddr;
 use tokio_util::codec::Framed;
 use zeroize::Zeroizing;
 
-pub trait TcpStreamTrait: AsyncRead + AsyncWrite + Unpin {}
+pub trait TcpStreamTrait: AsyncRead + AsyncWrite + Unpin {
+    /// See `Stream::carrier`.
+    fn as_any(&self) -> &dyn std::any::Any;
+}
 pub struct DynTcpStream(pub Box<dyn TcpStreamTrait + Send + Sync>);
 
 /// Session encryption: XSalsa20-Poly1305 with a frame counter as the nonce.
@@ -41,6 +44,9 @@ pub struct Encrypt {
     tx: Key,
     rx: Key,
     v2: bool,
+    fingerprint: Option<[u8; 32]>,
+    /// The last frame opened was a sealed one with nothing in it, see `Stream::queue_end`.
+    pub(crate) end: bool,
     /// Frames sealed and opened so far: the last nonce used each way.
     pub sent: u64,
     pub received: u64,
@@ -267,10 +273,23 @@ impl FramedStream {
 
     #[inline]
     pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
-        if self.3 > 0 {
-            super::timeout(self.3, self.0.send(bytes)).await??;
-        } else {
-            self.0.send(bytes).await?;
+        // Queued before anything can be given up: a sealed frame that goes missing makes all later
+        // ones unreadable, the reason why the session ended among them.
+        // 先入队，之后才可能放弃：已加密的帧少了一个，后面的都无法解开，包括会话结束的原因。
+        self.0.start_send_unpin(bytes)?;
+        let flush = futures::SinkExt::<Bytes>::flush(&mut self.0);
+        crate::qrd_hurry::limited(self.3, flush).await??;
+        Ok(())
+    }
+
+    /// See [`crate::Stream::queue_tunnel`].
+    pub(crate) fn queue_tunnel(&mut self, bytes: Bytes) -> ResultType<()> {
+        for c in tunnel_chunks(bytes) {
+            let c = match self.2.as_mut() {
+                Some(key) => key.enc(&c).into(),
+                None => c,
+            };
+            self.0.start_send_unpin(c)?;
         }
         Ok(())
     }
@@ -401,7 +420,11 @@ impl AsyncWrite for DynTcpStream {
     }
 }
 
-impl<R: AsyncRead + AsyncWrite + Unpin> TcpStreamTrait for R {}
+impl<R: AsyncRead + AsyncWrite + Unpin + 'static> TcpStreamTrait for R {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 
 impl Encrypt {
     pub fn new(key: Key) -> Self {
@@ -410,6 +433,8 @@ impl Encrypt {
             tx: key.clone(),
             rx: key,
             v2: false,
+            fingerprint: None,
+            end: false,
             sent: 0,
             received: 0,
         }
@@ -442,9 +467,21 @@ impl Encrypt {
             tx,
             rx,
             v2: true,
+            fingerprint: std::convert::TryFrom::try_from(t.as_slice()).ok(),
+            end: false,
             sent: 0,
             received: 0,
         })
+    }
+
+    /// The fingerprint T of a version 2 handshake: a hash of all its values, the same on both
+    /// ends and different for every connection. `None` with version 1, which binds nothing;
+    /// whatever needs T must then refuse. Not a secret.
+    ///
+    /// 第 2 版握手的指纹 T：握手全部内容的散列，两端相同，每条连接不同。第 1 版没有绑定，返回
+    /// `None`，需要 T 的地方此时必须拒绝。它不是秘密。
+    pub fn fingerprint(&self) -> Option<[u8; 32]> {
+        self.fingerprint
     }
 
     pub fn version(&self) -> u32 {
@@ -465,18 +502,26 @@ impl Encrypt {
     ///
     /// 空帧是保活，原样通过。第 1 版连 1 字节的帧也放行，为兼容旧端只能保留。
     pub fn dec(&mut self, bytes: &mut BytesMut) -> Result<(), Error> {
+        self.end = false;
         if bytes.is_empty() || (bytes.len() == 1 && !self.v2) {
+            return Ok(());
+        }
+        // Another sign of life, no more trusted than an empty frame, see `Sign::Byte`.
+        // 另一种存活信号，可信程度与空帧相同，见 `Sign::Byte`。
+        if bytes[..] == [0] {
+            bytes.clear();
             return Ok(());
         }
         self.received += 1;
         let nonce = FramedStream::get_nonce(self.received);
         match secretbox::open(bytes, &nonce, &self.rx) {
             Ok(res) => {
+                self.end = res.is_empty();
                 bytes.clear();
                 bytes.put_slice(&res);
                 Ok(())
             }
-            Err(()) => Err(Error::new(ErrorKind::Other, "decryption error")),
+            Err(()) => Err(Error::new(ErrorKind::InvalidData, "decryption error")),
         }
     }
 
@@ -547,6 +592,132 @@ mod notsent_tests {
     }
 }
 
+/// A program that is started must not get our sockets: a connection ends, and a port is free, only when
+/// the last process that has the socket closes it. On Windows a started program gets every handle that
+/// is marked for that.
+#[cfg(test)]
+mod qrd_inherit_tests {
+    use std::time::{Duration, Instant};
+    use tokio::{
+        io::AsyncReadExt,
+        net::{TcpListener, TcpStream, UdpSocket},
+    };
+
+    const CHILD: &str = "QRD_TEST_WAITING_CHILD";
+
+    /// The started program: it only waits, until its input is closed or for 20 s.
+    #[test]
+    fn qrd_child_that_waits() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(20));
+            std::process::exit(99);
+        });
+        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).ok();
+    }
+
+    fn start() -> std::process::Child {
+        let name = "tcp::qrd_inherit_tests::qrd_child_that_waits";
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        (c, l.accept().await.unwrap().0)
+    }
+
+    /// Whether the other end is seen to be closed within 3 s.
+    async fn ended(name: &str, mut s: TcpStream) -> Option<String> {
+        let start = Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(3), s.read(&mut [0; 1])).await;
+        println!("{}: {:?} after {:?}", name, r, start.elapsed());
+        r.err()
+            .map(|_| format!("{} is not seen to be closed", name))
+    }
+
+    #[tokio::test]
+    async fn qrd_closed_is_closed_while_a_started_program_runs() {
+        let (connected, accepted) = pair().await;
+        let (connected2, accepted2) = pair().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_at = listener.local_addr().unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_at = udp.local_addr().unwrap();
+
+        let mut child = start();
+        drop((accepted, connected2, listener, udp));
+        let mut wrong = vec![
+            ended("an accepted connection", connected).await,
+            ended("a connection made", accepted2).await,
+        ];
+        if let Err(e) = std::net::TcpListener::bind(tcp_at) {
+            wrong.push(Some(format!("the port of a listener is taken: {}", e)));
+        }
+        if let Err(e) = std::net::UdpSocket::bind(udp_at) {
+            wrong.push(Some(format!("the port of a UDP socket is taken: {}", e)));
+        }
+        let ran = child.try_wait().unwrap().is_none();
+        child.kill().ok();
+        child.wait().ok();
+        assert!(ran, "the program ended too early");
+        let wrong: Vec<_> = wrong.into_iter().flatten().collect();
+        assert!(wrong.is_empty(), "{:#?}", wrong);
+    }
+
+    /// The mark itself, for each way to get a socket.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn qrd_sockets_are_not_marked_to_be_inherited() {
+        use std::os::windows::io::{AsRawSocket, RawSocket};
+        extern "system" {
+            fn GetHandleInformation(handle: *mut std::ffi::c_void, flags: *mut u32) -> i32;
+        }
+        fn inherited(s: RawSocket) -> bool {
+            let mut flags = 0;
+            // SAFETY: the handle is open, its owner is a local variable of the caller; `flags` is
+            // written before the call returns.
+            let ok = unsafe { GetHandleInformation(s as usize as _, &mut flags) };
+            assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+            flags & 1 != 0
+        }
+        let local = "127.0.0.1:0";
+        let l = TcpListener::bind(local).await.unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        let any = super::listen_any(0).await.unwrap();
+        let new = super::new_socket(local.parse().unwrap(), true).unwrap();
+        let udp = UdpSocket::bind(local).await.unwrap();
+        // Not ours, but it tells whether `accept` takes this over from the listener.
+        let std_l = std::net::TcpListener::bind(local).unwrap();
+        let _std_c = std::net::TcpStream::connect(std_l.local_addr().unwrap()).unwrap();
+        let (std_s, _) = std_l.accept().unwrap();
+        println!(
+            "standard library: listener {}, accepted {}",
+            inherited(std_l.as_raw_socket()),
+            inherited(std_s.as_raw_socket())
+        );
+        let all = [
+            ("listener", inherited(l.as_raw_socket())),
+            ("connected", inherited(c.as_raw_socket())),
+            ("accepted", inherited(s.as_raw_socket())),
+            ("listen_any", inherited(any.as_raw_socket())),
+            ("new_socket", inherited(new.as_raw_socket())),
+            ("UDP", inherited(udp.as_raw_socket())),
+        ];
+        println!("{:?}", all);
+        assert!(all.iter().all(|a| !a.1), "{:?}", all);
+    }
+}
+
 #[cfg(test)]
 mod qrd_enc_tests {
     use super::*;
@@ -597,9 +768,16 @@ mod qrd_enc_tests {
     #[test]
     fn qrd_enc_short_frames() {
         for n in 1..16 {
-            assert!(open(&mut pair().0, &vec![0u8; n]).is_none(), "{n}");
+            assert!(open(&mut pair().0, &vec![9; n]).is_none(), "{n}");
+            let zeros = open(&mut pair().0, &vec![0; n]);
+            assert_eq!(zeros.is_some(), n == 1, "{n}");
         }
         assert_eq!(open(&mut pair().0, &[]).unwrap(), b"");
+        // A sign of life, `Sign::Byte`, is not counted; any other byte is an error.
+        let (mut c, mut s) = pair();
+        assert_eq!(open(&mut s, &[0]).unwrap(), b"");
+        assert_eq!(open(&mut s, &c.enc(b"next")).unwrap(), b"next");
+        assert!(open(&mut s, &[1]).is_none());
         // Version 1 as it always was.
         assert_eq!(open(&mut Encrypt::new(Key([7; 32])), &[5]).unwrap(), [5]);
     }

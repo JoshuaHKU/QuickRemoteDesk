@@ -26,8 +26,10 @@
 //! - Session broker: set only by the root broker over its authorized local socket.
 //! - Switch sides: answers a request of ours with its one-time UUID within 10 s.
 //! - "Accept" here: a person at this computer; it also stands in for 2FA.
+//! - Files of a browser: a one-time token from the browser session it belongs to, which has been
+//!   through all of this itself, 2FA included; see `qrd_web_transfer.rs`.
 //!
-//! All but the last two still need 2FA. "Click to accept" comes before same account, recent
+//! All but the last three still need 2FA. "Click to accept" comes before same account, recent
 //! session and tickets, but after the broker.
 //!
 //! Ownership: one tokio task owns the [`Connection`]. Services (video, audio, clipboard) run on
@@ -58,8 +60,10 @@
 //! - 会话代理：只由 root 代理经已核对身份的本机套接字置位。
 //! - 切换控制方向：在 10 秒内带着一次性 UUID 回应我方的请求。
 //! - 在本机点“接受”：由坐在电脑前的人决定，同时代替 2FA。
+//! - 浏览器传文件：凭它所属的浏览器会话给的一次性令牌；那个会话自己已通过上面各项，包括 2FA。见
+//!   `qrd_web_transfer.rs`。
 //!
-//! 除最后两种外，设了 2FA 的仍要 2FA。“点击接受”排在同账号、最近会话和票据之前，但在会话代理之
+//! 除最后三种外，设了 2FA 的仍要 2FA。“点击接受”排在同账号、最近会话和票据之前，但在会话代理之
 //! 后。
 //!
 //! 所有权：每个 [`Connection`] 由一个 tokio 任务独占。各服务（视频、音频、剪贴板）在自己的线程
@@ -67,10 +71,37 @@
 //! 接管理进程通信。比连接活得更久的状态（失败计数、最近会话、已授权连接）放在本文件的静态变量
 //! 里，以地址或会话为键。
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[path = "qrd_power_login.rs"]
+mod qrd_power_login;
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+#[path = "qrd_tunnel_login_tests.rs"]
+mod qrd_tunnel_login_tests;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[path = "qrd_web_transfer.rs"]
+mod qrd_web_transfer;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod qrd_power_login {
+    pub struct Power;
+
+    pub async fn event(_: &mut Option<Power>) {
+        std::future::pending().await
+    }
+}
+/// A phone does not take files from browsers.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod qrd_web_transfer {
+    pub(super) enum Files {}
+    pub(super) async fn event(_files: &mut Option<Files>) {
+        std::future::pending().await
+    }
+}
+
 #[cfg(target_os = "windows")]
 use super::login_failure_check::try_acquire_os_credential_login_gate;
 use super::login_failure_check::{
-    evaluate_os_credential_policy, record_os_credential_failure, FailureScope,
+    check_login_failures, count_failure, evaluate_os_credential_policy,
+    record_os_credential_failure, FailureEntry, FailureScope, LoginLimit,
 };
 use super::{input_service::*, *};
 #[cfg(feature = "unix-file-copy-paste")]
@@ -89,11 +120,17 @@ use crate::platform::linux_desktop_manager;
 use crate::platform::WallPaperRemover;
 #[cfg(windows)]
 use crate::portable_service::client as portable_client;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::qrd_held::HeldInput;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::qrd_paste::{PasteFilter, Verdict};
 use crate::{
     client::{
         new_voice_call_request, new_voice_call_response, start_audio_thread, MediaData, MediaSender,
     },
-    display_service, ipc, privacy_mode, video_service, VERSION,
+    display_service, ipc, privacy_mode,
+    qrd_tunnel_pump::{LastPart, CAP_TUNNEL_END},
+    video_service, VERSION,
 };
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use crate::{common::DEVICE_NAME, flutter::connection_manager::start_channel};
@@ -107,10 +144,10 @@ use hbb_common::{
         preset_permanent_password_storage_is_usable_for_auth, Config, TrustedDevice,
     },
     fs::{self, can_enable_overwrite_detection, JobType},
-    futures::{SinkExt, StreamExt},
     get_time, get_version_number,
     message_proto::{option_message::BoolOption, permission_info::Permission},
     password_security::{self as password, ApproveMode},
+    qrd_hurry::Hurry,
     sha2::{Digest, Sha256},
     sleep, timeout,
     tokio::{
@@ -125,15 +162,17 @@ use scrap::android::{call_main_service_key_event, call_main_service_pointer_inpu
 use scrap::camera;
 use serde_derive::Serialize;
 use serde_json::{json, value::Value};
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::atomic::Ordering;
 use std::{
     collections::HashSet,
-    net::Ipv6Addr,
+    net::{IpAddr, Ipv6Addr},
     num::NonZeroI64,
     path::PathBuf,
     str::FromStr,
-    sync::{atomic::AtomicI64, mpsc as std_mpsc},
+    sync::{
+        atomic::{AtomicI32, AtomicI64},
+        mpsc as std_mpsc,
+    },
 };
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use system_shutdown;
@@ -161,7 +200,7 @@ lazy_static::lazy_static! {
     // decayed in `check_id_whitelist` and cleared on auth, never on a bare id match.
     // [0] 密码，[1] 2FA，[2] ID 白名单。白名单单独计数，不占用密码和 2FA 的次数；它在
     // `check_id_whitelist` 里随时间清零，登录成功时清除，仅仅 ID 相符不清。
-    static ref LOGIN_FAILURES: [Arc::<Mutex<HashMap<String, (i32, i32, i32)>>>; 3] = Default::default();
+    static ref LOGIN_FAILURES: [Arc::<Mutex<HashMap<String, FailureEntry>>>; 3] = Default::default();
     static ref SESSIONS: Arc::<Mutex<HashMap<SessionKey, Session>>> = Default::default();
     static ref ALIVE_CONNS: Arc::<Mutex<Vec<i32>>> = Default::default();
     pub static ref AUTHED_CONNS: Arc::<Mutex<Vec<AuthedConn>>> = Default::default();
@@ -217,6 +256,65 @@ fn should_record_linux_headless_os_auth_failure(
         && err_msg == crate::client::LOGIN_MSG_PASSWORD_WRONG
 }
 
+/// The folder a file transfer session starts with, or asks for before it may see any.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ReadDirRequest {
+    dir: String,
+    include_hidden: bool,
+    /// Doc 89e §2.2: the user's Downloads folder instead of `dir`.
+    downloads: bool,
+}
+
+impl From<FileTransfer> for ReadDirRequest {
+    fn from(ft: FileTransfer) -> Self {
+        Self {
+            dir: ft.dir,
+            include_hidden: ft.show_hidden,
+            downloads: ft.qrd_downloads,
+        }
+    }
+}
+
+/// Ordinary `ReadDir` requests never set `downloads`: only the login's `FileTransfer.qrd_downloads`
+/// may ask for the Downloads folder, so a path given by a client cannot be turned into Downloads.
+///
+/// 普通 `ReadDir` 一律固定 `downloads: false`：只有登录时的 `FileTransfer.qrd_downloads` 能指定下载目录，
+/// 防止普通目录请求借路径参数被解释成下载目录。
+impl From<ReadDir> for ReadDirRequest {
+    fn from(rd: ReadDir) -> Self {
+        Self {
+            dir: rd.path,
+            include_hidden: rd.include_hidden,
+            downloads: false,
+        }
+    }
+}
+
+impl From<ReadDirRequest> for ipc::FS {
+    fn from(r: ReadDirRequest) -> Self {
+        ipc::FS::ReadDir {
+            dir: r.dir,
+            include_hidden: r.include_hidden,
+            qrd_downloads: r.downloads,
+        }
+    }
+}
+
+/// Doc 89e §2.2: tells the parts of a dropped file from those of anybody else, also after a lost
+/// connection. Empty: an ordinary transfer, which asks before it replaces a file.
+///
+/// The controller counts its jobs from 1 again after a restart, but its session number is new then.
+///
+/// 用来区分拖放文件没有传完的部分是谁的，断线重连后不变。空的表示普通传文件，它会先问再替换。
+/// 控制端重新启动后任务号又从 1 数起，但那时会话号也是新的。
+fn drop_owner(request: Option<&ReadDirRequest>, id: &str, session: u64, job: i32) -> String {
+    if !request.map_or(false, |r| r.downloads) {
+        return String::new();
+    }
+    let hash = Sha256::digest(format!("{id}\n{session}\n{job}").as_bytes());
+    hash[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Terminal and file transfer run with this process's own rights on Linux and
 /// macOS: refused when that is root (doc 43, CP-01).
 ///
@@ -239,65 +337,298 @@ lazy_static::lazy_static! {
 pub static CLICK_TIME: AtomicI64 = AtomicI64::new(0);
 
 lazy_static::lazy_static! {
-    /// Doc 45: ends every connection, see `qrd_close_stopped_locally`.
-    static ref QRD_STOPPED_LOCALLY: tokio::sync::broadcast::Sender<()> =
+    /// Ends every connection, of whatever kind, and says why: `Here` or `Restarting`. See
+    /// `qrd_close_stopped_locally` (doc 45) and `qrd_end_for_restart`.
+    static ref QRD_END_ALL: tokio::sync::broadcast::Sender<QrdEnd> =
         tokio::sync::broadcast::channel(4).0;
+    /// True once this agent of the session broker goes away. Only tunnels in use listen.
+    static ref QRD_AGENT_LEAVES: tokio::sync::watch::Sender<bool> =
+        tokio::sync::watch::channel(false).0;
 }
 
-/// The local user pressed the desktop's "stop sharing" button: end every connection and tell
-/// the controllers, which do not retry (a tunnel just ends). Returns how many there were.
+/// Which connections "stop sharing" ended. Their numbers only go up, so everything up to the last
+/// one given out is meant. Such a connection may take a while to close: it can be stuck sending to
+/// a viewer whose network is gone. Until then it gets nothing more, and it is in nobody's way.
 ///
-/// 本机用户按了桌面上的“停止共享”：断开所有连接并告诉控制端，控制端不会重连（隧道则直接结束）。
-/// 返回断开的数量。
-#[cfg(target_os = "linux")]
+/// 被“停止共享”断开的连接。连接号只增不减，所以停止时已经发出的号都算。这样的连接可能要过一会儿才关得掉
+/// （对方断网时会卡在发送上），在那之前不再给它任何画面和声音，它也不妨碍别人。
+struct QrdStops {
+    last: AtomicI32,
+    up_to: AtomicI32,
+}
+
+impl QrdStops {
+    const fn new() -> Self {
+        Self {
+            last: AtomicI32::new(0),
+            up_to: AtomicI32::new(0),
+        }
+    }
+
+    /// A number above `count` and every number given out in this process.
+    fn next(&self, count: i32) -> i32 {
+        let above = |last: i32| last.max(count) + 1;
+        let old = self
+            .last
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |l| Some(above(l)));
+        above(old.unwrap_or_else(|l| l))
+    }
+
+    /// Ends every connection whose number was given out so far; one that comes later is not meant.
+    ///
+    /// 断开到目前为止发过号的所有连接；之后来的不算。
+    #[cfg(not(target_os = "ios"))]
+    fn stop(&self) {
+        self.up_to
+            .fetch_max(self.last.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    /// Whether [`QrdStops::stop`] meant this one.
+    fn ended(&self, id: i32) -> bool {
+        id <= self.up_to.load(Ordering::SeqCst)
+    }
+}
+
+static QRD_STOPS: QrdStops = QrdStops::new();
+
+/// See [`QrdStops`].
+pub fn qrd_next_conn_id(count: i32) -> i32 {
+    QRD_STOPS.next(count)
+}
+
+/// Whether "stop sharing" ended this connection. It gets no picture and no sound any more.
+///
+/// 这条连接是否已被“停止共享”断开；是则不再给它画面和声音。
+pub fn qrd_ended_here(id: i32) -> bool {
+    QRD_STOPS.ended(id)
+}
+
+/// Takes the connections that "stop sharing" ended off a service. False if nothing was stopped in
+/// this process (in a call from this computer the sound just ends).
+///
+/// 把被“停止共享”断开的连接从服务里移除。本进程没有停止过时返回假（从本机打出的语音通话只是没了声音）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn qrd_drop_ended(sp: &GenericService) -> bool {
+    for id in sp.subscriber_ids() {
+        if qrd_ended_here(id) {
+            sp.on_unsubscribe(id);
+        }
+    }
+    QRD_STOPS.up_to.load(Ordering::SeqCst) > 0
+}
+
+/// The local user pressed the desktop's "stop sharing" button (on a Mac: in the menu bar, for the
+/// picture or for the sound): end every connection, those of browsers too, and tell the
+/// controllers, which do not retry (a tunnel just ends). Returns how many there were.
+///
+/// 本机用户按了桌面上的“停止共享”（Mac 上是菜单栏里的，画面和声音都算）：断开所有连接，包括
+/// 浏览器会话，并告诉控制端，控制端不会重连（隧道则直接结束）。返回断开的数量。
+///
+/// On Android the same happens when screen sharing is stopped from the system, or the system
+/// withdraws it (doc 86 M1): sessions that go on without a picture but with remote input would let
+/// the person at the device believe they had ended.
+/// 安卓上，从系统界面停止共享或系统收回录屏授权时也这样做（文档 86 M1）：没有画面却仍能远程操作的
+/// 会话，会让设备前的人以为已经断开。
+#[cfg(not(target_os = "ios"))]
 pub fn qrd_close_stopped_locally() -> usize {
-    QRD_STOPPED_LOCALLY.send(()).unwrap_or(0)
+    // First, so that whoever misses the message finds this.
+    QRD_STOPS.stop();
+    #[cfg(not(target_os = "android"))]
+    {
+        let why = crate::qrd_power::jobs::By::Stopped;
+        crate::qrd_power::jobs::JOBS.cancel_all(why);
+        video_service::VIDEO_QOS
+            .lock()
+            .unwrap()
+            .close_where(qrd_ended_here);
+    }
+    qrd_ends(QrdEnd::Here, |_| true);
+    QRD_END_ALL.send(QrdEnd::Here).unwrap_or(0)
+}
+
+/// This process goes away and another one takes over (session change, upgrade): every session ends,
+/// whatever its kind, and the controllers are told to come back at once. Only a tunnel that is in use
+/// is broken off without a word, as its stream carries nothing but the forwarded bytes; the program
+/// there sees an error. `crate::server::qrd_is_restarting` must be true before, so that a connection
+/// that begins only now finds it.
+///
+/// 本进程即将退出，由另一个进程接替（会话切换、升级）：所有类型的会话都结束，并通知控制端立即重连。只有正在使用的
+/// 隧道不发消息，直接中断：它的流里只有转发的数据，对方的程序会看到出错。调用之前
+/// `crate::server::qrd_is_restarting` 必须已为真，这样此刻才开始的连接也能查到。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(super) fn qrd_end_for_restart() {
+    // The countdown ends with this process. So it is cancelled, and the device that asked is told.
+    // 倒计时随本进程结束，所以取消它，并告诉发起的设备。
+    crate::qrd_power::jobs::JOBS.leave();
+    qrd_ends(QrdEnd::Restarting, |_| true);
+    QRD_END_ALL.send(QrdEnd::Restarting).ok();
+}
+
+/// Who ends a connection from this side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum QrdEnd {
+    /// "Stop sharing" on this computer.
+    Here,
+    /// The connection window.
+    Window,
+    /// The server's page.
+    Console,
+    /// The service stops.
+    Service,
+    /// This process is about to be replaced by another one.
+    Restarting,
+}
+
+impl QrdEnd {
+    /// What the controller is told. Empty: only that somebody here ended it. It must agree with
+    /// `check_if_retry`.
+    fn reason(self) -> &'static str {
+        match self {
+            QrdEnd::Here => crate::common::QRD_CLOSE_STOPPED_LOCALLY,
+            QrdEnd::Console => "Closed manually by web console",
+            QrdEnd::Window | QrdEnd::Service => "",
+            QrdEnd::Restarting => crate::common::QRD_CLOSE_HOST_RESTARTING,
+        }
+    }
+}
+
+/// What [`Connection::send_last_reason`] says.
+fn close_reason(reason: &str) -> &str {
+    match reason {
+        "" => "Closed manually by the peer",
+        reason => reason,
+    }
+}
+
+/// What has ended every connection there was, if this is one of them. For one that begins while that
+/// happens: the message may have gone out before it listened.
+///
+/// 如果所有连接已被一起结束、而这条也在其中，返回原因。用于恰好在此时开始的连接：它开始监听之前，消息可能已经发出。
+fn qrd_ended_with_all(id: i32) -> Option<QrdEnd> {
+    if qrd_ended_here(id) {
+        return Some(QrdEnd::Here);
+    }
+    super::qrd_is_restarting().then_some(QrdEnd::Restarting)
+}
+
+/// The connections there are, and what ended them.
+static QRD_ENDS: std::sync::Mutex<Vec<(i32, Hurry, Option<QrdEnd>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Before a connection is told to end: it may be stuck in sending to a controller that takes nothing,
+/// and up to b82 it heard of it only after the send timeout, two minutes for files. From now on it is
+/// stuck for a few seconds at most, and then finds the reason here.
+///
+/// 在通知连接结束之前调用：它可能正卡在向不接收数据的控制端发送，b82 及以前要等发送超时（传文件是两分钟）才
+/// 知道。从此刻起最多再卡几秒，随后在这里查到结束的原因。
+pub(crate) fn qrd_ends(end: QrdEnd, which: impl Fn(i32) -> bool) {
+    let mut ends = QRD_ENDS.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, hurry, why) in ends.iter_mut().filter(|e| which(e.0)) {
+        why.get_or_insert(end);
+        hurry.now();
+    }
+}
+
+fn qrd_end_of(conn: i32) -> Option<QrdEnd> {
+    let ends = QRD_ENDS.lock().unwrap_or_else(|e| e.into_inner());
+    ends.iter().find(|e| e.0 == conn).and_then(|e| e.2)
+}
+
+/// What has ended the connection from this side, whatever the way. Asked before anything of the
+/// controller is carried out: the loop may find its messages and the end at the same time, for instance
+/// when it has been stuck in sending, and takes either.
+///
+/// 本端是否已结束这个连接，不论用哪种方式。执行控制端的任何操作之前都要查：循环可能同时遇到它的消息和结束的通知（例如刚才
+/// 卡在发送上），先取哪一个是随机的。
+fn qrd_over(conn: i32) -> Option<QrdEnd> {
+    qrd_end_of(conn).or_else(|| qrd_ended_with_all(conn))
+}
+
+/// Whether the connection is there and nothing has ended it.
+#[cfg(target_os = "macos")]
+pub(crate) fn qrd_goes_on(conn: i32) -> bool {
+    let ends = QRD_ENDS.lock().unwrap_or_else(|e| e.into_inner());
+    ends.iter().any(|e| e.0 == conn && e.2.is_none())
+}
+
+/// What the controller is to be told, if something on this side has ended the connection. That may not
+/// be over yet.
+#[cfg(target_os = "macos")]
+pub(crate) fn qrd_end_reason(conn: i32) -> Option<&'static str> {
+    qrd_end_of(conn).map(|end| close_reason(end.reason()))
+}
+
+/// This process, an agent of the session broker (doc 53), goes away. The broker moves its sessions, but
+/// not a tunnel in use, which is broken off here already: a broker up to b83 would move that too, and
+/// write messages into it. It also waits for sessions that were ended a moment ago, until the broker
+/// knows, or it would move them. A countdown to a restart ends with this process, so it is cancelled and
+/// the device that asked is told. At most `limit`; at once if there is nothing of that.
+///
+/// 本进程是会话代理（文档 53）的 agent，即将退出。会话由代理转移，但正在使用的隧道在这里就先中断：b83 及以前的
+/// 代理会连它也转移，并往里面写消息。刚刚被结束的会话也要等到代理知道为止，否则会被转走。重启倒计时随本进程结束，
+/// 所以取消它，并告诉发起的设备。最多等 `limit`；都没有时立即返回。
+#[cfg(target_os = "macos")]
+pub(super) async fn qrd_agent_leaves(limit: Duration) {
+    crate::qrd_power::jobs::JOBS.leave();
+    QRD_AGENT_LEAVES.send_replace(true);
+    let start = Instant::now();
+    crate::qrd_broker::tell_of_ends();
+    while start.elapsed() < limit
+        && (QRD_AGENT_LEAVES.receiver_count() > 0
+            || crate::qrd_broker::has_untold_end()
+            || crate::qrd_power::jobs::JOBS.untold() > 0
+            || Waiting::count() > 0)
+    {
+        time::sleep(Duration::from_millis(10)).await;
+        crate::qrd_broker::tell_of_ends();
+    }
+}
+
+/// In a test the process goes on.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn qrd_agent_stays() {
+    QRD_AGENT_LEAVES.send_replace(false);
+}
+
+/// [`qrd_close_stopped_locally`] for a process that ends next: waits until the controllers have
+/// read why, at most `limit`.
+///
+/// 用于随后就要结束的进程：再等控制端读到原因，最多等 `limit`。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub async fn qrd_stop_sharing(limit: Duration) -> usize {
+    let n = qrd_close_stopped_locally();
+    qrd_all_told(limit).await;
+    n
+}
+
+/// Waits until every connection has ended and its controller has got the last of it, at most `limit`.
+///
+/// 等所有连接结束、并且控制端收到最后的内容，最多等 `limit`。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(super) async fn qrd_all_told(limit: Duration) {
+    let start = Instant::now();
+    // Each connection listens until its last words, if any, are waiting.
+    while start.elapsed() < limit && (QRD_END_ALL.receiver_count() > 0 || Waiting::count() > 0) {
+        time::sleep(Duration::from_millis(10)).await;
+    }
 }
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub static MOUSE_MOVE_TIME: AtomicI64 = AtomicI64::new(0);
-
-#[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-lazy_static::lazy_static! {
-    static ref PLUGIN_BLOCK_INPUT_TXS: Arc<Mutex<HashMap<String, std_mpsc::Sender<MessageInput>>>> = Default::default();
-    static ref PLUGIN_BLOCK_INPUT_TX_RX: (Arc<Mutex<std_mpsc::Sender<bool>>>, Arc<Mutex<std_mpsc::Receiver<bool>>>) = {
-        let (tx, rx) = std_mpsc::channel();
-        (Arc::new(Mutex::new(tx)), Arc::new(Mutex::new(rx)))
-    };
-}
-
-// Block input is required for some special cases, such as privacy mode.
-#[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn plugin_block_input(peer: &str, block: bool) -> bool {
-    if let Some(tx) = PLUGIN_BLOCK_INPUT_TXS.lock().unwrap().get(peer) {
-        let _ = tx.send(if block {
-            MessageInput::BlockOnPlugin(peer.to_string())
-        } else {
-            MessageInput::BlockOffPlugin(peer.to_string())
-        });
-        match PLUGIN_BLOCK_INPUT_TX_RX
-            .1
-            .lock()
-            .unwrap()
-            .recv_timeout(std::time::Duration::from_millis(3_000))
-        {
-            Ok(b) => b == block,
-            Err(..) => {
-                log::error!("plugin_block_input timeout");
-                false
-            }
-        }
-    } else {
-        false
-    }
-}
 
 #[derive(Clone, Default)]
 pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
     tx_video: Option<Sender>,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct WakeStep {
+    events: Vec<MouseEvent>,
+    conn_id: i32,
+    username: String,
+    argb: u32,
+    show_cursor: bool,
 }
 
 struct InputMouse {
@@ -308,23 +639,71 @@ struct InputMouse {
     simulate: bool,
     show_cursor: bool,
     received: Instant,
+    /// The last clipboard write that had begun before it (doc 63 item 3).
+    clipboard: u64,
+}
+
+/// A key event on its way to the input thread, with what was known when it came: a paste must wait
+/// for the clipboard writes before it, not for later ones.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct InputKey {
+    msg: KeyEvent,
+    /// Pressed and released by this one event.
+    press: bool,
+    received: Instant,
+    clipboard: u64,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl InputKey {
+    /// That has just arrived.
+    fn new(msg: KeyEvent, press: bool) -> Self {
+        Self {
+            msg,
+            press,
+            received: Instant::now(),
+            clipboard: crate::clipboard::WRITE_GATE.newest(),
+        }
+    }
 }
 
 enum MessageInput {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Mouse(InputMouse),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    Key((KeyEvent, bool)),
+    Key(InputKey),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Pointer((PointerDeviceEvent, i32)),
+    /// Let go of a held key or button (doc 63 item 2).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    Release(HeldInput),
+    /// Answered once everything before it is done.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    Flush(tokio::sync::oneshot::Sender<()>),
+    /// An OS password, and when the screen was looked at for it (doc 70 item 1).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    OsPassword(qrd_os_password::Typing, Instant),
+    /// A step of waking the lock screen for it, and when it was seen to be locked.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    OsWake(WakeStep, Instant),
     BlockOn,
     BlockOff,
-    #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    BlockOnPlugin(String),
-    #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    BlockOffPlugin(String),
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl MessageInput {
+    /// Whether it is still done after the session was ended here: only what lets go of something, or
+    /// waits for that.
+    ///
+    /// 本端结束会话之后是否仍要执行：只有松开按键、解除锁定和等待这些做完的才执行。
+    fn may_follow_the_end(&self) -> bool {
+        match self {
+            Self::Mouse(m) => qrd_lets_go_of_button(&m.msg),
+            Self::Key(k) => !k.press && qrd_lets_go_of_key(&k.msg),
+            Self::Release(_) | Self::Flush(_) | Self::BlockOff => true,
+            Self::Pointer(_) | Self::OsPassword(..) | Self::OsWake(..) | Self::BlockOn => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
@@ -362,9 +741,23 @@ pub enum AuthConnType {
     PortForward,
     ViewCamera,
     Terminal,
+    /// Remote control from a browser (doc 63 §3.6): only the messages, settings and permissions
+    /// `qrd_web_host` lists.
+    ///
+    /// 来自浏览器的远程控制（文档 63 §3.6）：只收 `qrd_web_host` 列出的消息、设置和权限。
+    Web,
+    /// Files between a browser and two fixed folders (doc 71 §6.5): only `Misc.qrd_web_file`.
+    ///
+    /// 浏览器与两个固定文件夹之间传文件（文档 71 §6.5）：只收 `Misc.qrd_web_file`。
+    WebFiles,
 }
 
 impl AuthConnType {
+    /// Shows the screen and takes input, whatever else it may do.
+    pub fn controls_screen(self) -> bool {
+        matches!(self, AuthConnType::Remote | AuthConnType::Web)
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             AuthConnType::Remote => "remote",
@@ -372,6 +765,8 @@ impl AuthConnType {
             AuthConnType::PortForward => "port_forward",
             AuthConnType::ViewCamera => "view_camera",
             AuthConnType::Terminal => "terminal",
+            AuthConnType::Web => "web",
+            AuthConnType::WebFiles => "web_files",
         }
     }
 }
@@ -437,7 +832,7 @@ pub struct Connection {
     read_jobs: Vec<fs::TransferJob>,
     timer: crate::RustDeskInterval,
     file_timer: crate::RustDeskInterval,
-    file_transfer: Option<(String, bool)>,
+    file_transfer: Option<ReadDirRequest>,
     view_camera: bool,
     terminal: bool,
     port_forward_socket: Option<Framed<TcpStream, BytesCodec>>,
@@ -498,6 +893,41 @@ pub struct Connection {
     ///
     /// 会话由代理从另一个图形会话移来，见 `server::ConnectionMeta::qrd_broker_resume`。
     qrd_broker_resume: bool,
+    /// Doc 63 §3.6: set when the controller is a browser. Closes every other way to log in, and
+    /// limits the session; see `qrd_web_host`.
+    ///
+    /// 控制端是浏览器时有值。它关闭其他所有登录途径，并限制会话，见 `qrd_web_host`。
+    qrd_web: Option<crate::qrd_web_host::WebOrigin>,
+    /// The page has signed, and the ticket is used up. Only `qrd_web_login` sets it.
+    ///
+    /// 网页已签名，票据已用掉。只有 `qrd_web_login` 能置位。
+    qrd_web_ok: bool,
+    /// Of a browser: logins so far, and messages refused before it was let in.
+    qrd_web_logins: u32,
+    qrd_web_refused: u32,
+    /// Somebody here has been asked to accept it.
+    qrd_web_asked: bool,
+    /// Of a browser: "disconnect and lock" (doc 71 §3.2).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    qrd_web_lock: qrd_web_lock::WebLock,
+    /// How often a browser may ask for something, and what is written down about it.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    qrd_lock_requests: qrd_web_requests::Requests,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    qrd_files_requests: qrd_web_requests::Requests,
+    /// This login includes files (doc 71 §6.3), as whoever accepts it is told.
+    qrd_files_offered: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    qrd_screen: Option<qrd_web_transfer::Screen>,
+    /// Makes this a file connection of a browser and nothing else.
+    qrd_files: Option<qrd_web_transfer::Files>,
+    /// Doc 72 §7: set by the first power request; such a connection never becomes a session.
+    qrd_power: Option<qrd_power_login::Power>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    qrd_audit: qrd_power_login::Audit,
+    /// When this connection began, and with it the server's word about the controller.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    qrd_opened: Instant,
     lr: LoginRequest,
     peer_argb: u32,
     session_last_recv_time: Option<Arc<Mutex<Instant>>>,
@@ -513,8 +943,16 @@ pub struct Connection {
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
-    #[cfg(not(any(target_os = "ios")))]
+    #[cfg(target_os = "android")]
     pressed_modifiers: HashSet<rdev::Key>,
+    /// Keys and buttons this controller holds down (doc 63 item 2).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    qrd_held: crate::qrd_held::HeldGuard,
+    /// Doc 70 item 1: the OS password this controller wants typed.
+    ///
+    /// 文档 70 第 1 项：控制端请求输入的系统密码。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    qrd_os_password: qrd_os_password::OsPassword,
     #[cfg(target_os = "linux")]
     linux_headless_handle: LinuxHeadlessHandle,
     closed: bool,
@@ -527,12 +965,15 @@ pub struct Connection {
     file_remove_log_control: FileRemoveLogControl,
     last_supported_encoding: Option<SupportedEncoding>,
     services_subed: bool,
-    delayed_read_dir: Option<(String, bool)>,
+    delayed_read_dir: Option<ReadDirRequest>,
     #[cfg(target_os = "macos")]
     retina: Retina,
     follow_remote_cursor: bool,
     follow_remote_window: bool,
     multi_ui_session: bool,
+    /// It asked for the pictures of no display.
+    qrd_paused: bool,
+    qrd_option_updates: u32,
     tx_from_authed: mpsc::UnboundedSender<ipc::Data>,
     printer_data: Vec<(Instant, String, Vec<u8>)>,
     // For post requests that need to be sent sequentially.
@@ -553,15 +994,30 @@ pub struct Connection {
     ///
     /// 合并“正在使用”活动，每秒最多给 CM 发一次。
     qrd_activity: crate::qrd_cm::ActivityThrottle,
+    /// The last thing sent says why it ends here, so the controller gets time to read it.
+    last_words: bool,
+    /// Why, for the session broker.
+    #[cfg(target_os = "macos")]
+    last_reason: Option<String>,
+    /// The same for a tunnel, see `DeviceEnd::close`.
+    tunnel_rest: Option<LastPart>,
     // Tracks read job IDs delegated to CM process.
     // When a read job is delegated to CM (via FS::ReadFile), the job id is added here.
     // Used to filter stale responses (FileBlockFromCM, FileReadDone, etc.) for
     // cancelled or unknown jobs.
     cm_read_job_ids: HashSet<i32>,
+    /// What the connection manager has read and may not be sent yet.
+    qrd_file_queue: super::qrd_file_queue::FileQueue,
+    /// While there are files to send: whether they have to make way for the picture.
+    qrd_file_pass: Option<super::qrd_yield::Pass>,
     terminal_service_id: String,
     terminal_persistent: bool,
     // Used to avoid too many repeated scope violation warnings.
     scope_violation_messages: HashSet<&'static str>,
+    // The same for what a browser sends before it logged in. Not the set above, or it could use up
+    // the warnings and alarms of the session that follows.
+    // 浏览器登录前的同类记录。不能并入上面那个集合，否则登录前先发一遍就能让会话里的告警不再出现。
+    qrd_early_messages: HashSet<&'static str>,
     // The user token must be set when terminal is enabled.
     // 0 indicates SYSTEM user
     // other values indicate current user
@@ -606,6 +1062,11 @@ impl Subscriber for ConnInner {
 
 const TEST_DELAY_TIMEOUT: Duration = Duration::from_secs(1);
 const SEC30: Duration = Duration::from_secs(30);
+/// How long the input thread waits for input, and the lock screen for the input thread.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const HALF_SECOND: Duration = Duration::from_millis(500);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const LOCK_WAITS: Duration = Duration::from_secs(1);
 const H1: Duration = Duration::from_secs(3600);
 
 /// QRDesk (doc 36 A.20): whether a Wayland login screen is up that this process cannot serve.
@@ -636,7 +1097,311 @@ async fn login_screen_unsupported() -> bool {
 const MILLI1: Duration = Duration::from_millis(1);
 const SEND_TIMEOUT_VIDEO: u64 = 12_000;
 const SEND_TIMEOUT_OTHER: u64 = SEND_TIMEOUT_VIDEO * 10;
+/// Before the login, when it is not known yet what the connection will be for.
+const SEND_TIMEOUT_LOGIN: u64 = SEND_TIMEOUT_VIDEO;
+
+/// See `Connection::qrd_set_send_timeout`. `patient`: files, a tunnel or a terminal.
+fn qrd_send_timeout(authorized: bool, patient: bool) -> u64 {
+    match authorized {
+        false => SEND_TIMEOUT_LOGIN,
+        true if patient => SEND_TIMEOUT_OTHER,
+        true => SEND_TIMEOUT_VIDEO,
+    }
+}
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Whether a controller may stop the pictures for a while (`qrd_pause`, doc 70 item 5). Not while this
+/// device records incoming sessions: the recording is made of the same pictures and would have gaps.
+/// Turned on during a session, see `qrd_keeps_pictures`.
+///
+/// 控制端能否暂停画面（`qrd_pause`，文档 70 第 5 项）。本机在录制传入会话时不能：录像用的是同一份画面，
+/// 暂停会造成缺口。会话中途才打开录制的情况见 `qrd_keeps_pictures`。
+fn qrd_may_pause(record_incoming: &str) -> bool {
+    !config::option2bool(keys::OPTION_ALLOW_AUTO_RECORD_INCOMING, record_incoming)
+}
+
+/// Whether to go on sending although the controller asks for no picture at all: it was told that it may
+/// pause, and this device has begun to record since. A browser was never told; its pause stays as it
+/// was (doc 63).
+///
+/// 控制端要求一个画面都不传时，是否照常传：它登录时被告知可以暂停，而本机后来开始录制。浏览器没有被告知过，
+/// 它的暂停照旧（文档 63）。
+fn qrd_keeps_pictures(browser: bool, asked: usize, record_incoming: &str) -> bool {
+    asked == 0 && !browser && !qrd_may_pause(record_incoming)
+}
+
+/// The entry in `LOGIN_FAILURES` for all browsers together, and how many failures are free.
+const ALL_BROWSERS: &str = "browsers";
+const ALL_BROWSERS_LIMIT: i32 = 100;
+
+/// For [`Connection::qrd_send`].
+enum Outgoing<'a> {
+    Message(&'a Message),
+    /// A message that is encoded already.
+    Raw(Vec<u8>),
+}
+
+impl Outgoing<'_> {
+    async fn send(self, stream: &mut super::Stream) -> ResultType<()> {
+        match self {
+            Outgoing::Message(msg) => stream.send(msg).await,
+            Outgoing::Raw(bytes) => stream.send_raw(bytes).await,
+        }
+    }
+}
+
+/// How long the target of a port forward gets to answer.
+const PORT_FORWARD_DIAL: Duration = Duration::from_secs(3);
+
+/// Why the target of a port forward was not reached.
+#[derive(Debug)]
+enum DialError {
+    Os(std::io::Error),
+    TimedOut,
+}
+
+/// ... and after how long. For the log of this device only.
+#[derive(Debug)]
+struct DialFailed {
+    why: DialError,
+    took: Duration,
+    /// What became of an attempt that was given up, for the tests.
+    #[cfg(test)]
+    later: Option<tokio::task::JoinHandle<String>>,
+}
+
+impl std::fmt::Display for DialFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = self.took.as_millis();
+        let e = match &self.why {
+            DialError::TimedOut => return write!(f, "no answer within {ms} ms"),
+            DialError::Os(e) => e,
+        };
+        match e.kind() {
+            std::io::ErrorKind::ConnectionRefused => write!(f, "refused")?,
+            kind => write!(f, "{kind}")?,
+        }
+        match e.raw_os_error() {
+            Some(n) => write!(f, ", os error {n}, after {ms} ms"),
+            // Such as a name that cannot be looked up.
+            None => write!(f, ", {e}, after {ms} ms"),
+        }
+    }
+}
+
+/// Waits for `connect` up to `limit`. A test does not throw away an attempt that took longer: only that
+/// one can tell whether it would have come through, and when.
+///
+/// 最多等 `connect` `limit` 时间：成功立即返回流；失败或超时返回带 `took`（实际耗时）与原因（OS 错误或
+/// `TimedOut`）的 `DialFailed`。函数返回时超时的 `connect` future 随之析构取消，不在后台留着继续连。
+async fn dial_forward(
+    connect: impl std::future::Future<Output = std::io::Result<TcpStream>> + Send + 'static,
+    limit: Duration,
+) -> Result<TcpStream, DialFailed> {
+    let start = time::Instant::now();
+    let mut connect = Box::pin(connect);
+    let why = match time::timeout(limit, &mut connect).await {
+        Ok(Ok(sock)) => return Ok(sock),
+        Ok(Err(e)) => DialError::Os(e),
+        Err(_) => DialError::TimedOut,
+    };
+    Err(DialFailed {
+        took: start.elapsed(),
+        #[cfg(test)]
+        later: matches!(why, DialError::TimedOut).then(|| {
+            tokio::spawn(async move {
+                let end = time::timeout(Duration::from_secs(10), connect).await;
+                let ms = start.elapsed().as_millis();
+                match end {
+                    Ok(Ok(sock)) => match sock.local_addr() {
+                        Ok(a) => {
+                            format!("connected {ms} ms after it began, from port {}", a.port())
+                        }
+                        Err(e) => {
+                            format!("connected {ms} ms after it began, from a port unknown: {e}")
+                        }
+                    },
+                    Ok(Err(e)) => format!("failed {ms} ms after it began: {e}"),
+                    Err(_) => format!("still no answer {ms} ms after it began"),
+                }
+            })
+        }),
+        why,
+    })
+}
+
+/// The stream of a connection that is over, while the controller reads why. It has no part in the
+/// session any more: what still arrives is thrown away.
+///
+/// 已结束的连接留下的流，等控制端读到原因。它与会话再无关系，还收到的内容一律丢弃。
+#[must_use]
+pub(crate) struct LastWords {
+    stream: super::Stream,
+    tunnel_rest: Option<LastPart>,
+    #[cfg(target_os = "macos")]
+    reason: Option<String>,
+    authorized: bool,
+    ip: IpAddr,
+    _waiting: Waiting,
+}
+
+/// Counts what a controller still has to get: the [`LastWords`] there are, and the sessions over KCP
+/// from the beginning until their endpoint has delivered everything, which comes after those.
+///
+/// 控制端还没收完的数量：现有的 [`LastWords`]，以及 KCP 上的会话（从开始一直计到端点送达全部内容，这在
+/// [`LastWords`] 之后）。
+pub(crate) struct Waiting;
+
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Waiting {
+    pub(crate) fn new() -> Self {
+        WAITING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn count() -> usize {
+        WAITING.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl LastWords {
+    /// What is left is the end of a tunnel, and no message.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_tunnel(&self) -> bool {
+        self.tunnel_rest.is_some()
+    }
+
+    /// Why the session ended, if the controller is being told.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reason(&self) -> Option<String> {
+        self.reason.clone()
+    }
+
+    const LIMIT: Duration = Duration::from_secs(4);
+    const LIMIT_UNAUTHORIZED: Duration = Duration::from_secs(1);
+    /// So many connections that never logged in may wait at a time; the others just close.
+    const MAX_UNAUTHORIZED: usize = 32;
+    /// And so many of them from one address, so that one source cannot keep the reason from others.
+    const MAX_UNAUTHORIZED_PER_IP: usize = 4;
+
+    /// At most a second longer than the limit, see `Stream::last_words`.
+    ///
+    /// Connections that never logged in get less time, and their number is limited, in all and for
+    /// each address; they cannot fill this device up.
+    ///
+    /// 最多比时限多一秒，见 `Stream::last_words`。未登录的连接时限短，同时等待的总数和每个地址的数量
+    /// 都有上限，不能用来占满本机。
+    ///
+    /// A tunnel may take longer, see `LastPart`.
+    pub(crate) async fn finish(self) {
+        let limit = Self::limit(self.authorized);
+        self.finish_within(limit).await;
+    }
+
+    fn limit(authorized: bool) -> Duration {
+        if authorized {
+            Self::LIMIT
+        } else {
+            Self::LIMIT_UNAUTHORIZED
+        }
+    }
+
+    /// Sends the last words of the stream within `limit` before dropping it.
+    ///
+    /// 在 `limit` 内把流的收尾数据发完再关闭。有 `tunnel_rest`（转交后的隧道尾段）时交 `LastPart::finish`
+    /// 按隧道收尾规则处理（占用 `qrd_kept` 名额而非下面的 `UNAUTHORIZED`）；否则未授权连接受 `UNAUTHORIZED`
+    /// 全局名额与单 IP（IPv6 按 /64 归并）名额限制，拿不到名额时直接返回、不再等收尾写入，防未授权连接
+    /// 用慢读拖住关闭流程耗尽任务。
+    async fn finish_within(self, limit: Duration) {
+        if let Some(last) = self.tunnel_rest {
+            return last.finish(self.stream).await;
+        }
+        static UNAUTHORIZED: Slots = Slots::new(
+            LastWords::MAX_UNAUTHORIZED,
+            LastWords::MAX_UNAUTHORIZED_PER_IP,
+        );
+        let _slot = if self.authorized {
+            None
+        } else {
+            let Some(slot) = UNAUTHORIZED.take(self.ip) else {
+                return;
+            };
+            Some(slot)
+        };
+        self.stream.last_words(limit).await;
+    }
+}
+
+/// A fixed number of places, and fewer for any one address. A place is free again when its
+/// [`Slot`] is dropped, which also happens when the waiting task is cancelled or panics.
+///
+/// 固定数量的名额，单个地址能占的更少。[`Slot`] 被丢弃时名额即释放，等待的任务被取消或崩溃时也一样。
+struct Slots {
+    max: usize,
+    max_per_ip: usize,
+    /// One entry for each place taken.
+    taken: std::sync::Mutex<Vec<IpAddr>>,
+}
+
+struct Slot<'a> {
+    slots: &'a Slots,
+    source: IpAddr,
+}
+
+impl Slots {
+    const fn new(max: usize, max_per_ip: usize) -> Self {
+        Self {
+            max,
+            max_per_ip,
+            taken: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Who an address stands for. One host has a whole IPv6 /64 to choose from.
+    ///
+    /// 地址代表的来源。一台主机可以任意使用整个 IPv6 /64。
+    fn source(ip: IpAddr) -> IpAddr {
+        match ip.to_canonical() {
+            IpAddr::V6(ip) => Ipv6Addr::from(u128::from(ip) >> 64 << 64).into(),
+            v4 => v4,
+        }
+    }
+
+    fn taken(&self) -> std::sync::MutexGuard<'_, Vec<IpAddr>> {
+        // The list is whole between any two statements, so a panic elsewhere does not matter.
+        self.taken.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn take(&self, ip: IpAddr) -> Option<Slot<'_>> {
+        let source = Self::source(ip);
+        let mut taken = self.taken();
+        let same = taken.iter().filter(|s| **s == source).count();
+        if taken.len() >= self.max || same >= self.max_per_ip {
+            return None;
+        }
+        taken.push(source);
+        Some(Slot {
+            slots: self,
+            source,
+        })
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut taken = self.slots.taken();
+        if let Some(i) = taken.iter().position(|s| *s == self.source) {
+            taken.swap_remove(i);
+        }
+    }
+}
 
 impl Connection {
     /// Runs one session from its first byte to its end. The caller has finished the key
@@ -652,6 +1417,45 @@ impl Connection {
         server: super::ServerPtrWeak,
         meta: super::ConnectionMeta,
     ) {
+        if let Some(rest) = Self::run(addr, stream, id, server, meta).await {
+            rest.finish().await;
+        }
+    }
+
+    /// [`Self::start`] up to the end of the session: when this returns, its permissions, input,
+    /// screen, wake lock and entry in the list are gone. What is left is the stream, if the
+    /// controller still has to read why it ended; the caller must call [`LastWords::finish`], and
+    /// keep what the stream lives on (a KCP endpoint) until then.
+    ///
+    /// [`Self::start`] 中到会话结束为止的部分：返回时，权限、输入、画面、唤醒和连接列表里的条目都已
+    /// 释放。若控制端还要读到结束原因，剩下的只有流；调用者必须再调用 [`LastWords::finish`]，在那之
+    /// 前保留流所依赖的对象（KCP 端点）。
+    pub(crate) async fn run(
+        addr: SocketAddr,
+        stream: super::Stream,
+        id: i32,
+        server: super::ServerPtrWeak,
+        meta: super::ConnectionMeta,
+    ) -> Option<LastWords> {
+        let hurry = Hurry::default();
+        let ends = || QRD_ENDS.lock().unwrap_or_else(|e| e.into_inner());
+        ends().push((id, hurry.clone(), None));
+        let _gone = crate::SimpleCallOnReturn {
+            b: true,
+            f: Box::new(move || ends().retain(|e| e.0 != id)),
+        };
+        hurry
+            .scope(Self::run_session(addr, stream, id, server, meta))
+            .await
+    }
+
+    async fn run_session(
+        addr: SocketAddr,
+        stream: super::Stream,
+        id: i32,
+        server: super::ServerPtrWeak,
+        meta: super::ConnectionMeta,
+    ) -> Option<LastWords> {
         let super::ConnectionMeta {
             control_permissions,
             controlled_context,
@@ -660,6 +1464,7 @@ impl Connection {
             qrd_routed_peer,
             qrd_lan_bind,
             qrd_broker_resume,
+            qrd_web,
         } = meta;
         if let Some(p) = qrd_routed_peer {
             crate::qrd_candidates::track_routed(id, p);
@@ -674,23 +1479,38 @@ impl Connection {
         let _raii_control_permissions_id =
             raii::ControlPermissionsID::new(id, &control_permissions);
         let salt = Config::get_effective_permanent_password_salt();
+        let mut stream = stream;
+        let tunnel_end = match stream.can_say_end() {
+            true => CAP_TUNNEL_END,
+            false => 0,
+        };
         let hash = Hash {
             salt,
             challenge: Config::get_auto_password(6),
             // Doc 30 (b50): the encrypted LAN port binds the login proof.
             qrd_lan_bind: qrd_lan_bind.is_some(),
+            // Doc 72 §7.4: a controller asks for a restart only where it sees this.
+            // 控制端看到这一位才会发重启请求。
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            qrd_caps: crate::qrd_power::CAP_POWER | tunnel_end,
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            qrd_caps: tunnel_end,
             ..Default::default()
         };
         let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
         // holding tx_from_cm_holder to avoid cpu burning of rx_from_cm.recv when all sender closed
         let tx_from_cm = tx_from_cm_holder.clone();
+        #[cfg(test)]
+        qrd_tunnel_login_tests::note_window(id, &tx_from_cm);
         let (tx_to_cm, rx_to_cm) = mpsc::unbounded_channel::<ipc::Data>();
         let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
         let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
         let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
-        let mut stopped_rx = QRD_STOPPED_LOCALLY.subscribe();
+        let mut end_all = QRD_END_ALL.subscribe();
+        // The message may have gone out before this line.
+        let mut ended = qrd_ended_with_all(id);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let (tx_cm_stream_ready, _rx_cm_stream_ready) = mpsc::channel(1);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -706,6 +1526,10 @@ impl Connection {
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let (qrd_os_password, mut rx_os_password) = qrd_os_password::OsPassword::new();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let (_tx_os_password, mut rx_os_password) = mpsc::unbounded_channel::<()>();
         let mut conn = Self {
             inner: ConnInner {
                 id,
@@ -748,6 +1572,8 @@ impl Connection {
             follow_remote_cursor: false,
             follow_remote_window: false,
             multi_ui_session: false,
+            qrd_paused: false,
+            qrd_option_updates: 0,
             ip: "".to_owned(),
             disable_audio: false,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -764,6 +1590,26 @@ impl Connection {
             same_account,
             qrd_requester,
             qrd_broker_resume,
+            qrd_web,
+            qrd_web_ok: false,
+            qrd_web_logins: 0,
+            qrd_web_refused: 0,
+            qrd_web_asked: false,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            qrd_web_lock: Default::default(),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            qrd_lock_requests: Default::default(),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            qrd_files_requests: Default::default(),
+            qrd_files_offered: false,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            qrd_screen: None,
+            qrd_files: None,
+            qrd_power: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            qrd_audit: Default::default(),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            qrd_opened: Instant::now(),
             lr: Default::default(),
             peer_argb: 0u32,
             session_last_recv_time: None,
@@ -777,8 +1623,15 @@ impl Connection {
             voice_call_request_timestamp: None,
             voice_calling: false,
             options_in_login: None,
-            #[cfg(not(any(target_os = "ios")))]
+            #[cfg(target_os = "android")]
             pressed_modifiers: Default::default(),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            qrd_held: crate::qrd_held::HeldGuard::new(
+                id,
+                Config::get_option(crate::qrd_held::OPT_HELD_GUARD) != "N",
+            ),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            qrd_os_password,
             #[cfg(target_os = "linux")]
             linux_headless_handle,
             closed: false,
@@ -803,9 +1656,12 @@ impl Connection {
             printer_data: Vec::new(),
             tx_post_seq,
             cm_read_job_ids: HashSet::new(),
+            qrd_file_queue: Default::default(),
+            qrd_file_pass: None,
             terminal_service_id: "".to_owned(),
             terminal_persistent: false,
             scope_violation_messages: HashSet::new(),
+            qrd_early_messages: HashSet::new(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal_user_token: None,
             terminal_generic_service: None,
@@ -816,17 +1672,25 @@ impl Connection {
             qrd_buttons: 0,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             qrd_agent_host: None,
+            last_words: false,
+            #[cfg(target_os = "macos")]
+            last_reason: None,
+            tunnel_rest: None,
             qrd_activity: Default::default(),
         };
+        // A real login opens a window and captures the screen, not for a test.
+        #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+        if qrd_last_words_tests::is_logged_in(id) {
+            conn.authorized = true;
+        }
+        conn.qrd_limit_web();
         let addr = hbb_common::try_into_v4(addr);
         if !conn.on_open(addr).await {
             conn.closed = true;
             // QRD (doc 29 P3-E): the routed-session mark set above would
             // otherwise stay behind for this connection id.
             crate::qrd_candidates::untrack_routed(id);
-            // sleep to ensure msg got received.
-            sleep(1.).await;
-            return;
+            return conn.take_last_words(addr.ip());
         }
         #[cfg(target_os = "android")]
         start_channel(rx_to_cm, tx_from_cm);
@@ -860,19 +1724,19 @@ impl Connection {
         }
         let mut test_delay_timer =
             crate::rustdesk_interval(time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT));
-        let mut last_recv_time = Instant::now();
+        let started = Instant::now();
+        let mut last_recv_time = started;
+        let mut heard = crate::qrd_heard::Heard::default();
 
-        conn.stream.set_send_timeout(
-            if conn.file_transfer.is_some() || conn.port_forward_socket.is_some() || conn.terminal {
-                SEND_TIMEOUT_OTHER
-            } else {
-                SEND_TIMEOUT_VIDEO
-            },
-        );
+        conn.qrd_set_send_timeout();
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
+        {
+            let over = Hurry::current().unwrap_or_default();
+            std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned, id, over));
+        }
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
+        let mut held_timer = crate::rustdesk_interval(time::interval(crate::qrd_held::TICK));
 
         #[cfg(feature = "unix-file-copy-paste")]
         let rx_clip_holder;
@@ -901,11 +1765,25 @@ impl Connection {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
 
                 Some(data) = rx_from_cm.recv() => {
+                    let Some(data) = conn.qrd_queue_file_data(data) else {
+                        continue;
+                    };
                     match data {
                         // "Accept" was clicked at this computer. The person here vouches for
                         // the controller, so 2FA is dropped too.
                         // 有人在本机点了“接受”。由他为控制端担保，因此也不再要 2FA。
                         ipc::Data::Authorize => {
+                            // Doc 72 §7.4: nobody was asked, and it must never become a session.
+                            // 没有询问过任何人，也绝不能变成会话。
+                            if conn.qrd_power.is_some() {
+                                continue;
+                            }
+                            // There is no prompt before the page has signed; see `qrd_web_login`.
+                            // 网页签名之前不会有提示，见 `qrd_web_login`。
+                            if conn.qrd_web.is_some() && !conn.qrd_web_ok {
+                                log::warn!("#{id} accepted before the browser logged in; ignored");
+                                continue;
+                            }
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.require_2fa.take();
                             if !conn.send_logon_response_and_keep_alive().await {
@@ -918,6 +1796,8 @@ impl Connection {
                         ipc::Data::Close => {
                             conn.chat_unanswered = false; // seen
                             conn.file_transferred = false; //seen
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            conn.qrd_files_revoke();
                             conn.send_close_reason_no_retry("").await;
                             conn.on_close("connection manager", true).await;
                             break;
@@ -955,6 +1835,14 @@ impl Connection {
                             } else {
                                 conn.turn_off_privacy(key).await;
                             }
+                        }
+                        // The window may take from a browser session and give back, not add.
+                        // 连接窗口对浏览器会话只能收回和还回权限，不能增加。
+                        ipc::Data::SwitchPermission{name, enabled}
+                            if enabled && conn.qrd_web.is_some() && !conn.qrd_web_may_give(&name) =>
+                        {
+                            log::info!("permission {name} not given to a browser session");
+                            conn.send_to_cm(ipc::Data::SwitchPermission { name, enabled: false });
                         }
                         ipc::Data::SwitchPermission{name, enabled} => {
                             log::info!("Change permission {} -> {}", name, enabled);
@@ -1067,9 +1955,25 @@ impl Connection {
                                 conn.privacy_mode = enabled;
                                 conn.send_permission(Permission::PrivacyMode, enabled).await;
                             }
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            if name == qrd_web_transfer::PERMISSION {
+                                conn.qrd_files_permit(enabled);
+                            } else {
+                                if name == "keyboard" && !enabled {
+                                    conn.qrd_files_keyboard_taken();
+                                }
+                                conn.qrd_files_sync();
+                            }
+                        }
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        ipc::Data::QrdWebFs { head, data, .. } => {
+                            let m = crate::qrd_web_files::from_ipc(&head, data);
+                            if !conn.qrd_files_from_manager(m).await {
+                                break;
+                            }
                         }
                         ipc::Data::RawMessage(bytes) => {
-                            allow_err!(conn.stream.send_raw(bytes).await);
+                            allow_err!(conn.qrd_send(Outgoing::Raw(bytes)).await);
                         }
                         #[cfg(target_os = "windows")]
                         ipc::Data::ClipboardFile(clip) => {
@@ -1089,7 +1993,10 @@ impl Connection {
                                     );
                                 }
                                 _ => {
-                                    allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
+                                    if let clipboard::ClipboardFile::FormatList { .. } = &clip {
+                                        crate::clipboard::WRITE_GATE.copied_here();
+                                    }
+                                    conn.send(clip_2_msg(clip)).await;
                                 }
                             }
                         }
@@ -1141,31 +2048,6 @@ impl Connection {
                             let msg = new_voice_call_request(false);
                             conn.send(msg).await;
                         }
-                        ipc::Data::ReadJobInitResult { id, file_num, include_hidden, conn_id, result } => {
-                            if conn_id == conn.inner.id() {
-                                conn.handle_read_job_init_result(id, file_num, include_hidden, result).await;
-                            }
-                        }
-                        ipc::Data::FileBlockFromCM { id, file_num, data, compressed, conn_id } => {
-                            if conn_id == conn.inner.id() {
-                                conn.handle_file_block_from_cm(id, file_num, data, compressed).await;
-                            }
-                        }
-                        ipc::Data::FileReadDone { id, file_num, conn_id } => {
-                            if conn_id == conn.inner.id() {
-                                conn.handle_file_read_done(id, file_num).await;
-                            }
-                        }
-                        ipc::Data::FileReadError { id, file_num, err, conn_id } => {
-                            if conn_id == conn.inner.id() {
-                                conn.handle_file_read_error(id, file_num, err).await;
-                            }
-                        }
-                        ipc::Data::FileDigestFromCM { id, file_num, last_modified, file_size, is_resume, conn_id } => {
-                            if conn_id == conn.inner.id() {
-                                conn.handle_file_digest_from_cm(id, file_num, last_modified, file_size, is_resume).await;
-                            }
-                        }
                         ipc::Data::AllFilesResult { id, conn_id, path, result } => {
                             if conn_id == conn.inner.id() {
                                 conn.handle_all_files_result(id, path, result).await;
@@ -1174,15 +2056,23 @@ impl Connection {
                         _ => {}
                     }
                 },
-                res = conn.stream.next() => {
+                res = heard.next(&mut conn.stream) => {
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
-                                conn.on_close(&err.to_string(), true).await;
+                                conn.on_lost(&err.to_string(), true).await;
                                 break;
                             },
                             Ok(bytes) => {
+                                if let Some(end) = qrd_over(id) {
+                                    conn.qrd_ended_from_here(end).await;
+                                    break;
+                                }
+                                #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+                                qrd_tunnel_login_tests::note_message(id);
                                 last_recv_time = Instant::now();
+                                // It goes on after a login error.
+                                conn.last_words = false;
                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
                                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                                     if !conn.on_message(msg_in).await {
@@ -1199,38 +2089,68 @@ impl Connection {
                             }
                         }
                     } else {
-                        conn.on_close("Reset by the peer", true).await;
+                        conn.on_lost("Reset by the peer", true).await;
                         break;
                     }
                 },
                 _ = conn.file_timer.tick() => {
-                    if !conn.read_jobs.is_empty() {
+                    conn.qrd_file_queue.go();
+                    if !conn.qrd_file_queue.is_empty() {
+                        // The branch below sends it. A job of the other kind (a printout) goes on after it.
+                        if conn.read_jobs.is_empty() {
+                            conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
+                        }
+                    } else if !conn.read_jobs.is_empty() {
+                        let Some(most) = conn.qrd_file_turn() else {
+                            continue;
+                        };
                         conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
-                        match fs::handle_read_jobs(&mut conn.read_jobs, &mut conn.stream).await {
-                            Ok(log) => {
+                        match fs::handle_read_jobs_at_most(&mut conn.read_jobs, &mut conn.stream, most).await {
+                            Ok((log, sent, waited)) => {
+                                conn.qrd_file_sent(sent);
+                                conn.qrd_file_waited(waited);
                                 if !log.is_empty() {
                                     conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), log)));
                                 }
                             }
                             Err(err) =>  {
-                                conn.on_close(&err.to_string(), false).await;
+                                conn.on_lost(&err.to_string(), false).await;
                                 break;
                             }
                         }
                     } else {
-                        conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
+                        // The next file may follow at once; what is known of the network still holds.
+                        let keep = conn.qrd_file_pass.as_ref().and_then(|p| p.keep_for());
+                        if keep.is_none() {
+                            conn.qrd_file_pass = None;
+                        }
+                        conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + keep.unwrap_or(SEC30), SEC30));
                     }
                 }
-                Ok(_) = stopped_rx.recv() => {
-                    conn.send_close_reason_no_retry(crate::common::QRD_CLOSE_STOPPED_LOCALLY).await;
-                    conn.on_close("sharing stopped on this computer", true).await;
+                _ = std::future::ready(()), if conn.qrd_file_queue.ready(!rx_from_cm.is_empty()) => {
+                    conn.qrd_send_queued_file_data().await;
+                }
+                Ok(end) = async {
+                    match ended.take() {
+                        Some(end) => Ok(end),
+                        None => end_all.recv().await,
+                    }
+                } => {
+                    // Somebody may have ended this one a moment before: that must not make its
+                    // controller come back.
+                    // 可能刚有人断开了这一个连接：不能因此让它的控制端又连回来。
+                    conn.qrd_ended_from_here(qrd_end_of(id).unwrap_or(end)).await;
                     break;
                 }
                 Ok(conns) = hbbs_rx.recv() => {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    conn.qrd_files_console(&conns);
                     if conns.contains(&id) {
                         // legacy 1.6.0: also the "Disconnect" button of the access records page
                         // (QRDeskServer /api/qrd/disconnect).
                         conn.post_alarm_audit_raw(QRD_ALARM_REMOTE_DISCONNECT, json!({ "ip": conn.ip.clone() }));
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        conn.qrd_files_revoke();
                         conn.send_close_reason_no_retry("Closed manually by web console").await;
                         conn.on_close("web console", true).await;
                         break;
@@ -1242,8 +2162,8 @@ impl Connection {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
                     }
-                    if let Err(err) = conn.stream.send(&value as &Message).await {
-                        conn.on_close(&err.to_string(), false).await;
+                    if let Err(err) = conn.qrd_send(Outgoing::Message(&value)).await {
+                        conn.on_lost(&err.to_string(), false).await;
                         break;
                     }
                 },
@@ -1272,10 +2192,17 @@ impl Connection {
                                 _ => {},
                             }
                         }
-                        Some(message::Union::PeerInfo(_pi)) => {
+                        Some(message::Union::PeerInfo(pi)) => {
                             conn.refresh_video_display(None);
                             #[cfg(target_os = "macos")]
-                            conn.retina.set_displays(&_pi.displays);
+                            conn.retina.set_displays(&pi.displays);
+                            if conn.qrd_web.is_some() {
+                                let mut pi = pi.clone();
+                                crate::qrd_web_host::trim_peer_info(&mut pi);
+                                let mut trimmed = Message::new();
+                                trimmed.set_peer_info(pi);
+                                msg = Arc::new(trimmed);
+                            }
                         }
                         Some(message::Union::CursorPosition(pos)) => {
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1289,11 +2216,17 @@ impl Connection {
                                 msg = Arc::new(new_msg);
                             }
                         }
+                        Some(message::Union::MultiClipboards(all)) if conn.qrd_web.is_some() => {
+                            let Some(text) = crate::qrd_web_host::text_only(all) else {
+                                continue;
+                            };
+                            msg = Arc::new(text);
+                        }
                         Some(message::Union::MultiClipboards(_multi_clipboards)) => {
                             #[cfg(not(target_os = "ios"))]
                             if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
-                                if let Err(err) = conn.stream.send(&msg_out).await {
-                                    conn.on_close(&err.to_string(), false).await;
+                                if let Err(err) = conn.qrd_send(Outgoing::Message(&msg_out)).await {
+                                    conn.on_lost(&err.to_string(), false).await;
                                     break;
                                 }
                                 continue;
@@ -1303,8 +2236,8 @@ impl Connection {
                     }
 
                     let msg: &Message = &msg;
-                    if let Err(err) = conn.stream.send(msg).await {
-                        conn.on_close(&err.to_string(), false).await;
+                    if let Err(err) = conn.qrd_send(Outgoing::Message(msg)).await {
+                        conn.on_lost(&err.to_string(), false).await;
                         break;
                     }
                 },
@@ -1321,9 +2254,48 @@ impl Connection {
                         _ => {}
                     }
                 }
+                _event = qrd_web_transfer::event(&mut conn.qrd_files) => {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    if !conn.qrd_files_event(_event).await {
+                        break;
+                    }
+                }
+                _state = qrd_power_login::event(&mut conn.qrd_power), if conn.qrd_power.is_some() => {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    conn.qrd_power_event(_state).await;
+                }
+                Some(_seen) = rx_os_password.recv() => {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    conn.qrd_os_password_seen(_seen).await;
+                }
+                _ = held_timer.tick() => {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    conn.qrd_held_tick(last_recv_time);
+                }
                 _ = second_timer.tick() => {
                     #[cfg(windows)]
                     conn.portable_check();
+                    if conn.qrd_web.is_some() && !crate::qrd_web_host::allowed() {
+                        conn.send_close_reason_no_retry(crate::qrd_web_host::ERR_OFF).await;
+                        conn.on_close("browser control was turned off", true).await;
+                        break;
+                    }
+                    if conn.qrd_web.is_some()
+                        && !conn.qrd_web_ok
+                        && started.elapsed() >= crate::qrd_web_host::SIGN_WITHIN
+                    {
+                        conn.on_close("the browser did not sign in", true).await;
+                        break;
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    conn.qrd_audit_tick();
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    if conn.qrd_power_too_old() {
+                        conn.on_close("a power connection only lasts so long", true).await;
+                        break;
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    conn.qrd_files_sync();
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
                         if instant.elapsed().as_secs() > minute * 60 {
@@ -1352,7 +2324,13 @@ impl Connection {
                     conn.update_supported_encoding();
                 }
                 _ = test_delay_timer.tick() => {
-                    if last_recv_time.elapsed() >= SEC30 {
+                    // Who has not logged in gets no more than the time itself.
+                    // 未登录的一律按实际经过的时间算。
+                    let silent = match conn.authorized {
+                        true => heard.is_silent(SEC30, &mut conn.stream).await,
+                        false => last_recv_time.elapsed() >= SEC30,
+                    };
+                    if silent {
                         conn.on_close("Timeout", true).await;
                         break;
                     }
@@ -1401,12 +2379,6 @@ impl Connection {
                 let _ = Self::turn_off_privacy_to_msg(id, String::new());
             }
         }
-        #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        crate::plugin::handle_listen_event(
-            crate::plugin::EVENT_ON_CONN_CLOSE_SERVER.to_owned(),
-            conn.lr.my_id.clone(),
-        );
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
         video_service::set_conn_video_ack(id, false);
         // Ending any authorized session renews the temporary password, so one that was read out
@@ -1414,7 +2386,9 @@ impl Connection {
         // see `is_recent_session`.
         // 任何已授权的会话结束都会更换临时密码，告诉过别人的密码不会一直有效；之后短时间内控制
         // 端仍可重连，见 `is_recent_session`。
-        if conn.authorized {
+        // The file connection of a browser came in without one, and its session goes on.
+        // 浏览器的文件连接不是凭密码进来的，而且它的画面会话还在继续。
+        if conn.authorized && !conn.qrd_is_files() {
             password::update_temporary_password();
         }
         if let Err(err) = conn.try_port_forward_loop(&mut rx_from_cm).await {
@@ -1422,6 +2396,9 @@ impl Connection {
             raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
         }
 
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        conn.qrd_audit_closed();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         conn.post_conn_audit(json!({
             "action": "close",
         }));
@@ -1434,11 +2411,42 @@ impl Connection {
         conn.on_close("End", true).await;
         crate::qrd_candidates::untrack_routed(id);
         log::info!("#{} connection loop exited", id);
+        conn.take_last_words(addr.ip())
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
+    fn send_paste_skipped(tx: &Sender, why: &str) {
+        let mut msg = Message::new();
+        msg.set_message_box(MessageBox {
+            msgtype: "custom-nook-nocancel-hasclose".to_owned(),
+            title: "Paste".to_owned(),
+            text: why.to_owned(),
+            ..Default::default()
+        });
+        tx.send((Instant::now(), Arc::new(msg))).ok();
+    }
+
+    /// The input thread of one connection. Everything pressed, typed and let go of passes here, in the
+    /// order it came, so that a release never overtakes its press and a paste never overtakes the
+    /// clipboard sent before it (doc 63 items 2 and 3).
+    ///
+    /// `over`: once somebody here has ended the session, what still waits is dropped, and only what is
+    /// held goes up.
+    ///
+    /// `over`：本端结束会话之后，还在排队的输入一律丢弃，只松开按住的键。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn handle_input(
+        receiver: std_mpsc::Receiver<MessageInput>,
+        tx: Sender,
+        conn: i32,
+        over: Hurry,
+    ) {
+        #[cfg(target_os = "macos")]
+        super::input_service::qrd_input_thread_of(over.clone());
+        let releases = crate::qrd_held::Releases::new(conn);
         let mut block_input_mode = false;
+        let gate: &crate::clipboard::WriteGate = &crate::clipboard::WRITE_GATE;
+        let mut paste = PasteFilter::new(conn);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             rdev::set_mouse_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
@@ -1446,10 +2454,31 @@ impl Connection {
         }
         #[cfg(target_os = "macos")]
         reset_input_ondisconn();
+        // What the system refused to let go of, while it was changing to the lock screen, say.
+        let retry = || {
+            for input in releases.take_due(Instant::now()) {
+                release_held(input, conn, &releases);
+            }
+            releases.next_in(Instant::now())
+        };
         loop {
-            match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
+            let wait = retry().map_or(HALF_SECOND, |t| t.min(HALF_SECOND));
+            match receiver.recv_timeout(wait) {
+                Ok(v) if over.is_now() && !v.may_follow_the_end() => {}
                 Ok(v) => match v {
                     MessageInput::Mouse(mouse_input) => {
+                        if mouse_input.msg.mask & MOUSE_TYPE_MASK == MOUSE_TYPE_DOWN {
+                            paste.on_mouse_down(
+                                gate,
+                                mouse_input.clipboard,
+                                mouse_input.received,
+                                crate::qrd_paste::wait_limit(),
+                            );
+                            // That may have taken a while.
+                            if over.is_now() {
+                                continue;
+                            }
+                        }
                         let echo = (mouse_input.msg.qrd_seq != 0).then(|| QrdEcho {
                             seq: mouse_input.msg.qrd_seq,
                             received: mouse_input.received.into(),
@@ -1465,7 +2494,26 @@ impl Connection {
                             echo,
                         );
                     }
-                    MessageInput::Key((mut msg, press)) => {
+                    MessageInput::Key(InputKey {
+                        mut msg,
+                        press,
+                        received,
+                        clipboard,
+                    }) => {
+                        let limit = crate::qrd_paste::wait_limit();
+                        match paste.on_key(gate, &msg, press, clipboard, received, limit) {
+                            Verdict::Go => {}
+                            Verdict::Skip(why) => {
+                                log::warn!("{why}");
+                                Self::send_paste_skipped(&tx, why);
+                                continue;
+                            }
+                            Verdict::Swallow => continue,
+                        }
+                        // That may have taken a while.
+                        if over.is_now() && (press || !qrd_lets_go_of_key(&msg)) {
+                            continue;
+                        }
                         // Set the press state to false, use `down` only in `handle_key()`.
                         msg.press = false;
                         if press {
@@ -1479,6 +2527,40 @@ impl Connection {
                     }
                     MessageInput::Pointer((msg, id)) => {
                         handle_pointer(&msg, id);
+                    }
+                    MessageInput::Release(input) => {
+                        if let HeldInput::Key(e) = &input {
+                            // A release never waits. This one may belong to a skipped paste.
+                            let now = Instant::now();
+                            let v = paste.on_key(gate, e, false, 0, now, Duration::ZERO);
+                            if v != Verdict::Go {
+                                releases.done(&input, true);
+                                continue;
+                            }
+                        }
+                        release_held(input, conn, &releases);
+                    }
+                    MessageInput::Flush(done) => {
+                        done.send(()).ok();
+                    }
+                    MessageInput::OsPassword(typing, seen) => {
+                        let (tx, by_hand) = (tx.clone(), typing.by_hand);
+                        qrd_type_os_password(typing.password, seen, move |result| {
+                            log::info!("#{conn} OS password: {result:?}");
+                            let reply = qrd_os_password::Reply(result, by_hand);
+                            let msg = qrd_os_password::answer(reply);
+                            tx.send((Instant::now(), Arc::new(msg))).ok();
+                        });
+                    }
+                    MessageInput::OsWake(w, seen) => {
+                        qrd_wake_click(
+                            w.events,
+                            seen,
+                            w.conn_id,
+                            w.username,
+                            w.argb,
+                            w.show_cursor,
+                        );
                     }
                     MessageInput::BlockOn => {
                         let (ok, msg) = crate::platform::block_input(true);
@@ -1504,32 +2586,6 @@ impl Connection {
                             );
                         }
                     }
-                    #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    MessageInput::BlockOnPlugin(_peer) => {
-                        let (ok, _msg) = crate::platform::block_input(true);
-                        if ok {
-                            block_input_mode = true;
-                        }
-                        let _r = PLUGIN_BLOCK_INPUT_TX_RX
-                            .0
-                            .lock()
-                            .unwrap()
-                            .send(block_input_mode);
-                    }
-                    #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    MessageInput::BlockOffPlugin(_peer) => {
-                        let (ok, _msg) = crate::platform::block_input(false);
-                        if ok {
-                            block_input_mode = false;
-                        }
-                        let _r = PLUGIN_BLOCK_INPUT_TX_RX
-                            .0
-                            .lock()
-                            .unwrap()
-                            .send(block_input_mode);
-                    }
                 },
                 Err(err) => {
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1542,6 +2598,11 @@ impl Connection {
                 }
             }
         }
+        // The connection is over; what it held still has to go up.
+        while let Some(wait) = retry() {
+            std::thread::sleep(wait.clamp(Duration::from_millis(10), HALF_SECOND));
+        }
+        releases.forget();
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
         log::debug!("Input thread exited");
@@ -1559,57 +2620,94 @@ impl Connection {
         rx_from_cm: &mut mpsc::UnboundedReceiver<Data>,
     ) -> ResultType<()> {
         let mut last_recv_time = Instant::now();
-        if let Some(mut forward) = self.port_forward_socket.take() {
+        use crate::qrd_tunnel_pump::{DeviceEnd, Limits};
+        if let Some(forward) = self.port_forward_socket.take() {
             log::info!("Running port forwarding loop");
             self.stream.start_tunnel();
+            let says_end = self.lr.qrd_caps & crate::client::QRD_CAP_TUNNEL_END != 0
+                && self.stream.can_say_end();
+            // From here on the stream carries no messages.
+            self.last_words = false;
             let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
-            let mut stopped_rx = QRD_STOPPED_LOCALLY.subscribe();
-            loop {
-                tokio::select! {
-                    Ok(_) = stopped_rx.recv() => {
-                        bail!("sharing stopped on this computer");
-                    }
-                    Some(data) = rx_from_cm.recv() => {
-                        match data {
-                            ipc::Data::Close => {
-                                bail!("Close requested from connection manager");
+            let mut end_all = QRD_END_ALL.subscribe();
+            // The message may have gone out before this line.
+            let mut ended_before = qrd_over(self.inner.id);
+            let mut leaves = QRD_AGENT_LEAVES.subscribe();
+            #[cfg(target_os = "macos")]
+            crate::qrd_broker::tunnel_begins(self.inner.id);
+            let ms = Duration::from_millis;
+            let limits = Limits {
+                local: ms(SEND_TIMEOUT_OTHER),
+                // Not before an unused tunnel ends anyway: the controller's program may just not
+                // read for a while. A line that answers nothing any more is noticed by KCP or TCP.
+                // 不早于闲置隧道本来的时限：控制端的程序可能只是暂时不读。线路完全没有应答时，由
+                // KCP 或 TCP 发现。
+                tunnel: H1,
+            };
+            let mut tunnel = DeviceEnd::new(forward, limits, says_end);
+            tunnel.set_sign(crate::qrd_tunnel_beats::sign_for(
+                self.lr.qrd_caps,
+                self.stream.can_say_end(),
+            ));
+            let ended: ResultType<()> = async {
+                loop {
+                    tokio::select! {
+                        // An end comes before more data.
+                        // 先看是否已结束，再转发数据。
+                        biased;
+                        // Nothing is said here: the stream carries the forwarded bytes only.
+                        // `close` below breaks it off.
+                        // 这里不发任何消息：流里只有转发的数据。由下面的 `close` 中断它。
+                        Ok(end) = async {
+                            match ended_before.take() {
+                                Some(end) => Ok(end),
+                                None => end_all.recv().await,
                             }
-                            ipc::Data::CmErr(e) => {
-                                log::error!("Connection manager error: {e}");
-                                bail!("{e}");
+                        } => {
+                            bail!("{}", match end {
+                                QrdEnd::Restarting => "this process is being restarted",
+                                QrdEnd::Here => "sharing stopped on this computer",
+                                _ => "ended on this computer before it began",
+                            });
+                        }
+                        _ = async { leaves.wait_for(|l| *l).await.ok(); } => {
+                            // Noted before `leaves` is gone, see `qrd_agent_leaves`.
+                            qrd_ends(QrdEnd::Restarting, |id| id == self.inner.id);
+                            bail!("this process goes away, and the session broker does not move a tunnel");
+                        }
+                        Some(data) = rx_from_cm.recv() => {
+                            match data {
+                                ipc::Data::Close => {
+                                    bail!("Close requested from connection manager");
+                                }
+                                ipc::Data::CmErr(e) => {
+                                    log::error!("Connection manager error: {e}");
+                                    bail!("{e}");
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
-                    }
-                    res = forward.next() => {
-                        if let Some(res) = res {
+                        _ = self.timer.tick() => {
+                            if last_recv_time.elapsed() >= H1 {
+                                bail!("Timeout");
+                            }
+                        }
+                        Ok(conns) = hbbs_rx.recv() => {
+                            if conns.contains(&self.inner.id) {
+                                // todo: check reconnect
+                                bail!("Closed manually by the web console");
+                            }
+                        }
+                        used = tunnel.used(&mut self.stream) => {
+                            used?;
                             last_recv_time = Instant::now();
-                            self.stream.send_tunnel(res?.into()).await?;
-                        } else {
-                            bail!("Forward reset by the peer");
-                        }
-                    },
-                    res = self.stream.next() => {
-                        if let Some(res) = res {
-                            last_recv_time = Instant::now();
-                            timeout(SEND_TIMEOUT_OTHER, forward.send(res?)).await??;
-                        } else {
-                            bail!("Stream reset by the peer");
-                        }
-                    },
-                    _ = self.timer.tick() => {
-                        if last_recv_time.elapsed() >= H1 {
-                            bail!("Timeout");
-                        }
-                    }
-                    Ok(conns) = hbbs_rx.recv() => {
-                        if conns.contains(&self.inner.id) {
-                            // todo: check reconnect
-                            bail!("Closed manually by the web console");
                         }
                     }
                 }
             }
+            .await;
+            self.tunnel_rest = tunnel.close(&mut self.stream);
+            return ended;
         }
         Ok(())
     }
@@ -1835,6 +2933,9 @@ impl Connection {
                 return false;
             }
         }
+        if !self.qrd_web_welcome().await {
+            return false;
+        }
         self.ip = addr.ip().to_string();
         let mut msg_out = Message::new();
         msg_out.set_hash(self.hash.clone());
@@ -1847,6 +2948,13 @@ impl Connection {
         if let Some(audit_ref) = self.conn_audit_ref() {
             audit["conn_audit_ref"] = json!(audit_ref);
         }
+        // Doc 72 §7.9: not for a question about restarting; see `Audit`.
+        // 询问重启之类的连接不写这条记录，见 `Audit`。
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.qrd_audit = qrd_power_login::Audit::Waiting(audit);
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         self.post_conn_audit(audit);
         true
     }
@@ -1877,6 +2985,8 @@ impl Connection {
     }
 
     fn post_conn_audit(&self, v: Value) {
+        #[cfg(test)]
+        qrd_power_login::tests::audited(self.inner.id, &v);
         if self.server_audit_conn.is_empty() {
             return;
         }
@@ -2211,25 +3321,18 @@ impl Connection {
         let mut pf = pf.clone();
         let (mut addr, is_rdp) = Self::normalize_port_forward_target(&mut pf);
         self.port_forward_address = addr.clone();
-        match timeout(3000, TcpStream::connect(&addr)).await {
-            Ok(Ok(sock)) => {
+        match dial_forward(TcpStream::connect(addr.clone()), PORT_FORWARD_DIAL).await {
+            Ok(sock) => {
                 self.port_forward_socket = Some(Framed::new(sock, BytesCodec::new()));
                 true
             }
-            Ok(Err(e)) => {
-                log::warn!("Port forward connect failed for {}: {}", addr, e);
-                if is_rdp {
-                    addr = "RDP".to_owned();
-                }
-                self.send_login_error(format!(
-                    "Failed to access remote {}. Please make sure it is reachable/open.",
-                    addr
-                ))
-                .await;
-                false
-            }
-            Err(e) => {
-                log::warn!("Port forward connect timed out for {}: {}", addr, e);
+            Err(failed) => {
+                // The reason stays here: the controller is not to learn from it which ports are open in
+                // this network.
+                // 原因只写在本机日志里：不让控制端借此判断这个网络里哪些端口开着。
+                log::warn!("Port forward connect failed for {}: {}", addr, failed);
+                #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+                qrd_tunnel_login_tests::note_dial(self.inner.id(), &addr, failed);
                 if is_rdp {
                     addr = "RDP".to_owned();
                 }
@@ -2243,6 +3346,19 @@ impl Connection {
         }
     }
 
+    /// How long a send may be stuck: at the start of the connection and again at the login. Up to b82
+    /// it was only set at the start, when neither files nor a terminal had been asked for yet, so
+    /// they got the short limit of a picture.
+    ///
+    /// 一次发送最多能卡多久：连接开始时设一次，登录时再设一次。b82 及以前只在开始时设，那时还没有请求传文件或
+    /// 终端，它们得到的是画面用的短时限。
+    fn qrd_set_send_timeout(&mut self) {
+        let patient =
+            self.file_transfer.is_some() || self.port_forward_socket.is_some() || self.terminal;
+        self.stream
+            .set_send_timeout(qrd_send_timeout(self.authorized, patient));
+    }
+
     // Returns whether this connection should be kept alive.
     // `true` does not necessarily mean authorization succeeded (e.g. REQUIRE_2FA case).
     // The single place that sets `authorized`: whatever way in was used, 2FA is asked here,
@@ -2254,6 +3370,12 @@ impl Connection {
     async fn send_logon_response_and_keep_alive(&mut self) -> bool {
         if self.authorized {
             return true;
+        }
+        // Doc 63 §3.6: whatever led here, no browser gets past this without its ticket.
+        // 不管从哪里走到这里，没有用票据登录的浏览器都过不去。
+        if self.qrd_web.is_some() && !self.qrd_web_ok {
+            log::error!("#{} browser login without a ticket", self.inner.id());
+            return false;
         }
         if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
             self.require_2fa.as_ref().map(|totp| {
@@ -2295,16 +3417,35 @@ impl Connection {
         if !self.connect_port_forward_if_needed().await {
             return false;
         }
+        // The tunnel only begins later. If the session is ended before that, the service must not take it
+        // for a proper end either; the pump makes it one again when it is.
+        // 隧道稍后才开始。会话如果在那之前结束，也不能让本地服务当成正常结束；真的正常结束时，由 `Pump` 改回来。
+        if let Some(service) = &self.port_forward_socket {
+            crate::qrd_tunnel_pump::resets_when_closed(service);
+        }
+        // The login may have taken a while. Nobody gets in after "stop sharing".
+        // 登录可能花了一些时间。停止共享之后，谁也不能再登录成功。
+        if let Some(end) = qrd_over(self.inner.id()) {
+            self.qrd_ended_from_here(end).await;
+            return false;
+        }
         self.authorized = true;
+        self.qrd_set_send_timeout();
         // QRD (doc 29c C-2): the pre-login frame limit set in
         // `create_tcp_connection` ends here. Clipboard images, files and key
         // frames have no reliable upper bound, so none is set from now on.
         // 登录前的帧长上限到此解除：剪贴板图片、文件和关键帧没有可靠的上界。
-        self.stream.set_max_packet_length(usize::MAX);
+        // A browser sends no such things, so for it the limit stays.
+        // 浏览器不发这些，它的上限保留。
+        if self.qrd_web.is_none() {
+            self.stream.set_max_packet_length(usize::MAX);
+        }
         // Releases the budget `check_id_whitelist` charges against this address: only a peer
         // that got this far proved more than a self-reported id.
         self.clear_id_whitelist_failures();
-        let (conn_type, auth_conn_type) = if self.file_transfer.is_some() {
+        let (conn_type, auth_conn_type) = if self.qrd_is_files() {
+            (1, AuthConnType::WebFiles)
+        } else if self.file_transfer.is_some() {
             (1, AuthConnType::FileTransfer)
         } else if self.port_forward_socket.is_some() {
             (2, AuthConnType::PortForward)
@@ -2312,6 +3453,8 @@ impl Connection {
             (3, AuthConnType::ViewCamera)
         } else if self.terminal {
             (4, AuthConnType::Terminal)
+        } else if self.qrd_web.is_some() {
+            (0, AuthConnType::Web)
         } else {
             (0, AuthConnType::Remote)
         };
@@ -2321,6 +3464,7 @@ impl Connection {
             self.session_key(),
             self.tx_from_authed.clone(),
             self.lr.clone(),
+            self.qrd_verified_device(),
         ));
         self.session_last_recv_time = SESSIONS
             .lock()
@@ -2340,7 +3484,25 @@ impl Connection {
         if self.same_account {
             audit["same_account"] = json!(true);
         }
+        if self.qrd_is_files() {
+            audit["via"] = json!("browser");
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.qrd_audit_opened();
         self.post_conn_audit(audit);
+        // Doc 71 §6.5: no picture, no displays, no unlocking. The page learns the version, that is all.
+        // 文档 71 §6.5：不涉及画面、显示器和自动解锁，只告诉网页版本。
+        if self.qrd_is_files() {
+            let mut res = LoginResponse::new();
+            res.set_peer_info(PeerInfo {
+                version: crate::common::PROTOCOL_VERSION.to_owned(),
+                ..Default::default()
+            });
+            let mut msg_out = Message::new();
+            msg_out.set_login_response(res);
+            self.send(msg_out).await;
+            return true;
+        }
         #[allow(unused_mut)]
         let mut username = crate::platform::get_active_username();
         let mut res = LoginResponse::new();
@@ -2423,6 +3585,15 @@ impl Connection {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if qrd_has_cm && self.is_remote() {
             platform_additions.insert("qrd_show_cm".into(), json!(true));
+        }
+        // Doc 70: we check ourselves where an OS password goes; and we can stop sending the picture
+        // while nobody sees it.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.is_remote() {
+            platform_additions.insert("qrd_os_pw".into(), json!(1));
+            if qrd_may_pause(&Config::get_option(keys::OPTION_ALLOW_AUTO_RECORD_INCOMING)) {
+                platform_additions.insert("qrd_pause".into(), json!(1));
+            }
         }
         // QRDesk: macOS virtual displays. Runs before the display list is
         // built so a headless Mac has something to show, and before the additions
@@ -2561,12 +3732,18 @@ impl Connection {
 
         // Doc 38 B.7.
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-        if self.is_remote() {
+        if self.is_remote() && self.qrd_web.is_none() {
             let h = crate::qrd_mcp::host::now();
             platform_additions.extend(crate::qrd_mcp::host::additions(h));
             self.qrd_agent_host = Some(h);
         }
 
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        if self.qrd_web.is_some() {
+            crate::qrd_web_host::trim_additions(&mut platform_additions);
+            let files = self.qrd_files_begin();
+            crate::qrd_web_host::add_own(&mut platform_additions, files);
+        }
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         if !platform_additions.is_empty() {
             pi.platform_additions = serde_json::to_string(&platform_additions).unwrap_or("".into());
@@ -2617,12 +3794,6 @@ impl Connection {
                 username = "".to_owned();
             }
         }
-        #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        PLUGIN_BLOCK_INPUT_TXS
-            .lock()
-            .unwrap()
-            .insert(self.lr.my_id.clone(), self.tx_input.clone());
 
         // Terminal feature is supported on desktop only
         #[allow(unused_mut)]
@@ -2634,9 +3805,9 @@ impl Connection {
         pi.username = username;
         pi.sas_enabled = sas_enabled;
         pi.features = Some(Features {
-            privacy_mode: privacy_mode::is_privacy_mode_supported(),
+            privacy_mode: self.qrd_web.is_none() && privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            terminal,
+            terminal: terminal && self.qrd_web.is_none(),
             ..Default::default()
         })
         .into();
@@ -2645,7 +3816,7 @@ impl Connection {
         #[allow(unused_mut)]
         let mut wait_session_id_confirm = false;
         #[cfg(windows)]
-        if !self.terminal {
+        if !self.terminal && self.qrd_web.is_none() {
             self.handle_windows_specific_session(&mut pi, &mut wait_session_id_confirm);
         }
         if self.file_transfer.is_some() || self.terminal {
@@ -2687,7 +3858,10 @@ impl Connection {
             // QRDesk (doc 36 A.10): a locked GNOME session is unlocked once the peer is
             // authenticated (we only get here then), before capture starts.
             #[cfg(target_os = "linux")]
-            if self.is_remote() && !crate::platform::linux::is_x11() {
+            if self.is_remote()
+                && !crate::platform::linux::is_x11()
+                && qrd_over(self.inner.id()).is_none()
+            {
                 let _ =
                     tokio::task::spawn_blocking(crate::platform::linux::unlock_for_remote_session)
                         .await;
@@ -2760,17 +3934,15 @@ impl Connection {
             }
         }
         self.update_scoped_login_options().await;
-        if let Some((dir, show_hidden)) = self.file_transfer.clone() {
+        if let Some(mut request) = self.file_transfer.clone() {
             self.keyboard = false;
-            let dir = if !dir.is_empty() && std::path::Path::new(&dir).is_dir() {
-                &dir
-            } else {
-                ""
-            };
+            if !std::path::Path::new(&request.dir).is_dir() {
+                request.dir.clear();
+            }
             if !wait_session_id_confirm {
-                self.read_dir(dir, show_hidden);
+                self.read_dir(request);
             } else {
-                self.delayed_read_dir = Some((dir.to_owned(), show_hidden));
+                self.delayed_read_dir = Some(request);
             }
         } else if self.terminal {
             self.keyboard = false;
@@ -2805,6 +3977,23 @@ impl Connection {
             && self.port_forward_socket.is_none()
             && !self.view_camera
             && !self.terminal
+            && !self.qrd_is_files()
+    }
+
+    #[inline]
+    fn qrd_drop_owner(&self, job: i32) -> String {
+        drop_owner(
+            self.file_transfer.as_ref(),
+            &self.lr.my_id,
+            self.lr.session_id,
+            job,
+        )
+    }
+
+    /// Of a browser, and for files only (doc 71 §6.5).
+    #[inline]
+    fn qrd_is_files(&self) -> bool {
+        self.qrd_files.is_some()
     }
 
     fn try_sub_monitor_services(&mut self) {
@@ -2931,6 +4120,10 @@ impl Connection {
             "camera".to_owned()
         } else if !self.port_forward_address.is_empty() {
             format!("tunnel {}", self.port_forward_address)
+        } else if self.qrd_is_files() {
+            "web files".to_owned()
+        } else if self.qrd_files_offered {
+            "desktop, web files".to_owned()
         } else {
             "desktop".to_owned()
         }
@@ -2942,12 +4135,14 @@ impl Connection {
         }
         self.send_to_cm(ipc::Data::Login {
             id: self.inner.id(),
-            is_file_transfer: self.file_transfer.is_some(),
+            is_file_transfer: self.file_transfer.is_some() || self.qrd_is_files(),
             is_view_camera: self.view_camera,
             is_terminal: self.terminal,
             port_forward: self.port_forward_address.clone(),
             peer_id,
             name,
+            source: self.qrd_web.is_some() as u8,
+            web_files: self.qrd_files_offered,
             avatar: crate::qrd_cm::peer_avatar(
                 &self.lr.avatar,
                 authorized,
@@ -3047,6 +4242,7 @@ impl Connection {
                 if is_left_up(&me) {
                     CLICK_TIME.store(get_time(), Ordering::SeqCst);
                 }
+                self.qrd_held.on_mouse(&me);
                 let (id, name) = (self.inner.id(), self.lr.my_name.clone());
                 self.input_mouse(me, id, name, self.peer_argb, true, false);
             }
@@ -3109,7 +4305,10 @@ impl Connection {
     fn qrd_agent_refused(&self, msg: &Message) -> bool {
         // What is down may always go up.
         let up = match &msg.union {
-            Some(message::Union::MouseEvent(m)) => m.mask & MOUSE_TYPE_MASK == MOUSE_TYPE_UP,
+            // One without a button only asks whether the input before it was done. It was not.
+            Some(message::Union::MouseEvent(m)) => {
+                m.mask & MOUSE_TYPE_MASK == MOUSE_TYPE_UP && (m.mask >> 3 != 0 || m.qrd_seq == 0)
+            }
             Some(message::Union::KeyEvent(k)) => !k.down && !k.press,
             _ => false,
         };
@@ -3168,6 +4367,7 @@ impl Connection {
         }
         msg_out.set_login_response(res);
         self.send(msg_out).await;
+        self.last_words = true;
     }
 
     #[inline]
@@ -3199,6 +4399,7 @@ impl Connection {
         simulate: bool,
         show_cursor: bool,
     ) {
+        super::qrd_static_refine::on_input();
         self.tx_input
             .send(MessageInput::Mouse(InputMouse {
                 msg,
@@ -3208,6 +4409,7 @@ impl Connection {
                 simulate,
                 show_cursor,
                 received: Instant::now(),
+                clipboard: crate::clipboard::WRITE_GATE.newest(),
             }))
             .ok();
     }
@@ -3215,6 +4417,7 @@ impl Connection {
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn input_pointer(&self, msg: PointerDeviceEvent, conn_id: i32) {
+        super::qrd_static_refine::on_input();
         self.tx_input
             .send(MessageInput::Pointer((msg, conn_id)))
             .ok();
@@ -3225,7 +4428,10 @@ impl Connection {
     fn input_key(&self, msg: KeyEvent, press: bool) {
         // to-do: if is the legacy mode, and the key is function key "LockScreen".
         // Switch to the primary display.
-        self.tx_input.send(MessageInput::Key((msg, press))).ok();
+        super::qrd_static_refine::on_input();
+        self.tx_input
+            .send(MessageInput::Key(InputKey::new(msg, press)))
+            .ok();
     }
 
     /// Checks the controller's proof against `h1` = SHA-256(password, salt). The password
@@ -3441,6 +4647,11 @@ impl Connection {
     /// 码的校验（会话结束时它已更换）：证明必须对应那次会话用的密码。`tfa` 为真时，只表示这个会
     /// 话已通过 2FA。
     fn is_recent_session(&mut self, tfa: bool) -> bool {
+        // Never a browser: it needs a new ticket every time (doc 63 §3.6).
+        // 浏览器不算：它每次都要新票据（文档 63 §3.6）。
+        if self.qrd_web.is_some() {
+            return false;
+        }
         SESSIONS
             .lock()
             .unwrap()
@@ -3560,6 +4771,9 @@ impl Connection {
     /// 码。
     async fn handle_login_request_without_validation(&mut self, lr: &LoginRequest) {
         self.lr = lr.clone();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.qrd_held
+            .set_reports(lr.qrd_caps & crate::client::QRD_CAP_HELD != 0);
         self.peer_argb = crate::str2color(&format!("{}{}", &lr.my_id, &lr.my_platform), 0xff);
         if let Some(o) = lr.option.as_ref() {
             self.options_in_login = Some(o.clone());
@@ -3583,17 +4797,37 @@ impl Connection {
         video_service::set_conn_video_ack(self.inner.id, lr.video_ack_required);
         if lr.video_ack_required {
             // LOCAL FORK (1.9 congestion response): starting cap from this peer's last session.
-            video_service::VIDEO_QOS.lock().unwrap().link_peer(&self.ip);
+            // A browser has its own record: what holds for a direct session from the same
+            // address does not for one over the relay.
+            let link = match self.qrd_web {
+                Some(_) => format!("{}{}", crate::qrd_web_host::ID_PREFIX, self.ip),
+                None => self.ip.clone(),
+            };
+            video_service::VIDEO_QOS.lock().unwrap().link_peer(&link);
         }
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn try_start_cm_ipc(&mut self) {
         if let Some(p) = self.start_cm_ipc_para.take() {
+            // The socket is that of the QRDesk installed on this computer: a test would open a
+            // connection window there. Held until the connection ends, like a manager that is
+            // silent.
+            // 这个套接字就是本机已安装的 QRDesk 所用的：测试会在那里弹出连接小窗。这里保留到连接结束，
+            // 相当于一个不说话的管理进程。
+            if cfg!(test) {
+                tokio::spawn(async move {
+                    let whole = p;
+                    whole.tx_from_cm.closed().await;
+                });
+                return;
+            }
+            let id = self.inner.id();
             tokio::spawn(async move {
                 let tx_from_cm_clone = p.tx_from_cm.clone();
                 let mut connected = false;
                 if let Err(err) = start_ipc(
+                    id,
                     p.rx_to_cm,
                     p.tx_from_cm,
                     p.rx_desktop_ready,
@@ -3630,6 +4864,243 @@ impl Connection {
         }
     }
 
+    /// Doc 63 §3.6: the limits of a browser session, set before anything is received. Nothing the
+    /// server says about permissions or accounts counts, only this device's own settings.
+    ///
+    /// 浏览器会话的限制，在收到任何内容之前设好。服务器给的权限和账号结论都不算数，只看本机设置。
+    fn qrd_limit_web(&mut self) {
+        if self.qrd_web.is_none() {
+            return;
+        }
+        self.control_permissions = None;
+        self.same_account = false;
+        self.qrd_requester = None;
+        self.qrd_broker_resume = false;
+        self.keyboard = Self::qrd_web_may("keyboard");
+        self.clipboard = Self::qrd_web_may("clipboard");
+        self.audio = false;
+        self.file = false;
+        self.restart = false;
+        self.recording = false;
+        self.block_input = false;
+        self.privacy_mode = false;
+    }
+
+    /// The only way a browser's clipboard gets onto this device: text only, unpacked with a size
+    /// limit, and only while the user and the local settings allow it.
+    ///
+    /// 浏览器的剪贴板只能经这里写进本机：只收文字，解压有大小上限，而且用户和本机设置都允许才写。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_web_clipboard(&mut self, clips: Vec<Clipboard>) {
+        if !self.should_handle_text_clipboard_message() || !self.clipboard_enabled() {
+            return;
+        }
+        self.qrd_note_activity(crate::qrd_cm::ACT_CLIPBOARD);
+        let id = self.inner.id();
+        match crate::qrd_web_host::unpack_text(clips) {
+            Some(clips) => crate::clipboard::update_clipboard_for(id, clips),
+            // A write that fails, so that a paste after it does not paste something else.
+            // 当作一次失败的写入，免得随后的粘贴贴出别的内容。
+            None => {
+                crate::clipboard::queue_write(Some(id), || bail!("too much text from a browser"))
+            }
+        }
+    }
+
+    /// Whether a browser session may have this permission, by its name in the connection window:
+    /// if it is one of the few for browsers and the local settings allow it.
+    fn qrd_web_may(name: &str) -> bool {
+        crate::qrd_web_host::option_of(name).map_or(false, Self::is_permission_enabled_locally)
+    }
+
+    /// Whether the connection window may give this back to a browser session.
+    fn qrd_web_may_give(&self, name: &str) -> bool {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if name == qrd_web_transfer::PERMISSION {
+            return self.qrd_files_may_give();
+        }
+        Self::qrd_web_may(name)
+    }
+
+    /// The last checks of a browser before it gets our salt and challenge; the IP lists have
+    /// been through already, with the address in its ticket.
+    ///
+    /// 浏览器拿到盐和挑战之前的最后几项检查；IP 名单已用票据里的地址查过。
+    async fn qrd_web_welcome(&mut self) -> bool {
+        if self.qrd_web.is_none() {
+            return true;
+        }
+        // An allow list of device IDs is meant to keep out everything else, and a browser has
+        // no ID anybody could have listed.
+        // 设备 ID 白名单的意思是其他一概不许进，而浏览器没有可以列进名单的编号。
+        let listed_only = Config::get_option(keys::OPTION_ID_WHITELIST)
+            .split(',')
+            .any(|x| !x.trim().is_empty());
+        let refusal = if !crate::qrd_web_host::allowed() {
+            crate::qrd_web_host::ERR_OFF
+        } else if listed_only {
+            crate::qrd_web_host::ERR_ID_LIST
+        } else {
+            return true;
+        };
+        log::warn!("#{} browser refused: {}", self.inner.id(), refusal);
+        self.send_login_error(refusal).await;
+        false
+    }
+
+    /// The only login of a browser session (doc 63 §3.6). In this order: only remote control;
+    /// the page's signature, which uses up the ticket; then what this device asks for besides:
+    /// a click, the password, 2FA. The prompt comes after the signature because accepting it
+    /// lets the controller in at once. The page logs in again on the same connection to give the
+    /// password; the ticket was checked then, and the connection is the same.
+    /// Any error up to the signature ends the connection. `false` ends it.
+    ///
+    /// 浏览器会话唯一的登录途径（文档 63 §3.6）。顺序是：只能是远程控制；网页签名，同时用掉票据；
+    /// 然后才是本机另外的要求：点击同意、设备密码、两步验证。弹窗必须在签名之后，因为点“接受”就直
+    /// 接放行。网页为了补上密码会在同一条连接上再次登录，票据此前已核对，连接也没变。
+    /// 签名之前（含签名）出任何错都断开。返回 `false` 即断开。
+    async fn qrd_web_login(&mut self, lr: LoginRequest) -> bool {
+        use crate::qrd_web_host::{self as web, Need};
+        let Some(origin) = self.qrd_web.clone() else {
+            return false;
+        };
+        // Asked already. Again would mean another prompt, or another 2FA code sent out, until
+        // somebody gives in.
+        // 已经在等人点击或等验证码。再来一次就会再弹窗或再推送一条验证码，可以用来骚扰到对方误点。
+        if self.awaiting_2fa || self.qrd_web_asked {
+            return true;
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(login_request::Union::QrdWebFiles(_)) = &lr.union {
+            return self.qrd_web_files_login(lr).await;
+        }
+        self.qrd_web_logins += 1;
+        let refusal = if lr.union.is_some() {
+            Some((web::ERR_KIND, "not remote control"))
+        } else if self.qrd_web_logins > web::MAX_LOGINS {
+            Some((web::ERR_LOGIN, "too many logins"))
+        } else if !web::allowed() {
+            Some((web::ERR_OFF, "turned off"))
+        } else if self.qrd_web_ok {
+            None
+        } else {
+            web::use_ticket(&origin, &self.hash.challenge, &lr.qrd_web_sig)
+                .err()
+                .map(|why| (web::ERR_LOGIN, why))
+        };
+        if let Some((text, why)) = refusal {
+            log::warn!("#{} browser login refused: {}", self.inner.id(), why);
+            self.send_login_error(text).await;
+            sleep(1.).await;
+            return false;
+        }
+        self.qrd_web_ok = true;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.qrd_files_offer();
+        // Doc 43 (CC-03), as for every other login: what somebody was asked to accept stays what it
+        // was.
+        // 与其他登录一样：请人点“接受”时写的是什么，就一直是什么。
+        if let Some(shown) = self.qrd_prompted_kind.as_ref() {
+            if *shown != self.qrd_session_kind() {
+                log::warn!(
+                    "#{} browser login refused: no longer {shown}",
+                    self.inner.id()
+                );
+                self.send_login_error(web::ERR_LOGIN).await;
+                sleep(1.).await;
+                return false;
+            }
+        }
+        #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+        if let Some(go_on) = self.qrd_test_login(&origin).await {
+            return go_on;
+        }
+        // The rest opens a window and captures the screen, not for a test.
+        #[cfg(test)]
+        if true {
+            self.send_login_error(if self.audio_enabled() {
+                "sound"
+            } else {
+                crate::qrd_web_host::TEST_SIGNED_IN
+            })
+            .await;
+            return true;
+        }
+        let lr = origin.login(&lr);
+        self.handle_login_request_without_validation(&lr).await;
+        self.reset_session_scope_for_login();
+        if !self.check_qrd_blacklist_id().await || !self.check_privacy_mode_on().await {
+            return false;
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.try_start_cm_ipc();
+        #[cfg(target_os = "linux")]
+        {
+            let err = self
+                .linux_headless_handle
+                .try_start_desktop(lr.os_login.as_ref());
+            if !err.is_empty() {
+                self.send_login_error(err).await;
+                sleep(1.).await;
+                return false;
+            }
+        }
+        let need = web::need(
+            password::approve_mode(),
+            web::ask_password(),
+            password::has_valid_password(),
+        );
+        match need {
+            Need::Nothing => {}
+            Need::Click => {
+                self.qrd_web_asked = true;
+                self.try_start_cm(lr.my_id, lr.my_name, false);
+                self.send_login_error(crate::client::LOGIN_MSG_NO_PASSWORD_ACCESS)
+                    .await;
+                return true;
+            }
+            Need::Password if lr.password.is_empty() => {
+                self.try_start_cm(lr.my_id, lr.my_name, false);
+                self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_EMPTY)
+                    .await;
+                return true;
+            }
+            Need::Password => {
+                let (failure, res) = self.check_failure(0).await;
+                if !res {
+                    return true;
+                }
+                let good = self.validate_password(false);
+                self.update_failure_with_scope(failure, good, 0, FailureScope::Default);
+                if !good {
+                    self.check_update_temporary_password(false);
+                    self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
+                        .await;
+                    self.try_start_cm(lr.my_id, lr.my_name, false);
+                    return true;
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        self.linux_headless_handle.wait_desktop_cm_ready().await;
+        if !self.send_logon_response_and_keep_alive().await {
+            return false;
+        }
+        self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
+        true
+    }
+
+    /// Text from the other side, which may not have logged in: on one line, and not too long.
+    ///
+    /// 对方发来的文字（可能还没登录）写日志前处理：只占一行，且不会太长。
+    fn qrd_for_log(s: &str) -> String {
+        let mut start: String = s.chars().take(200).collect();
+        if start.len() < s.len() {
+            start.push('…');
+        }
+        format!("{start:?}")
+    }
+
     /// Every message from the controller. Before `authorized`, only a close reason, login, 2FA,
     /// delay test and switch-sides answer are acted on; afterwards, messages outside the kind
     /// of session that was authorized are dropped (or end the session, by option). `false` ends
@@ -3639,10 +5110,12 @@ impl Connection {
     /// 控制方向的应答；之后，超出已授权会话类型的消息会被丢弃（按设置也可断开）。返回 `false`
     /// 即断开。
     async fn on_message(&mut self, msg: Message) -> bool {
+        #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+        qrd_last_words_tests::note_message(self.inner.id());
         if let Some(message::Union::Misc(misc)) = &msg.union {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
             if let Some(misc::Union::CloseReason(s)) = &misc.union {
-                log::info!("receive close reason: {}", s);
+                log::info!("receive close reason: {}", Self::qrd_for_log(s));
                 self.on_close("Peer close", true).await;
                 raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
                 return false;
@@ -3656,8 +5129,51 @@ impl Connection {
                 return self.handle_authorized_scope_violation(message).await;
             }
         }
+        // Before whatever this login adds to the records.
+        // 先于这次登录产生的其他记录。
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if msg.has_login_request() && !qrd_power_login::takes(&self.qrd_power, &msg) {
+            self.qrd_audit_opened();
+        }
+        if self.qrd_web.is_some() && !self.authorized {
+            if !crate::qrd_web_host::early(&msg, self.qrd_web_ok) {
+                let kind = Self::message_family(&msg);
+                if self.qrd_early_messages.insert(kind) {
+                    log::warn!(
+                        "#{} {kind} before the browser logged in; ignored",
+                        self.inner.id()
+                    );
+                }
+                self.qrd_web_refused += 1;
+                if self.qrd_web_refused > crate::qrd_web_host::MAX_EARLY_REFUSED {
+                    self.on_close("too many messages before the login", true)
+                        .await;
+                    return false;
+                }
+                return true;
+            }
+            // Its own way in, and the only one.
+            // 浏览器单独走一条登录途径，也只有这一条。
+            if let Some(message::Union::LoginRequest(lr)) = msg.union {
+                return self.qrd_web_login(lr).await;
+            }
+        }
+        // Doc 72 §7.4: before every other way to log in, and never one of them.
+        // 先于其他任何登录途径分出去，也绝不会变成登录。
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if !self.authorized && qrd_power_login::takes(&self.qrd_power, &msg) {
+            return self.qrd_power_message(msg).await;
+        }
         // After handling CloseReason messages, proceed to process other message types
         if let Some(message::Union::LoginRequest(lr)) = msg.union {
+            // Only a ticket makes a browser session; nobody else may look like one.
+            // 只有票据才能成为浏览器会话，别人不得冒用这种编号。
+            if lr.my_id.starts_with(crate::qrd_web_host::ID_PREFIX) {
+                log::warn!("#{} a controller calls itself a browser", self.inner.id());
+                self.send_login_error("Connection not allowed").await;
+                sleep(1.).await;
+                return false;
+            }
             self.awaiting_2fa = false;
             self.qrd_check_same_account(&lr);
             self.handle_login_request_without_validation(&lr).await;
@@ -3682,7 +5198,7 @@ impl Connection {
                         sleep(1.).await;
                         return false;
                     }
-                    self.file_transfer = Some((ft.dir, ft.show_hidden));
+                    self.file_transfer = Some(ft.into());
                 }
                 Some(login_request::Union::ViewCamera(_vc)) => {
                     if !Self::permission(keys::OPTION_ENABLE_CAMERA, &self.control_permissions) {
@@ -3722,6 +5238,25 @@ impl Connection {
                     }
                     let (addr, _is_rdp) = Self::normalize_port_forward_target(&mut pf);
                     self.port_forward_address = addr;
+                }
+                // Handled above (qrd_power_login.rs), except on phones. Whoever asks for this
+                // wants no remote session, so it must not fall into the remote-control arm below.
+                //
+                // 已在上面处理（qrd_power_login.rs），手机上除外。发起方要的不是远程会话，不能落到下面的
+                // 远程控制分支。
+                Some(login_request::Union::QrdPower(_)) => {
+                    self.send_login_error("Connection not allowed").await;
+                    sleep(1.).await;
+                    return false;
+                }
+                // Doc 71 §6.5: only a browser session has a file connection, and it is let in
+                // by its token (qrd_web_login), never as an ordinary login.
+                //
+                // 只有浏览器会话才有文件连接，而且凭令牌进入（qrd_web_login），不能当成普通登录。
+                Some(login_request::Union::QrdWebFiles(_)) => {
+                    self.send_login_error("Connection not allowed").await;
+                    sleep(1.).await;
+                    return false;
                 }
                 _ => {
                     if !self.check_privacy_mode_on().await {
@@ -4003,7 +5538,9 @@ impl Connection {
                         self.update_failure(failure, true, 1);
                         self.require_2fa.take();
                         self.set_conn_audit_two_factor(ConnAuditTwoFactor::Totp);
-                        raii::AuthedConnID::set_session_2fa(self.session_key());
+                        if self.qrd_web.is_none() {
+                            raii::AuthedConnID::set_session_2fa(self.session_key());
+                        }
                         if !self.send_logon_response_and_keep_alive().await {
                             return false;
                         }
@@ -4012,7 +5549,10 @@ impl Connection {
                             self.lr.my_name.to_owned(),
                             self.authorized,
                         );
-                        if !tfa.hwid.is_empty() && Self::enable_trusted_devices() {
+                        if !tfa.hwid.is_empty()
+                            && self.qrd_web.is_none()
+                            && Self::enable_trusted_devices()
+                        {
                             Config::add_trusted_device(TrustedDevice {
                                 hwid: tfa.hwid,
                                 time: hbb_common::get_time(),
@@ -4122,6 +5662,7 @@ impl Connection {
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if self.peer_keyboard_enabled() {
                         self.qrd_note_buttons(&me);
+                        self.qrd_held.on_mouse(&me);
                         if is_left_up(&me) {
                             CLICK_TIME.store(get_time(), Ordering::SeqCst);
                         } else {
@@ -4288,14 +5829,7 @@ impl Connection {
                             me.press
                         };
 
-                        if let Some(key) = key {
-                            if is_press {
-                                self.pressed_modifiers.insert(key);
-                            } else {
-                                self.pressed_modifiers.remove(&key);
-                            }
-                        }
-
+                        self.qrd_held.on_key(&me, is_press);
                         if is_press {
                             match me.union {
                                 Some(key_event::Union::Unicode(_))
@@ -4312,25 +5846,31 @@ impl Connection {
                     }
                     self.update_auto_disconnect_timer();
                 }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                Some(message::Union::Clipboard(cb)) if self.qrd_web.is_some() => {
+                    self.qrd_web_clipboard(vec![cb]);
+                }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                Some(message::Union::MultiClipboards(all)) if self.qrd_web.is_some() => {
+                    self.qrd_web_clipboard(all.clipboards);
+                }
                 Some(message::Union::Clipboard(cb)) => {
                     if self.should_handle_text_clipboard_message() && self.clipboard_enabled() {
                         self.qrd_note_activity(crate::qrd_cm::ACT_CLIPBOARD);
                         // An AI pastes with Shift+Insert: terminals take the primary selection.
                         #[cfg(target_os = "linux")]
                         if let Some(text) = self.qrd_agent_text(&cb) {
-                            std::thread::spawn(move || {
+                            crate::clipboard::queue_write(Some(self.inner.id()), move || {
                                 crate::clipboard::set_text_clipboard_with_owner_sync(
                                     &text,
                                     ClipboardSide::Host,
                                 )
-                                .map_err(|e| log::warn!("AI clipboard: {e}"))
-                                .ok();
                             });
                         } else {
-                            update_clipboard(vec![cb], ClipboardSide::Host);
+                            crate::clipboard::update_clipboard_for(self.inner.id(), vec![cb]);
                         }
                         #[cfg(any(target_os = "macos", target_os = "windows"))]
-                        update_clipboard(vec![cb], ClipboardSide::Host);
+                        crate::clipboard::update_clipboard_for(self.inner.id(), vec![cb]);
                         // ios as the controlled side is actually not supported for now.
                         // The following code is only used to preserve the logic of handling text clipboard on mobile.
                         #[cfg(target_os = "ios")]
@@ -4367,6 +5907,11 @@ impl Connection {
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 Some(message::Union::Cliprdr(clip)) => {
                     self.qrd_note_activity(crate::qrd_cm::ACT_FILE);
+                    // The files are what a paste means from now on, not the text before them.
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    if let Some(cliprdr::Union::FormatList(_)) = &clip.union {
+                        crate::clipboard::WRITE_GATE.copied_here();
+                    }
                     if let Some(cliprdr::Union::Files(files)) = &clip.union {
                         self.post_file_audit(
                             FileAuditType::RemoteReceive,
@@ -4452,7 +5997,7 @@ impl Connection {
                         self.qrd_note_activity(crate::qrd_cm::ACT_FILE);
                         if self.delayed_read_dir.is_some() {
                             if let Some(file_action::Union::ReadDir(rd)) = fa.union {
-                                self.delayed_read_dir = Some((rd.path, rd.include_hidden));
+                                self.delayed_read_dir = Some(rd.into());
                             }
                             return true;
                         }
@@ -4487,7 +6032,7 @@ impl Connection {
                                 self.read_empty_dirs(&rd.path, rd.include_hidden);
                             }
                             Some(file_action::Union::ReadDir(rd)) => {
-                                self.read_dir(&rd.path, rd.include_hidden);
+                                self.read_dir(rd.into());
                             }
                             Some(file_action::Union::AllFiles(f)) => {
                                 if crate::common::need_fs_cm_send_files() {
@@ -4502,7 +6047,7 @@ impl Connection {
                                         Err(err) => {
                                             log::error!(
                                                 "Failed to get recursive files for {}: {}",
-                                                f.path,
+                                                fs::qrd_name_for_log(&f.path),
                                                 err
                                             );
                                             self.send(fs::new_error(f.id, err, -1)).await;
@@ -4609,6 +6154,7 @@ impl Connection {
                                     overwrite_detection: od,
                                     total_size: r.total_size,
                                     conn_id: self.inner.id(),
+                                    qrd_keep: self.qrd_drop_owner(r.id),
                                 });
                                 self.post_file_audit(
                                     FileAuditType::RemoteReceive,
@@ -4653,6 +6199,8 @@ impl Connection {
                             Some(file_action::Union::Cancel(c)) => {
                                 self.send_fs(ipc::FS::CancelWrite { id: c.id });
                                 let _ = self.cm_read_job_ids.remove(&c.id);
+                                self.qrd_file_queue.forget(c.id);
+                                self.qrd_pause_reading();
                                 self.send_fs(ipc::FS::CancelRead {
                                     id: c.id,
                                     conn_id: self.inner.id(),
@@ -4984,13 +6532,6 @@ impl Connection {
                             self.change_resolution(Some(dr.display as _), &dr.resolution);
                         }
                     }
-                    #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    Some(misc::Union::PluginRequest(p)) => {
-                        let msg =
-                            crate::plugin::handle_client_event(&p.id, &self.lr.my_id, &p.content);
-                        self.send(msg).await;
-                    }
                     Some(misc::Union::AutoAdjustFps(fps)) => video_service::VIDEO_QOS
                         .lock()
                         .unwrap()
@@ -5018,8 +6559,8 @@ impl Connection {
                                 return false;
                             }
                             if self.file_transfer.is_some() {
-                                if let Some((dir, show_hidden)) = self.delayed_read_dir.take() {
-                                    self.read_dir(&dir, show_hidden);
+                                if let Some(request) = self.delayed_read_dir.take() {
+                                    self.read_dir(request);
                                 }
                             } else if self.view_camera {
                                 self.try_sub_camera_displays();
@@ -5037,6 +6578,30 @@ impl Connection {
                             self.send(msg_out).await;
                         }
                     }
+                    // Doc 63 §6: defined, not implemented yet. The two results only ever go
+                    // to the controller.
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    Some(misc::Union::QrdHeld(held)) => {
+                        if self.peer_keyboard_enabled() {
+                            let inputs = self.qrd_held.on_report(&held);
+                            self.qrd_held_input(inputs, "report");
+                        }
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    Some(misc::Union::QrdOsPassword(request)) => {
+                        self.qrd_on_os_password(request).await;
+                    }
+                    Some(misc::Union::QrdOsPasswordResult(_))
+                    | Some(misc::Union::QrdUiQuery(_))
+                    | Some(misc::Union::QrdPowerResult(_))
+                    | Some(misc::Union::QrdUiTree(_)) => {}
+                    // Doc 71 §3.2, §6.5: browser sessions only. A native session may send any
+                    // Misc, so the handlers put here must check `qrd_web` themselves.
+                    // 只用于浏览器会话。原生会话可以发任何 Misc，写在这里的处理要自己核对 `qrd_web`。
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    Some(misc::Union::QrdWebFile(m)) => return self.qrd_on_web_file(m).await,
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    Some(misc::Union::QrdWebLock(l)) => self.qrd_on_web_lock(l),
                     _ => {}
                 },
                 Some(message::Union::AudioFrame(frame)) => {
@@ -5202,7 +6767,7 @@ impl Connection {
         #[derive(Copy, Clone)]
         enum TerminalAuthorizationMode {
             OsLogin {
-                failure: ((i32, i32, i32), i32),
+                failure: (FailureEntry, i32),
                 scope: FailureScope,
             },
             SessionUser,
@@ -5359,22 +6924,8 @@ impl Connection {
         Some((p64, p56, p48))
     }
 
-    /// An entry is (minute of the last failure, failures in that minute, failures in all).
-    ///
-    /// 每条记录为（最近一次失败的分钟数，该分钟内的次数，总次数）。
-    fn bump_failure_entry(mut cur: (i32, i32, i32), time: i32) -> (i32, i32, i32) {
-        if cur.0 == time {
-            cur.1 += 1;
-            cur.2 += 1;
-        } else {
-            cur.0 = time;
-            cur.1 = 1;
-            cur.2 += 1;
-        }
-        cur
-    }
-
-    fn update_failure(&self, failure: ((i32, i32, i32), i32), remove: bool, i: usize) {
+    /// [`Self::update_failure_with_scope`] for the ordinary logins.
+    fn update_failure(&self, failure: (FailureEntry, i32), remove: bool, i: usize) {
         self.update_failure_with_scope(failure, remove, i, FailureScope::Default);
     }
 
@@ -5386,7 +6937,7 @@ impl Connection {
     /// 机器可以换很多地址。操作系统账号登录另用全局策略。
     fn update_failure_with_scope(
         &self,
-        (failure, time): ((i32, i32, i32), i32),
+        (failure, time): (FailureEntry, i32),
         remove: bool,
         i: usize,
         scope: FailureScope,
@@ -5400,6 +6951,14 @@ impl Connection {
         }
 
         let map_mutex = &LOGIN_FAILURES[i];
+        if self.qrd_web.is_some() {
+            let mut m = map_mutex.lock().unwrap();
+            if remove {
+                m.remove(ALL_BROWSERS);
+            } else {
+                count_failure(&mut m, ALL_BROWSERS, time);
+            }
+        }
         if remove {
             if failure.0 != 0 {
                 if let Some((p64, p56, p48)) = self.get_ipv6_prefixes() {
@@ -5417,72 +6976,37 @@ impl Connection {
         // Bump the prefixes, fetching existing values
         if let Some((p64, p56, p48)) = self.get_ipv6_prefixes() {
             let mut m = map_mutex.lock().unwrap();
-            for key in [p64, p56, p48] {
-                let cur = m.get(&key).copied().unwrap_or((0, 0, 0));
-                m.insert(key, Self::bump_failure_entry(cur, time));
+            for key in [&p64, &p56, &p48, &self.ip] {
+                count_failure(&mut m, key, time);
             }
-            let current_ip = m.get(&self.ip).copied().unwrap_or((0, 0, 0));
-            m.insert(self.ip.clone(), Self::bump_failure_entry(current_ip, time));
         } else {
-            // Re-read the full IP bucket in case another failed attempt updated it.
-            let mut m = map_mutex.lock().unwrap();
-            let current_ip = m.get(&self.ip).copied().unwrap_or((0, 0, 0));
-            m.insert(self.ip.clone(), Self::bump_failure_entry(current_ip, time));
+            // Adds to the entry as it is now, in case another failed attempt updated it.
+            count_failure(&mut map_mutex.lock().unwrap(), &self.ip, time);
         }
     }
 
-    async fn check_failure_ipv6_prefix(
-        &mut self,
-        i: usize,
-        time: i32,
-        prefix: &str,
-        prefix_num: i8,
-        thresh: i32,
-    ) -> Option<(((i32, i32, i32), i32), bool)> {
-        let failure_prefix = LOGIN_FAILURES[i]
-            .lock()
-            .unwrap()
-            .get(prefix)
-            .copied()
-            .unwrap_or((0, 0, 0));
-
-        if failure_prefix.2 > thresh {
-            self.send_login_error(format!(
-                "Too many wrong attempts for IPv6 prefix /{}",
-                prefix_num
-            ))
-            .await;
-            self.post_alarm_audit(
-                AlarmAuditType::ExceedIPv6PrefixAttempts,
-                json!({
-                            "ip": self.ip,
-                            "id": self.lr.my_id.clone(),
-                            "name": self.lr.my_name.clone(),
-                }),
-            );
-            Some(((failure_prefix, time), false))
-        } else {
-            None
-        }
-    }
-
-    async fn check_failure(&mut self, i: usize) -> (((i32, i32, i32), i32), bool) {
+    /// [`Self::check_failure_with_scope`] for the ordinary logins.
+    async fn check_failure(&mut self, i: usize) -> ((FailureEntry, i32), bool) {
         self.check_failure_with_scope(i, FailureScope::Default)
             .await
     }
 
-    /// Whether this address may try again: refused after more than 30 failures in all, and
-    /// until the next minute after more than 6 within one clock minute. The totals are kept in
-    /// memory only and start over with the process. Call it before looking at any proof, and
-    /// pass the first value on to `update_failure`.
+    /// Whether this address may try again. After more than 30 failures in all it waits
+    /// 10 minutes, doubled by every further failure up to 4 hours; after more than 6 within one
+    /// clock minute, until the next minute. A right proof is refused as well while it waits, or
+    /// the answer would tell a guesser. 24 hours without a failure clear the count, which is
+    /// kept in memory only. Call it before looking at any proof, and pass the first value on to
+    /// `update_failure`. (Doc 63 item 22: it used to refuse for good, until a restart.)
     ///
-    /// 该地址能否再试：总失败次数超过 30 即拒绝；同一分钟内超过 6 次则要等到下一分钟。总数只在
-    /// 内存里，进程重启即清零。必须在查看证明之前调用，并把第一个返回值交给 `update_failure`。
+    /// 该地址能否再试。累计失败超过 30 次要等 10 分钟，之后每错一次加倍，最长 4 小时；同一分钟内
+    /// 超过 6 次则等到下一分钟。等待期间即使证明正确也拒绝，否则回答会给猜密码的人提示。24 小时
+    /// 没有失败就清零，次数只存在内存里。必须在查看证明之前调用，并把第一个返回值交给
+    /// `update_failure`。（文档 63 第 22 项：以前超限后一直拒绝，直到重启。）
     async fn check_failure_with_scope(
         &mut self,
         i: usize,
         scope: FailureScope,
-    ) -> (((i32, i32, i32), i32), bool) {
+    ) -> ((FailureEntry, i32), bool) {
         let time = (get_time() / 60_000) as i32;
 
         if matches!(scope, FailureScope::TerminalOsLogin) {
@@ -5519,51 +7043,56 @@ impl Connection {
         }
 
         // IPv6 addresses are cheap to make so we check prefix/netblock as well
-        if let Some((p64, p56, p48)) = self.get_ipv6_prefixes() {
-            if let Some(res) = self.check_failure_ipv6_prefix(i, time, &p64, 64, 60).await {
-                return res;
-            }
-            if let Some(res) = self.check_failure_ipv6_prefix(i, time, &p56, 56, 80).await {
-                return res;
-            }
-            if let Some(res) = self.check_failure_ipv6_prefix(i, time, &p48, 48, 100).await {
-                return res;
-            }
-        }
-
-        // checks IPv6 and IPv4 direct addresses
-        let failure = LOGIN_FAILURES[i]
-            .lock()
-            .unwrap()
-            .get(&self.ip)
-            .copied()
-            .unwrap_or((0, 0, 0));
-
-        let res = if failure.2 > 30 {
-            self.send_login_error("Too many wrong attempts").await;
-            self.post_alarm_audit(
-                AlarmAuditType::ExceedThirtyAttempts,
-                json!({
-                            "ip": self.ip,
-                            "id": self.lr.my_id.clone(),
-                            "name": self.lr.my_name.clone(),
-                }),
-            );
-            false
-        } else if time == failure.0 && failure.1 > 6 {
-            self.send_login_error("Please try 1 minute later").await;
-            self.post_alarm_audit(
-                AlarmAuditType::SixAttemptsWithinOneMinute,
-                json!({
-                            "ip": self.ip,
-                            "id": self.lr.my_id.clone(),
-                            "name": self.lr.my_name.clone(),
-                }),
-            );
-            false
-        } else {
-            true
+        // IPv6 地址很容易换，所以网段也一起查。
+        let mut prefixes = match self.get_ipv6_prefixes() {
+            Some((p64, p56, p48)) => vec![(p64, 60), (p56, 80), (p48, 100)],
+            None => vec![],
         };
+        // A browser's address is what the server put into its ticket, so also count them together.
+        // 浏览器的地址是服务端写进票据的，所以再合起来计一次数。
+        if self.qrd_web.is_some() {
+            prefixes.push((ALL_BROWSERS.to_owned(), ALL_BROWSERS_LIMIT));
+        }
+        let (failure, limit) = check_login_failures(
+            &mut LOGIN_FAILURES[i].lock().unwrap(),
+            &self.ip,
+            &prefixes,
+            time,
+        );
+        let refusal = match limit {
+            LoginLimit::Open => None,
+            // Every controller shows it in English, and those that have the text (b75+) in the
+            // user's language: `translate` takes the part in braces out of the key.
+            // 所有控制端都能显示英文；有这条翻译的（b75 起）显示用户的语言，因为 `translate`
+            // 会把花括号里的部分从键里取出来。
+            LoginLimit::Cooling { minutes, by_prefix } => Some((
+                format!(
+                    "Too many wrong attempts. Please try again in {{{}}} min.",
+                    minutes
+                ),
+                if by_prefix && self.qrd_web.is_none() {
+                    AlarmAuditType::ExceedIPv6PrefixAttempts
+                } else {
+                    AlarmAuditType::ExceedThirtyAttempts
+                },
+            )),
+            LoginLimit::NextMinute => Some((
+                "Please try 1 minute later".to_owned(),
+                AlarmAuditType::SixAttemptsWithinOneMinute,
+            )),
+        };
+        let res = refusal.is_none();
+        if let Some((message, audit)) = refusal {
+            self.send_login_error(message).await;
+            self.post_alarm_audit(
+                audit,
+                json!({
+                            "ip": self.ip,
+                            "id": self.lr.my_id.clone(),
+                            "name": self.lr.my_name.clone(),
+                }),
+            );
+        }
         ((failure, time), res)
     }
 
@@ -5642,6 +7171,8 @@ impl Connection {
         let new_service_name = video_service::get_service_name(self.video_source(), display_idx);
         let old_service_name =
             video_service::get_service_name(self.video_source(), self.display_idx);
+        // Before subscribing: the first key frame must already be one this controller can decode.
+        self.qrd_set_watching(true);
         let mut lock = server.write().unwrap();
         if !lock.contains(&new_service_name) {
             lock.add_service(Box::new(video_service::new(
@@ -5656,6 +7187,7 @@ impl Connection {
         }
         lock.subscribe(&new_service_name, self.inner.clone(), true);
         self.display_idx = display_idx;
+        drop(lock);
         true
     }
 
@@ -5682,6 +7214,14 @@ impl Connection {
     }
 
     async fn capture_displays(&mut self, add: &[usize], sub: &[usize], set: &[usize]) {
+        if qrd_keeps_pictures(
+            self.qrd_web.is_some(),
+            add.len() + sub.len() + set.len(),
+            &Config::get_option(keys::OPTION_ALLOW_AUTO_RECORD_INCOMING),
+        ) {
+            log::info!("#{} no pause while recording", self.inner.id());
+            return;
+        }
         let video_source = self.video_source();
         let source_count = Self::video_source_count(video_source);
         // Only add/set can create services; sub only narrows existing subscriptions.
@@ -5719,6 +7259,10 @@ impl Connection {
         }
 
         if let Some(server) = self.server.upgrade() {
+            // Before subscribing, as in `switch_display_to`; a pause is noted after unsubscribing.
+            if !valid_add.is_empty() || (sub.is_empty() && !valid_set.is_empty()) {
+                self.qrd_set_watching(true);
+            }
             let mut lock = server.write().unwrap();
             for display in valid_add.iter() {
                 let service_name = video_service::get_service_name(video_source, *display);
@@ -5739,7 +7283,8 @@ impl Connection {
             } else {
                 lock.capture_displays(self.inner.clone(), video_source, &valid_set, true, true);
             }
-            self.multi_ui_session = lock.get_subbed_displays_count(self.inner.id()) > 1;
+            let watched = lock.get_subbed_displays_count(self.inner.id());
+            self.multi_ui_session = watched > 1;
             if self.follow_remote_window {
                 lock.subscribe(
                     NAME_WINDOW_FOCUS,
@@ -5748,6 +7293,20 @@ impl Connection {
                 );
             }
             drop(lock);
+            self.qrd_set_watching(watched > 0);
+        }
+    }
+
+    /// Whether this controller wants pictures now; see `VideoQoS::user_watching`.
+    fn qrd_set_watching(&mut self, watching: bool) {
+        if self.qrd_paused == watching {
+            self.qrd_paused = !watching;
+            let id = self.inner.id();
+            video_service::VIDEO_QOS
+                .lock()
+                .unwrap()
+                .user_watching(id, watching);
+            scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Watching(id, watching));
         }
     }
 
@@ -5771,8 +7330,7 @@ impl Connection {
                 self.send(make_msg("idd_not_support_under_win10_2004_tip".to_string()))
                     .await;
             } else {
-                if let Err(e) = virtual_display_manager::plug_in_monitor(t.display as _, Vec::new())
-                {
+                if let Err(e) = virtual_display_manager::plug_in_monitor() {
                     log::error!("Failed to plug in virtual display: {}", e);
                     self.send(make_msg(format!(
                         "Failed to plug in virtual display: {}",
@@ -5880,16 +7438,6 @@ impl Connection {
                             return;
                         }
                     }
-                    #[cfg(windows)]
-                    if let Some(_ok) =
-                        virtual_display_manager::rustdesk_idd::change_resolution_if_is_virtual_display(
-                            &name,
-                            r.width as _,
-                            r.height as _,
-                        )
-                    {
-                        return;
-                    }
                     #[allow(unused_mut)]
                     let mut record_changed = true;
                     #[cfg(windows)]
@@ -5970,7 +7518,13 @@ impl Connection {
     }
 
     async fn update_options(&mut self, o: &OptionMessage) {
-        log::info!("Option update: {:?}", o);
+        // Not without end: whoever is logged in can send any number of them.
+        self.qrd_option_updates = self.qrd_option_updates.saturating_add(1);
+        if self.qrd_option_updates <= 100 {
+            log::info!("Option update: {:?}", o);
+        } else if self.qrd_option_updates == 101 {
+            log::info!("further option updates of this connection are not logged");
+        }
         if let Ok(q) = o.image_quality.enum_value() {
             let image_quality;
             if let ImageQuality::NotSet = q {
@@ -6134,6 +7688,8 @@ impl Connection {
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
                 self.disable_keyboard = q == BoolOption::Yes;
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                self.qrd_files_sync();
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
                         super::clipboard_service::NAME,
@@ -6391,6 +7947,10 @@ impl Connection {
         }
         self.closed = true;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.qrd_files_stop();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.qrd_release_held();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.qrd_set_agent(false, "closed");
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.
@@ -6404,8 +7964,16 @@ impl Connection {
         crate::audio_service::set_voice_call_input_device(None, true);
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
         if lock && self.lock_after_session_end && self.keyboard {
+            // Locking types a shortcut on some systems, and Windows takes no more input for this
+            // desktop then: what was held goes up first. But the lock does not wait for long, as
+            // the input thread may be waiting for a clipboard.
+            //
+            // 锁屏在有的系统上靠模拟快捷键，在 Windows 上锁屏后这个桌面不再接受输入，所以先把按住
+            // 的键松开；但锁屏不能久等，输入线程可能正在等剪贴板。
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            lock_screen().await;
+            {
+                Self::qrd_lock_after_input(&self.tx_input).await;
+            }
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let data = if self.chat_unanswered || self.file_transferred && cfg!(feature = "flutter") {
@@ -6419,21 +7987,119 @@ impl Connection {
         self.port_forward_socket.take();
     }
 
+    /// [`Self::on_close`] when the controller is gone: nobody is left to read last words.
+    async fn on_lost(&mut self, reason: &str, lock: bool) {
+        if let Some(end) = qrd_end_of(self.inner.id()) {
+            return self.qrd_ended_from_here(end).await;
+        }
+        self.last_words = false;
+        self.on_close(reason, lock).await;
+    }
+
+    /// Ended from this side. Also when a send was stuck and the loop never came to the message about
+    /// it: the controller may be there and only slow, so it gets the reason.
+    ///
+    /// 由本端结束。发送卡住、循环没有机会处理那条消息时也走这里：控制端可能还在、只是慢，所以仍告诉它原因。
+    async fn qrd_ended_from_here(&mut self, end: QrdEnd) {
+        let (log, lock) = match end {
+            QrdEnd::Here => {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                self.qrd_power_last_word().await;
+                ("sharing stopped on this computer", true)
+            }
+            QrdEnd::Window => {
+                self.chat_unanswered = false;
+                self.file_transferred = false;
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                self.qrd_files_revoke();
+                ("connection manager", true)
+            }
+            QrdEnd::Console => {
+                self.post_alarm_audit_raw(
+                    QRD_ALARM_REMOTE_DISCONNECT,
+                    json!({ "ip": self.ip.clone() }),
+                );
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                self.qrd_files_revoke();
+                ("web console", true)
+            }
+            QrdEnd::Service => ("stop service", false),
+            QrdEnd::Restarting => {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                self.qrd_power_last_word().await;
+                // The controller is meant to come back, so its recent session stays, and the screen
+                // is not locked.
+                // 控制端应当重连，所以保留它的最近会话，也不锁屏。
+                self.send_last_reason(end.reason());
+                return self
+                    .on_close("this process is being restarted", false)
+                    .await;
+            }
+        };
+        self.send_close_reason_no_retry(end.reason()).await;
+        self.on_close(log, lock).await;
+    }
+
+    /// The stream, if the controller still has to read why the connection ended. Only for a
+    /// connection that is dropped next.
+    fn take_last_words(&mut self, ip: IpAddr) -> Option<LastWords> {
+        (self.last_words || self.tunnel_rest.is_some()).then(|| LastWords {
+            stream: self.stream.take(),
+            tunnel_rest: self.tunnel_rest.take(),
+            #[cfg(target_os = "macos")]
+            reason: self.last_reason.take(),
+            authorized: self.authorized,
+            ip,
+            _waiting: Waiting::new(),
+        })
+    }
+
+    /// Waits until the input thread has done what it was given so far; at most `limit`.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn qrd_input_done(tx_input: &std_mpsc::Sender<MessageInput>, limit: Duration) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx_input.send(MessageInput::Flush(tx)).is_ok()
+            && matches!(time::timeout(limit, rx).await, Ok(Ok(())))
+    }
+
+    /// Waits up to `LOCK_WAITS` for input queued so far to reach the input thread, then locks the screen.
+    ///
+    /// 先等此前排队的输入送到输入线程（最多 `LOCK_WAITS`），再锁屏：尽量让锁屏前发出的按键在锁屏前执行完，
+    /// 避免锁屏动作插到输入前面导致按键打到锁屏密码框。等待超时（`qrd_input_done` 返回 `false`）只表示不再等，
+    /// 不阻断随后的锁屏请求。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn qrd_lock_after_input(tx_input: &std_mpsc::Sender<MessageInput>) {
+        Self::qrd_input_done(tx_input, LOCK_WAITS).await;
+        lock_screen().await;
+    }
+
     // The `reason` should be consistent with `check_if_retry` if not empty
     async fn send_close_reason_no_retry(&mut self, reason: &str) {
+        self.send_last_reason(reason);
+        raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
+    }
+
+    /// Says why the connection ends, which it must do next.
+    fn send_last_reason(&mut self, reason: &str) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.qrd_files_stop();
         let mut misc = Misc::new();
-        if reason.is_empty() {
-            misc.set_close_reason("Closed manually by the peer".to_string());
-        } else {
-            misc.set_close_reason(reason.to_string());
+        let reason = close_reason(reason).to_owned();
+        #[cfg(target_os = "macos")]
+        {
+            self.last_reason = Some(reason.clone());
         }
+        misc.set_close_reason(reason);
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
-        self.send(msg_out).await;
         // The connection ends right after this. A controller that misses the reason takes it for
-        // a lost connection and comes back.
-        self.stream.flush(1000).await;
-        raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
+        // a lost connection and comes back. But a slow network must not keep the session up: what
+        // is not written yet waits for `LastWords`.
+        //
+        // 连接随后就结束。控制端没收到原因会当成断线，又连回来。但网络慢不能让会话迟迟不结束，没
+        // 写完的留给 `LastWords`。
+        allow_err!(self.stream.say_last(&msg_out));
+        self.last_words = true;
     }
 
     async fn handle_read_job_init_result(
@@ -6488,6 +8154,130 @@ impl Connection {
                 // CM will handle the actual file reading and send blocks via IPC
                 self.file_transferred = true;
             }
+        }
+    }
+
+    /// Puts what belongs to a file aside until its turn, returns the rest.
+    fn qrd_queue_file_data(&mut self, data: ipc::Data) -> Option<ipc::Data> {
+        let id = self.inner.id();
+        let rest = self.qrd_file_queue.take(id, &self.cm_read_job_ids, data);
+        self.qrd_pause_reading();
+        rest
+    }
+
+    fn qrd_pause_reading(&mut self) {
+        if let Some(paused) = self.qrd_file_queue.pause() {
+            self.send_fs(ipc::FS::PauseRead { paused });
+        }
+    }
+
+    /// How large a block of a file may go now; `None`: later, the timer is set.
+    ///
+    /// 现在可以发多大的一块文件；`None` 表示稍后再发，定时器已设好。
+    fn qrd_file_turn(&mut self) -> Option<usize> {
+        let (id, device) = (self.inner.id(), self.qrd_verified_device());
+        let pass = self
+            .qrd_file_pass
+            .get_or_insert_with(|| super::qrd_yield::Pass::new(id, device.clone()));
+        let pictures = || {
+            let conns = AUTHED_CONNS.lock().unwrap();
+            conns
+                .iter()
+                .filter(|c| {
+                    c.conn_type.controls_screen() || c.conn_type == AuthConnType::ViewCamera
+                })
+                .filter(|c| c.qrd_is_of(id, &device))
+                .map(|c| c.conn_id)
+                .collect()
+        };
+        match pass.turn(pictures) {
+            super::qrd_yield::Turn::Send(most) => Some(most),
+            super::qrd_yield::Turn::Wait(d) => {
+                self.qrd_file_queue.hold();
+                let at = Instant::now() + d;
+                self.file_timer = crate::rustdesk_interval(time::interval_at(at, MILLI1));
+                None
+            }
+        }
+    }
+
+    /// The public key of the controlling device, if this computer has checked it itself: the ID server named
+    /// the device and its key, and the key has signed our login challenge (`qrd_check_same_account`). The ID
+    /// a controller gives itself is no proof of anything.
+    ///
+    /// 控制端设备的公钥，仅当本机亲自验证过才有：ID 服务器给出设备及公钥，并且对方用它签了我方的登录挑战
+    /// （`qrd_check_same_account`）。控制端自报的 ID 证明不了任何事。
+    fn qrd_verified_device(&self) -> Option<Vec<u8>> {
+        let (_, key) = self.qrd_requester.as_ref().filter(|_| self.same_account)?;
+        (!key.is_empty()).then(|| key.clone())
+    }
+
+    fn qrd_file_sent(&self, bytes: usize) {
+        if let Some(pass) = self.qrd_file_pass.as_ref().filter(|_| bytes > 0) {
+            pass.sent(bytes);
+        }
+    }
+
+    /// Sending took this long, reading the file not counted.
+    fn qrd_file_waited(&self, waited: Duration) {
+        if let Some(pass) = self.qrd_file_pass.as_ref() {
+            pass.waited(waited);
+        }
+    }
+
+    /// The next message about a file that the connection manager reads.
+    async fn qrd_send_queued_file_data(&mut self) {
+        let Some(most) = self.qrd_file_turn() else {
+            return;
+        };
+        let Some(data) = self.qrd_file_queue.next(most) else {
+            return;
+        };
+        self.qrd_pause_reading();
+        match data {
+            ipc::Data::ReadJobInitResult {
+                id,
+                file_num,
+                include_hidden,
+                result,
+                ..
+            } => {
+                self.handle_read_job_init_result(id, file_num, include_hidden, result)
+                    .await
+            }
+            ipc::Data::FileBlockFromCM {
+                id,
+                file_num,
+                data,
+                compressed,
+                ..
+            } => {
+                if self.cm_read_job_ids.contains(&id) {
+                    self.qrd_file_sent(data.len());
+                }
+                let began = Instant::now();
+                self.handle_file_block_from_cm(id, file_num, data, compressed)
+                    .await;
+                self.qrd_file_waited(began.elapsed());
+            }
+            ipc::Data::FileReadDone { id, file_num, .. } => {
+                self.handle_file_read_done(id, file_num).await
+            }
+            ipc::Data::FileReadError {
+                id, file_num, err, ..
+            } => self.handle_file_read_error(id, file_num, err).await,
+            ipc::Data::FileDigestFromCM {
+                id,
+                file_num,
+                last_modified,
+                file_size,
+                is_resume,
+                ..
+            } => {
+                self.handle_file_digest_from_cm(id, file_num, last_modified, file_size, is_resume)
+                    .await
+            }
+            _ => {}
         }
     }
 
@@ -6657,12 +8447,8 @@ impl Connection {
         });
     }
 
-    fn read_dir(&mut self, dir: &str, include_hidden: bool) {
-        let dir = dir.to_string();
-        self.send_fs(ipc::FS::ReadDir {
-            dir,
-            include_hidden,
-        });
+    fn read_dir(&mut self, request: ReadDirRequest) {
+        self.send_fs(request.into());
     }
 
     /// Create a new read job and start processing it (Connection-side).
@@ -6718,7 +8504,47 @@ impl Connection {
 
     #[inline]
     async fn send(&mut self, msg: Message) {
-        allow_err!(self.stream.send(&msg).await);
+        allow_err!(self.qrd_send(Outgoing::Message(&msg)).await);
+    }
+
+    /// Sends. While that is stuck, on a network that is gone, say, nothing else in this task runs;
+    /// so the keys and buttons of a silent controller are timed here meanwhile (doc 63 item 2).
+    async fn qrd_send(&mut self, msg: Outgoing<'_>) -> ResultType<()> {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.qrd_files.is_some() {
+            return self.qrd_files_send(msg).await;
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if !self.qrd_held.is_idle() {
+            if let Some(inbound) = self.stream.inbound() {
+                return self.qrd_send_and_time(msg, inbound).await;
+            }
+        }
+        msg.send(&mut self.stream).await
+    }
+
+    /// [`Self::qrd_send`] while something is held: borrows the parts one by one, for `stream` is busy
+    /// sending.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn qrd_send_and_time(
+        &mut self,
+        msg: Outgoing<'_>,
+        inbound: hbb_common::qrd_mig::Inbound,
+    ) -> ResultType<()> {
+        let (id, tx_input, agent_buttons) = (self.inner.id, &self.tx_input, &mut self.qrd_buttons);
+        crate::qrd_held::while_sending(
+            &mut self.qrd_held,
+            msg.send(&mut self.stream),
+            || {
+                let last = inbound.last_frame().map(Instant::from);
+                (last, inbound.partial_reads())
+            },
+            |inputs| {
+                let why = "nothing from the controller while sending";
+                Self::qrd_queue_held(tx_input, id, agent_buttons, inputs, why);
+            },
+        )
+        .await
     }
 
     pub fn alive_conns() -> Vec<i32> {
@@ -6773,12 +8599,249 @@ impl Connection {
         }
     }
 
+    /// Every half second: lets go of what a silent controller holds, and of everything once it
+    /// may no longer use the keyboard, for its own releases are dropped then.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn release_pressed_modifiers(&mut self) {
-        for modifier in self.pressed_modifiers.iter() {
-            rdev::simulate(&rdev::EventType::KeyRelease(*modifier)).ok();
+    fn qrd_held_tick(&mut self, last_recv: Instant) {
+        let progress = self.stream.partial_reads();
+        let inputs = self.qrd_held.on_tick(Instant::now(), last_recv, progress);
+        self.qrd_held_input(inputs, "nothing from the controller");
+        if !self.qrd_held.is_idle() && !self.peer_keyboard_enabled() {
+            let inputs = self.qrd_held.drain();
+            self.qrd_held_input(inputs, "no keyboard permission");
         }
-        self.pressed_modifiers.clear();
+    }
+
+    /// Doc 71 §3.2: a browser wants the screen locked, and to know whether it is. In a task of its own,
+    /// so that the picture goes on meanwhile. Only an authorized browser session; a native one may send
+    /// any `Misc`, so the kind of session is checked here.
+    ///
+    /// 浏览器请求锁屏，并要知道是否真的锁上。放在单独的任务里，画面不受影响。只接受已授权的浏览器会话；
+    /// 原生会话可以发任何 `Misc`，所以在这里核对会话类型。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_on_web_lock(&mut self, request: QrdWebLock) {
+        use hbb_common::message_proto::qrd_web_lock::State;
+        use qrd_web_lock::{Admit, Step};
+        let id = self.inner.id();
+        let browser = self.qrd_web.is_some() && self.authed_conn_type() == Some(AuthConnType::Web);
+        let admit = qrd_web_lock::admit(browser, self.peer_keyboard_enabled());
+        if admit == Admit::Drop {
+            if self.scope_violation_messages.insert("misc.qrd_web_lock") {
+                log::warn!("#{id} asks for a browser's lock, but is no browser; ignored");
+            }
+            return;
+        }
+        if request.state.enum_value() != Ok(State::ASK) {
+            return;
+        }
+        let Some(said) = self.qrd_lock_requests.take(Instant::now()) else {
+            return;
+        };
+        let mut inner = self.inner.clone();
+        let mut answer = move |state: State| {
+            said.log(|more| log::info!("#{id} lock the screen: {state:?}{more}"));
+            let mut misc = Misc::new();
+            misc.set_qrd_web_lock(QrdWebLock {
+                state: state.into(),
+                ..Default::default()
+            });
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            inner.send(Arc::new(msg));
+        };
+        if admit == Admit::Denied {
+            answer(State::DENIED);
+            return;
+        }
+        let (busy, tx_input) = match self.qrd_web_lock.ask(Instant::now()) {
+            Step::Ignore => return,
+            Step::Look(busy) => (busy, None),
+            Step::Lock(busy) => (busy, Some(self.tx_input.clone())),
+        };
+        let lock = tx_input.map(|tx_input| async move {
+            // What the page has typed goes first, or it would end up on the lock screen.
+            // 网页先前的输入要先做完，否则会落到锁屏上。
+            Self::qrd_lock_after_input(&tx_input).await;
+        });
+        tokio::spawn(async move {
+            let state =
+                qrd_web_lock::result(qrd_lock_state::look, lock, qrd_web_lock::PATIENCE).await;
+            answer(state);
+            drop(busy);
+        });
+    }
+
+    /// Taken anew for each step. An AI's session is refused here and not in `qrd_agent_refused`, since
+    /// every request has to be answered.
+    ///
+    /// 每一步都重新取。AI 操作的会话在这里拒绝，而不是在 `qrd_agent_refused` 里丢弃，因为每个请求都要有应答。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_os_password_rights(&self) -> qrd_os_password::Rights {
+        qrd_os_password::Rights {
+            authorized: self.authorized,
+            remote_control: self.authed_conn_type() == Some(AuthConnType::Remote),
+            keyboard: self.keyboard,
+            view_only: self.disable_keyboard,
+            browser: self.qrd_web.is_some(),
+            agent_refused: self.qrd_agent && !crate::qrd_mcp::host::allowed(),
+        }
+    }
+
+    /// Doc 70 item 1: the controller wants an OS password typed here. Looks at the screen first; what
+    /// happens then is decided in `qrd_os_password_seen`. Every request gets one answer.
+    ///
+    /// 文档 70 第 1 项：控制端请求在本机输入系统密码。先查屏幕状态，之后怎么办由 `qrd_os_password_seen`
+    /// 决定。每个请求都有一个应答。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn qrd_on_os_password(&mut self, request: QrdOsPassword) {
+        #[cfg(target_os = "linux")]
+        if !crate::platform::linux::is_x11()
+            && qrd_os_password::needs_the_clipboard(&request.password)
+        {
+            // Dropped like any other, but wiped as well.
+            drop(qrd_os_password::Secret::new(request.password));
+            log::warn!("OS password not typed: it has characters without a key on Wayland");
+            let refused = qrd_os_password_result::Result::NOT_ALLOWED;
+            self.qrd_os_password_answer(qrd_os_password::Reply(refused, request.by_hand))
+                .await;
+            return;
+        }
+        let rights = self.qrd_os_password_rights();
+        match self.qrd_os_password.ask(request, rights, Instant::now()) {
+            Ok(()) => self.qrd_os_password.look_after(async {}),
+            Err(reply) => self.qrd_os_password_answer(reply).await,
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn qrd_os_password_answer(&mut self, reply: qrd_os_password::Reply) {
+        log::info!("#{} OS password: {:?}", self.inner.id(), reply.0);
+        self.send(qrd_os_password::answer(reply)).await;
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn qrd_os_password_seen(&mut self, seen: qrd_os_password::Seen) {
+        use qrd_os_password::{Next, WAKE};
+        let rights = self.qrd_os_password_rights();
+        let now = Instant::now();
+        match self.qrd_os_password.seen(seen.state, rights, now) {
+            None => {}
+            Some(Next::Reply(reply)) => self.qrd_os_password_answer(reply).await,
+            Some(Next::Wake) => {
+                let steps = self.qrd_wake_steps();
+                let tx_input = self.tx_input.clone();
+                self.qrd_os_password.look_after(async move {
+                    for step in steps {
+                        tx_input.send(MessageInput::OsWake(step, seen.at)).ok();
+                        time::sleep(Duration::from_millis(50)).await;
+                    }
+                    time::sleep(WAKE).await;
+                });
+            }
+            Some(Next::Type(typing)) => {
+                self.qrd_note_activity(crate::qrd_cm::ACT_KEYBOARD);
+                CLICK_TIME.store(get_time(), Ordering::SeqCst);
+                MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
+                super::qrd_static_refine::on_input();
+                self.tx_input
+                    .send(MessageInput::OsPassword(typing, seen.at))
+                    .ok();
+                self.update_auto_disconnect_timer();
+            }
+        }
+    }
+
+    /// A click in the corner brings up the password field: the same moves and pauses as
+    /// `client::activate_os`, which older controllers send. Only for a lock screen. Press and release
+    /// are one step.
+    ///
+    /// 在角落点一下，让密码框出现：动作和间隔与 `client::activate_os`（旧控制端发的）相同。只用于锁屏。
+    /// 按下和松开是同一步。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_wake_steps(&mut self) -> Vec<WakeStep> {
+        let left = crate::input::MOUSE_BUTTON_LEFT << 3;
+        let (down, up) = (left | MOUSE_TYPE_DOWN, left | MOUSE_TYPE_UP);
+        let mut steps = Vec::new();
+        for events in [
+            vec![(up, 0)],
+            vec![(0, 0)],
+            vec![(0, 3)],
+            vec![(down, 0), (up, 0)],
+        ] {
+            let event = |(mask, to)| {
+                #[allow(unused_mut)]
+                let mut msg = MouseEvent {
+                    mask,
+                    x: to,
+                    y: to,
+                    ..Default::default()
+                };
+                #[cfg(target_os = "macos")]
+                self.retina.on_mouse_event(&mut msg, self.display_idx);
+                msg
+            };
+            steps.push(WakeStep {
+                events: events.into_iter().map(event).collect(),
+                conn_id: self.inner.id(),
+                username: self.lr.my_name.clone(),
+                argb: self.peer_argb,
+                show_cursor: self.show_my_cursor,
+            });
+        }
+        steps
+    }
+
+    /// Input that `HeldGuard` asks for, on the same way as the controller's own.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_held_input(&mut self, inputs: Vec<HeldInput>, why: &str) {
+        Self::qrd_queue_held(
+            &self.tx_input,
+            self.inner.id,
+            &mut self.qrd_buttons,
+            inputs,
+            why,
+        );
+    }
+
+    /// Without `self`, so that it can also run while the stream is sending. A modifier that goes down
+    /// again is ordinary input; a release goes separately, since it is tried again if the system
+    /// refuses it.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_queue_held(
+        tx_input: &std_mpsc::Sender<MessageInput>,
+        id: i32,
+        agent_buttons: &mut i32,
+        inputs: Vec<HeldInput>,
+        why: &str,
+    ) {
+        if inputs.is_empty() {
+            return;
+        }
+        // Not which ones: that would be a record of what was typed.
+        log::info!(
+            "#{id} {} held key(s) or button(s) changed: {why}",
+            inputs.len()
+        );
+        for input in inputs {
+            let input = match input {
+                // A modifier that goes down again.
+                HeldInput::Key(e) if e.down => MessageInput::Key(InputKey::new(e, false)),
+                input => {
+                    if let HeldInput::ButtonUp(button) = &input {
+                        *agent_buttons &= !(*button as i32);
+                    }
+                    MessageInput::Release(input)
+                }
+            };
+            tx_input.send(input).ok();
+        }
+    }
+
+    /// The connection is over: nothing it held may stay down.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_release_held(&mut self) {
+        let inputs = self.qrd_held.drain();
+        self.qrd_held_input(inputs, "the connection ended");
     }
 
     fn get_auto_disconenct_timer() -> Option<(Instant, u64)> {
@@ -6888,7 +8951,7 @@ impl Connection {
 
     fn is_authed_remote_conn(&self) -> bool {
         if let Some(id) = self.authed_conn_id.as_ref() {
-            return id.conn_type() == AuthConnType::Remote;
+            return id.conn_type().controls_screen();
         }
         false
     }
@@ -6903,19 +8966,28 @@ impl Connection {
     fn should_handle_render_broadcast_message(&self) -> bool {
         matches!(
             self.authed_conn_type(),
-            Some(AuthConnType::Remote | AuthConnType::ViewCamera)
+            Some(AuthConnType::Remote | AuthConnType::Web | AuthConnType::ViewCamera)
         )
     }
 
     fn should_handle_text_clipboard_message(&self) -> bool {
-        matches!(self.authed_conn_type(), Some(AuthConnType::Remote))
+        matches!(
+            self.authed_conn_type(),
+            Some(AuthConnType::Remote | AuthConnType::Web)
+        )
     }
 
     fn scoped_update_option_message(&self, option: &OptionMessage) -> Option<OptionMessage> {
         match self.authed_conn_type() {
             Some(AuthConnType::ViewCamera) => Self::scoped_view_camera_option(option).0,
             Some(AuthConnType::Terminal) => Self::scoped_terminal_login_option(option).0,
-            Some(AuthConnType::Remote | AuthConnType::FileTransfer | AuthConnType::PortForward)
+            Some(AuthConnType::Web) => crate::qrd_web_host::option_for(option).0,
+            Some(
+                AuthConnType::Remote
+                | AuthConnType::FileTransfer
+                | AuthConnType::PortForward
+                | AuthConnType::WebFiles,
+            )
             | None => None,
         }
     }
@@ -7007,7 +9079,11 @@ impl Connection {
             AuthConnType::Remote => (Some(option.clone()), None),
             AuthConnType::ViewCamera => Self::scoped_view_camera_option(option),
             AuthConnType::Terminal => Self::scoped_terminal_login_option(option),
-            AuthConnType::FileTransfer | AuthConnType::PortForward => {
+            AuthConnType::Web => {
+                let (kept, all) = crate::qrd_web_host::option_for(option);
+                (kept, (!all).then_some("login.option"))
+            }
+            AuthConnType::FileTransfer | AuthConnType::PortForward | AuthConnType::WebFiles => {
                 let violation = Self::option_has_any_field(option).then_some("login.option");
                 (None, violation)
             }
@@ -7062,6 +9138,8 @@ impl Connection {
             AuthConnType::PortForward => false,
             AuthConnType::ViewCamera => Self::is_view_camera_scoped_message(msg),
             AuthConnType::Terminal => Self::is_terminal_scoped_message(msg),
+            AuthConnType::Web => crate::qrd_web_host::accepts(msg),
+            AuthConnType::WebFiles => crate::qrd_web_host::accepts_on_files(msg),
         };
         (!allowed).then(|| Self::message_family(msg))
     }
@@ -7310,6 +9388,14 @@ impl Connection {
             Some(misc::Union::MessageQuery(_)) => "misc.message_query",
             Some(misc::Union::FollowCurrentDisplay(_)) => "misc.follow_current_display",
             Some(misc::Union::SwitchSidesRequest(_)) => "misc.switch_sides_request",
+            Some(misc::Union::QrdHeld(_)) => "misc.qrd_held",
+            Some(misc::Union::QrdPowerResult(_)) => "misc.qrd_power_result",
+            Some(misc::Union::QrdUiQuery(_)) => "misc.qrd_ui_query",
+            Some(misc::Union::QrdUiTree(_)) => "misc.qrd_ui_tree",
+            Some(misc::Union::QrdOsPassword(_)) => "misc.qrd_os_password",
+            Some(misc::Union::QrdOsPasswordResult(_)) => "misc.qrd_os_password_result",
+            Some(misc::Union::QrdWebFile(_)) => "misc.qrd_web_file",
+            Some(misc::Union::QrdWebLock(_)) => "misc.qrd_web_lock",
             Some(_) => "misc.other",
             None => "misc.empty",
         }
@@ -7477,6 +9563,7 @@ pub fn remove_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
 // - Resolve target CM socket (headless/non-headless, optional UID-scoped path on Linux).
 // - Start CM when missing, then bridge bidirectional messages between this task and CM IPC.
 async fn start_ipc(
+    id: i32,
     mut rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
     tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
     mut _rx_desktop_ready: mpsc::Receiver<()>,
@@ -7652,6 +9739,34 @@ async fn start_ipc(
     *connected = true;
     let _res = tx_stream_ready.send(()).await;
     let mut stream = stream.ok_or(anyhow!("none stream"))?;
+    #[cfg(windows)]
+    let own = match crate::ipc::authorize_connection_manager(&stream) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("#{id} no files of a browser through this connection manager: {e}");
+            false
+        }
+    };
+    #[cfg(not(windows))]
+    let own = true;
+    bridge_manager(id, &mut stream, &mut rx_to_cm, tx_from_cm, own).await
+}
+
+/// Passes messages between a connection and its connection manager until one of them is gone. `own`: the
+/// manager belongs to the user of this session; files of a browser do not go through another one's.
+///
+/// 在连接与它的连接管理进程之间转发，直到一方结束。`own`：该进程属于本会话的用户；浏览器的文件不经过别人的。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn bridge_manager<T>(
+    id: i32,
+    stream: &mut ipc::ConnectionTmpl<T>,
+    rx_to_cm: &mut mpsc::UnboundedReceiver<ipc::Data>,
+    tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
+    own: bool,
+) -> ResultType<()>
+where
+    T: hbb_common::tokio::io::AsyncRead + hbb_common::tokio::io::AsyncWrite + Unpin,
+{
     loop {
         tokio::select! {
             res = stream.next() => {
@@ -7660,6 +9775,12 @@ async fn start_ipc(
                         return Err(err.into());
                     }
                     Ok(Some(data)) => {
+                        // First: the connection may be stuck in sending to a page that does not read.
+                        // 最先处理：连接可能正卡在给不读数据的网页发送。
+                        qrd_web_link::on_window(id, &data);
+                        if matches!(data, ipc::Data::Close) {
+                            qrd_ends(QrdEnd::Window, |i| i == id);
+                        }
                         match data {
                             ipc::Data::ClickTime(_)=> {
                                 let ct = CLICK_TIME.load(Ordering::SeqCst);
@@ -7683,6 +9804,13 @@ async fn start_ipc(
                                     conn_id,
                                 })?;
                             }
+                            ipc::Data::QrdWebFs { head, raw: true, .. } => {
+                                let data = stream.next_raw().await?.into();
+                                if own {
+                                    tx_from_cm.send(ipc::Data::QrdWebFs { head, data, raw: true })?;
+                                }
+                            }
+                            ipc::Data::QrdWebFs { .. } if !own => {}
                             _ => {
                                 tx_from_cm.send(data)?;
                             }
@@ -7700,6 +9828,12 @@ async fn start_ipc(
                             compressed}) = data {
                                 stream.send(&Data::FS(ipc::FS::WriteBlock{id, file_num, data: Bytes::new(), compressed})).await?;
                                 stream.send_raw(data).await?;
+                        } else if let Data::QrdWebFs { head, .. } = &data {
+                            if own {
+                                crate::qrd_web_files::send_ipc(stream, data).await?;
+                            } else if let Some(no) = crate::qrd_web_files::no_user(head) {
+                                tx_from_cm.send(no)?;
+                            }
                         } else {
                             stream.send(&data).await?;
                         }
@@ -7750,6 +9884,9 @@ pub const QRD_ALARM_AUTH_RESTART_FAILED: i64 = 1004;
 /// The session user was logged out remotely (`by`, `ip`). 1005 is
 /// qrd_cm::QRD_ALARM_PERM_CHANGE.
 pub const QRD_ALARM_REMOTE_LOGOUT: i64 = 1006;
+/// Doc 72 §7.9: a restart or shutdown without a session: accepted, refused, cancelled or failed.
+#[cfg_attr(test, allow(dead_code))]
+pub const QRD_ALARM_POWER: i64 = 1008;
 /// One FileVault secure restart at a time, whichever session asked.
 #[cfg(target_os = "macos")]
 static QRD_AUTH_RESTART_BUSY: std::sync::atomic::AtomicBool =
@@ -7964,7 +10101,7 @@ impl Default for PortableState {
 impl Drop for Connection {
     fn drop(&mut self) {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        self.release_pressed_modifiers();
+        self.qrd_release_held();
 
         if let Some(s) = self.terminal_generic_service.as_ref() {
             s.join();
@@ -8025,6 +10162,11 @@ impl LinuxHeadlessHandle {
     }
 }
 
+/// Every connection that was let in, of whatever kind (doc 72 §7.3, §7.5).
+pub fn qrd_open_sessions() -> usize {
+    AUTHED_CONNS.lock().unwrap().len()
+}
+
 /// Whether an authorised remote control connection exists.
 #[cfg(target_os = "linux")]
 pub fn has_remote_connection() -> bool {
@@ -8032,16 +10174,14 @@ pub fn has_remote_connection() -> bool {
         .lock()
         .unwrap()
         .iter()
-        .any(|c| c.conn_type == AuthConnType::Remote)
+        .any(|c| c.conn_type.controls_screen())
 }
 
 /// Whether another device than `peer_id` has an authorised remote control connection.
 #[cfg(target_os = "linux")]
 fn other_controller_connected(conn_id: i32, peer_id: &str) -> bool {
     AUTHED_CONNS.lock().unwrap().iter().any(|c| {
-        c.conn_id != conn_id
-            && c.conn_type == AuthConnType::Remote
-            && c.session_key.peer_id != peer_id
+        c.conn_id != conn_id && c.conn_type.controls_screen() && c.session_key.peer_id != peer_id
     })
 }
 
@@ -8162,9 +10302,20 @@ pub fn notify_session_switch(wait_secs: u32) -> usize {
     let conns = AUTHED_CONNS.lock().unwrap();
     let mut told = 0;
     for c in conns.iter() {
+        // Ends with its session, and the page then asks for a new one.
+        if c.conn_type == AuthConnType::WebFiles {
+            continue;
+        }
         let mut s = QrdSessionSwitch::new();
         s.wait_secs = wait_secs;
-        match crate::qrd_handover::make_here(&c.session_key.peer_id) {
+        // A browser is told, but gets no hand-over ticket (doc 63 §3.6): with one, the page
+        // could come back as a native controller. It asks the server for a new ticket.
+        // 浏览器只收到通知，不发交接票据：拿到它就能换成不受限制的原生连接。网页会向服务器要新票。
+        let ticket = match c.conn_type {
+            AuthConnType::Web => Some(Vec::new()),
+            _ => crate::qrd_handover::make_here(&c.session_key.peer_id),
+        };
+        match ticket {
             Some(t) => s.handover = t.into(),
             None => log::warn!("session switch: no hand-over ticket for #{}", c.conn_id),
         }
@@ -8190,6 +10341,18 @@ pub struct AuthedConn {
     pub session_key: SessionKey,
     pub sender: mpsc::UnboundedSender<Data>,
     pub printer: bool,
+    /// See `Connection::qrd_verified_device`.
+    pub qrd_device: Option<Vec<u8>>,
+}
+
+impl AuthedConn {
+    /// Whether this is connection `id`, or another one of the same `device`. Two that are not known to be of
+    /// any device are not of the same one, whatever they say.
+    ///
+    /// 是否就是连接 `id`，或属于同一台 `device`。来源都未经验证的两条连接不算同一台，不管它们自称什么。
+    fn qrd_is_of(&self, id: i32, device: &Option<Vec<u8>>) -> bool {
+        self.conn_id == id || device.is_some() && self.qrd_device == *device
+    }
 }
 
 mod raii {
@@ -8223,6 +10386,7 @@ mod raii {
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
             lr: LoginRequest,
+            qrd_device: Option<Vec<u8>>,
         ) -> Self {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
@@ -8233,6 +10397,7 @@ mod raii {
                 session_key,
                 sender,
                 printer,
+                qrd_device,
             });
             Self::check_wake_lock();
             use std::sync::Once;
@@ -8240,7 +10405,7 @@ mod raii {
             _ONCE.call_once(|| {
                 shutdown_hooks::add_shutdown_hook(connection_shutdown_hook);
             });
-            if conn_type == AuthConnType::Remote || conn_type == AuthConnType::ViewCamera {
+            if conn_type.controls_screen() || conn_type == AuthConnType::ViewCamera {
                 video_service::VIDEO_QOS
                     .lock()
                     .unwrap()
@@ -8250,12 +10415,19 @@ mod raii {
         }
 
         fn check_wake_lock() {
-            let conn_count = AUTHED_CONNS.lock().unwrap().len();
+            // Files from a browser never come without a session that counts itself.
+            // 浏览器传文件时必有一个画面会话，由那个会话计入。
+            let conn_count = AUTHED_CONNS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.conn_type != AuthConnType::WebFiles)
+                .count();
             let remote_count = AUTHED_CONNS
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|c| c.conn_type == AuthConnType::Remote)
+                .filter(|c| c.conn_type.controls_screen())
                 .count();
             allow_err!(WAKELOCK_SENDER
                 .lock()
@@ -8373,7 +10545,7 @@ mod raii {
 
     impl Drop for AuthedConnID {
         fn drop(&mut self) {
-            if self.1 == AuthConnType::Remote || self.1 == AuthConnType::ViewCamera {
+            if self.1.controls_screen() || self.1 == AuthConnType::ViewCamera {
                 scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Remove(self.0));
                 video_service::VIDEO_QOS
                     .lock()
@@ -8388,10 +10560,10 @@ mod raii {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|c| c.conn_type == AuthConnType::Remote)
+                .filter(|c| c.conn_type.controls_screen())
                 .count();
             #[cfg(target_os = "macos")]
-            if self.1 == AuthConnType::Remote {
+            if self.1.controls_screen() {
                 crate::vdisplay::on_conn_closed(self.0, remote_count);
             }
             if remote_count == 0 {
@@ -8403,7 +10575,10 @@ mod raii {
                 #[cfg(target_os = "linux")]
                 scrap::wayland::pipewire::try_close_session();
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                display_service::restore_resolutions();
+                if super::qrd_display_restore::ends_control(self.1.controls_screen(), remote_count)
+                {
+                    display_service::restore_resolutions();
+                }
                 #[cfg(windows)]
                 let _ = virtual_display_manager::reset_all();
                 #[cfg(target_os = "linux")]
@@ -8466,7 +10641,7 @@ fn id_whitelist_allows(id_whitelist: &[String], my_id: &str) -> bool {
 // Drop `keys` whose last failure (`.0`, in minutes) is at least `window` old. A backwards
 // clock gives a negative age and keeps the entry, so it never widens access.
 fn decay_stale_failures(
-    failures: &mut HashMap<String, (i32, i32, i32)>,
+    failures: &mut HashMap<String, FailureEntry>,
     keys: &[String],
     now: i32,
     window: i32,
@@ -8483,7 +10658,7 @@ fn decay_stale_failures(
 
 // Unconditionally forget `keys`, unlike `update_failure`'s remove path which requires the
 // per-address entry to exist.
-fn clear_failures(failures: &mut HashMap<String, (i32, i32, i32)>, keys: &[String]) {
+fn clear_failures(failures: &mut HashMap<String, FailureEntry>, keys: &[String]) {
     for key in keys {
         failures.remove(key);
     }
@@ -8562,6 +10737,39 @@ mod qrd_root_tests {
 mod test {
     #[allow(unused)]
     use super::*;
+
+    /// A controller that claims another one's ID must not slow down that one's files.
+    #[test]
+    fn qrd_a_claimed_id_makes_no_group() {
+        let conn = |conn_id, device: Option<&[u8]>| AuthedConn {
+            conn_id,
+            conn_type: AuthConnType::Remote,
+            session_key: SessionKey {
+                peer_id: "the-same".to_owned(),
+                name: "the same".to_owned(),
+                session_id: 1,
+            },
+            sender: mpsc::unbounded_channel().0,
+            printer: false,
+            qrd_device: device.map(|d| d.to_vec()),
+        };
+        let conns = [
+            conn(1, Some(b"key a")),
+            conn(2, Some(b"key a")),
+            conn(3, Some(b"key b")),
+            conn(4, None),
+            conn(5, None),
+        ];
+        let of = |id: i32, device: Option<&[u8]>| -> Vec<i32> {
+            let device = device.map(|d| d.to_vec());
+            let all = conns.iter().filter(|c| c.qrd_is_of(id, &device));
+            all.map(|c| c.conn_id).collect()
+        };
+        assert_eq!(of(1, Some(b"key a")), [1, 2]);
+        assert_eq!(of(3, Some(b"key b")), [3]);
+        assert_eq!(of(4, None), [4]);
+        assert!(of(9, None).is_empty());
+    }
 
     /// #37: the same-account (password-free) decision at the login step.
     #[test]
@@ -8645,7 +10853,7 @@ mod test {
     fn test_decay_stale_failures() {
         let entry = |minute: i32| (minute, 1, 40);
         let keys = ["ip".to_string(), "p64".to_string(), "absent".to_string()];
-        let mut m: HashMap<String, (i32, i32, i32)> = HashMap::new();
+        let mut m: HashMap<String, FailureEntry> = HashMap::new();
         m.insert("ip".to_string(), entry(100));
         m.insert("p64".to_string(), entry(160));
         m.insert("untouched".to_string(), entry(100));
@@ -8673,7 +10881,7 @@ mod test {
     fn test_clear_failures_drops_shared_prefixes() {
         // On IPv6 a whitelisted peer usually has no entry of its own, while the shared
         // prefixes that block it do. Clearing must not depend on the per-address entry.
-        let mut m: HashMap<String, (i32, i32, i32)> = HashMap::new();
+        let mut m: HashMap<String, FailureEntry> = HashMap::new();
         m.insert("p64".to_string(), (100, 1, 55));
         m.insert("p56".to_string(), (100, 1, 75));
         m.insert("p48".to_string(), (100, 1, 95));
@@ -9039,6 +11247,225 @@ mod test {
         }
     }
 
+    /// Doc 63 §3.6: a browser session's messages are let in by name.
+    fn web_file(union: hbb_common::message_proto::qrd_web_file::Union) -> Message {
+        misc_msg(|m| {
+            m.set_qrd_web_file(QrdWebFile {
+                union: Some(union),
+                ..Default::default()
+            })
+        })
+    }
+
+    /// Doc 71 §6.5: files, and nothing else.
+    #[test]
+    fn qrd_session_scope_of_a_browsers_files() {
+        use hbb_common::message_proto::qrd_web_file::Union;
+        let ok = [
+            msg(|m| m.set_test_delay(TestDelay::new())),
+            misc_msg(|m| m.set_close_reason(String::new())),
+            web_file(Union::Offer(Default::default())),
+            web_file(Union::Data(Default::default())),
+            web_file(Union::Credit(Default::default())),
+            web_file(Union::Cancel(1)),
+            web_file(Union::List(Default::default())),
+            web_file(Union::Get(Default::default())),
+        ];
+        assert_scopes(AuthConnType::WebFiles, ok.into_iter().map(|m| (m, None)));
+        let refused = [
+            msg(|m| m.set_mouse_event(MouseEvent::new())),
+            msg(|m| m.set_key_event(KeyEvent::new())),
+            msg(|m| m.set_pointer_device_event(PointerDeviceEvent::new())),
+            msg(|m| m.set_clipboard(Clipboard::new())),
+            msg(|m| m.set_multi_clipboards(MultiClipboards::new())),
+            msg(|m| m.set_cliprdr(Cliprdr::new())),
+            msg(|m| m.set_file_action(FileAction::new())),
+            msg(|m| m.set_file_response(FileResponse::new())),
+            msg(|m| m.set_terminal_action(TerminalAction::new())),
+            msg(|m| m.set_screenshot_request(ScreenshotRequest::new())),
+            misc_msg(|m| m.set_qrd_web_lock(QrdWebLock::new())),
+            misc_msg(|m| m.set_qrd_held(QrdHeld::new())),
+            misc_msg(|m| m.set_refresh_video(true)),
+            misc_msg(|m| m.set_refresh_video_display(0)),
+            misc_msg(|m| m.set_video_received(true)),
+            misc_msg(|m| m.set_capture_displays(CaptureDisplays::new())),
+            misc_msg(|m| m.set_switch_display(SwitchDisplay::new())),
+            option_msg(|o| o.image_quality = ImageQuality::Low.into()),
+            option_msg(|o| o.disable_keyboard = BoolOption::Yes.into()),
+            web_file(Union::Ask(true)),
+            web_file(Union::OpenFolder(Default::default())),
+            web_file(Union::Grant(Default::default())),
+            web_file(Union::Answer(Default::default())),
+            web_file(Union::Done(Default::default())),
+            web_file(Union::Allowed(true)),
+            misc_msg(|m| m.set_qrd_web_file(QrdWebFile::new())),
+            Message::new(),
+        ];
+        for m in refused {
+            let t = AuthConnType::WebFiles;
+            let refused = Connection::authorized_message_scope_violation(t, &m);
+            assert!(refused.is_some(), "{m:?}");
+        }
+        let mut option = OptionMessage::new();
+        option.disable_audio = BoolOption::Yes.into();
+        let (kept, why) = Connection::scoped_login_option(AuthConnType::WebFiles, &option);
+        assert!(kept.is_none() && why.is_some());
+    }
+
+    #[test]
+    fn qrd_session_scope_of_a_browser() {
+        use hbb_common::message_proto::qrd_web_file::Union;
+        let clip = |f: ClipboardFormat| {
+            msg(move |m| {
+                m.set_clipboard(Clipboard {
+                    format: f.into(),
+                    ..Default::default()
+                })
+            })
+        };
+        let ok = [
+            msg(|m| m.set_mouse_event(MouseEvent::new())),
+            msg(|m| m.set_key_event(KeyEvent::new())),
+            msg(|m| m.set_test_delay(TestDelay::new())),
+            misc_msg(|m| m.set_qrd_held(QrdHeld::new())),
+            misc_msg(|m| m.set_qrd_web_lock(QrdWebLock::new())),
+            web_file(Union::Ask(true)),
+            web_file(Union::OpenFolder(Default::default())),
+            misc_msg(|m| m.set_close_reason(String::new())),
+            misc_msg(|m| m.set_refresh_video(true)),
+            misc_msg(|m| m.set_refresh_video_display(0)),
+            misc_msg(|m| m.set_video_received(true)),
+            misc_msg(|m| m.set_capture_displays(CaptureDisplays::new())),
+            misc_msg(|m| m.set_switch_display(SwitchDisplay::new())),
+            option_msg(|o| o.image_quality = ImageQuality::Low.into()),
+            option_msg(|o| o.disable_audio = BoolOption::Yes.into()),
+            clip(ClipboardFormat::Text),
+        ];
+        assert_scopes(AuthConnType::Web, ok.into_iter().map(|m| (m, None)));
+        let refused = [
+            msg(|m| m.set_file_action(FileAction::new())),
+            msg(|m| m.set_file_response(FileResponse::new())),
+            msg(|m| m.set_cliprdr(Cliprdr::new())),
+            msg(|m| m.set_terminal_action(TerminalAction::new())),
+            msg(|m| m.set_screenshot_request(ScreenshotRequest::new())),
+            msg(|m| m.set_voice_call_request(VoiceCallRequest::new())),
+            msg(|m| m.set_audio_frame(AudioFrame::new())),
+            msg(|m| m.set_switch_sides_response(SwitchSidesResponse::new())),
+            msg(|m| m.set_pointer_device_event(PointerDeviceEvent::new())),
+            misc_msg(|m| m.set_switch_sides_request(SwitchSidesRequest::new())),
+            misc_msg(|m| m.set_change_resolution(Resolution::new())),
+            misc_msg(|m| m.set_change_display_resolution(DisplayResolution::new())),
+            misc_msg(|m| m.set_restart_remote_device(true)),
+            misc_msg(|m| m.set_toggle_privacy_mode(TogglePrivacyMode::new())),
+            misc_msg(|m| m.set_toggle_virtual_display(ToggleVirtualDisplay::new())),
+            misc_msg(|m| m.set_elevation_request(ElevationRequest::new())),
+            misc_msg(|m| m.set_chat_message(ChatMessage::new())),
+            misc_msg(|m| m.set_audio_format(AudioFormat::new())),
+            misc_msg(|m| m.set_qrd_auth_restart(QrdAuthRestart::new())),
+            misc_msg(|m| m.set_qrd_ui_query(QrdUiQuery::new())),
+            misc_msg(|m| m.set_qrd_os_password(QrdOsPassword::new())),
+            misc_msg(|m| m.set_qrd_os_password_result(QrdOsPasswordResult::new())),
+            misc_msg(|m| {
+                m.set_switch_display(SwitchDisplay {
+                    width: 800,
+                    height: 600,
+                    ..Default::default()
+                })
+            }),
+            option_msg(|o| o.privacy_mode = BoolOption::Yes.into()),
+            option_msg(|o| o.block_input = BoolOption::Yes.into()),
+            option_msg(|o| o.lock_after_session_end = BoolOption::No.into()),
+            option_msg(|o| o.enable_file_transfer = BoolOption::Yes.into()),
+            option_msg(|o| o.qrd_agent = BoolOption::Yes.into()),
+            clip(ClipboardFormat::ImagePng),
+            clip(ClipboardFormat::Html),
+            // Those of the file connection, and our own.
+            web_file(Union::Offer(Default::default())),
+            web_file(Union::Data(Default::default())),
+            web_file(Union::Credit(Default::default())),
+            web_file(Union::Cancel(1)),
+            web_file(Union::List(Default::default())),
+            web_file(Union::Get(Default::default())),
+            web_file(Union::Grant(Default::default())),
+            web_file(Union::Allowed(true)),
+            misc_msg(|m| m.set_qrd_web_file(QrdWebFile::new())),
+            Message::new(),
+        ];
+        for m in refused {
+            assert!(
+                Connection::authorized_message_scope_violation(AuthConnType::Web, &m).is_some(),
+                "{m:?}"
+            );
+        }
+        assert!(AuthConnType::Web.controls_screen() && AuthConnType::Remote.controls_screen());
+        for t in [
+            AuthConnType::FileTransfer,
+            AuthConnType::PortForward,
+            AuthConnType::ViewCamera,
+            AuthConnType::Terminal,
+            AuthConnType::WebFiles,
+        ] {
+            assert!(!t.controls_screen());
+        }
+    }
+
+    #[test]
+    fn qrd_pause_not_while_recording_incoming_sessions() {
+        assert!(qrd_may_pause("") && qrd_may_pause("N"));
+        assert!(!qrd_may_pause("Y"));
+        // Turned on after the controller was told.
+        assert!(qrd_keeps_pictures(false, 0, "Y"));
+        assert!(!qrd_keeps_pictures(false, 0, "N") && !qrd_keeps_pictures(false, 0, ""));
+        assert!(!qrd_keeps_pictures(false, 1, "Y"), "another display");
+        assert!(!qrd_keeps_pictures(true, 0, "Y"), "a browser");
+    }
+
+    /// Doc 63 §6: the new messages have a name of their own in the logs, and reach nothing
+    /// but a remote control session.
+    #[test]
+    fn qrd_session_scope_covers_the_doc_63_messages() {
+        let all = || {
+            [
+                (
+                    misc_msg(|m| m.set_qrd_held(QrdHeld::new())),
+                    "misc.qrd_held",
+                ),
+                (
+                    misc_msg(|m| m.set_qrd_power_result(QrdPowerResult::new())),
+                    "misc.qrd_power_result",
+                ),
+                (
+                    misc_msg(|m| m.set_qrd_ui_query(QrdUiQuery::new())),
+                    "misc.qrd_ui_query",
+                ),
+                (
+                    misc_msg(|m| m.set_qrd_ui_tree(QrdUiTree::new())),
+                    "misc.qrd_ui_tree",
+                ),
+                (
+                    misc_msg(|m| m.set_qrd_os_password(QrdOsPassword::new())),
+                    "misc.qrd_os_password",
+                ),
+                (
+                    misc_msg(|m| m.set_qrd_os_password_result(QrdOsPasswordResult::new())),
+                    "misc.qrd_os_password_result",
+                ),
+            ]
+        };
+        for (m, name) in all() {
+            assert_eq!(Connection::message_family(&m), name);
+        }
+        for conn_type in [
+            AuthConnType::FileTransfer,
+            AuthConnType::Terminal,
+            AuthConnType::ViewCamera,
+            AuthConnType::PortForward,
+        ] {
+            assert_scopes(conn_type, all().map(|(m, name)| (m, Some(name))));
+        }
+        assert_scopes(AuthConnType::Remote, all().map(|(m, _)| (m, None)));
+    }
+
     #[test]
     fn session_scope_login_options_are_limited_to_authenticated_session_type() {
         let mut option = OptionMessage::new();
@@ -9144,6 +11571,251 @@ fn qrd_audit_unbound(err: &str) -> bool {
             .unwrap_or(false)
 }
 
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod qrd_input_done_tests {
+    use super::*;
+
+    /// Doc 70 item 1: the input thread was busy for too long after the look at the screen. (The other
+    /// case would type for real.)
+    #[test]
+    fn qrd_the_input_thread_does_not_type_a_password_late() {
+        let (tx_input, rx_input) = std_mpsc::channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("the computer runs for longer than that");
+        let typing = qrd_os_password::Typing {
+            password: qrd_os_password::Secret::new("not-a-real-password".to_owned()),
+            by_hand: true,
+        };
+        let step = WakeStep {
+            events: vec![MouseEvent::new()],
+            conn_id: -1,
+            username: String::new(),
+            argb: 0,
+            show_cursor: false,
+        };
+        tx_input.send(MessageInput::OsWake(step, long_ago)).ok();
+        tx_input
+            .send(MessageInput::OsPassword(typing, long_ago))
+            .ok();
+        drop(tx_input);
+        Connection::handle_input(rx_input, tx, -1, Hurry::default());
+        let (_, msg) = rx.try_recv().unwrap();
+        assert_eq!(
+            msg.misc().qrd_os_password_result().result.enum_value(),
+            Ok(qrd_os_password_result::Result::UNKNOWN)
+        );
+        assert!(msg.misc().qrd_os_password_result().by_hand);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// What still waits for the input thread when the session is ended here is not done. A password for
+    /// which it is too late shows it: without the end it is answered. (Anything else would be real input.)
+    ///
+    /// 本端结束会话时还在排队的输入不再执行。用一条已过时的密码来验证：会话没结束时它会得到回复。
+    #[test]
+    fn qrd_the_input_thread_drops_what_waits_when_the_session_was_ended() {
+        for ended in [false, true] {
+            let (tx_input, rx_input) = std_mpsc::channel();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let long_ago = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+            let typing = qrd_os_password::Typing {
+                password: qrd_os_password::Secret::new("not-a-real-password".to_owned()),
+                by_hand: true,
+            };
+            let input = MessageInput::OsPassword(typing, long_ago);
+            tx_input.send(input).ok();
+            let (done, flushed) = tokio::sync::oneshot::channel();
+            tx_input.send(MessageInput::Flush(done)).ok();
+            drop(tx_input);
+            let over = Hurry::default();
+            if ended {
+                over.now();
+            }
+            Connection::handle_input(rx_input, tx, -1, over);
+            assert_eq!(rx.try_recv().is_err(), ended);
+            assert!(flushed.blocking_recv().is_ok());
+        }
+    }
+
+    /// From the message to what is carried out, through the real input thread and the real key input.
+    /// The main thread and the locking are stand-ins. `press` is what a Linux host makes of any press.
+    ///
+    /// 从消息一直走到执行：输入线程和按键处理都是真的，主线程和锁屏是替身。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn qrd_a_command_is_carried_out_once_however_it_is_sent() {
+        use crate::server::input_service::qrd_stand_in::*;
+
+        // (down, press) of each message.
+        const WAYS: [(&str, &[(bool, bool)]); 4] = [
+            ("down", &[(true, false)]),
+            ("press", &[(false, true)]),
+            ("down and press", &[(true, true)]),
+            ("down, then up", &[(true, false), (false, false)]),
+        ];
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Ended {
+            No,
+            BeforeTheInputThread,
+            BeforeTheMainThread,
+        }
+        for k in [ControlKey::CtrlAltDel, ControlKey::LockScreen] {
+            for (way, messages) in WAYS {
+                for ended in [
+                    Ended::No,
+                    Ended::BeforeTheInputThread,
+                    Ended::BeforeTheMainThread,
+                ] {
+                    let (tx_input, rx_input) = std_mpsc::channel();
+                    let (tx, _rx) = mpsc::unbounded_channel();
+                    let mut guard = crate::qrd_held::HeldGuard::new(-1, true);
+                    for (down, press) in messages {
+                        let mut msg = KeyEvent {
+                            down: *down,
+                            mode: KeyboardMode::Legacy.into(),
+                            ..Default::default()
+                        };
+                        msg.set_control_key(k);
+                        guard.on_key(&msg, *press);
+                        tx_input
+                            .send(MessageInput::Key(InputKey::new(msg, *press)))
+                            .unwrap();
+                    }
+                    // What the end of the session lets go of.
+                    for input in guard.drain() {
+                        tx_input.send(MessageInput::Release(input)).unwrap();
+                    }
+                    drop(tx_input);
+                    let over = Hurry::default();
+                    if ended == Ended::BeforeTheInputThread {
+                        over.now();
+                    }
+                    keep_for_main_thread();
+                    Connection::handle_input(rx_input, tx, -1, over.clone());
+                    let kept = kept_for_main_thread();
+                    assert!(carried_out().is_empty());
+                    if ended == Ended::BeforeTheMainThread {
+                        over.now();
+                    }
+                    kept.into_iter().for_each(|work| work());
+                    let expected = if ended == Ended::No { vec![k] } else { vec![] };
+                    assert_eq!(carried_out(), expected, "{k:?}, {way}, ended: {ended:?}");
+                }
+            }
+        }
+    }
+
+    /// "Lock after the session" and the lock button of a web page: once, by the stand-in.
+    #[tokio::test]
+    async fn qrd_the_lock_at_the_end_is_counted_in_tests() {
+        use crate::server::input_service::qrd_stand_in::carried_out;
+
+        // Its input thread is gone: that must not keep it from locking.
+        let (tx_input, _) = std_mpsc::channel();
+        Connection::qrd_lock_after_input(&tx_input).await;
+        assert_eq!(carried_out(), vec![ControlKey::LockScreen]);
+    }
+
+    #[test]
+    fn qrd_only_letting_go_follows_the_end() {
+        let mouse = |mask| {
+            MessageInput::Mouse(InputMouse {
+                msg: MouseEvent {
+                    mask,
+                    ..Default::default()
+                },
+                conn_id: -1,
+                username: String::new(),
+                argb: 0,
+                simulate: true,
+                show_cursor: false,
+                received: Instant::now(),
+                clipboard: 0,
+            })
+        };
+        let left = 1 << 3;
+        assert!(mouse(left | MOUSE_TYPE_UP).may_follow_the_end());
+        for mask in [
+            0,
+            left,
+            left | MOUSE_TYPE_DOWN,
+            crate::input::MOUSE_TYPE_WHEEL,
+        ] {
+            assert!(!mouse(mask).may_follow_the_end(), "{mask}");
+        }
+        let key = |union, down, press| {
+            let msg = KeyEvent {
+                down,
+                union: Some(union),
+                ..Default::default()
+            };
+            MessageInput::Key(InputKey {
+                msg,
+                press,
+                received: Instant::now(),
+                clipboard: 0,
+            })
+        };
+        let a = || key_event::Union::Chr('a' as u32);
+        assert!(key(a(), false, false).may_follow_the_end());
+        assert!(!key(a(), true, false).may_follow_the_end());
+        assert!(!key(a(), false, true).may_follow_the_end());
+        // Doc 89a T3: Ctrl+Alt+Del and the lock screen are commands; neither half is done any more.
+        for k in [ControlKey::CtrlAltDel, ControlKey::LockScreen] {
+            for (down, press) in [(true, false), (false, false), (true, true), (false, true)] {
+                let input = key(key_event::Union::ControlKey(k.into()), down, press);
+                assert!(!input.may_follow_the_end(), "{k:?} {down} {press}");
+            }
+        }
+        let shift = key_event::Union::ControlKey(ControlKey::Shift.into());
+        assert!(key(shift, false, false).may_follow_the_end());
+        // Text is typed whatever `down` says.
+        let text = key_event::Union::Seq("a".to_owned());
+        assert!(!key(text, false, false).may_follow_the_end());
+        assert!(!key(key_event::Union::Unicode(97), false, false).may_follow_the_end());
+        assert!(!MessageInput::BlockOn.may_follow_the_end());
+        assert!(MessageInput::BlockOff.may_follow_the_end());
+    }
+
+    /// The lock screen comes after what was let go of, or after `limit`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qrd_the_lock_waits_for_the_input_thread_but_not_for_long() {
+        let (tx_input, rx_input) = std_mpsc::channel();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let thread = std::thread::spawn(move || {
+            Connection::handle_input(rx_input, tx, -1, Hurry::default())
+        });
+        assert!(Connection::qrd_input_done(&tx_input, Duration::from_secs(5)).await);
+        drop(tx_input);
+        thread.join().unwrap();
+
+        // Busy, then gone.
+        let (tx_input, rx_input) = std_mpsc::channel();
+        let limit = Duration::from_millis(50);
+        assert!(!Connection::qrd_input_done(&tx_input, limit).await);
+        drop(rx_input);
+        assert!(!Connection::qrd_input_done(&tx_input, Duration::from_secs(5)).await);
+    }
+}
+
+#[cfg(test)]
+mod qrd_send_tests {
+    /// A send that goes past `qrd_send` stops the timing of held keys while it is stuck (doc 63
+    /// item 2). Looks at the source, for some of it is only compiled on Windows.
+    #[test]
+    fn qrd_the_session_loop_sends_through_one_place() {
+        let source = include_str!("connection.rs");
+        for call in [".send(", ".send_raw(", ".send_bytes("] {
+            for from in ["conn.stream", "self.stream"] {
+                let direct = [from, call].concat();
+                assert!(!source.contains(&direct), "{direct}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod qrd_audit_unbound_tests {
     use super::qrd_audit_unbound;
@@ -9155,5 +11827,289 @@ mod qrd_audit_unbound_tests {
         assert!(!qrd_audit_unbound(r#"status 400: {"error":"unbound"}"#));
         assert!(!qrd_audit_unbound("status 403: <html>unbound</html>"));
         assert!(!qrd_audit_unbound(r#"server error: unbound"#));
+    }
+}
+
+#[cfg(test)]
+mod qrd_stops_tests {
+    use super::QrdStops;
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn qrd_stop_sharing_ends_those_who_were_there_and_nobody_else() {
+        let stops = QrdStops::new();
+        let old = [stops.next(1500), stops.next(1501)];
+        assert_eq!(old, [1501, 1502]);
+        assert!(!stops.ended(old[1]));
+        stops.stop();
+        assert!(old.iter().all(|id| stops.ended(*id)));
+        // Also on a second server that counts from a lower number.
+        let new = [stops.next(1502), stops.next(1001)];
+        assert_eq!(new, [1503, 1504]);
+        assert!(new.iter().all(|id| !stops.ended(*id)));
+    }
+
+    #[test]
+    fn qrd_nobody_is_ended_before_the_first_stop() {
+        let stops = QrdStops::new();
+        assert!(!stops.ended(1) && !stops.ended(stops.next(0)));
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod qrd_last_words_tests {
+    use super::*;
+    use hbb_common::{tokio::net::TcpListener, Stream};
+
+    async fn streams() -> (Stream, Stream) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (c, s) = tokio::join!(tokio::net::TcpStream::connect(addr), l.accept());
+        (
+            Stream::from(s.unwrap().0, addr),
+            Stream::from(c.unwrap(), addr),
+        )
+    }
+
+    fn input() -> Message {
+        let mut msg = Message::new();
+        msg.set_mouse_event(MouseEvent::new());
+        msg
+    }
+
+    const LOGGED_IN: i32 = -70_010;
+    static MESSAGES: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+    /// The connection with this number starts as if its controller had logged in.
+    pub(super) fn is_logged_in(id: i32) -> bool {
+        id == LOGGED_IN
+    }
+
+    /// Everything a controller asks for passes `on_message`, which notes it here.
+    pub(super) fn note_message(id: i32) {
+        MESSAGES.lock().unwrap().push(id);
+    }
+
+    fn messages(id: i32) -> usize {
+        MESSAGES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|i| **i == id)
+            .count()
+    }
+
+    /// The connection is gone when its last words begin; what the controller sends meanwhile is
+    /// read by nobody who could act on it, and the reason arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qrd_a_stopped_connection_is_gone_before_its_last_words() {
+        let _sessions = crate::qrd_web_host::tests::SESSIONS.read().await;
+        // Ended by "stop sharing" from the start, as every number given out before it is.
+        let id = QRD_STOPS.up_to.load(Ordering::SeqCst);
+        assert!(qrd_ended_here(id));
+        let (host, mut controller) = streams().await;
+        for _ in 0..200 {
+            controller.send(&input()).await.unwrap();
+        }
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let run = Connection::run(addr, host, id, Default::default(), Default::default());
+        let rest = time::timeout(Duration::from_secs(20), run).await.unwrap();
+        let rest = rest.expect("there is something to say");
+        assert!(!Connection::alive_conns().contains(&id));
+        assert!(!rest.authorized);
+        let rest = tokio::spawn(rest.finish_within(Duration::from_secs(60)));
+        let mut why = String::new();
+        while let Some(Ok(b)) = controller.next().await {
+            let msg = Message::parse_from_bytes(&b).unwrap();
+            if msg.misc().has_close_reason() {
+                why = msg.misc().close_reason().to_owned();
+                break;
+            }
+            controller.send(&input()).await.ok();
+        }
+        assert_eq!(why, crate::common::QRD_CLOSE_STOPPED_LOCALLY);
+        // It is over when the controller has gone, not when the time is.
+        drop(controller);
+        let rest = time::timeout(Duration::from_secs(10), rest).await;
+        rest.expect("it waited").unwrap();
+    }
+
+    /// Nobody is left to tell anything.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qrd_no_last_words_for_a_controller_that_left() {
+        let _sessions = crate::qrd_web_host::tests::SESSIONS.read().await;
+        let (host, mut controller) = streams().await;
+        let mut misc = Misc::new();
+        misc.set_close_reason("bye".to_owned());
+        let mut bye = Message::new();
+        bye.set_misc(misc);
+        controller.send(&bye).await.unwrap();
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let id = i32::MAX - 1;
+        let run = Connection::run(addr, host, id, Default::default(), Default::default());
+        let rest = time::timeout(Duration::from_secs(20), run).await.unwrap();
+        assert!(rest.is_none());
+        assert_eq!(messages(id), 1);
+    }
+
+    /// Of a controller that had logged in, nothing is acted on any more either: no input, no
+    /// clipboard, no files.
+    ///
+    /// 已登录的控制端也一样，收尾期间的键鼠、剪贴板、文件一条都不执行。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qrd_nothing_is_acted_on_during_last_words() {
+        let _sessions = crate::qrd_web_host::tests::SESSIONS.read().await;
+        assert!(qrd_ended_here(LOGGED_IN));
+        let (host, mut controller) = streams().await;
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let run = Connection::run(
+            addr,
+            host,
+            LOGGED_IN,
+            Default::default(),
+            Default::default(),
+        );
+        let rest = time::timeout(Duration::from_secs(20), run).await.unwrap();
+        let rest = rest.expect("there is something to say");
+        assert!(rest.authorized);
+        assert!(!Connection::alive_conns().contains(&LOGGED_IN));
+        let rest = tokio::spawn(rest.finish());
+
+        let with = |set: fn(&mut Message)| {
+            let mut msg = Message::new();
+            set(&mut msg);
+            msg
+        };
+        let all = [
+            input(),
+            with(|m| m.set_key_event(KeyEvent::new())),
+            with(|m| m.set_pointer_device_event(PointerDeviceEvent::new())),
+            with(|m| m.set_clipboard(Clipboard::new())),
+            with(|m| m.set_multi_clipboards(MultiClipboards::new())),
+            with(|m| m.set_cliprdr(Cliprdr::new())),
+            with(|m| m.set_file_action(FileAction::new())),
+            with(|m| m.set_file_response(FileResponse::new())),
+        ];
+        for _ in 0..20 {
+            for msg in &all {
+                controller.send(msg).await.unwrap();
+            }
+        }
+        time::sleep(Duration::from_millis(300)).await;
+        assert!(!rest.is_finished(), "it must still be reading");
+        drop(controller);
+        time::timeout(Duration::from_secs(5), rest)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(messages(LOGGED_IN), 0);
+    }
+
+    #[test]
+    fn qrd_only_so_many_may_wait() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let slots = Slots::new(5, 2);
+        // One source gets its share, and leaves the rest to others.
+        let a = slots.take(ip("192.0.2.1"));
+        let b = slots.take(ip("::ffff:192.0.2.1"));
+        assert!(a.is_some() && b.is_some());
+        assert!(slots.take(ip("192.0.2.1")).is_none());
+        // A /64 is one source.
+        let c = slots.take(ip("2001:db8:0:1::1"));
+        let d = slots.take(ip("2001:db8:0:1:ffff::2"));
+        assert!(c.is_some() && d.is_some());
+        assert!(slots.take(ip("2001:db8:0:1::3")).is_none());
+        let e = slots.take(ip("2001:db8:0:2::1"));
+        assert!(e.is_some());
+        // All are taken.
+        assert!(slots.take(ip("192.0.2.2")).is_none());
+        drop(a);
+        let again = slots.take(ip("192.0.2.1"));
+        assert!(again.is_some());
+        assert!(slots.take(ip("192.0.2.1")).is_none());
+        drop((again, b, c, d, e));
+        assert!(slots.taken().is_empty());
+    }
+
+    /// The place is given back however the wait ends.
+    #[tokio::test]
+    async fn qrd_a_place_is_free_again_after_a_cancel_or_a_panic() {
+        static SLOTS: Slots = Slots::new(1, 1);
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let wait = tokio::spawn(async move {
+            let _slot = SLOTS.take(ip).unwrap();
+            std::future::pending::<()>().await;
+        });
+        while SLOTS.taken().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        wait.abort();
+        assert!(wait.await.unwrap_err().is_cancelled());
+        assert!(SLOTS.taken().is_empty());
+        let panics = tokio::spawn(async move {
+            let _slot = SLOTS.take(ip).unwrap();
+            panic!("on purpose");
+        });
+        assert!(panics.await.unwrap_err().is_panic());
+        assert!(SLOTS.taken().is_empty());
+    }
+
+    /// A connection that never logged in gets two seconds at most, whatever it does.
+    #[tokio::test]
+    async fn qrd_without_a_login_it_is_short() {
+        // It counts among those that are waited for.
+        let _sessions = crate::qrd_web_host::tests::SESSIONS.read().await;
+        let (stream, _controller) = streams().await;
+        let start = Instant::now();
+        let rest = LastWords {
+            stream,
+            tunnel_rest: None,
+            #[cfg(target_os = "macos")]
+            reason: None,
+            authorized: false,
+            ip: "192.0.2.1".parse().unwrap(),
+            _waiting: Waiting::new(),
+        };
+        // And a second more, see `Stream::last_words`.
+        rest.finish_within(LastWords::limit(false)).await;
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert_eq!(LastWords::limit(false), Duration::from_secs(1));
+        assert_eq!(LastWords::limit(true), Duration::from_secs(4));
+    }
+}
+
+#[cfg(test)]
+mod qrd_drop_request_tests {
+    use super::*;
+
+    /// Doc 89e §2.2, review S11: from the login to the process that reads and writes.
+    #[test]
+    fn qrd_the_login_of_dropped_files_asks_for_downloads_and_replaces_nothing() {
+        let login = |downloads: bool| -> ReadDirRequest {
+            FileTransfer {
+                dir: "/x".to_owned(),
+                qrd_downloads: downloads,
+                ..Default::default()
+            }
+            .into()
+        };
+        for downloads in [false, true] {
+            let ipc::FS::ReadDir {
+                dir, qrd_downloads, ..
+            } = login(downloads).into()
+            else {
+                panic!("not a folder request")
+            };
+            assert_eq!((&*dir, qrd_downloads), ("/x", downloads));
+        }
+        let (window, drop) = (login(false), login(true));
+        assert_eq!(drop_owner(Some(&window), "1", 2, 3), "");
+        assert_eq!(drop_owner(None, "1", 2, 3), "");
+        let owner = drop_owner(Some(&drop), "1", 2, 3);
+        assert_eq!(owner.len(), 32);
+        assert_eq!(drop_owner(Some(&drop), "1", 2, 3), owner);
+        for (id, session, job) in [("2", 2, 3), ("1", 3, 3), ("1", 2, 4), ("1\n2", 3, 3)] {
+            assert_ne!(drop_owner(Some(&drop), id, session, job), owner);
+        }
     }
 }

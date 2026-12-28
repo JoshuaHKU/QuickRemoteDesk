@@ -9,6 +9,26 @@ use tokio::net::{lookup_host, ToSocketAddrs, UdpSocket};
 use tokio_socks::{udp::Socks5UdpFramed, IntoTargetAddr, TargetAddr, ToProxyAddrs};
 use tokio_util::{codec::BytesCodec, udp::UdpFramed};
 
+/// Whether an error from receiving is about a single datagram, and the socket is as good as before.
+///
+/// On Windows an earlier datagram that was refused, or that ran out of hops, makes a later receive
+/// fail (WSAECONNRESET 10054, WSAENETRESET 10052), even on a socket that is not connected; so does
+/// one that is longer than the buffer (WSAEMSGSIZE 10040). Elsewhere only a connected socket
+/// reports a refusal. This is left switched on (`SIO_UDP_CONNRESET`): it is also the quickest sign
+/// that nobody listens at the other end.
+///
+/// 接收时的错误是否只关系到某一个数据报，套接字本身没有问题。Windows 上，先前发出的数据报被拒绝或跳数用尽，
+/// 会让后面的接收报错（10054、10052），没有 connect 的套接字也一样；数据报比缓冲区长时报 10040。别的系统只有
+/// connect 过的套接字才报告被拒绝。不关闭这个行为（`SIO_UDP_CONNRESET`）：它也是发现对端无人监听的最快途径。
+pub fn is_about_one_datagram(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, ConnectionReset};
+    matches!(e.kind(), ConnectionReset | ConnectionRefused)
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(10040 | 10052)))
+}
+
+/// After such an error: not in a tight loop, should it repeat at once.
+const ERROR_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+
 pub enum FramedSocket {
     Direct(UdpFramed<BytesCodec>),
     ProxySocks(Socks5UdpFramed),
@@ -139,12 +159,19 @@ impl FramedSocket {
     #[inline]
     pub async fn next(&mut self) -> Option<ResultType<(BytesMut, TargetAddr<'static>)>> {
         match self {
-            Self::Direct(f) => match f.next().await {
-                Some(Ok((data, addr))) => {
-                    Some(Ok((data, addr.into_target_addr().ok()?.to_owned())))
-                }
-                Some(Err(e)) => Some(Err(anyhow!(e))),
-                None => None,
+            Self::Direct(f) => loop {
+                break match f.next().await {
+                    Some(Ok((data, addr))) => {
+                        Some(Ok((data, addr.into_target_addr().ok()?.to_owned())))
+                    }
+                    Some(Err(e)) if is_about_one_datagram(&e) => {
+                        log::debug!("udp: {e}");
+                        tokio::time::sleep(ERROR_PAUSE).await;
+                        continue;
+                    }
+                    Some(Err(e)) => Some(Err(anyhow!(e))),
+                    None => None,
+                };
             },
             Self::ProxySocks(f) => match f.next().await {
                 Some(Ok((data, _))) => Some(Ok((data.data, data.dst_addr))),
@@ -197,5 +224,84 @@ mod tests {
         let got =
             tokio::time::timeout(std::time::Duration::from_secs(2), peer.recv_from(&mut buf)).await;
         assert!(matches!(got, Ok(Ok(_))));
+    }
+
+    /// An address where nobody listens.
+    async fn nobody() -> SocketAddr {
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        s.local_addr().unwrap()
+    }
+
+    /// Being refused once, as when the server restarts, is no reason to start all over. Connected,
+    /// so that every system reports it.
+    #[tokio::test]
+    async fn a_refusal_does_not_end_receiving() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for connected in [true, false] {
+            let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (at, to) = (s.local_addr().unwrap(), nobody().await);
+            if connected {
+                s.connect(to).await.unwrap();
+                s.send(b"x").await.unwrap();
+            } else {
+                s.send_to(b"x", to).await.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let mut s = FramedSocket::Direct(UdpFramed::new(s, BytesCodec::new()));
+            // The refusal is there already; nothing else is.
+            assert!(s.next_timeout(200).await.is_none(), "connected {connected}");
+            if let FramedSocket::Direct(f) = &s {
+                f.get_ref()
+                    .connect(peer.local_addr().unwrap())
+                    .await
+                    .unwrap();
+            }
+            peer.send_to(b"y", at).await.unwrap();
+            let got = s.next_timeout(2_000).await.unwrap().unwrap();
+            assert_eq!(&got.0[..], b"y");
+        }
+    }
+
+    /// What Windows really reports, which the code above is made for.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn qrd_windows_reports_errors_about_single_datagrams() {
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 16];
+        let wait = std::time::Duration::from_secs(5);
+        s.send_to(b"x", nobody().await).await.unwrap();
+        let got = tokio::time::timeout(wait, s.recv_from(&mut buf)).await;
+        let e = got.expect("nothing reported").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(10054));
+        assert!(is_about_one_datagram(&e));
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = s.local_addr().unwrap();
+        peer.send_to(&[1; 100], at).await.unwrap();
+        let got = tokio::time::timeout(wait, s.recv_from(&mut buf)).await;
+        let e = got.expect("nothing reported").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(10040));
+        assert!(is_about_one_datagram(&e));
+        // The socket goes on, and is woken up.
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            peer.send_to(b"y", at).await.unwrap();
+        });
+        let got = tokio::time::timeout(wait, s.recv_from(&mut buf)).await;
+        assert_eq!(got.expect("not woken up").unwrap().0, 1);
+    }
+
+    /// Injected, so that it runs everywhere.
+    #[test]
+    fn errors_about_one_datagram_are_told_apart() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_about_one_datagram(&ErrorKind::ConnectionReset.into()));
+        assert!(is_about_one_datagram(&ErrorKind::ConnectionRefused.into()));
+        assert!(!is_about_one_datagram(&ErrorKind::NotConnected.into()));
+        for code in [10040, 10052] {
+            assert_eq!(
+                is_about_one_datagram(&Error::from_raw_os_error(code)),
+                cfg!(windows)
+            );
+        }
     }
 }

@@ -3149,6 +3149,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e9e1dcb320d6839f6edb64f7a4a59d39b30480d4d1765b56873f7c858538a5fe"
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "qrdeskserver"
 version = "1.0.0"
 dependencies = [
@@ -3180,6 +3186,7 @@ dependencies = [
  "minreq",
  "once_cell",
  "ping",
+ "qrcodegen",
  "rcgen",
  "regex",
  "reqwest",

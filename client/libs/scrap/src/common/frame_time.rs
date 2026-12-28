@@ -1,7 +1,7 @@
-//! When the system delivered a frame (doc 38 A.3.2). Pure parts, kept apart from the
-//! platform code so that they can be tested anywhere.
+//! When the system delivered a frame (doc 38 A.3.2), and whether it is whole. Pure parts, kept
+//! apart from the platform code so that they can be tested anywhere.
 //!
-//! 系统交付一帧的时刻。这里只有纯计算，与平台代码分开，任何平台上都能测试。
+//! 系统交付一帧的时刻，以及这一帧是否完整。这里只有纯计算，与平台代码分开，任何平台上都能测试。
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -44,9 +44,24 @@ pub fn qpc_age(then: i64, now: i64, freq: i64) -> Option<Duration> {
     ))
 }
 
+/// Whether lines `pitch` bytes apart hold a picture of `width` x `height` in BGRA.
+pub fn holds(pitch: i32, width: usize, height: usize) -> bool {
+    let line = pitch.max(0) as usize;
+    width > 0 && height > 0 && width.checked_mul(4).is_some_and(|w| w <= line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qrd_a_line_holds_the_picture() {
+        assert!(holds(16, 4, 2) && holds(24, 4, 2));
+        for (pitch, w, h) in [(15, 4, 2), (0, 4, 2), (-16, 4, 2), (16, 0, 2), (16, 4, 0)] {
+            assert!(!holds(pitch, w, h), "{} {} {}", pitch, w, h);
+        }
+        assert!(!holds(16, usize::MAX, 1));
+    }
 
     #[test]
     fn qrd_arrival_ring() {

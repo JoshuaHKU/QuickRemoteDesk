@@ -63,6 +63,10 @@ message PortForward {
 message FileTransfer {
   string dir = 1;
   bool show_hidden = 2;
+  // Doc 89e §2.2: list the Downloads folder of the user instead of `dir`, which is empty
+  // then: an older host lists the home directory.
+  // 列出该用户的“下载”文件夹，此时 dir 为空；旧被控端会列出主目录。
+  bool qrd_downloads = 3;
 }
 
 message ViewCamera {}
@@ -83,6 +87,17 @@ message LoginRequest {
     PortForward port_forward = 8;
     ViewCamera view_camera = 15;
     Terminal terminal = 16;
+    // QRDesk doc 63 item 13: this login only asks about, restarts or shuts down
+    // the device. A version that does not know the field sees an ordinary
+    // remote-control login, so the controller must check the peer's version
+    // first and hang up if it is sent a screen.
+    // 只为查询、重启或关机而登录。不认识此字段的旧版本会当成普通远程控制，所以控制端
+    // 必须先查对方版本；若仍收到画面信息，要立即挂断。
+    QrdPower qrd_power = 1008;
+    // Doc 71 §6.5: the file connection of a browser session. Only for a login that
+    // also carries a ticket (qrd_web_sig); refused from anybody else.
+    // 浏览器会话的文件连接。只接受同时带票据（qrd_web_sig）的登录，其他一律拒绝。
+    QrdWebFiles qrd_web_files = 1020;
   }
   bool video_ack_required = 9;
   uint64 session_id = 10;
@@ -116,7 +131,165 @@ message LoginRequest {
   bytes qrd_handover = 1005;
   // QRDesk doc 53: what this controller supports; bit 0 = a session the
   // host's broker moves to another GUI session (Misc.qrd_session_resumed).
+  // Doc 63: bit 1 = reports held keys and buttons (Misc.qrd_held); bit 2 =
+  // file clipboard on macOS / Linux.
+  // Bit 3 = knows how a tunnel says that it ends (Stream::queue_end).
+  // 第 3 位 = 认识隧道正常结束的标记（Stream::queue_end）。
   uint32 qrd_caps = 1006;
+  // QRDesk doc 63 §3.6: the page's signature for a browser session, 64 bytes,
+  // by the page key named in PunchHole.qrd_web_ticket (qrd_web_ticket.rs).
+  // 浏览器会话的页面签名，用票据里那把页面公钥核对。
+  bytes qrd_web_sig = 1007;
+}
+
+// QRDesk doc 63 item 13. One request to a device of the same account.
+// Defined ahead of use; both ends sign, the signed texts come with the feature.
+//
+// 向同账号设备发出的一次电源请求。先定义，签名内容随功能一起定。
+message QrdPower {
+  enum Action {
+    Query = 0;     // only report the state shown in the confirmation
+    Restart = 1;
+    Shutdown = 2;
+    Cancel = 3;    // stop the countdown started by the same request_id
+  }
+  Action action = 1;
+  // 16 random bytes; the host runs one ID once within 10 minutes.
+  bytes request_id = 2;
+  // When the controller made the request, seconds since the epoch.
+  int64 time = 3;
+  // Ed25519 by the controller's device key.
+  bytes sig = 4;
+  // For a FileVault Mac that should come back by itself (existing safe restart).
+  // A login name and password: send them only after an Info answer that carries
+  // the host's valid signature, and only while the session encryption is v2.
+  // Never in the first login request: at that point the other end has proved
+  // nothing, and an older version would take it for an ordinary login.
+  // 含登录名和密码：只有先收到带对方有效签名的 Info 答复，并且会话加密是 v2 时才能带上。
+  // 绝不能随第一个登录请求发出：那时对方还没有证明身份，旧版本还会当成普通登录。
+  QrdAuthRestart auth_restart = 5;
+  // Doc 72 §7.5: go on although somebody uses the computer; the user was asked again.
+  // 有人在用或有其他会话时仍然执行；控制端已再次问过用户。
+  bool force = 6;
+  // The boot_id the user was shown. Another one means that the computer was restarted since.
+  // 用户看到的那次开机的编号；与当前不同就不执行，因为电脑此后已经重启过。
+  // In Cancel: another boot means that it was carried out. Empty: not compared.
+  // 用于 Cancel 时：编号不同说明已经执行过。为空则不比较。
+  string expect_boot_id = 7;
+}
+
+// QRDesk doc 63 item 13, host -> controller (Misc.qrd_power_result).
+message QrdPowerResult {
+  enum Status {
+    Unknown = 0;
+    Info = 1;      // answer to Query
+    Accepted = 2;  // the countdown runs
+    Cancelled = 3; // cancelled, here or by the controller
+    Refused = 4;   // not allowed; see error
+    Failed = 5;    // allowed, but the system call failed; see error
+  }
+  bytes request_id = 1;
+  Status status = 2;
+  // A short code, not a text to show.
+  string error = 3;
+  uint32 countdown_secs = 4;
+  // Remote sessions open on the host.
+  uint32 sessions = 5;
+  // NotSet: the host cannot tell.
+  OptionMessage.BoolOption disk_encrypted = 6;
+  OptionMessage.BoolOption can_wake = 7;
+  // Changes with every boot, so the controller can tell "is back" from
+  // "has not gone down yet".
+  string boot_id = 8;
+  // Ed25519 by the host's device key, over every other field.
+  bytes sig = 9;
+  // Seconds since the last input at the computer; the largest value when the host cannot tell.
+  // 本机最近一次键鼠输入距今多少秒；取不到时为最大值，按“可能有人”处理。
+  uint32 local_idle_secs = 10;
+  // Whether somebody is logged in at the desktop. NotSet: the host cannot tell.
+  OptionMessage.BoolOption logged_in = 11;
+  // FileVault is on and the host can restart past its unlock screen (auth_restart).
+  bool safe_restart = 12;
+  // How long the computer has been running.
+  uint64 uptime_secs = 13;
+}
+
+// QRDesk doc 63 item 2, controller -> host (Misc.qrd_held): everything that is
+// down right now, about once a second while anything is. Empty: nothing is.
+// The host may only time keys out for a controller with qrd_caps bit 1.
+//
+// 控制端当前按着的全部按键，有键按着时约每秒一次；空表示全部松开。只有 qrd_caps 第 1 位
+// 置位的控制端才能启用超时松开。
+message QrdHeld {
+  // One per held key, as in the KeyEvent that pressed it. Only `union`
+  // (control_key or chr) and `mode` count; text (unicode, seq) is never held.
+  repeated KeyEvent keys = 1;
+  // Mouse buttons, the bits of MouseEvent.mask >> 3:
+  // 1 left, 2 right, 4 middle, 8 back, 16 forward.
+  uint32 buttons = 2;
+}
+
+// QRDesk doc 63 item 16, controller -> host (Misc.qrd_ui_query): list the
+// elements of the window in front.
+message QrdUiQuery {
+  // Chosen by the controller, repeated in the answer.
+  uint32 id = 1;
+  // 0: the host's own limit (500), which always applies.
+  uint32 max_elements = 2;
+}
+
+// QRDesk doc 70 §1, controller -> host (one that has `qrd_os_pw` in its
+// platform_additions): type this password of the operating system and Return.
+message QrdOsPassword {
+  string password = 1;
+  // A person clicked, now. Otherwise it goes only to a lock screen.
+  bool by_hand = 2;
+  // And confirmed it after "not locked", "login screen" or "unknown".
+  bool anyway = 3;
+}
+
+// One for every QrdOsPassword.
+message QrdOsPasswordResult {
+  enum Result {
+    UNSET = 0;
+    TYPED = 1;
+    NOT_LOCKED = 2;
+    LOGIN_SCREEN = 3;
+    SECURE_PROMPT = 4;
+    UNKNOWN = 5;
+    NOT_ALLOWED = 6;
+    BUSY = 7;
+  }
+  Result result = 1;
+  // Repeats the one of the request: one made by itself and a click may overlap.
+  bool by_hand = 2;
+}
+
+// QRDesk doc 63 item 16, host -> controller (Misc.qrd_ui_tree).
+message QrdUiTree {
+  uint32 id = 1;
+  // Parents come before their children.
+  repeated QrdUiElement elements = 2;
+  // Elements are missing: too many, too large or too slow.
+  bool truncated = 3;
+  // A short code if nothing could be read (e.g. an elevated window).
+  string error = 4;
+}
+
+message QrdUiElement {
+  string role = 1;
+  // As the application gives it: untrusted. Empty for a password field.
+  // 来自应用程序，不可信；密码框必须留空。
+  string name = 2;
+  // In the coordinates of MouseEvent.
+  sint32 x = 3;
+  sint32 y = 4;
+  int32 width = 5;
+  int32 height = 6;
+  // 1 + the index of the parent in QrdUiTree.elements; 0 = none.
+  uint32 parent = 7;
+  // A password field.
+  bool secure = 8;
 }
 
 // QRDesk extension (see LoginRequest.qrd_client_display).
@@ -448,6 +621,16 @@ message Hash {
   // H(handshake)) instead of sha256(h1 || challenge), binding it to this
   // connection's handshake.
   bool qrd_lan_bind = 1001;
+  // QRDesk doc 72 §7.4: what this device understands before a login; bit 0 = QrdPower.
+  // A controller must not send QrdPower without that bit: older versions take it for an
+  // ordinary login.
+  // 登录之前就要知道的能力；第 0 位 = 认识 QrdPower。没有这一位，控制端绝不能发 QrdPower：
+  // 旧版本会当成普通登录。
+  // Bit 1 = this device says when a tunnel ends properly (Stream::queue_end), if the
+  // controller knows that (LoginRequest.qrd_caps bit 3); without it a tunnel broke off.
+  // 第 1 位 = 控制端认识时（LoginRequest.qrd_caps 第 3 位），本机会说明隧道正常结束
+  // （Stream::queue_end）；没有说明就是中途断开。
+  uint32 qrd_caps = 1002;
 }
 
 enum ClipboardFormat {
@@ -492,6 +675,12 @@ message FileDirectory {
   int32 id = 1;
   string path = 2;
   repeated FileEntry entries = 3;
+  // This answers `FileTransfer.qrd_downloads`; without it the host is an older one.
+  // 这是对 FileTransfer.qrd_downloads 的回答；没有它，对方就是旧版。
+  bool qrd_downloads = 4;
+  // Why that folder could not be read; `entries` is empty then.
+  // 那个文件夹为什么读不了；此时 entries 为空。
+  string qrd_error = 5;
 }
 
 message ReadDir {
@@ -547,7 +736,17 @@ message FileResponse {
     FileTransferDone done = 4;
     FileTransferDigest digest = 5;
     ReadEmptyDirsResponse empty_dirs = 6;
+    FileRenamed qrd_renamed = 7;
   }
+}
+
+// Doc 89e §2.2: only for dropped files, before the "done" of the job. The name of the file was
+// taken, so the host has given it another one.
+message FileRenamed {
+  int32 id = 1;
+  sint32 file_num = 2;
+  // As in the list of files; for a job of one file without a name there, the name of the file.
+  string name = 3;
 }
 
 message FileTransferDigest {
@@ -1008,7 +1207,140 @@ message Misc {
     QrdSessionResumed qrd_session_resumed = 1008;
     // QRDesk doc 58: open the host's connection window where the controller looks.
     bool qrd_show_cm = 1009;
+    // QRDesk doc 63 §6. New entries here also go into message_family() and the
+    // session scope tests of server/connection.rs.
+    QrdHeld qrd_held = 1010;
+    QrdPowerResult qrd_power_result = 1011;
+    QrdUiQuery qrd_ui_query = 1012;
+    QrdUiTree qrd_ui_tree = 1013;
+    // QRDesk doc 70 §1: the host types the password itself, and only where it belongs.
+    QrdOsPassword qrd_os_password = 1014;
+    QrdOsPasswordResult qrd_os_password_result = 1015;
+    // QRDesk doc 71 §6.5 and §3.2, browser sessions only. The host's handlers must check
+    // the kind of session themselves: a native session may send any Misc.
+    // 只用于浏览器会话。原生会话可以发任何 Misc，所以被控端的处理函数要自己核对会话类型。
+    QrdWebFile qrd_web_file = 1020;
+    QrdWebLock qrd_web_lock = 1021;
   }
+}
+
+// QRDesk doc 71 §3.2: "lock, then disconnect" from a browser. The page sends ASK; the
+// host locks, looks whether it really is locked, and answers with one of the others.
+//
+// 浏览器的“断开并锁屏”。网页发 ASK；被控端锁屏并查到结果后，用其余各值之一回答。
+message QrdWebLock {
+  enum State {
+    ASK = 0;
+    LOCKED = 1;
+    NOT_LOCKED = 2;
+    UNKNOWN = 3;  // the host cannot tell; never show this as locked
+    DENIED = 4;
+  }
+  State state = 1;
+}
+
+// QRDesk doc 71 §6.5: LoginRequest of a file connection.
+message QrdWebFiles {
+  // From QrdWebFileGrant: 60 seconds, once.
+  bytes token = 1;
+}
+
+// QRDesk doc 71 §6.5: files between a browser and one fixed folder on the host. There is
+// no path in here on purpose, only a name when sending to the host and a key from the last
+// list when taking from it. `error` is always a short code, empty when all is well.
+//
+// 浏览器与被控端固定文件夹之间传文件。故意没有路径字段：发往被控端时只有文件名，取回时只有
+// 上次列表里的编号。`error` 一律是短代码，没有问题时为空。
+message QrdWebFile {
+  oneof union {
+    // On the session with the screen: ask, grant, open_folder, allowed.
+    bool ask = 1;
+    QrdWebFileGrant grant = 2;
+    // The rest on the file connection.
+    QrdWebFileOffer offer = 3;
+    QrdWebFileAnswer answer = 4;
+    QrdWebFileData data = 5;
+    QrdWebFileCredit credit = 6;
+    QrdWebFileDone done = 7;
+    uint32 cancel = 8;  // the id
+    QrdWebFileList list = 9;
+    QrdWebFileGet get = 10;
+    QrdWebFolder open_folder = 11;
+    // Host -> page: whether files may be sent right now.
+    bool allowed = 12;
+  }
+}
+
+message QrdWebFileGrant {
+  bytes token = 1;
+  string error = 2;
+}
+
+// Page -> host: "may I send this file". Answered with QrdWebFileAnswer.
+message QrdWebFileOffer {
+  uint32 id = 1;
+  string name = 2;
+  uint64 size = 3;
+}
+
+// The host's answer to an offer or a get. For a get it also carries the file's name and size.
+message QrdWebFileAnswer {
+  uint32 id = 1;
+  string error = 2;
+  // How many bytes from the start may be on their way (offer only).
+  uint64 credit = 3;
+  // get only
+  string name = 4;
+  uint64 size = 5;
+}
+
+message QrdWebFileData {
+  uint32 id = 1;
+  // Has to follow on from the block before.
+  uint64 offset = 2;
+  bytes data = 3;  // 60 KB at most
+}
+
+// Receiver -> sender.
+message QrdWebFileCredit {
+  uint32 id = 1;
+  uint64 received = 2;  // written so far
+  uint64 credit = 3;    // the sender may go up to this offset
+}
+
+message QrdWebFileDone {
+  uint32 id = 1;
+  string error = 2;
+  string saved_as = 3;  // the name it has on the host
+}
+
+message QrdWebFileList {
+  // Empty in the page's request.
+  repeated QrdWebFileEntry entries = 1;
+  // Files that are there but not listed (doc 71 §6.6).
+  uint32 skipped = 2;
+  string error = 3;
+}
+
+message QrdWebFileEntry {
+  // Random, only good for this list.
+  uint32 key = 1;
+  string name = 2;
+  uint64 size = 3;
+}
+
+message QrdWebFileGet {
+  uint32 id = 1;
+  uint32 key = 2;
+}
+
+message QrdWebFolder {
+  enum Which {
+    NONE = 0;
+    RECEIVED = 1;
+    TO_BROWSER = 2;
+  }
+  Which which = 1;
 }
 
 // QRDesk 1.0 b63 (doc 52), host -> controller: this side is going away because

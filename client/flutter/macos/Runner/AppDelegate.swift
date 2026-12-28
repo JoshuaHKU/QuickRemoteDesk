@@ -25,6 +25,20 @@ class AppDelegate: FlutterAppDelegate {
         }
     }
 
+    /// The connection window's process ends here, whoever asked for it (Dart, the menu, a
+    /// log-out). Going on to `exit` would destroy what Flutter's display link thread still uses,
+    /// and the process would abort now and then. Nothing is left to do: the connections are
+    /// closed or live in another process, and the log is written line by line.
+    ///
+    /// 连接窗口的进程在这里结束，无论由谁发起（Dart、菜单、注销）。继续走到 `exit`，会销毁
+    /// Flutter 显示链接线程还在用的对象，进程偶尔会崩溃。此时已没有要做的事：连接已关闭或在
+    /// 另一个进程里，日志是逐行写入的。
+    override func applicationWillTerminate(_ aNotification: Notification) {
+        if CommandLine.arguments.contains("--cm") {
+            _exit(0)
+        }
+    }
+
     /// QRDesk（29 号文档 P0-2 / 29d [01]）：被控端提示窗（--cm）进程里，
     /// 菜单“退出”（Cmd+Q）不再直接 terminate，而是走与关闭按钮相同的路径：
     /// window_manager 拦下关闭，Dart 的 onWindowClose 在有活动连接时收起提示窗，

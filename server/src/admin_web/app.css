@@ -178,6 +178,15 @@ body.shell { display: flex; min-height: 100vh; }
 .bars span { flex: 1; background: var(--primary); opacity: .75; border-radius: 2px 2px 0 0; min-height: 1px; }
 .bars-x { display: flex; gap: 3px; font-size: 11px; color: var(--muted); }
 .bars-x span { flex: 1; text-align: center; }
+.bars2 span { display: flex; flex-direction: column; justify-content: flex-end; background: none; opacity: 1; height: 100%; }
+.bars2 i { display: block; }
+.part-a { background: var(--primary); }
+.part-b { background: #E08A1A; }
+.bars-ends { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 6px 0 8px; font-size: 12px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+.panel-warn { border-color: #E9A23B; background: #FFFBF2; }
+.panel .table-wrap { margin-top: 8px; }
 .spark { display: inline-flex; align-items: flex-end; gap: 1px; height: 18px; vertical-align: middle; }
 .spark span { width: 3px; background: var(--primary); opacity: .7; min-height: 1px; }
 .freq { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; }
@@ -230,3 +239,96 @@ input.num-input { width: 110px; }
 .action-dialog label.check-label { display: flex; align-items: flex-start; gap: 6px; font-weight: normal; }
 .action-dialog label.check-label input { width: auto; margin-top: 3px; }
 .action-dialog select { width: 100%; }
+
+/* Live connections (doc 70 §8) */
+.live-said { color: var(--ok); }
+.live-card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-bottom: 10px; overflow-wrap: anywhere; }
+.live-card > * + * { margin-top: 8px; }
+.live-top { display: flex; justify-content: space-between; gap: 12px; font-weight: 600; }
+.live-top .sub { font-weight: 400; }
+.live-card .btn-small { display: block; width: 100%; }
+.linklike { border: 0; background: none; padding: 0; font: inherit; color: var(--primary); cursor: pointer; text-align: left; }
+.btn-small:disabled { opacity: .5; cursor: default; }
+.menu-btn { display: none; }
+
+/* Sign-in: code and authenticator setup (doc 70 §7) */
+.login-part { display: flex; flex-direction: column; gap: 12px; }
+.login-card .check-label { flex-direction: row; align-items: center; }
+.login-card .qr { width: 220px; max-width: 100%; align-self: center; image-rendering: pixelated; }
+.login-card .linklike { font-size: 13px; }
+
+/* Phones (doc 86a): the sidebar is a button, a table row is a card, nothing is wider than the
+   screen. Fields of 16px, or the iPhone zooms in on them. */
+@media (max-width: 700px) {
+  body.shell { flex-direction: column; overflow-wrap: anywhere; }
+  .shell .main-col { width: 100%; }
+  .shell .side { display: none; }
+  .shell .side.open { display: flex; order: 1; width: 100%; height: auto; position: static; border-right: 0; border-bottom: 1px solid var(--line); }
+  .shell .side.open + .main-col { order: 2; }
+  .shell .side-nav a, .shell .grp summary { min-height: 44px; align-items: center; }
+  .shell .menu-btn { display: inline-block; }
+  .shell .top { flex-wrap: wrap; height: auto; padding: 8px 12px; gap: 8px; }
+  .shell .top h1 { order: 1; flex-basis: 100%; }
+  .shell .top .window-tag { order: 2; }
+  .shell .top .who { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .shell main { padding: 12px 12px 48px; }
+  .shell button, .shell a:is(.btn, .btn-plain, .btn-small), .login-body button { min-height: 44px; min-width: 44px; font-size: 14px; }
+  .shell .btn-small { white-space: normal; padding: 6px 12px; }
+  .shell a:is(.btn, .btn-plain, .btn-small) { display: inline-flex; align-items: center; }
+  .shell .fold summary { min-height: 44px; line-height: 44px; }
+  .shell input, .shell select, .shell textarea, .login-body input { font-size: 16px; min-height: 44px; max-width: 100%; }
+  .shell input:is([type="checkbox"], [type="radio"]), .login-body input[type="checkbox"] { min-height: 0; width: 20px; height: 20px; }
+  .shell label:has(> :is([type="checkbox"], [type="radio"])) { min-height: 44px; display: flex; align-items: center; gap: 8px; }
+  .shell .action-dialog { width: calc(100% - 24px); min-width: 0; max-width: none; max-height: calc(100% - 24px); overflow-y: auto; }
+  .shell .dialog-buttons { position: sticky; bottom: -20px; background: var(--card); padding: 8px 0; flex-wrap: wrap; }
+  /* Not under the buttons that stay in sight. */
+  .action-dialog .error { scroll-margin-bottom: 72px; }
+  .login-card { width: calc(100% - 24px); padding: 20px; }
+
+  .shell :is(table, tbody, tr) { display: block; }
+  .shell thead { display: none; }
+  .shell tr { padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .shell tr:last-child { border-bottom: 0; }
+  .shell td { display: block; border: 0; padding: 4px 0; text-align: left; white-space: normal; max-width: none; }
+  .shell td[data-label] { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 8px; align-items: baseline; }
+  .shell td[data-label]::before { content: attr(data-label); color: var(--muted); font: 12px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .shell td[data-label] > :is(.tag, button) { justify-self: start; }
+  .shell td:empty { display: none; }
+
+  .shell :is(.form-grid, .upload-form, .home-grid) { grid-template-columns: minmax(0, 1fr); }
+  .shell .kv { grid-template-columns: 104px minmax(0, 1fr); }
+  .shell .tabs { flex-wrap: wrap; }
+  .shell .tabs a { min-height: 44px; display: inline-flex; align-items: center; }
+  .shell .save-bar, .shell .pager, .shell .bulk, .shell .todo li { flex-wrap: wrap; }
+  .shell .tag { white-space: normal; }
+}
+
+/* Two-step verification (doc 83) */
+/* On a phone a page wider than the screen would make the dialog that wide too. */
+@media (max-width: 700px) {
+  .shell:has(> dialog[open]) > .main-col { min-width: 0; overflow-x: clip; }
+  .action-dialog { width: calc(100% - 24px); min-width: 0; max-width: 420px; max-height: calc(100% - 24px); overflow-y: auto; }
+}
+.action-dialog.wide { width: min(480px, calc(100% - 24px)); max-width: none; max-height: calc(100% - 24px); overflow-y: auto; }
+.action-dialog .block, .login-card .block { display: block; }
+.action-dialog .qr { display: block; width: 220px; max-width: 100%; margin: 8px auto; image-rendering: pixelated; }
+.action-dialog .btn-small { margin-top: 8px; }
+.steps { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 12px; font-size: 12px; color: var(--muted); }
+.steps b { color: var(--primary); }
+.action-dialog label.opt { display: flex; gap: 8px; align-items: flex-start; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; cursor: pointer; }
+.action-dialog label.opt input { width: auto; margin-top: 3px; }
+.code6 { font-size: 18px; letter-spacing: 3px; font-variant-numeric: tabular-nums; }
+.good { color: var(--ok); background: #E7F6EC; border-radius: 6px; padding: 6px 10px; margin: 0; }
+.rec { columns: 2; }
+.login-card .rec { columns: 1; }
+.login-card .qr { display: block; margin: 0 auto; }
+.fold summary { cursor: pointer; color: var(--primary); font-size: 12px; white-space: nowrap; }
+.fold > :not(summary) { margin-top: 4px; }
+.top a.btn-small, .login-card a.btn { text-align: center; text-decoration: none; }
+.login-card a.btn { color: #fff; }
+.print-only { display: none; }
+@media print {
+  body:has(.printable) > :not(dialog):not(#setup) { display: none; }
+  .printable .row-actions, .printable .check-label, .dialog-buttons, .steps, #setup > button { display: none; }
+  .print-only { display: block; }
+}

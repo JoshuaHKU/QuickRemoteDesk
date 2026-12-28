@@ -13,12 +13,14 @@ pub struct Capturer {
     frame: Arc<Mutex<Option<sck::Frame>>>,
     display_id: u32,
     last_frame_at: Option<std::time::Instant>,
+    /// Not to be parked: see `TraitCapturer::discard`.
+    discard: bool,
 }
 
 /// QRDesk b27 (07 §4 item 10): a capturer dropped for a rebuild is parked
 /// here for a moment, still running. If the next capturer is for the same
 /// display, it takes the parked stream and only changes its output size
-/// (`sck::Capturer::set_size`) instead of starting a new stream -- the
+/// (`sck::Capturer::renew`) instead of starting a new stream -- the
 /// stop/start was the black flash on every link-driven scale change.
 ///
 /// 因重建而丢弃的采集器先在这里停放片刻，流仍在运行。下一个采集器若是同一个显示器，就接过来
@@ -28,6 +30,47 @@ struct Parked {
     seq: u64,
     inner: sck::Capturer,
     frame: Arc<Mutex<Option<sck::Frame>>>,
+}
+
+/// What `take_over` needs of a stream; a trait only so that a test can stand in for the system.
+trait Running {
+    /// Still running, and with the current list of excluded windows.
+    fn usable(&self) -> bool;
+    fn renew(&mut self, width: usize, height: usize) -> bool;
+}
+
+impl Running for sck::Capturer {
+    fn usable(&self) -> bool {
+        self.stop_reason().is_none() && !self.excluded_changed()
+    }
+
+    fn renew(&mut self, width: usize, height: usize) -> bool {
+        sck::Capturer::renew(self, width, height).is_ok()
+    }
+}
+
+/// Continue a parked stream for a new run. False: start another one.
+///
+/// The slot is emptied first, never afterwards: the picture the change brings may be there before
+/// `renew` returns, and on a still screen no other one follows. What was in the slot belongs to
+/// the run before (another privacy mode, perhaps) and must not be shown.
+///
+/// 接着用停放的流。先清空画面槽再改配置，不能反过来：改配置带来的那一帧可能在 `renew` 返回之前就到，
+/// 画面静止时不会再有下一帧。槽里原有的画面属于上一轮（隐私模式可能不同），不能拿出来用。
+fn take_over<S: Running, F>(
+    stream: &mut S,
+    slot: &Mutex<Option<F>>,
+    width: usize,
+    height: usize,
+) -> bool {
+    if !stream.usable() {
+        return false;
+    }
+    match slot.lock() {
+        Ok(mut f) => *f = None,
+        Err(_) => return false,
+    }
+    stream.renew(width, height)
 }
 
 // SAFETY: the stream is only touched under the PARKED lock or by its single owner.
@@ -45,7 +88,7 @@ impl Drop for Capturer {
         };
         // A stream that stopped on its own, or one built for an outdated
         // exclusion list, is no use to anyone.
-        if inner.is_stopped() || inner.excluded_changed() {
+        if self.discard || !inner.usable() {
             return;
         }
         let seq = PARK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -89,16 +132,14 @@ impl Capturer {
             _ => None,
         });
         if let Some(mut p) = parked {
-            if !p.inner.excluded_changed() && p.inner.set_size(width, height).is_ok() {
-                if let Ok(mut f) = p.frame.lock() {
-                    *f = None;
-                }
+            if take_over(&mut p.inner, &p.frame, width, height) {
                 hbb_common::log::info!("sck: reused the running stream at {width}x{height}");
                 return Ok(Capturer {
                     inner: Some(p.inner),
                     frame: p.frame,
                     display_id,
                     last_frame_at: None,
+                    discard: false,
                 });
             }
         }
@@ -124,6 +165,7 @@ impl Capturer {
             frame,
             display_id,
             last_frame_at: None,
+            discard: false,
         })
     }
 
@@ -169,7 +211,7 @@ impl crate::TraitCapturer for Capturer {
                     // dropped in the stream callback, so nothing identical reaches
                     // this point. The slot is also emptied by the `mem::swap` above,
                     // so each captured frame is handed out exactly once.
-                    // Queued before a `set_size`: the old size. Skip it.
+                    // Queued before a `renew`: the old size. Skip it.
                     Some(frame) if frame.rows() != self.height() => {
                         Err(io::ErrorKind::WouldBlock.into())
                     }
@@ -191,7 +233,7 @@ impl crate::TraitCapturer for Capturer {
                     // frozen on its last frame, so surface a real error -- the caller
                     // treats that as a reason to re-check the display and rebuild the
                     // capturer.
-                    None if self.sck().is_stopped() => Err(io::Error::new(
+                    None if self.sck().stop_reason().is_some() => Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "ScreenCaptureKit stream stopped",
                     )),
@@ -212,6 +254,35 @@ impl crate::TraitCapturer for Capturer {
     fn backend(&self) -> crate::CaptureBackend {
         crate::CaptureBackend::Sck
     }
+
+    fn set_max_fps(&mut self, fps: u32) -> bool {
+        match self.inner.as_mut().map(|c| c.set_fps(fps)) {
+            Some(Ok(())) => {
+                hbb_common::log::debug!("sck: capture at most {fps} fps");
+                true
+            }
+            _ => {
+                hbb_common::log::warn!("sck: the frame rate could not be changed to {fps}");
+                false
+            }
+        }
+    }
+
+    fn take_blanked(&mut self) -> bool {
+        self.sck().take_blanked()
+    }
+
+    fn discard(&mut self) {
+        self.discard = true;
+    }
+
+    fn stop_reason(&self) -> Option<sck::StopReason> {
+        self.sck().stop_reason()
+    }
+
+    fn asleep(&self) -> bool {
+        self.sck().display().is_asleep()
+    }
 }
 
 pub struct PixelBuffer<'a> {
@@ -224,6 +295,10 @@ pub struct PixelBuffer<'a> {
 impl<'a> crate::TraitPixelBuffer for PixelBuffer<'a> {
     fn data(&self) -> &[u8] {
         &*self.frame
+    }
+
+    fn is_empty(&self) -> bool {
+        self.frame.is_empty()
     }
 
     fn width(&self) -> usize {
@@ -303,5 +378,70 @@ impl Display {
 
     pub fn is_primary(&self) -> bool {
         self.0.is_primary()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A still screen as measured: a picture comes for a configuration that differs from the last
+    /// one, and for nothing else. It is in the slot before the call returns.
+    struct Still {
+        slot: Arc<Mutex<Option<&'static str>>>,
+        config: (usize, usize, u32),
+        stopped: bool,
+    }
+
+    impl Still {
+        fn update(&mut self, config: (usize, usize, u32)) {
+            if config != self.config {
+                self.config = config;
+                *self.slot.lock().unwrap() = Some("now");
+            }
+        }
+    }
+
+    impl Running for Still {
+        fn usable(&self) -> bool {
+            !self.stopped
+        }
+
+        fn renew(&mut self, width: usize, height: usize) -> bool {
+            self.update((width, height, self.config.2 + 1));
+            true
+        }
+    }
+
+    #[test]
+    fn qrd_a_stream_taken_over_on_a_still_screen_brings_a_new_picture() {
+        let slot = Arc::new(Mutex::new(Some("of the run before")));
+        let mut s = Still {
+            slot: slot.clone(),
+            config: (3840, 2160, 33),
+            stopped: false,
+        };
+        // What it did before b76: the size is the same, so nothing comes.
+        *slot.lock().unwrap() = None;
+        s.update((3840, 2160, 33));
+        assert_eq!(slot.lock().unwrap().take(), None);
+
+        // Several restarts in a row, same size or not.
+        for (w, h) in [(3840, 2160), (3840, 2160), (1920, 1080)] {
+            *slot.lock().unwrap() = Some("of the run before");
+            assert!(take_over(&mut s, &slot, w, h));
+            assert_eq!(slot.lock().unwrap().take(), Some("now"));
+        }
+    }
+
+    #[test]
+    fn qrd_a_stream_the_system_ended_is_not_taken_over() {
+        let slot = Arc::new(Mutex::new(None));
+        let mut s = Still {
+            slot: slot.clone(),
+            config: (3840, 2160, 33),
+            stopped: true,
+        };
+        assert!(!take_over(&mut s, &slot, 3840, 2160));
     }
 }

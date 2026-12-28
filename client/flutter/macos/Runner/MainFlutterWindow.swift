@@ -1,10 +1,10 @@
 import Cocoa
 import AVFoundation
 import FlutterMacOS
+import IOKit.graphics
 import desktop_multi_window
 // import bitsdojo_window_macos
 
-import desktop_drop
 import device_info_plus
 import flutter_custom_cursor
 import package_info_plus
@@ -35,6 +35,84 @@ class RelativeMouseState {
     private init() {}
 }
 
+/// Tells one Flutter engine whether its own window can be seen; the Dart side
+/// is `QrdWindowLifecycle` in lib/common/qrd_window_lifecycle.dart, which says
+/// why. All of it runs on the main thread.
+///
+/// 告诉一个 Flutter 引擎它自己的窗口是否看得见；原因见 Dart 侧的 QrdWindowLifecycle。
+/// 全部在主线程上执行。
+class QrdWindowVisibility: NSObject {
+    private let channel: FlutterMethodChannel
+    private let registrar: FlutterPluginRegistrar
+
+    static func attach(registrar: FlutterPluginRegistrar) {
+        let me = QrdWindowVisibility(registrar: registrar)
+        // The handler holds `me` for as long as the engine lives.
+        me.channel.setMethodCallHandler { call, result in
+            if call.method == "facts" {
+                result(me.facts())
+            } else if call.method == "attention" {
+                NSApp.requestUserAttention(.informationalRequest)
+                result(nil)
+            } else {
+                result(FlutterMethodNotImplemented)
+            }
+        }
+    }
+
+    private init(registrar: FlutterPluginRegistrar) {
+        self.registrar = registrar
+        channel = FlutterMethodChannel(name: "qrd/window_visibility", binaryMessenger: registrar.messenger)
+        super.init()
+        let center = NotificationCenter.default
+        for name in [
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+        ] {
+            center.addObserver(self, selector: #selector(windowChanged(_:)), name: name, object: nil)
+        }
+        for name in [
+            NSApplication.didBecomeActiveNotification,
+            NSApplication.didResignActiveNotification,
+            NSApplication.didHideNotification,
+            NSApplication.didUnhideNotification,
+        ] {
+            center.addObserver(self, selector: #selector(appChanged(_:)), name: name, object: nil)
+        }
+    }
+
+    @objc private func windowChanged(_ note: Notification) {
+        guard let window = registrar.view?.window, note.object as? NSWindow === window else { return }
+        tell()
+    }
+
+    @objc private func appChanged(_ note: Notification) {
+        tell()
+    }
+
+    private func tell() {
+        if let facts = facts() {
+            channel.invokeMethod("changed", arguments: facts)
+        }
+    }
+
+    private func facts() -> [String: Bool]? {
+        guard let window = registrar.view?.window else { return nil }
+        let active = NSApp.isActive
+        // macOS can miss telling that a covered window is back. The window that
+        // takes the keyboard of the active application is on screen.
+        // macOS 有时漏报窗口重新露出；活动应用中接收键盘的窗口一定在屏幕上。
+        let seen = window.occlusionState.contains(.visible) || (active && window.isKeyWindow)
+        return [
+            "visible": window.isVisible && !window.isMiniaturized && seen, "active": active,
+            "key": window.isKeyWindow,
+        ]
+    }
+}
+
 class MainFlutterWindow: NSWindow {
     override func awakeFromNib() {
         rustdesk_core_main();
@@ -45,6 +123,7 @@ class MainFlutterWindow: NSWindow {
         // register self method handler
         let registrar = flutterViewController.registrar(forPlugin: "RustDeskPlugin")
         setMethodHandler(registrar: registrar)
+        QrdWindowVisibility.attach(registrar: flutterViewController.registrar(forPlugin: "QrdWindowVisibility"))
 
         RegisterGeneratedPlugins(registry: flutterViewController)
 
@@ -53,7 +132,8 @@ class MainFlutterWindow: NSWindow {
             // DesktopLifecyclePlugin.register(with: controller.registrar(forPlugin: "DesktopLifecyclePlugin"))
             // Note: copy below from above RegisterGeneratedPlugins
             self.setMethodHandler(registrar: controller.registrar(forPlugin: "RustDeskPlugin"))
-            DesktopDropPlugin.register(with: controller.registrar(forPlugin: "DesktopDropPlugin"))
+            QrdWindowVisibility.attach(registrar: controller.registrar(forPlugin: "QrdWindowVisibility"))
+            QrdDropPlugin.attach(to: controller)
             DeviceInfoPlusMacosPlugin.register(with: controller.registrar(forPlugin: "DeviceInfoPlusMacosPlugin"))
             FlutterCustomCursorPlugin.register(with: controller.registrar(forPlugin: "FlutterCustomCursorPlugin"))
             FPPPackageInfoPlusPlugin.register(with: controller.registrar(forPlugin: "FPPPackageInfoPlusPlugin"))
@@ -178,6 +258,28 @@ class MainFlutterWindow: NSWindow {
         }
     }
 
+    /// The panel's own pixels, [width, height]. A scaled desktop ("looks like
+    /// 2560 x 1440" on a 4K panel) has a larger backing store than the panel,
+    /// so frame x scale would be wrong there. Nil when the display does not
+    /// say (a virtual one); the caller then uses frame x scale.
+    private func qrdScreenPixels(of screen: NSScreen?) -> [Int]? {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        guard let screen = screen,
+              let id = screen.deviceDescription[key] as? CGDirectDisplayID else { return nil }
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode] else { return nil }
+        let ratio = screen.frame.width / screen.frame.height
+        // A TV marks several modes as native: take the desktop's shape, then the largest.
+        func badness(_ m: CGDisplayMode) -> CGFloat {
+            return abs(CGFloat(m.pixelWidth) / CGFloat(m.pixelHeight) - ratio)
+        }
+        let native = modes.filter {
+            $0.ioFlags & UInt32(kDisplayModeNativeFlag) != 0 && $0.pixelHeight > 0 && badness($0) < 0.02
+        }
+        guard let best = native.max(by: { $0.pixelWidth < $1.pixelWidth }) else { return nil }
+        return [best.pixelWidth, best.pixelHeight]
+    }
+
     public func setMethodHandler(registrar: FlutterPluginRegistrar) {
         let channel = FlutterMethodChannel(name: "org.rustdesk.rustdesk/host", binaryMessenger: registrar.messenger)
         channel.setMethodCallHandler({
@@ -209,6 +311,8 @@ class MainFlutterWindow: NSWindow {
                         window.standardWindowButton(.zoomButton)?.isHidden = hideAll
                     }
                     result(nil)
+                case "qrdScreenPixels":
+                    result(self.qrdScreenPixels(of: registrar.view?.window?.screen))
                 case "canRecordAudio":
                     switch AVCaptureDevice.authorizationStatus(for: .audio) {
                     case .authorized:

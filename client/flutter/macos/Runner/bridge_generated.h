@@ -3,12 +3,49 @@
 #include <stdlib.h>
 typedef struct _Dart_Handle* Dart_Handle;
 
+/**
+ * `LoginRequest.qrd_caps` bit: we follow a moved session (doc 53).
+ *
+ * `LoginRequest.qrd_caps` 的位：本端能跟随被移走的会话（文档 53）。
+ */
+#define QRD_CAP_SESSION_RESUME 1
+
+/**
+ * `LoginRequest.qrd_caps` bit: we report held keys and buttons (doc 63 item 2).
+ */
+#define QRD_CAP_HELD (1 << 1)
+
+/**
+ * `LoginRequest.qrd_caps` bit: file clipboard on macOS / Linux (doc 63 item 14). Not sent yet.
+ */
+#define QRD_CAP_FILE_CLIPBOARD (1 << 2)
+
+/**
+ * `LoginRequest.qrd_caps` bit: we know how a tunnel says that it ends (`Stream::queue_end`).
+ *
+ * `LoginRequest.qrd_caps` 的位：本端认识隧道正常结束的标记（`Stream::queue_end`）。
+ */
+#define QRD_CAP_TUNNEL_END (1 << 3)
+
+/**
+ * `LoginRequest.qrd_caps` bit: we know the sign of life `Sign::Byte`.
+ *
+ * `LoginRequest.qrd_caps` 的位：本端认识存活信号 `Sign::Byte`。
+ */
+#define QRD_CAP_TUNNEL_SIGN (1 << 4)
+
 #define VIDEO_QUEUE_SIZE 120
 
 #define AUDIO_BUFFER_MS 3000
 
+/**
+ * Most private addresses offered or tried per connection.
+ */
 #define MAX_CANDIDATES 4
 
+/**
+ * Length of the per-request secret a candidate connection must present.
+ */
 #define SECRET_LEN 16
 
 /**
@@ -39,76 +76,275 @@ typedef struct _Dart_Handle* Dart_Handle;
 #define PREFER_GRACE_MS 500
 
 /**
+ * How long a ticket stays valid. A login takes 5-15 s; the slack covers a
+ * slow desktop start and the controller's retry cadence.
+ *
+ * 票据的有效期。登录需要 5–15 秒，余量留给启动较慢的桌面和控制端的重试间隔。
+ */
+#define TICKET_SECS 90
+
+/**
  * Upper bound of the KCP attempt (SYN_ATTEMPTS x SYN_TIMEOUT_MS).
  */
 #define KCP_BUDGET_MS (SYN_TIMEOUT_MS * (uint64_t)SYN_ATTEMPTS)
 
+/**
+ * At most this many relays are reported, fastest first.
+ */
+#define REPORT_MAX 4
+
+/**
+ * Not 21114-21120: those are the server's, and 21118 / 21119 are the
+ * plaintext direct port and LAN discovery on every device.
+ */
+#define DEFAULT_LAN_PORT 21121
+
+/**
+ * How long a controller waits for the encrypted port when no port was typed
+ * before it tries the plaintext one (a firewall that drops instead of
+ * refusing would otherwise hold it for the full connect timeout).
+ */
+#define PROBE_MS 3000
+
+/**
+ * How long the user has before the device takes a new ID by itself, and after "Keep waiting", in
+ * seconds. Only time in which the server keeps saying "pending" counts, see [`Deadline::heard`].
+ *
+ * 设备自动换编号之前留给用户的时间，以及“继续等待”之后的时间，单位秒。只有服务器持续回答“等待放行”的时间才
+ * 算，见 [`Deadline::heard`]。
+ */
+#define NEW_ID_AFTER (30 * 60)
+
+/**
+ * Largest clipboard item, as sent (compressed or not), that is
+ * forwarded to other sessions. Applies to text and images alike.
+ */
+#define QRD_CLIPBOARD_RELAY_MAX_ITEM ((8 * 1024) * 1024)
+
 #define CLIPBOARD_INTERVAL 333
 
-#define ERR_SUCCESS 0
+/**
+ * So many may wait whatever they do: some dozens of tunnels whose programs do not read. Normally
+ * each is gone in milliseconds.
+ *
+ * 不论有没有进展都可以等待的数量：足够几十条隧道的程序同时不读。正常情况下每条几毫秒就结束。
+ */
+#define MAX 64
 
-#define ERR_RUSTDESK_HANDLE_BASE 10000
+/**
+ * All together. A browser opens some dozens of connections, a program that fetches many files some
+ * hundred, and they may all end at once. One over KCP holds up to 1.5 MB that is not delivered (its
+ * window of 1024 datagrams), one over TCP what the system keeps, up to some MB: a few hundred MB if
+ * all of them are full.
+ *
+ * 总数上限。浏览器会开几十条连接，同时取很多文件的程序会开上百条，它们可能一起结束。KCP 上每条最多占用
+ * 1.5 MB 未送达的数据（窗口 1024 个数据报），TCP 上是系统缓冲，最多几 MB；全部占满时共几百 MB。
+ */
+#define HARD_MAX 256
 
-#define ERR_PLUGIN_LOAD 10001
+/**
+ * `Hash.qrd_caps`: this device says when a tunnel ends properly.
+ */
+#define CAP_TUNNEL_END (1 << 1)
 
-#define ERR_PLUGIN_MSG_INIT 10101
+/**
+ * Mouse (touch and pointer device events included).
+ *
+ * 鼠标（含触控、指针设备事件）。
+ */
+#define ACT_MOUSE 1
 
-#define ERR_PLUGIN_MSG_INIT_INVALID 10102
+/**
+ * Keyboard.
+ *
+ * 键盘。
+ */
+#define ACT_KEYBOARD 2
 
-#define ERR_PLUGIN_MSG_GET_LOCAL_PEER_ID 10103
+/**
+ * Clipboard text and images.
+ *
+ * 文本 / 图片剪贴板。
+ */
+#define ACT_CLIPBOARD 4
 
-#define ERR_PLUGIN_SIGNATURE_NOT_VERIFIED 10104
+/**
+ * Files: file transfer, copy and paste of files.
+ *
+ * 文件：文件传输、文件复制粘贴。
+ */
+#define ACT_FILE 8
 
-#define ERR_PLUGIN_SIGNATURE_VERIFICATION_FAILED 10105
+/**
+ * The controller's AI assistant is operating (doc 38 B.7); sent every second while it does,
+ * and the CM shows or removes the mark accordingly.
+ *
+ * 对方的 AI 助手正在操作（文档 38 B.7）；操作期间每秒发一次，CM 据此显示或撤掉标记。
+ */
+#define ACT_AGENT 16
 
-#define ERR_CALL_UNIMPLEMENTED 10201
+/**
+ * All kinds.
+ *
+ * 所有活动类型。
+ */
+#define ACT_ALL ((((ACT_MOUSE | ACT_KEYBOARD) | ACT_CLIPBOARD) | ACT_FILE) | ACT_AGENT)
 
-#define ERR_CALL_INVALID_METHOD 10202
+/**
+ * Audit alarm type `perm_change`. The server's alarm types are integers; this continues the
+ * private range after 1001–1004. A server that does not know the type stores it as a general
+ * alarm.
+ *
+ * 审计告警类型码 `perm_change`。服务端的告警类型是整数；沿用 1001–1004 之后的私有段。服务端对
+ * 未知类型码按通用告警入库（名称显示为“安全告警”）。
+ */
+#define QRD_ALARM_PERM_CHANGE 1005
 
-#define ERR_CALL_NOT_SUPPORTED_METHOD 10203
+/**
+ * The controller's AI assistant started or stopped operating this computer (doc 38 B.7).
+ *
+ * 对方的 AI 助手开始 / 结束操作本机（文档 38 B.7）。
+ */
+#define QRD_ALARM_AGENT 1007
 
-#define ERR_CALL_INVALID_PEER 10204
+/**
+ * Whether a browser may take files from `To browser`. Not in this version: files to this computer have to
+ * prove themselves on real devices first, since what has left a computer cannot be called back; and the
+ * listing and opening of files has not run on Windows yet. Until then `List` and `Get` answer `off`, the
+ * page is not told of it, the folder is not made, and no text mentions it. The tests run with both.
+ *
+ * 是否允许浏览器取走“待取”文件夹里的文件。这一版不开：要先在真机上验证往本机传，因为传出去的内容收不回来；列
+ * 目录、打开文件的代码也还没有在 Windows 上跑过。在此之前 `List`、`Get` 一律答 `off`，能力声明里不提，不建这个
+ * 文件夹，界面上也不出现。两种情况都有测试。
+ */
+#define FETCHING false
 
-#define ERR_CALL_INVALID_ARGS 10301
+#define MAX_UPLOAD (1 << 30)
 
-#define ERR_PEER_ID_MISMATCH 10302
+/**
+ * A phone has to hold it in memory.
+ */
+#define MAX_DOWNLOAD (200 << 20)
 
-#define ERR_CALL_CONFIG_VALUE 10303
+/**
+ * Of file content in one message.
+ */
+#define MAX_BLOCK (60 * 1024)
 
-#define ERR_NOT_HANDLED 10401
+/**
+ * How far the sender may be ahead of what is written.
+ */
+#define WINDOW (1 << 20)
 
-#define ERR_CALLBACK_HANDLE_BASE 20000
+/**
+ * In UTF-8. File systems allow 255; the rest is for the `(1)` and for `.partial` names.
+ */
+#define MAX_NAME 200
 
-#define ERR_CALLBACK_PLUGIN_ID 20001
+/**
+ * Refused messages of one connection before its login, after which it ends.
+ *
+ * 一条连接登录前最多容忍这么多条不允许的消息，超过就断开。
+ */
+#define MAX_EARLY_REFUSED 20
 
-#define ERR_CALLBACK_INVALID_ARGS 20002
-
-#define ERR_CALLBACK_INVALID_MSG 20003
-
-#define ERR_CALLBACK_TARGET 20004
-
-#define ERR_CALLBACK_TARGET_TYPE 20005
-
-#define ERR_CALLBACK_PEER_NOT_FOUND 20006
-
-#define ERR_CALLBACK_FAILED 21001
-
-#define ERR_PLUGIN_HANDLE_BASE 30000
-
-#define EER_CALL_FAILED 30021
-
-#define ERR_PEER_ON_FAILED 40012
-
-#define ERR_PEER_OFF_FAILED 40012
+/**
+ * Logins on one connection: the first, and one for every try at the password. The wrong ones
+ * are also counted for the whole device.
+ *
+ * 一条连接最多登录这么多次：第一次，加上每次试密码。错误的密码另外还按整台设备计数。
+ */
+#define MAX_LOGINS 20
 
 #define INVALID_PRIVACY_MODE_CONN_ID 0
 
 /**
- * Vendor id stamped on every display we create ("FR"). It must be non-zero
- * (otherwise `initWithDescriptor:` returns nil) and is how our displays are told
- * apart from real panels: `CGDisplayVendorNumber` reports it immediately.
+ * Wrong passwords in a row before the lock engages.
  */
-#define VENDOR 18002
+#define MAX_FAILS 5
+
+/**
+ * How long the lock lasts once engaged, in seconds.
+ */
+#define LOCK_SECS 600
+
+/**
+ * Shortest accepted password, in characters (not bytes).
+ */
+#define MIN_LEN 4
+
+/**
+ * `--server` gives up on its own (the main channel is taken, PipeWire died). Not -1, which means
+ * "told to close".
+ *
+ * `--server` 自己放弃运行时的退出码；不用 -1，那个表示“被要求关闭”。
+ */
+#define EXIT_GAVE_UP 70
+
+/**
+ * `Hash.qrd_caps`: this device knows `QrdPower`.
+ */
+#define CAP_POWER 1
+
+/**
+ * The first build that has the bit; the menu goes by it before a connection is made.
+ */
+#define SINCE_BUILD 82
+
+/**
+ * Requests on one connection.
+ */
+#define MAX_REQUESTS 6
+
+/**
+ * The longest countdown, in seconds.
+ */
+#define MAX_COUNTDOWN 30
+
+/**
+ * `QrdPowerResult.local_idle_secs` of a host that cannot tell.
+ */
+#define IDLE_UNKNOWN UINT32_MAX
+
+/**
+ * Input at the computer within this time means that somebody may be using it.
+ */
+#define IN_USE_SECS (5 * 60)
+
+/**
+ * Auth-restart lockout: this many failures within the window lock auth-restart out.
+ *
+ * 时间窗内失败达到此次数，就暂时拒绝认证重启。
+ */
+#define LOCKOUT_FAILURES 5
+
+#define OK 0
+
+/**
+ * Something went wrong here, or what was to be written was not.
+ */
+#define FAILED 1
+
+#define BAD_ARGUMENT 2
+
+#define NOT_RUNNING 3
+
+#define OFFLINE 4
+
+/**
+ * Not allowed, or the other process does not answer.
+ */
+#define NO_ACCESS 5
+
+/**
+ * Seconds the new build has to reach the server before it is rolled back.
+ */
+#define HEALTH_SECS 300
+
+/**
+ * What must stay free on every disk that is written to.
+ */
+#define SPARE (200 << 20)
 
 /**
  * Matches the controlling side's menu (`kMaxVirtualDisplayCount`).
@@ -116,14 +352,11 @@ typedef struct _Dart_Handle* Dart_Handle;
 #define MAX_SLOTS 4
 
 /**
- * D08 lockout: this many failures within the window lock auth-restart out.
+ * Vendor id stamped on every display we create ("FR"). It must be non-zero
+ * (otherwise `initWithDescriptor:` returns nil) and is how our displays are told
+ * apart from real panels: `CGDisplayVendorNumber` reports it immediately.
  */
-#define LOCKOUT_FAILURES 5
-
-/**
- * Seconds the new build has to reach the server before it is rolled back.
- */
-#define HEALTH_SECS 300
+#define VENDOR 18002
 
 typedef struct DartCObject DartCObject;
 
@@ -184,6 +417,22 @@ typedef struct FrDisp {
 
 #define INJECTED_PROCESS_EXE WIN_TOPMOST_INJECTED_PROCESS_EXE
 
+
+
+/**
+ * Entry point for the launcher; returns the exit code. A mixed installation (a copy that
+ * stopped half way) starts nothing. Changing the signature needs a new `_vN` name.
+ *
+ * 启动程序的入口，返回退出码。两者不是同一 build（例如复制到一半）时什么都不启动。改动参数时必
+ * 须换新的 `_vN` 名称。
+ *
+ * # Safety
+ * `launcher_version` is a NUL-terminated string that stays valid during the call.
+ *
+ * `launcher_version` 必须是以 NUL 结尾、调用期间一直有效的字符串。
+ */
+int qrd_service_main_v1(const char *launcher_version);
+
 void store_dart_post_cobject(DartPostCObjectFnType ptr);
 
 Dart_Handle get_dart_object(uintptr_t ptr);
@@ -218,7 +467,8 @@ WireSyncReturn wire_session_add_sync(struct wire_uint_8_list *session_id,
                                      bool force_relay,
                                      struct wire_uint_8_list *password,
                                      bool is_shared_password,
-                                     struct wire_uint_8_list *conn_token);
+                                     struct wire_uint_8_list *conn_token,
+                                     bool qrd_drop);
 
 void wire_session_start(int64_t port_,
                         struct wire_uint_8_list *session_id,
@@ -228,6 +478,8 @@ void wire_session_start_with_displays(int64_t port_,
                                       struct wire_uint_8_list *session_id,
                                       struct wire_uint_8_list *id,
                                       struct wire_int_32_list *displays);
+
+WireSyncReturn wire_session_set_visible(struct wire_uint_8_list *session_id, bool visible);
 
 void wire_session_get_remember(int64_t port_, struct wire_uint_8_list *session_id);
 
@@ -451,6 +703,8 @@ void wire_session_get_peer_option(int64_t port_,
 void wire_session_input_os_password(int64_t port_,
                                     struct wire_uint_8_list *session_id,
                                     struct wire_uint_8_list *value);
+
+void wire_session_qrd_os_password_anyway(int64_t port_, struct wire_uint_8_list *session_id);
 
 void wire_session_read_remote_dir(int64_t port_,
                                   struct wire_uint_8_list *session_id,
@@ -1169,7 +1423,7 @@ const uint8_t *session_get_rgba(const uint32_t *session_uuid_str, uintptr_t disp
 /**
  * LOCAL FORK (1.9 b106): the size of the frame `session_get_rgba` hands out,
  * `width << 32 | height`, 0 when there is none. Read by the soft renderer to
- * draw a downscaled capture (P1-c) at the display size.
+ * draw a downscaled capture at the display size.
  */
 uint64_t session_get_rgba_dims(const uint32_t *session_uuid_str, uintptr_t display);
 
@@ -1188,11 +1442,16 @@ extern void XFixesSetWindowShapeRegion(Display *dpy,
 
 extern bool MacSetPrivacyMode(bool on);
 
+/**
+ * True once after privacy was given up because a screen could not be covered.
+ */
+extern bool MacPrivacyModeTakeLost(void);
+
 extern void MacSetPrivacyUseGamma(bool use_gamma);
 
 extern uint32_t fr_privacy_physical_count(void);
 
-extern int32_t fr_notice_show(const char *text, uint32_t *ids, uint32_t cap);
+extern int32_t fr_notice_show(const char *text, void (*changed)(const uint32_t *ids, uint32_t n));
 
 extern void fr_notice_hide(void);
 
@@ -1254,6 +1513,7 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) wire_session_add_sync);
     dummy_var ^= ((int64_t) (void*) wire_session_start);
     dummy_var ^= ((int64_t) (void*) wire_session_start_with_displays);
+    dummy_var ^= ((int64_t) (void*) wire_session_set_visible);
     dummy_var ^= ((int64_t) (void*) wire_session_get_remember);
     dummy_var ^= ((int64_t) (void*) wire_session_get_toggle_option);
     dummy_var ^= ((int64_t) (void*) wire_session_get_toggle_option_sync);
@@ -1317,6 +1577,7 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) wire_session_peer_option);
     dummy_var ^= ((int64_t) (void*) wire_session_get_peer_option);
     dummy_var ^= ((int64_t) (void*) wire_session_input_os_password);
+    dummy_var ^= ((int64_t) (void*) wire_session_qrd_os_password_anyway);
     dummy_var ^= ((int64_t) (void*) wire_session_read_remote_dir);
     dummy_var ^= ((int64_t) (void*) wire_session_send_files);
     dummy_var ^= ((int64_t) (void*) wire_session_set_confirm_override_file);

@@ -782,8 +782,8 @@ async fn handle_drm_conn(stream: Connection) -> ResultType<()> {
     drop(auth_guard);
     if !authorized {
         // Deliberately no log here: the call above already reports it -- the uid mismatch through
-        // `log_rejected_service_connection`, throttled to one line per 5 s, and the executable
-        // mismatch as a plain warn. A second, unthrottled warn here would be the same unbounded
+        // `log_rejected_service_connection`, and the executable
+        // mismatch, both throttled. A second, unthrottled warn here would be the same unbounded
         // log-write primitive.
         return Ok(());
     }

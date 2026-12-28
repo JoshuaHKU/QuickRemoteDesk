@@ -1,0 +1,27 @@
+diff --git a/libavcodec/pthread_slice.c b/libavcodec/pthread_slice.c
+--- a/libavcodec/pthread_slice.c
++++ b/libavcodec/pthread_slice.c
+@@ -210,12 +210,12 @@
+ void ff_thread_report_progress2(AVCodecContext *avctx, int field, int thread, int n)
+ {
+     SliceThreadContext *p = avctx->internal->thread_ctx;
+-    Progress *const progress = &p->progress[thread];
++    Progress *const progress = &p->progress[field % p->thread_count];
+     int *entries = p->entries;
+ 
+     pthread_mutex_lock(&progress->mutex);
+     entries[field] +=n;
+-    pthread_cond_signal(&progress->cond);
++    pthread_cond_broadcast(&progress->cond);
+     pthread_mutex_unlock(&progress->mutex);
+ }
+ 
+@@ -227,7 +227,7 @@
+ 
+     if (!entries || !field) return;
+ 
+-    thread = thread ? thread - 1 : p->thread_count - 1;
++    thread = (field - 1) % p->thread_count;
+     progress = &p->progress[thread];
+ 
+     pthread_mutex_lock(&progress->mutex);

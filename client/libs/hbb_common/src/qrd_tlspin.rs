@@ -227,8 +227,12 @@ pub fn verify(cert_der: &[u8], pk: &[u8], now: u64) -> Result<u64, PinError> {
     Ok(not_after)
 }
 
-/// Lower-case hex SHA-256 of a certificate DER, `aa:bb:…` style, for people
-/// comparing what a browser shows.
+/// Upper-case hex SHA-256 of a certificate DER, `AA:BB:…` style, for people
+/// comparing what a browser shows. Keep the upper case: fingerprints already
+/// handed out are written that way.
+///
+/// 证书 DER 的 SHA-256，大写十六进制，`AA:BB:…` 形式，供人与浏览器显示的指纹核对。
+/// 保持大写：已经给出去的指纹就是大写。
 pub fn fingerprint(cert_der: &[u8]) -> String {
     Sha256::digest(cert_der)
         .iter()

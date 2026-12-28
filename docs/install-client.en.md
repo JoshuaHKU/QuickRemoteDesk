@@ -8,7 +8,7 @@ The client has no built-in server. On first launch a wizard pops up asking for y
 
 ## 1. Windows
 
-1. Run `QRDesk-<version>-install.exe` and follow the prompts (default `C:\Program Files\QRDesk`). The installer registers the Windows service, Start menu entries and the uninstall entry.
+1. Run `QRDesk-<version>-install.exe` and follow the prompts (default `C:\Program Files\QRDesk`). The installer registers the Windows service, Start menu entries and the uninstall entry. If it says at the end that the installation is incomplete, some files were in use and could not be replaced: close QRDesk, including its icon in the notification area, and install again; if that does not help, restart the computer first. A silent installation shows no window but ends with a failure code.
 2. You can also skip installation and run `QRDesk.exe` from the portable package (`-portable.zip`) directly. The portable version can only be controlled while the current user is logged in, and cannot update automatically.
 
 The installation directory, the portable zip, `QRDesk.app/Contents/Resources/` on macOS and `/usr/share/qrdesk/` on Linux all carry `LICENSE.txt` (AGPL-3.0), `THIRD_PARTY_LICENSES.txt` and `SOURCE.txt` (how to get the source code).
@@ -47,6 +47,10 @@ QRDesk.exe --silent-install path=D:\Apps\QRDesk
 3. In System Settings › Privacy & Security, grant QRDesk three permissions: **Screen Recording**, **Accessibility** and **Input Monitoring**. A banner on the home page lists any that are missing; clicking it opens the corresponding settings page, and the status refreshes every 2 seconds.
 4. An app you built yourself from the public source and that is not notarized will be blocked by Gatekeeper on first launch: right-click › Open in Finder, or run `xattr -dr com.apple.quarantine /Applications/QRDesk.app`.
 
+Sound: from macOS 13 on, Settings › Incoming access › "Audio input device" is "System sound" by default, and the other side hears what this Mac is playing. No virtual sound card is needed; it uses the Screen Recording permission above (called "Screen & System Audio Recording" on newer systems). On macOS 12 only an input device can be chosen.
+
+Stop sharing: "Stop Sharing" under the screen sharing indicator in the menu bar ends every connection, and the other side does not reconnect by itself.
+
 ### 2.1 Command line
 
 ```bash
@@ -82,6 +86,8 @@ sudo launchctl kickstart -k system/com.quickremotedesk.QRDesk_service
 launchctl kickstart -k gui/$(id -u)/com.quickremotedesk.QRDesk_server
 ```
 
+Port forwarding (RDP included) does not move to the next desktop: on a log-out or user switch, connections in use break off with an error, and the program has to connect again. Before you upgrade a Mac with this switch on, stop any port forwarding in use; while the old broker has not been replaced yet, a break may look like a normal end.
+
 ## 3. Linux (Ubuntu 24.04 / 26.04)
 
 ```bash
@@ -112,6 +118,19 @@ journalctl -u qrdesk -e          # the service's system log
 
 Upgrading: update inside the app (installed by the service, see Settings › Updates), or download the new `.deb` and run `apt install` again. Reinstalling turns a service that was stopped in the app back on. There is no automatic rollback on Linux; to go back, run `sudo apt install --allow-downgrades ./<old>.deb`.
 
+## 3a. Android (arm64, Android 5.1+)
+
+From v1.1.0 the release has `QuickRemoteDesk-<version>-android-arm64.apk`.
+
+- Download it on the phone and open it to install; Android asks to allow installing unknown apps — allow it for this source only.
+- Open QRDesk and enter the server address and key as in section 4.
+- To be controlled, tap "Start service" on the "Share screen" page, then:
+  - allow recording the entire screen;
+  - turn on QRDesk's accessibility service in the system settings for remote input;
+  - allowing notifications and the overlay is recommended.
+- The public APK is signed differently from packages built elsewhere: one cannot be installed over the other; uninstall the old one first.
+- With "GitHub releases" enabled on the server, a new APK the administrator publishes shows on the phone's update page; for test builds, turn on "Receive test builds" under "Settings › Software update" and have the administrator put the device on the test channel.
+
 ## 4. First-run wizard
 
 1. **Server**: enter the domain or IP address (e.g. `rd.example.com` or `192.168.1.10`) and the Key (the contents of the server's `id_ed25519.pub`). With an IP address **the Key is required**: the account API's certificate is verified with it. You can also paste a configuration string. Under "Advanced" you can specify the port, relay and API address separately.
@@ -128,12 +147,14 @@ Afterwards you can change the server and re-run the tests in Settings › Networ
 | Local ID, one-time password, device name | The local device card on the home page (the name can be edited in place) |
 | My devices / Other devices | "My devices" in the navigation bar. Devices of your account are listed by the server; "Other devices" are address book entries not belonging to your account. Cards under Recent, Favorites and LAN show the device name from your account's roster when no alias is set, and the ID only when the name is unknown |
 | Connect, view, transfer files, wake, restart, upgrade | Buttons and the "⋯" menu on the device card. An offline device that can be woken shows "Remote wake" (this computer sends the magic packet when it is on the same subnet, otherwise the server picks an online device of the account on that subnet to send it); when neither is possible it shows "Not wakeable" |
+| Drop files into the remote picture, copy and paste files | During a session, drag files into the remote picture: they go to the other side's Downloads folder, nothing is overwritten, a lost connection resumes, and the progress is at the bottom right. For file copy and paste tick "Input › Enable file copy and paste": it works both ways between Windows computers, and files copied on a Mac or Linux computer can be pasted on Windows |
 | In-session quality, display, input and session actions | Toolbar at the top of the remote window; Ctrl+Shift+M (⌘⇧M on macOS) collapses the toolbar |
 | Connection state and diagnostics | The connection button on the toolbar opens the connection panel: latency, frame rate, bitrate, path; "Session diagnostics" adds the time spent on each stage of the picture, the input round trip and the path changes of this session |
 | AI assistant (MCP) | Settings › Remote control › AI assistant (MCP), off by default. Turn it on, click "Copy configuration" and paste it into the MCP configuration of the AI program. The pictures the AI sees are sent to the AI service you use |
 | Controlled-side permissions and disconnecting | The controlled side's connection window: change permissions, send a message, disconnect. While the tray icon can be seen it can be closed without ending the connection; while someone waits to be accepted, or the icon cannot be seen, it can only be collapsed into a small edge-docked strip or minimized. A few seconds after a connection is authorized it gets out of the way by itself: while the tray icon can be seen it closes, and the icon's menu shows the window again or disconnects everyone; otherwise it is minimized to the Dock on macOS and collapsed into the strip on Windows and Linux. A new connection, an incoming call or a new message restores it. Windows 11 puts new icons behind the "^" on the taskbar by default; drag the icon onto the taskbar to make it count as visible. On devices that support a privacy screen, "Privacy screen now" hides this screen from the other side at once |
 | Permanent password, permission defaults, privacy screen, virtual display | Settings › Incoming access. Privacy mode offers "Black screen" and "Show a notice" on both macOS and Windows (the text is set in the privacy-screen notice field, which now applies to Windows too); a Windows controlled side with the virtual display driver installed and running also offers "Virtual display". Linux has no privacy screen or virtual display settings yet |
 | Enable remote configuration modification | Settings › Incoming access › Permissions. **On by default**: while this computer is being controlled, an authorized controller can use its Settings page and change QRDesk settings (not with view-only access; locked security and network settings still need this computer's administrator password or PIN). Turn it off if nobody should change settings remotely; then the Settings page is dimmed during a session (except with full access) |
+| Control from a browser | Settings › Incoming access › From a browser, **off by default** (see 5.4 below) |
 | LAN mode, direct IP access, LAN devices with confirmed fingerprints | Settings › Network, Settings › Incoming access › Security, Settings › Remote control › LAN devices (see 5.3 below) |
 | Connection path (Automatic / Prefer direct (private network) / Always relay), Enable IPv6 P2P connection, Enable UDP hole punching, Disable UDP | Settings › Network › Advanced (see 5.1 below) |
 | Share the clipboard between remote devices of your account only | Settings › Remote control › Session windows. On by default: with several devices of your account open at once, text or an image copied on one can be pasted into another (this computer must be signed in; at most 8 MB per item); turned off, the clipboard is only synchronized between this computer and each device |
@@ -185,6 +206,19 @@ Without a server, or while it cannot be reached, devices on the same local netwo
 - The controlled side still applies its password settings: use a strong permanent password or the one-time password, and click-to-accept for more safety; repeated wrong passwords are refused for a while.
 - Sessions over IP or the LAN are reported to the server by the controlled side too, but the server accepts records only from **devices signed in to an account**; devices that are not signed in, and devices in LAN mode, leave no access records.
 
+### 5.4 Control from a browser
+
+When the administrator has opened the browser entrance on the server, you can control the devices of your account from a browser on a computer without QRDesk. This computer has to allow it first:
+
+1. Sign in on this computer and turn on Settings › Incoming access › From a browser › "Allow control of this device from a browser" (off by default; unlock the security settings first). Anyone who can sign in to your account on the server's web page can then control this device without its password, so turn it on only if you trust the server.
+2. For one more safeguard, turn on "Also ask for this device's password".
+
+- A browser can only show the screen, use the keyboard and mouse, and sync clipboard text; when both the server and this computer allow file transfer from a browser (off by default), it can also send files to this computer. No sound, terminal, tunnels or recording. Picture and input are end-to-end encrypted and always go through the relay.
+- "Accept sessions via click" still needs a click on this computer, and two-factor authentication still asks for its code. With "Use ID whitelisting" on, a browser cannot connect, because it has no ID.
+- Turning off "Allow control of this device from a browser" ends browser sessions at once.
+
+How to sign in on the page: section 4.10 of the [user manual](manual/en/user-manual.html). Server settings: [environment-variables.md](../server/docs/environment-variables.md).
+
 ## 6. File locations
 
 | Item | macOS | Windows | Linux |
@@ -202,5 +236,5 @@ Logs are split into subdirectories by process (`server`, `service`, `cm-no-ui`, 
 ## 7. Uninstalling
 
 - Windows: uninstall QRDesk in Settings › Apps.
-- macOS: uninstall the service in QRDesk's settings, then move `QRDesk.app` to the Trash; if needed, delete the configuration and log directories listed above.
+- macOS: stop the service in QRDesk first, then move `QRDesk.app` to the Trash; dragging it there alone leaves the system service and the setting "Allow my other devices to restart or shut down this computer" behind. If needed, delete the configuration and log directories listed above.
 - Linux: `sudo apt remove qrdesk`, or `sudo apt purge qrdesk` to delete the service's configuration too. Delete your own `~/.config/qrdesk` and the logs by hand.

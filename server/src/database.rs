@@ -12,8 +12,9 @@
 //! 先留一份副本。必须与写入同时成立的检查（例如最后一个管理员）放在同一个
 //! `BEGIN IMMEDIATE` 事务里。令牌只存散列，密码只存 Argon2id 结果。
 
+use crate::totp::{refuse_removal, refuse_write, TotpError, Write};
 use async_trait::async_trait;
-use hbb_common::{bail, log, tokio, ResultType};
+use hbb_common::{anyhow::anyhow, bail, log, tokio, ResultType};
 use sodiumoxide::crypto::hash::sha256;
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
@@ -28,7 +29,7 @@ type Pool = deadpool::managed::Pool<DbPool>;
 pub type DbConn = deadpool::managed::Object<DbPool>;
 
 /// The newest schema this binary knows. See `Database::migrate`.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 14;
 
 /// How long any one `get()` may wait for a slot, a new connection or a recycle.
 /// Without a bound, one stuck holder used to freeze every request (the legacy 1.7.0
@@ -118,6 +119,64 @@ async fn is_last_enabled_admin(c: &mut DbConn, guid: &[u8]) -> Result<bool, Sqlx
     Ok(r.get::<i64, _>(0) > 0 && r.get::<i64, _>(1) == 0)
 }
 
+/// [`crate::totp::strict_in`] now; an account that is gone is ordinary.
+async fn strict_now(c: &mut DbConn, guid: &[u8]) -> Result<bool, SqlxError> {
+    let r = crate::totp::strict_in(c, guid, crate::qrd::now_secs()).await?;
+    Ok(r.unwrap_or(false))
+}
+
+/// What setting the admin flag did.
+pub(crate) struct Flag {
+    /// It was the other way before.
+    pub changed: bool,
+    /// Two-step data went with it.
+    pub cleared: bool,
+}
+
+/// The enabled admin the console session with this token hash belongs to: the conditions of
+/// [`Database::web_session_user`], which explains them. In the caller's transaction for a write.
+///
+/// 令牌散列对应的管理台会话属于哪个可用管理员；条件的说明见 [`Database::web_session_user`]。写操作在自己
+/// 的事务里调用。
+pub(crate) async fn web_session_in(
+    c: &mut DbConn,
+    token_hash: &str,
+) -> Result<Option<User>, SqlxError> {
+    let abs = format!("+{WEB_SESSION_HOURS} hours");
+    let needs = crate::totp_policy::needs();
+    let row = sqlx::query(&format!(
+        "select u.guid, u.name, u.password, u.email, u.status, u.is_admin, u.ab
+         from user u join user_token t on t.user_guid = u.guid
+         where t.token = ? and t.kind = 'web' and u.status = 1 and u.is_admin = 1
+           and (substr(coalesce(t.login_id, ''), 1, ?) = ?)
+             = exists(select 1 from qrd_totp q where q.user_guid = u.guid and q.state = 'on')
+           and (exists(select 1 from qrd_totp q where q.user_guid = u.guid and q.state = 'on')
+                or (not exists(select 1 from qrd_totp_mark m where m.user_guid = u.guid)
+                    and not exists(select 1 from qrd_totp q where q.user_guid = u.guid
+                                   and q.must_rebind = 1)
+                    and not {needs}))
+           and t.expires_at > current_timestamp
+           and datetime(t.created_at, ?) > current_timestamp",
+    ))
+    .bind(token_hash.to_owned())
+    .bind(WITH_CODE.len() as i64)
+    .bind(WITH_CODE)
+    .bind(&abs)
+    .fetch_optional(c.deref_mut())
+    .await?;
+    Ok(row.as_ref().map(user_from_row))
+}
+
+async fn is_admin(c: &mut DbConn, guid: &[u8]) -> Result<bool, SqlxError> {
+    Ok(
+        sqlx::query("select 1 from user where guid = ? and is_admin = 1")
+            .bind(guid)
+            .fetch_optional(c.deref_mut())
+            .await?
+            .is_some(),
+    )
+}
+
 /// The CLI found an older schema and was not told to migrate it.
 #[derive(Debug)]
 pub struct NeedsMigration {
@@ -144,24 +203,33 @@ impl std::error::Error for NeedsMigration {}
 /// Schema version without changing anything. No `schema_version` table and no
 /// `user` table means an empty file (treated as current: nothing to protect);
 /// a `user` table without `schema_version` is not a QRDeskServer database.
+///
+/// 只读取结构版本，不做任何改动。既没有 `schema_version` 也没有 `user` 表，是空文件（按最新版本看
+/// 待：没有要保护的内容）；有 `user` 却没有 `schema_version`，就不是 QRDeskServer 的数据库。
 pub async fn peek_schema_version(url: &str) -> ResultType<i64> {
     let opts = SqliteConnectOptions::from_str(url)?
         .read_only(true)
         .busy_timeout(Duration::from_secs(5));
-    let mut c = SqliteConnection::connect_with(&opts).await?;
+    schema_of(&mut SqliteConnection::connect_with(&opts).await?, url).await
+}
+
+/// The same over a connection that is open already.
+///
+/// 同上，但用已经打开的连接。
+pub(crate) async fn schema_of(c: &mut SqliteConnection, url: &str) -> ResultType<i64> {
     let has = |name: &'static str| {
         sqlx::query("select count(*) from sqlite_master where type='table' and name=?").bind(name)
     };
-    let sv: i64 = has("schema_version").fetch_one(&mut c).await?.get(0);
+    let sv: i64 = has("schema_version").fetch_one(&mut *c).await?.get(0);
     if sv > 0 {
         return Ok(
             sqlx::query("select coalesce(max(version), 1) from schema_version")
-                .fetch_one(&mut c)
+                .fetch_one(&mut *c)
                 .await?
                 .get(0),
         );
     }
-    let user: i64 = has("user").fetch_one(&mut c).await?.get(0);
+    let user: i64 = has("user").fetch_one(&mut *c).await?.get(0);
     if user > 0 {
         bail!("{url} has accounts but no schema_version table: not a QRDeskServer database");
     }
@@ -382,6 +450,16 @@ impl Database {
     /// * v5 -- relay list and relay state.
     /// * v6 -- cluster mirror: `updated_at` / `origin` columns, changelog,
     ///   tombstones, `qrd_idsrv`; triggers are (re)installed at every open.
+    /// * v7 -- web console redesign: stars, change log, settings, update source.
+    /// * v8 -- two-step verification tables and `audit_conn.source` (doc 63 §3.7).
+    /// * v9 -- temporary limits (mirrored) and daily path counts (not mirrored), doc 66 §3, §4.
+    /// * v10 -- which accounts have two-step verification on the primary (mirrored), doc 70 §7.
+    /// * v11 -- which devices proved their key, and the self-check's row (neither mirrored),
+    ///   doc 72 §1.4, §3.3.
+    /// * v12 -- keys that wait for a release, and the releases (mirrored), doc 72 §6.7.
+    /// * v13 -- replacing an authenticator, who turned it on, lost phones (not mirrored), doc 83 §7.
+    /// * v14 -- who has to have two-step verification, sign-in codes from an admin (not mirrored),
+    ///   doc 86a §1.
     ///
     /// A later schema change adds a step to `apply_step` and bumps
     /// `SCHEMA_VERSION`; it never edits the baseline tables in place.
@@ -643,7 +721,9 @@ impl Database {
     /// account's token can bind it again (the next signed heartbeat of a
     /// device that kept its login does that; a fresh install signs in again).
     /// Returns the account it was unbound from, if any. On any error nothing
-    /// is changed.
+    /// is changed. With `only_if`, it is an error ([`KeyMoved`]) when the row
+    /// has another key than that by now: one released meanwhile (doc 72 §6.4)
+    /// must not be undone.
     pub async fn update_pk_after_check(
         &self,
         guid: &[u8],
@@ -651,23 +731,37 @@ impl Database {
         pk: &[u8],
         info: &str,
         key_changed: bool,
+        only_if: Option<&[u8]>,
     ) -> ResultType<Option<Vec<u8>>> {
         let (guid, id, pk, info) = (guid.to_vec(), id.to_owned(), pk.to_vec(), info.to_owned());
+        let only_if = only_if.map(<[u8]>::to_vec);
         self.with_conn_detached(move |mut c| async move {
             sqlx::query("begin immediate")
                 .execute(c.deref_mut())
                 .await?;
             let r = async {
-                sqlx::query("update peer set id=?, pk=?, info=? where guid=?")
-                    .bind(&id)
-                    .bind(&pk)
-                    .bind(&info)
-                    .bind(&guid)
-                    .execute(c.deref_mut())
-                    .await?;
+                let n = sqlx::query(
+                    "update peer set id=?1, pk=?2, info=?3 where guid=?4 and (?5 is null or pk=?5)",
+                )
+                .bind(&id)
+                .bind(&pk)
+                .bind(&info)
+                .bind(&guid)
+                .bind(&only_if)
+                .execute(c.deref_mut())
+                .await?
+                .rows_affected();
+                if n == 0 && only_if.is_some() {
+                    return Err(SqlxError::Decode(Box::new(KeyMoved)));
+                }
                 if !key_changed {
                     return Ok(None);
                 }
+                // Another key may be another machine: joining again is news.
+                sqlx::query("delete from qrd_device_owner where device_id=?")
+                    .bind(&id)
+                    .execute(c.deref_mut())
+                    .await?;
                 let user: Option<Vec<u8>> = sqlx::query("select user from peer where guid=?")
                     .bind(&guid)
                     .fetch_optional(c.deref_mut())
@@ -686,6 +780,62 @@ impl Database {
                     .execute(c.deref_mut())
                     .await?;
                 Ok::<_, SqlxError>(Some(user))
+            }
+            .await;
+            finish_tx(&mut c, r).await
+        })
+        .await
+    }
+
+    /// Doc 72 §6.3: the device's old key signed for the new one. Unlike
+    /// [`Self::update_pk_after_check`] the account binding, the owner and the
+    /// bind sequence stay, and the proof on record becomes the new key's.
+    /// [`KeyMoved`] when the row's key is not `old_pk` any more.
+    ///
+    /// 设计 72 §6.3：旧密钥为新密钥签了名。与 [`Self::update_pk_after_check`] 不同，账号绑定、归属和绑定
+    /// 序号都保留，证明记录改为新密钥的。库里的公钥已经不是 `old_pk` 时返回 [`KeyMoved`]。
+    pub async fn rotate_pk(
+        &self,
+        guid: &[u8],
+        id: &str,
+        old_pk: &[u8],
+        new_pk: &[u8],
+        info: &str,
+    ) -> ResultType<()> {
+        let (guid, id, info) = (guid.to_vec(), id.to_owned(), info.to_owned());
+        let (old_pk, new_pk) = (old_pk.to_vec(), new_pk.to_vec());
+        self.with_conn_detached(move |mut c| async move {
+            sqlx::query("begin immediate")
+                .execute(c.deref_mut())
+                .await?;
+            let r = async {
+                let n = sqlx::query("update peer set pk=?, info=? where guid=? and id=? and pk=?")
+                    .bind(&new_pk)
+                    .bind(&info)
+                    .bind(&guid)
+                    .bind(&id)
+                    .bind(&old_pk)
+                    .execute(c.deref_mut())
+                    .await?
+                    .rows_affected();
+                if n == 0 {
+                    return Err(SqlxError::Decode(Box::new(KeyMoved)));
+                }
+                sqlx::query(
+                    "update qrd_device_proof set pk=?1,
+                       proven_at=cast(strftime('%s','now') as integer),
+                       last_at=cast(strftime('%s','now') as integer) where device_id=?2",
+                )
+                .bind(&new_pk)
+                .bind(&id)
+                .execute(c.deref_mut())
+                .await?;
+                // They asked to replace a key that is gone.
+                sqlx::query("delete from qrd_rekey_pending where device_id=?")
+                    .bind(&id)
+                    .execute(c.deref_mut())
+                    .await?;
+                Ok::<_, SqlxError>(())
             }
             .await;
             finish_tx(&mut c, r).await
@@ -747,12 +897,69 @@ impl Database {
         Ok(guid)
     }
 
+    /// `insert_user` for the console: an ordinary account, while the operator is signed in.
+    pub(crate) async fn insert_user_console(
+        &self,
+        name: &str,
+        password_hash: &str,
+        by: &Write,
+    ) -> ResultType<Result<(), TotpError>> {
+        let guid = uuid::Uuid::new_v4().as_bytes().to_vec();
+        let (name, hash, by) = (name.to_owned(), password_hash.to_owned(), by.clone());
+        self.with_conn_detached(move |mut c| async move {
+            sqlx::query("begin immediate")
+                .execute(c.deref_mut())
+                .await?;
+            let r = async {
+                if let Some(e) = refuse_write(&mut c, &by, false).await? {
+                    return Ok(Err(e));
+                }
+                sqlx::query("insert into user(guid, name, password, is_admin) values(?, ?, ?, 0)")
+                    .bind(&guid)
+                    .bind(&name)
+                    .bind(&hash)
+                    .execute(c.deref_mut())
+                    .await?;
+                Ok::<_, SqlxError>(Ok(()))
+            }
+            .await;
+            finish_tx(&mut c, r).await
+        })
+        .await
+    }
+
     /// Changing a password drops every token for that user: a password change is
     /// how you evict a device you no longer trust, so leaving old sessions alive
     /// would defeat the point. One transaction, both token kinds.
     ///
     /// 改密码会同时作废该用户的全部令牌（两类都删，同一事务）：改密码就是为了踢掉不再信任的设备。
     pub async fn set_user_password(&self, guid: &[u8], password_hash: &str) -> ResultType<()> {
+        self.set_user_password_tx(guid, password_hash, None)
+            .await?
+            .map_err(|e| anyhow!(e))
+    }
+
+    /// `set_user_password` for the console. For an admin, the operator included, or an account that
+    /// was one until lately, it takes a code of the operator.
+    ///
+    /// 管理台用的 `set_user_password`。改管理员（包括操作者自己，以及不久前还是管理员的账号）要操作者的
+    /// 验证码。
+    pub(crate) async fn set_user_password_console(
+        &self,
+        guid: &[u8],
+        password_hash: &str,
+        by: &Write,
+    ) -> ResultType<Result<(), TotpError>> {
+        self.set_user_password_tx(guid, password_hash, Some(by.clone()))
+            .await
+    }
+
+    async fn set_user_password_tx(
+        &self,
+        guid: &[u8],
+        password_hash: &str,
+        by: Option<Write>,
+    ) -> ResultType<Result<(), TotpError>> {
         let guid = guid.to_vec();
         let hash = password_hash.to_owned();
         self.with_conn_detached(move |mut c| async move {
@@ -760,6 +967,12 @@ impl Database {
                 .execute(c.deref_mut())
                 .await?;
             let r = async {
+                if let Some(by) = &by {
+                    let strict = strict_now(&mut c, &guid).await?;
+                    if let Some(e) = refuse_write(&mut c, by, strict).await? {
+                        return Ok(Err(e));
+                    }
+                }
                 sqlx::query("update user set password=? where guid=?")
                     .bind(&hash)
                     .bind(&guid)
@@ -769,7 +982,7 @@ impl Database {
                     .bind(&guid)
                     .execute(c.deref_mut())
                     .await?;
-                Ok::<_, SqlxError>(())
+                Ok::<_, SqlxError>(Ok(()))
             }
             .await;
             finish_tx(&mut c, r).await
@@ -787,34 +1000,73 @@ impl Database {
     /// 停用账号时同一事务删除其令牌，立即在所有地方退出；重新启用后要重新登录。带 `keep` 时，同
     /// 一事务内拒绝停用最后一个可用的管理员。
     pub async fn set_user_status(&self, name: &str, status: i64) -> ResultType<bool> {
-        self.set_user_status_tx(name, status, false).await
+        self.set_user_status_tx(name, status, false, None)
+            .await?
+            .map_err(|e| anyhow!(e))
     }
 
     /// `set_user_status`, but disabling the last enabled admin fails with
     /// [`LastAdmin`] -- checked inside the same transaction, so two admins
     /// disabling each other at once cannot both succeed.
+    ///
+    /// 与 `set_user_status` 相同，但停用最后一位仍启用的管理员会返回 [`LastAdmin`] 错误。该判断放在同一事务内，
+    /// 防两个管理员并发互相停用时都通过事务外检查后双双被停用、把系统锁在无人可管的状态。
     pub async fn set_user_status_keep_admin(&self, name: &str, status: i64) -> ResultType<bool> {
-        self.set_user_status_tx(name, status, true).await
+        self.set_user_status_tx(name, status, true, None)
+            .await?
+            .map_err(|e| anyhow!(e))
+    }
+
+    /// `set_user_status_keep_admin` for the console. Enabling an admin, or an account that was one
+    /// until lately, takes a code of the operator; disabling somebody else takes none, so that
+    /// somebody can be stopped at once. Who may disable whom, and when it takes a code:
+    /// `totp::refuse_removal`.
+    ///
+    /// 管理台用的 `set_user_status_keep_admin`。启用管理员（或不久前还是管理员的账号）要操作者的验证码；
+    /// 停用别人不要，好让人能立即制止。谁能停用谁、何时要验证码见 `totp::refuse_removal`。
+    pub(crate) async fn set_user_status_console(
+        &self,
+        name: &str,
+        status: i64,
+        by: &Write,
+    ) -> ResultType<Result<bool, TotpError>> {
+        self.set_user_status_tx(name, status, true, Some(by.clone()))
+            .await
     }
 
     /// Shared body of `set_user_status*`: one `begin immediate` transaction;
     /// with `keep`, refuses to disable the last enabled admin.
-    async fn set_user_status_tx(&self, name: &str, status: i64, keep: bool) -> ResultType<bool> {
+    async fn set_user_status_tx(
+        &self,
+        name: &str,
+        status: i64,
+        keep: bool,
+        by: Option<Write>,
+    ) -> ResultType<Result<bool, TotpError>> {
         let name = name.to_owned();
         self.with_conn_detached(move |mut c| async move {
             sqlx::query("begin immediate").execute(c.deref_mut()).await?;
             let r = async {
-                if keep && status != 1 {
-                    let guid: Option<Vec<u8>> = sqlx::query("select guid from user where name=?")
+                let was: Option<(Vec<u8>, i64)> =
+                    sqlx::query("select guid, status from user where name=?")
                         .bind(&name)
                         .fetch_optional(c.deref_mut())
                         .await?
-                        .map(|r| r.get(0));
-                    if let Some(g) = guid {
-                        if is_last_enabled_admin(&mut c, &g).await? {
-                            return Ok(Err(LastAdmin));
+                        .map(|r| (r.get(0), r.get(1)));
+                let (guid, was) = was.unwrap_or_default();
+                if let Some(by) = &by {
+                    let code = status == 1 && was != 1 && strict_now(&mut c, &guid).await?;
+                    if let Some(e) = refuse_write(&mut c, by, code).await? {
+                        return Ok(Ok(Err(e)));
+                    }
+                    if status != 1 {
+                        if let Some(e) = refuse_removal(&mut c, by, &guid).await? {
+                            return Ok(Ok(Err(e)));
                         }
                     }
+                }
+                if keep && status != 1 && is_last_enabled_admin(&mut c, &guid).await? {
+                    return Ok(Err(LastAdmin));
                 }
                 let n = sqlx::query("update user set status=? where name=?")
                     .bind(status)
@@ -829,8 +1081,9 @@ impl Database {
                     .bind(&name)
                     .execute(c.deref_mut())
                     .await?;
+                    crate::totp::drop_issued(&mut c, &guid).await?;
                 }
-                Ok::<_, SqlxError>(Ok(n > 0))
+                Ok::<_, SqlxError>(Ok(Ok(n > 0)))
             }
             .await;
             Ok(finish_tx(&mut c, r).await??)
@@ -853,39 +1106,109 @@ impl Database {
         .await
     }
 
-    /// Grants or removes the admin flag.
-    pub async fn set_user_admin(&self, guid: &[u8], on: bool) -> ResultType<()> {
-        self.set_user_admin_tx(guid, on, false).await
+    /// Grants or removes the admin flag. A new admin loses two-step verification of unknown
+    /// origin, the bind code and browser sessions set up before (see
+    /// `totp::admin_flag_changed`); true if two-step data was cleared.
+    ///
+    /// 授予或取消管理员。新管理员之前设好的、来源不明的两步验证，以及绑定码、浏览器会话会被清除；清除了
+    /// 两步验证数据则返回 true。
+    pub async fn set_user_admin(&self, guid: &[u8], on: bool) -> ResultType<bool> {
+        self.set_user_admin_tx(guid, on, false, None)
+            .await?
+            .map(|f| f.cleared)
+            .map_err(|e| anyhow!(e))
     }
 
     /// `set_user_admin`, but demoting the last enabled admin fails with
     /// [`LastAdmin`] (checked in the same transaction).
     ///
     /// 取消最后一个启用的管理员会失败；检查和修改在同一个事务里，并发也绕不过。
-    pub async fn set_user_admin_keep_admin(&self, guid: &[u8], on: bool) -> ResultType<()> {
-        self.set_user_admin_tx(guid, on, true).await
+    pub async fn set_user_admin_keep_admin(&self, guid: &[u8], on: bool) -> ResultType<bool> {
+        self.set_user_admin_tx(guid, on, true, None)
+            .await?
+            .map(|f| f.cleared)
+            .map_err(|e| anyhow!(e))
+    }
+
+    /// `set_user_admin_keep_admin` for the console, on behalf of the admin `by`. Making somebody an
+    /// admin who is none takes a code of theirs. Where it clears an authenticator in use, `by` must
+    /// have one too, and the new admin has to bind again before the console opens: taking the flag
+    /// away and giving it back must not leave an account with its password alone.
+    ///
+    /// 管理台用的 `set_user_admin_keep_admin`，由管理员 `by` 操作。把原来不是管理员的账号设为管理员，要
+    /// 他的验证码。若会清除正在使用的验证器，`by` 自己也必须开启两步验证，而且新管理员要重新绑定才能进管
+    /// 理台：取消再设回，不能让账号变成只凭密码登录。
+    ///
+    /// `record` is written in the same transaction. / `record` 在同一事务里写入。
+    pub(crate) async fn set_user_admin_console(
+        &self,
+        guid: &[u8],
+        on: bool,
+        by: &Write,
+        record: &OpRecord,
+    ) -> ResultType<Result<Flag, TotpError>> {
+        self.set_user_admin_tx(guid, on, true, Some((by.clone(), record.clone())))
+            .await
     }
 
     /// Shared body of `set_user_admin*`: one transaction; with `keep`, refuses
     /// to demote the last enabled admin.
     ///
     /// 同一事务内修改；带 `keep` 时拒绝取消最后一个可用管理员的权限。
-    async fn set_user_admin_tx(&self, guid: &[u8], on: bool, keep: bool) -> ResultType<()> {
+    async fn set_user_admin_tx(
+        &self,
+        guid: &[u8],
+        on: bool,
+        keep: bool,
+        by: Option<(Write, OpRecord)>,
+    ) -> ResultType<Result<Flag, TotpError>> {
         let guid = guid.to_vec();
         self.with_conn_detached(move |mut c| async move {
             sqlx::query("begin immediate")
                 .execute(c.deref_mut())
                 .await?;
             let r = async {
+                let mut must_rebind = false;
+                if let Some((by, _)) = &by {
+                    let promoted = on && !is_admin(&mut c, &guid).await?;
+                    if let Some(e) = refuse_write(&mut c, by, promoted).await? {
+                        return Ok(Ok(Err(e)));
+                    }
+                    if !on {
+                        if let Some(e) = refuse_removal(&mut c, by, &guid).await? {
+                            return Ok(Ok(Err(e)));
+                        }
+                    }
+                    if promoted {
+                        match crate::totp::promotion_clears(&mut c, &guid, &by.op.guid).await? {
+                            Ok(clears) => must_rebind = clears,
+                            Err(e) => return Ok(Ok(Err(e))),
+                        }
+                    }
+                }
                 if keep && !on && is_last_enabled_admin(&mut c, &guid).await? {
                     return Ok(Err(LastAdmin));
                 }
-                sqlx::query("update user set is_admin=? where guid=?")
-                    .bind(on)
-                    .bind(&guid)
-                    .execute(c.deref_mut())
-                    .await?;
-                Ok::<_, SqlxError>(Ok(()))
+                let changed =
+                    sqlx::query("update user set is_admin=? where guid=? and is_admin<>?")
+                        .bind(on)
+                        .bind(&guid)
+                        .bind(on)
+                        .execute(c.deref_mut())
+                        .await?
+                        .rows_affected()
+                        > 0;
+                let cleared = changed && crate::totp::admin_flag_changed(&mut c, &guid, on).await?;
+                if must_rebind {
+                    crate::totp::lose(&mut c, &guid).await?;
+                }
+                if let Some((_, mut record)) = by {
+                    if cleared {
+                        record.target.push_str(TOTP_CLEARED);
+                    }
+                    record.write(&mut c).await?;
+                }
+                Ok::<_, SqlxError>(Ok(Ok(Flag { changed, cleared })))
             }
             .await;
             Ok(finish_tx(&mut c, r).await??)
@@ -896,7 +1219,9 @@ impl Database {
     /// `user delete`: the account, its tokens, and every device binding to it,
     /// in one transaction. Returns the number of devices unbound.
     pub async fn delete_user(&self, guid: &[u8]) -> ResultType<u64> {
-        self.delete_user_tx(guid, false).await
+        self.delete_user_tx(guid, false, None)
+            .await?
+            .map_err(|e| anyhow!(e))
     }
 
     /// `delete_user`, but deleting the last enabled admin fails with
@@ -904,7 +1229,23 @@ impl Database {
     ///
     /// 不允许删除最后一个启用的管理员，检查和删除在同一个事务里。
     pub async fn delete_user_keep_admin(&self, guid: &[u8]) -> ResultType<u64> {
-        self.delete_user_tx(guid, true).await
+        self.delete_user_tx(guid, true, None)
+            .await?
+            .map_err(|e| anyhow!(e))
+    }
+
+    /// `delete_user_keep_admin` for the console. For an admin, or an account that was one until
+    /// lately, it takes a code of the operator: deleted and created again under the same name, it
+    /// would have a password of the operator's choice.
+    ///
+    /// 管理台用的 `delete_user_keep_admin`。删除管理员（或不久前还是管理员的账号）要操作者的验证码：删掉再
+    /// 以同名新建，密码就由操作者定了。
+    pub(crate) async fn delete_user_console(
+        &self,
+        guid: &[u8],
+        by: &Write,
+    ) -> ResultType<Result<u64, TotpError>> {
+        self.delete_user_tx(guid, true, Some(by.clone())).await
     }
 
     /// Shared body of `delete_user*`: unbinds the user's devices, drops its
@@ -912,16 +1253,31 @@ impl Database {
     /// the last enabled admin.
     ///
     /// 同一事务内解绑设备、删除令牌和账号；带 `keep` 时拒绝删除最后一个可用的管理员。
-    async fn delete_user_tx(&self, guid: &[u8], keep: bool) -> ResultType<u64> {
+    async fn delete_user_tx(
+        &self,
+        guid: &[u8],
+        keep: bool,
+        by: Option<Write>,
+    ) -> ResultType<Result<u64, TotpError>> {
         let guid = guid.to_vec();
         self.with_conn_detached(move |mut c| async move {
             sqlx::query("begin immediate")
                 .execute(c.deref_mut())
                 .await?;
             let r = async {
+                if let Some(by) = &by {
+                    let strict = strict_now(&mut c, &guid).await?;
+                    if let Some(e) = refuse_write(&mut c, by, strict).await? {
+                        return Ok(Ok(Err(e)));
+                    }
+                    if let Some(e) = refuse_removal(&mut c, by, &guid).await? {
+                        return Ok(Ok(Err(e)));
+                    }
+                }
                 if keep && is_last_enabled_admin(&mut c, &guid).await? {
                     return Ok(Err(LastAdmin));
                 }
+                crate::totp::drop_issued(&mut c, &guid).await?;
                 let n = sqlx::query("update peer set user=NULL where user=?")
                     .bind(&guid)
                     .execute(c.deref_mut())
@@ -931,11 +1287,25 @@ impl Database {
                     .bind(&guid)
                     .execute(c.deref_mut())
                     .await?;
+                for sql in [
+                    "delete from qrd_totp where user_guid=?",
+                    "delete from qrd_totp_recovery where user_guid=?",
+                    "delete from qrd_totp_bind where user_guid=?",
+                    "delete from qrd_totp_next where user_guid=?",
+                    "delete from qrd_totp_mark where user_guid=?",
+                    "delete from qrd_device_owner where user_guid=?",
+                    "delete from qrd_admin_demoted where user_guid=?",
+                    "delete from qrd_totp_exempt where user_guid=?",
+                    "delete from qrd_totp_policy_user where user_guid=?",
+                    "delete from qrd_totp_temp where user_guid=?",
+                ] {
+                    sqlx::query(sql).bind(&guid).execute(c.deref_mut()).await?;
+                }
                 sqlx::query("delete from user where guid=?")
                     .bind(&guid)
                     .execute(c.deref_mut())
                     .await?;
-                Ok::<_, SqlxError>(Ok(n))
+                Ok::<_, SqlxError>(Ok(Ok(n)))
             }
             .await;
             Ok(finish_tx(&mut c, r).await??)
@@ -1306,44 +1676,59 @@ impl Database {
     //
     // Web console: `kind = 'web'` rows in the same table, so `token list` shows them
     // and `token revoke` (prefix, user or device) ends them. `expires_at` is the
-    // idle deadline, slid forward on every use but never past
+    // idle deadline, slid forward by what a person does but never past
     // `created_at + WEB_SESSION_HOURS`; the lookup checks both bounds.
 
-    /// Store a new console session for an admin. `origin` lands in `device_id`
-    /// (e.g. "web 192.168.1.5"), which is what `token list` shows.
+    /// Stores a new console session. `origin` lands in `device_id` (e.g. "web 192.168.1.5"),
+    /// which is what `token list` shows. `verified` is the enrolment (`totp::Status::created_at`)
+    /// whose code, or a recovery code of it, was just accepted.
+    ///
+    /// The conditions are part of the insert: an enabled admin, still with the password that was
+    /// verified, and with that very enrolment -- or with two-step verification on neither here
+    /// nor at the primary, and not required to have it (`totp_policy`). So nothing that changes between the checks and this call lets anybody
+    /// in with less than is needed now. False when nothing was stored.
+    ///
+    /// Whether a code was given stays with the session ([`WITH_CODE`]), for
+    /// [`Self::web_session_user`].
+    ///
+    /// 保存新的管理台会话。`verified` 是刚才核对过验证码或恢复码的那次绑定。条件写在插入语句里：账
+    /// 号可用、仍是管理员、密码仍是刚验过的那个，并且仍是那次绑定；或者本机和主服务器上都没有开启两
+    /// 步验证，也没有要求它必须开启（`totp_policy`）。核对之后、插入之前无论改了什么，都不会以低于当前要求的条件放人进来。没有保存时返回
+    /// false。登录时是否给过验证码随会话一起保存，供 `web_session_user` 检查。
     pub async fn insert_web_session(
         &self,
         token: &str,
-        user_guid: &[u8],
+        user: &User,
         origin: &str,
-    ) -> ResultType<()> {
-        let (h, guid, origin) = (token_hash(token), user_guid.to_vec(), origin.to_owned());
-        let login_id = crate::account::generate_token();
-        let idle = format!("+{WEB_IDLE_MINUTES} minutes");
-        self.with_conn_detached(move |mut c| async move {
-            sqlx::query(
-                "insert into user_token(token, user_guid, device_id, expires_at, kind, login_id)
-                 values(?, ?, ?, datetime('now', ?), 'web', ?)",
-            )
-            .bind(&h)
-            .bind(&guid)
-            .bind(&origin)
-            .bind(&idle)
-            .bind(&login_id)
-            .execute(c.deref_mut())
-            .await?;
-            Ok(())
-        })
-        .await
+        verified: Option<i64>,
+    ) -> ResultType<bool> {
+        self.insert_session(NewSession::console(token, user, origin, verified))
+            .await
     }
 
-    /// The enabled admin a console session belongs to, sliding its idle
-    /// deadline. `None` for unknown, expired (either bound), revoked, other
+    /// Stores it on its own; a sign-in code goes with it in one transaction (`totp::use_temp`).
+    pub(crate) async fn insert_session(&self, session: NewSession) -> ResultType<bool> {
+        self.with_conn_detached(move |mut c| async move { Ok(session.store(&mut c).await?) })
+            .await
+    }
+
+    /// The enabled admin a console session belongs to. `slide` moves its idle
+    /// deadline; only for something a person did. `None` for unknown, expired (either bound), revoked, other
     /// kinds, disabled accounts and accounts that are no longer admin.
     ///
-    /// 管理台会话对应的可用管理员，并顺延空闲期限。未知、过期（两种期限任一）、已撤销、类型不符、
+    /// Also for a session opened with the password alone, once that is no longer enough: two-step
+    /// verification is on here, or, with none here, on at the primary or required by now. This is asked every time, so
+    /// it does not matter how that came about: a change or a snapshot from the primary, an
+    /// upgrade, or binding while an older version ran. The other way round too: a session opened
+    /// with a code is over once there is no authenticator, so that taking it away does not leave
+    /// a session that is asked for less.
+    ///
+    /// 管理台会话对应的可用管理员。`slide` 表示顺延空闲期限，只用于有人操作的请求。未知、过期（两种期限任一）、已撤销、类型不符、
     /// 账号停用或已不是管理员，一律返回 `None`。
-    pub async fn web_session_user(&self, token: &str) -> ResultType<Option<User>> {
+    /// 只凭密码建立的会话，在密码已不够用时也一样：本机开启了两步验证，或本机没开而主服务器上开了，或已要求它必须开启。
+    /// 每次都查，所以不论是怎么变的都有效：主服务器同步来的变更或快照、升级、旧版运行期间的绑定。反过来也
+    /// 一样：凭验证码建立的会话，验证器没有了就失效，免得去掉验证器反而留下一个要求更低的会话。
+    pub async fn web_session_user(&self, token: &str, slide: bool) -> ResultType<Option<User>> {
         if token.is_empty() {
             return Ok(None);
         }
@@ -1351,28 +1736,21 @@ impl Database {
         let abs = format!("+{WEB_SESSION_HOURS} hours");
         let idle = format!("+{WEB_IDLE_MINUTES} minutes");
         self.with_conn_detached(move |mut c| async move {
-            let row = sqlx::query(
-                "select u.guid, u.name, u.password, u.email, u.status, u.is_admin, u.ab
-                 from user u join user_token t on t.user_guid = u.guid
-                 where t.token = ? and t.kind = 'web' and u.status = 1 and u.is_admin = 1
-                   and t.expires_at > current_timestamp
-                   and datetime(t.created_at, ?) > current_timestamp",
-            )
-            .bind(&h)
-            .bind(&abs)
-            .fetch_optional(c.deref_mut())
-            .await?;
-            let Some(r) = row else { return Ok(None) };
-            sqlx::query(
-                "update user_token set expires_at = min(datetime(created_at, ?), datetime('now', ?))
-                 where token = ? and kind = 'web'",
-            )
-            .bind(&abs)
-            .bind(&idle)
-            .bind(&h)
-            .execute(c.deref_mut())
-            .await?;
-            Ok(Some(user_from_row(&r)))
+            let Some(u) = web_session_in(&mut c, &h).await? else {
+                return Ok(None);
+            };
+            if slide {
+                sqlx::query(
+                    "update user_token set expires_at = min(datetime(created_at, ?), datetime('now', ?))
+                     where token = ? and kind = 'web'",
+                )
+                .bind(&abs)
+                .bind(&idle)
+                .bind(&h)
+                .execute(c.deref_mut())
+                .await?;
+            }
+            Ok(Some(u))
         })
         .await
     }
@@ -1393,12 +1771,189 @@ impl Database {
         .await
     }
 
+    // -------------------------------------------------------- browser controller
+    //
+    // `kind = 'webctl'` rows (doc 63 §3.5, §3.7): same two deadlines as a console
+    // session, but for any account, and only while its two-step verification is on.
+
+    /// Stores a browser-controller session. The account must be enabled, still
+    /// have the password hash that was just verified, and have two-step
+    /// verification on; the conditions are part of the insert, so a password
+    /// change, disabling or reset that lands between the check and this call
+    /// wins. False when nothing was stored.
+    ///
+    /// 保存浏览器控制端会话。插入语句自带条件：账号启用、密码散列仍是刚验过的那个、两步验证
+    /// 已开。核对之后、插入之前若改了密码、停用或重置了两步验证，会话就不会建立（返回 false）。
+    pub async fn insert_webctl_session(
+        &self,
+        token: &str,
+        user: &User,
+        origin: &str,
+    ) -> ResultType<bool> {
+        self.insert_session(NewSession::browser(token, user, origin))
+            .await
+    }
+
+    /// The enabled account a browser-controller session belongs to. `slide` moves its
+    /// idle deadline; only for something a person did. `None` for unknown, expired (either bound), revoked, other
+    /// kinds, disabled accounts and accounts without two-step verification.
+    ///
+    /// 浏览器控制端会话对应的可用账号。`slide` 表示顺延空闲期限，只用于有人操作的请求。未知、过期（两种期限任一）、已撤销、
+    /// 类型不符、账号停用或未开两步验证，一律返回 `None`。
+    pub async fn webctl_session_user(&self, token: &str, slide: bool) -> ResultType<Option<User>> {
+        if token.is_empty() {
+            return Ok(None);
+        }
+        let h = token_hash(token);
+        let abs = format!("+{WEB_SESSION_HOURS} hours");
+        let idle = format!("+{WEB_IDLE_MINUTES} minutes");
+        self.with_conn_detached(move |mut c| async move {
+            let row = sqlx::query(
+                "select u.guid, u.name, u.password, u.email, u.status, u.is_admin, u.ab
+                 from user u join user_token t on t.user_guid = u.guid
+                 where t.token = ? and t.kind = 'webctl' and u.status = 1
+                   and exists(select 1 from qrd_totp q where q.user_guid = u.guid and q.state = 'on')
+                   and t.expires_at > current_timestamp
+                   and datetime(t.created_at, ?) > current_timestamp",
+            )
+            .bind(&h)
+            .bind(&abs)
+            .fetch_optional(c.deref_mut())
+            .await?;
+            let Some(r) = row else { return Ok(None) };
+            if slide {
+                sqlx::query(
+                    "update user_token set expires_at = min(datetime(created_at, ?), datetime('now', ?))
+                     where token = ? and kind = 'webctl'",
+                )
+                .bind(&abs)
+                .bind(&idle)
+                .bind(&h)
+                .execute(c.deref_mut())
+                .await?;
+            }
+            Ok(Some(user_from_row(&r)))
+        })
+        .await
+    }
+
+    /// Whether the browser-controller session with this token hash still holds and
+    /// its account still owns device `id`: the conditions of
+    /// [`Self::webctl_session_user`], without moving the idle limit. Asked every
+    /// few seconds while a remote session runs, which must not keep a sign-in alive.
+    ///
+    /// 该浏览器会话是否仍有效，且账号仍拥有这台设备。条件与 `webctl_session_user` 相同，但不
+    /// 顺延空闲期限：远程会话期间每几秒查一次，查询本身不能让登录一直有效。
+    pub async fn webctl_may_reach(&self, token_hash: &str, id: &str) -> ResultType<bool> {
+        let (h, id) = (token_hash.to_owned(), id.to_owned());
+        let abs = format!("+{WEB_SESSION_HOURS} hours");
+        self.with_conn_detached(move |mut c| async move {
+            Ok(sqlx::query(
+                "select 1 from user u join user_token t on t.user_guid = u.guid
+                 join peer p on p.user = u.guid
+                 where t.token = ? and t.kind = 'webctl' and u.status = 1 and p.id = ?
+                   and exists(select 1 from qrd_totp q where q.user_guid = u.guid and q.state = 'on')
+                   and t.expires_at > current_timestamp
+                   and datetime(t.created_at, ?) > current_timestamp",
+            )
+            .bind(&h)
+            .bind(&id)
+            .bind(&abs)
+            .fetch_optional(c.deref_mut())
+            .await?
+            .is_some())
+        })
+        .await
+    }
+
+    /// Sign-out of the browser controller: that session only, and only a
+    /// `webctl` one.
+    ///
+    /// 网页控制端退出登录：只删这一个会话，而且只删 `webctl` 类的。
+    pub async fn delete_webctl_session(&self, token: &str) -> ResultType<bool> {
+        let h = token_hash(token);
+        self.with_conn_detached(move |mut c| async move {
+            Ok(
+                sqlx::query("delete from user_token where token = ? and kind = 'webctl'")
+                    .bind(&h)
+                    .execute(c.deref_mut())
+                    .await?
+                    .rows_affected()
+                    > 0,
+            )
+        })
+        .await
+    }
+
     // ------------------------------------------------------------------ peers
 
     /// Bind a device to an account. This is what "grouping" is: peers sharing a
     /// `user` are one group, so no separate group table is needed.
-    pub async fn set_peer_user(&self, id: &str, user_guid: Option<&[u8]>) -> ResultType<()> {
-        sqlx::query!("update peer set user=? where id=?", user_guid, id)
+    ///
+    /// Says what changed. The comparison is part of the update, so of several
+    /// requests binding the device at once exactly one is told
+    /// `New` / `Again`, and only that one raises the alarm (doc 63 item 23).
+    ///
+    /// 返回实际改变了什么。比较写在更新语句里：同时到达的几个绑定请求，只有真正改到行的那个
+    /// 得到 `New` 或 `Again`，也只有它去告警（设计 63 第 23 项）。
+    pub async fn set_peer_user(&self, id: &str, user_guid: Option<&[u8]>) -> ResultType<Binding> {
+        let (id, user) = (id.to_owned(), user_guid.map(|g| g.to_vec()));
+        self.with_conn_detached(move |mut c| async move {
+            // Most calls change nothing (every heartbeat): no write lock then.
+            let same = sqlx::query("select 1 from peer where id=? and user is ?")
+                .bind(&id)
+                .bind(&user)
+                .fetch_optional(c.deref_mut())
+                .await?
+                .is_some();
+            if same {
+                return Ok(Binding::Same);
+            }
+            sqlx::query("begin immediate")
+                .execute(c.deref_mut())
+                .await?;
+            let r = async {
+                let n = sqlx::query("update peer set user=? where id=? and user is not ?")
+                    .bind(&user)
+                    .bind(&id)
+                    .bind(&user)
+                    .execute(c.deref_mut())
+                    .await?
+                    .rows_affected();
+                let Some(user) = &user else {
+                    return Ok(if n == 0 {
+                        Binding::Same
+                    } else {
+                        Binding::Cleared
+                    });
+                };
+                if n == 0 {
+                    return Ok(Binding::Same);
+                }
+                let first = sqlx::query(
+                    "insert or ignore into qrd_device_owner(device_id, user_guid) values(?, ?)",
+                )
+                .bind(&id)
+                .bind(user)
+                .execute(c.deref_mut())
+                .await?
+                .rows_affected()
+                    == 1;
+                Ok::<_, SqlxError>(if first { Binding::New } else { Binding::Again })
+            }
+            .await;
+            finish_tx(&mut c, r).await
+        })
+        .await
+    }
+
+    /// Forgets which accounts the device belonged to: an admin took it out, so
+    /// its next binding counts as a new device.
+    ///
+    /// 忘记该设备曾属于哪些账号：由管理员解绑的，下次绑定按新设备算。
+    pub async fn forget_device_owners(&self, id: &str) -> ResultType<()> {
+        sqlx::query("delete from qrd_device_owner where device_id=?")
+            .bind(id)
             .execute(self.conn().await?.deref_mut())
             .await?;
         Ok(())
@@ -1428,6 +1983,20 @@ impl Database {
 
 // ---------------------------------------------------------------- tokens (types)
 
+/// What [`Database::set_peer_user`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    /// Nothing: it was so already, or there is no such device.
+    Same,
+    /// The device left its account.
+    Cleared,
+    /// The device joined an account it has not belonged to before.
+    New,
+    /// The device is back in an account it belonged to before (signed out and
+    /// in again).
+    Again,
+}
+
 /// What a stored token may be used for (the `kind` column).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -1438,6 +2007,11 @@ pub enum TokenKind {
     /// A web-console session (cookie on the HTTPS listener only).
     /// Never accepted as a Bearer or on the signalling paths.
     Web,
+    /// A session of the browser controller (doc 63 §3.7). Not a console
+    /// session and not a Bearer; never copied to the backup server.
+    ///
+    /// 浏览器控制端的会话。不能当管理台会话或 Bearer 用，也不复制到备用服务器。
+    WebCtl,
 }
 
 impl TokenKind {
@@ -1447,6 +2021,7 @@ impl TokenKind {
             TokenKind::Api => "api",
             TokenKind::Rdv => "rdv",
             TokenKind::Web => "web",
+            TokenKind::WebCtl => "webctl",
         }
     }
 }
@@ -1455,6 +2030,10 @@ impl TokenKind {
 pub const WEB_SESSION_HOURS: i64 = 8;
 /// ...and this long after its last request.
 pub const WEB_IDLE_MINUTES: i64 = 30;
+/// How the `login_id` of a console session begins that was opened with a code or a recovery code.
+///
+/// 用验证码或恢复码建立的管理台会话，其 `login_id` 以此开头。
+pub(crate) const WITH_CODE: &str = "2s-";
 
 /// Result of looking a token up.
 pub enum TokenLookup {
@@ -1512,6 +2091,159 @@ fn user_from_row(r: &sqlx::sqlite::SqliteRow) -> User {
         status: r.try_get("status").unwrap_or(0),
         is_admin: r.try_get("is_admin").unwrap_or(false),
         ab: r.try_get("ab").ok().flatten(),
+    }
+}
+
+/// The device's stored key is not the one the change was based on any more.
+#[derive(Debug)]
+pub struct KeyMoved;
+
+impl std::fmt::Display for KeyMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the device's key was changed meanwhile")
+    }
+}
+
+impl std::error::Error for KeyMoved {}
+
+/// Ends the target of a `user_admin` record that cleared an authenticator.
+pub(crate) const TOTP_CLEARED: &str = " (two-step verification cleared)";
+
+/// One row of the operation log (`qrd_admin_oplog`), and the way to write it in the transaction of
+/// the change it is about: without the record there is no change then.
+///
+/// 操作日志（`qrd_admin_oplog`）的一行。可以在所记修改的同一事务里写入：记录写不进，修改也不生效。
+#[derive(Clone, Debug)]
+pub(crate) struct OpRecord {
+    /// Who, and from where.
+    pub by: String,
+    pub from: String,
+    /// The first characters of the hash of the console session's token.
+    pub session8: String,
+    pub action: String,
+    pub level: u8,
+    /// Never a secret or a code.
+    pub target: String,
+    /// "ok" or the error.
+    pub result: String,
+}
+
+impl OpRecord {
+    /// A change an account made itself, without a console session.
+    pub fn own(by: &str, from: &str, action: &str) -> Self {
+        Self {
+            by: by.to_owned(),
+            from: from.to_owned(),
+            session8: String::new(),
+            action: action.to_owned(),
+            level: 2,
+            target: by.to_owned(),
+            result: "ok".to_owned(),
+        }
+    }
+
+    pub async fn write(&self, c: &mut DbConn) -> Result<(), SqlxError> {
+        sqlx::query(
+            "insert into qrd_admin_oplog(admin, ip, session8, action, level, target, result)
+             values(?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&self.by)
+        .bind(&self.from)
+        .bind(&self.session8)
+        .bind(&self.action)
+        .bind(self.level as i64)
+        .bind(self.target.chars().take(500).collect::<String>())
+        .bind(&self.result)
+        .execute(c.deref_mut())
+        .await?;
+        // Keep a year.
+        sqlx::query("delete from qrd_admin_oplog where at < datetime('now', '-366 days')")
+            .execute(c.deref_mut())
+            .await?;
+        Ok(())
+    }
+}
+
+/// A sign-in with a browser that is about to be stored: see [`Database::insert_web_session`] and
+/// [`Database::insert_webctl_session`] for what must still hold then.
+///
+/// 即将保存的浏览器登录会话；保存时必须仍成立的条件见 [`Database::insert_web_session`] 和
+/// [`Database::insert_webctl_session`]。
+pub(crate) struct NewSession {
+    token_hash: String,
+    guid: Vec<u8>,
+    password: String,
+    origin: String,
+    login_id: String,
+    /// The enrolment whose code was given, for the console; `None` for the browser entrance.
+    console: Option<Option<i64>>,
+}
+
+impl NewSession {
+    pub fn console(token: &str, user: &User, origin: &str, verified: Option<i64>) -> Self {
+        let mut s = Self::browser(token, user, origin);
+        if verified.is_some() {
+            s.login_id.insert_str(0, WITH_CODE);
+        }
+        s.console = Some(verified);
+        s
+    }
+
+    pub fn browser(token: &str, user: &User, origin: &str) -> Self {
+        Self {
+            token_hash: token_hash(token),
+            guid: user.guid.clone(),
+            password: user.password.clone(),
+            origin: origin.to_owned(),
+            login_id: crate::account::generate_token(),
+            console: None,
+        }
+    }
+
+    /// One conditional insert, so it may stand alone or in the caller's transaction. False when
+    /// nothing was stored.
+    ///
+    /// 只有一条带条件的插入语句，可以单独执行，也可以放在调用者的事务里。没有保存时返回 false。
+    pub async fn store(&self, c: &mut DbConn) -> Result<bool, SqlxError> {
+        let (kind, still) = match self.console {
+            Some(_) => (
+                "web",
+                format!(
+                    "u.is_admin = 1
+                     and case when exists(select 1 from qrd_totp t
+                                          where t.user_guid = u.guid and t.state = 'on')
+                         then exists(select 1 from qrd_totp t where t.user_guid = u.guid
+                                     and t.state = 'on' and t.created_at = ?)
+                         else not exists(select 1 from qrd_totp_mark m where m.user_guid = u.guid)
+                          and not exists(select 1 from qrd_totp t where t.user_guid = u.guid
+                                         and t.must_rebind = 1)
+                          and not {}
+                         end",
+                    crate::totp_policy::needs()
+                ),
+            ),
+            None => (
+                "webctl",
+                "exists(select 1 from qrd_totp t where t.user_guid = u.guid and t.state = 'on')"
+                    .to_owned(),
+            ),
+        };
+        let sql = format!(
+            "insert into user_token(token, user_guid, device_id, expires_at, kind, login_id)
+             select ?, u.guid, ?, datetime('now', ?), '{kind}', ? from user u
+             where u.guid = ? and u.password = ? and u.status = 1 and {still}"
+        );
+        let mut q = sqlx::query(&sql)
+            .bind(&self.token_hash)
+            .bind(&self.origin)
+            .bind(format!("+{WEB_IDLE_MINUTES} minutes"))
+            .bind(&self.login_id)
+            .bind(&self.guid)
+            .bind(&self.password);
+        if let Some(verified) = self.console {
+            q = q.bind(verified);
+        }
+        Ok(q.execute(c.deref_mut()).await?.rows_affected() == 1)
     }
 }
 
@@ -1747,6 +2479,223 @@ async fn apply_step(c: &mut DbConn, v: i64) -> Result<(), SqlxError> {
                 sqlx::query(sql).execute(c.deref_mut()).await?;
             }
         }
+        8 => {
+            // Two-step verification, the source of a connection (doc 63 §3.7),
+            // and which accounts a device belonged to before (item 23). None of these tables is in the cluster mirror. Every
+            // statement may run again on a database that already has them.
+            //
+            // 两步验证三张表、连接记录的来源列（设计 63 §3.7），以及设备曾属于哪些账号
+            // （第 23 项）。这几张表都不同步到备用服务器。每条语句都可以在已有这些表的库上重复执行。
+            for sql in [
+                "create table if not exists qrd_totp (
+                    user_guid blob primary key, secret blob not null,
+                    state text not null,
+                    last_step integer not null default 0, created_at integer not null,
+                    enabled_at integer)",
+                "create table if not exists qrd_totp_recovery (
+                    user_guid blob not null, code_hash blob not null, used_at integer,
+                    primary key(user_guid, code_hash))",
+                "create table if not exists qrd_totp_bind (
+                    code_hash blob primary key, user_guid blob not null,
+                    expires_at integer not null)",
+                "create table if not exists qrd_admin_demoted (
+                    user_guid blob primary key, at integer not null)",
+                "create table if not exists qrd_device_owner (
+                    device_id varchar(100) not null, user_guid blob not null,
+                    primary key(device_id, user_guid))",
+                "insert or ignore into qrd_device_owner(device_id, user_guid)
+                 select id, user from peer where user is not null",
+            ] {
+                sqlx::query(sql).execute(c.deref_mut()).await?;
+            }
+            let has_source = sqlx::query("pragma table_info(audit_conn)")
+                .fetch_all(c.deref_mut())
+                .await?
+                .iter()
+                .any(|r| matches!(r.try_get::<String, _>("name"), Ok(n) if n == "source"));
+            if !has_source {
+                sqlx::query("alter table audit_conn add column source text not null default ''")
+                    .execute(c.deref_mut())
+                    .await?;
+            }
+        }
+        9 => {
+            // Doc 66 §4.4: temporary limits, unix seconds, in the cluster mirror. §3.3: how many
+            // sessions a day went direct or through a relay; plain counts, so not mirrored.
+            //
+            // 设计 66 §4.4 的临时限制，时间是 UTC 秒，参加主备镜像；§3.3 每天直连和中继的会话数，
+            // 只是计数，不镜像。
+            for sql in [
+                "create table if not exists qrd_temp_limit (
+                    id integer primary key autoincrement,
+                    kind varchar(8) not null, value varchar(100) not null,
+                    reason text not null, created_by varchar(100) not null,
+                    created_at integer not null, expires_at integer not null,
+                    ended_at integer, ended_by varchar(100))",
+                "create index if not exists idx_qrd_temp_limit_ended on qrd_temp_limit(ended_at)",
+                "create table if not exists qrd_path_stat (
+                    day varchar(10) not null, start varchar(16) not null,
+                    \"end\" varchar(16) not null, bucket integer not null,
+                    why varchar(16) not null, n integer not null default 0,
+                    primary key(day, start, \"end\", bucket, why)) without rowid",
+            ] {
+                sqlx::query(sql).execute(c.deref_mut()).await?;
+            }
+        }
+        10 => {
+            // Doc 70 §7: the mirrored fact that an account has two-step verification, for the
+            // backup server's console. The rows made here come before the triggers and so are in
+            // no change log: whichever side is upgraded, the backup must take a snapshot again.
+            // The primary gets a new log id for that (made when the triggers are installed). The
+            // backup forgets where it was reading instead; with a new log id of its own the
+            // primary would skip the changes it has not fetched yet.
+            // Console sessions opened with the password alone end for accounts that need a code.
+            //
+            // 设计 70 §7：账号已开启两步验证这一事实同步给备用服务器的管理台用。这里补的行早于触发器，
+            // 不在变更日志里，所以无论升级哪一边，备用服务器都要重取快照。主服务器为此换新的日志编号
+            // （装触发器时生成）；备用服务器则忘掉自己的拉取位置，若也换日志编号，主服务器会漏掉还没
+            // 取走的变更。需要验证码的账号，之前只凭密码建立的管理台会话一并结束。
+            let backup = crate::cluster::store::is_backup_db(c).await?;
+            sqlx::query(
+                "create table if not exists qrd_totp_mark (
+                    user_guid blob primary key not null, enabled_at integer not null)",
+            )
+            .execute(c.deref_mut())
+            .await?;
+            for sql in [
+                "delete from user_token where kind = 'web'
+                 and user_guid in (select user_guid from qrd_totp where state = 'on')",
+                if backup {
+                    "delete from qrd_cluster_meta where k = 'peer_cursor'"
+                } else {
+                    "delete from qrd_cluster_meta where k = 'log_id'"
+                },
+            ] {
+                sqlx::query(sql).execute(c.deref_mut()).await?;
+            }
+            if !backup {
+                sqlx::query(
+                    "insert or ignore into qrd_totp_mark(user_guid, enabled_at)
+                     select user_guid, coalesce(enabled_at, created_at) from qrd_totp
+                     where state = 'on' and user_guid in (select guid from user)",
+                )
+                .execute(c.deref_mut())
+                .await?;
+            }
+        }
+        11 => {
+            // Doc 72 §1.4, §3.3. Neither is mirrored: each server knows what it saw itself.
+            // 设计 72 §1.4、§3.3。两张表都不镜像：每台服务器只记自己见到的。
+            for sql in [
+                "create table if not exists qrd_device_proof (
+                    device_id varchar(100) primary key, pk blob not null,
+                    proven_at integer not null, last_at integer not null,
+                    client_build integer not null default 0)",
+                "create table if not exists qrd_selfcheck (
+                    id integer primary key check(id=1), at integer not null)",
+            ] {
+                sqlx::query(sql).execute(c.deref_mut()).await?;
+            }
+        }
+        12 => {
+            // Doc 72 §6.7: devices whose new key waits for a release (this server's own), and
+            // the releases, which the backup server has to follow.
+            // 设计 72 §6.7：等待放行的新密钥（只属于本机），以及放行记录（备用服务器要照做）。
+            for sql in [
+                "create table if not exists qrd_rekey_pending (
+                    device_id varchar(100) not null, new_pk blob not null, new_uuid blob not null,
+                    ip varchar(64) not null, name text not null default '',
+                    platform text not null default '',
+                    first_at integer not null, last_at integer not null,
+                    n integer not null default 1, vouched integer not null default 0,
+                    primary key(device_id, new_pk))",
+                "create table if not exists qrd_rekey_ok (
+                    id integer primary key autoincrement, device_id varchar(100) not null,
+                    old_pk blob not null, new_pk blob not null, new_uuid blob not null,
+                    at integer not null)",
+            ] {
+                sqlx::query(sql).execute(c.deref_mut()).await?;
+            }
+        }
+        13 => {
+            // Doc 83 §7: a new secret waits beside the one in use until it is confirmed; whether an
+            // admin with two-step verification turned it on, and who; whether the account must bind
+            // again before the password counts; who issued a bind code, when and for what. None of
+            // it is mirrored. What is bound stays as it is, of unknown origin. A binding that was
+            // begun and not confirmed starts again, with the bind code it had. A server at v12 runs
+            // on this: the new columns have defaults and it does not look at the new table.
+            //
+            // 设计 83 §7：新密钥与正在使用的并存，确认后才替换；是否由开了两步验证的管理员开通、是谁；是
+            // 否必须重新绑定才能凭密码登录；绑定码的签发人、时间和用途。都不镜像。已绑定的保持不变，来源
+            // 记为不明。开始了但没确认的绑定用原绑定码重来。v12 的服务端能在这个库上运行：新列都有默认
+            // 值，新表它不看。
+            sqlx::query(
+                "create table if not exists qrd_totp_next (
+                    user_guid blob primary key, secret blob not null,
+                    created_at integer not null, expires_at integer not null,
+                    code_hash blob, session text,
+                    by_admin integer not null default 0, begun_by text not null default '')",
+            )
+            .execute(c.deref_mut())
+            .await?;
+            for (table, column, kind) in [
+                ("qrd_totp", "by_admin", "integer not null default 0"),
+                ("qrd_totp", "enabled_by", "text not null default ''"),
+                ("qrd_totp", "must_rebind", "integer not null default 0"),
+                ("qrd_totp_bind", "issued_by", "blob"),
+                ("qrd_totp_bind", "purpose", "text not null default 'bind'"),
+                ("qrd_totp_bind", "created_at", "integer not null default 0"),
+            ] {
+                let has = sqlx::query(&format!("pragma table_info({table})"))
+                    .fetch_all(c.deref_mut())
+                    .await?
+                    .iter()
+                    .any(|r| matches!(r.try_get::<String, _>("name"), Ok(n) if n == column));
+                if !has {
+                    sqlx::query(&format!("alter table {table} add column {column} {kind}"))
+                        .execute(c.deref_mut())
+                        .await?;
+                }
+            }
+            sqlx::query("delete from qrd_totp where state = 'pending' and must_rebind = 0")
+                .execute(c.deref_mut())
+                .await?;
+        }
+        14 => {
+            // Doc 86a: who may go on without two-step verification, who has to have it, and the
+            // sign-in codes admins hand out. None of it is mirrored. The admins there are now were
+            // there before the rule for new ones, so they are listed, but only when the table is
+            // made: after a way back to v13 with this database, whoever became an admin meanwhile
+            // is not one from before. A server at v13 runs on this and looks at none of it.
+            //
+            // 设计 86a：哪些管理员可以继续不开两步验证，哪些账号必须开启，以及管理员签发的临时登录码。都不
+            // 镜像。现有的管理员早于“新管理员”这条规则，所以列入名单；但只在建表时填：若带着这个库退回过
+            // v13，其间新设的管理员不算升级前就有的。v13 的服务端能在这个库上运行，不看这些表。
+            let listed = sqlx::query("select 1 from sqlite_master where name = 'qrd_totp_exempt'")
+                .fetch_optional(c.deref_mut())
+                .await?
+                .is_some();
+            for sql in [
+                "create table if not exists qrd_totp_exempt (user_guid blob primary key)",
+                "create table if not exists qrd_totp_policy (
+                    id integer primary key check(id = 1), scope text not null,
+                    days integer not null, due integer not null,
+                    by_user text not null, at integer not null)",
+                "create table if not exists qrd_totp_policy_user (user_guid blob primary key)",
+                "create table if not exists qrd_totp_temp (
+                    user_guid blob primary key, code_hash blob not null, issued_by blob not null,
+                    created_at integer not null, expires_at integer not null)",
+            ] {
+                sqlx::query(sql).execute(c.deref_mut()).await?;
+            }
+            if !listed {
+                sqlx::query(
+                    "insert into qrd_totp_exempt(user_guid) select guid from user where is_admin = 1",
+                )
+                .execute(c.deref_mut())
+                .await?;
+            }
+        }
         // Doc 29 (29b C4): a version without a step is a programming error;
         // recording it as done would leave the schema behind its number.
         _ => return Err(SqlxError::Protocol(format!("no migration step for v{v}"))),
@@ -1779,6 +2728,75 @@ pub(crate) mod tests {
         assert!(apply_step(&mut c, 0).await.is_err());
     }
 
+    /// Asks until there is an answer. With a slow disk not all of many are served within the five seconds
+    /// that the pool and SQLite wait (doc 89c 8). Nothing was written then, and it may be asked for again.
+    /// But they have to wait that long: an error at once is one.
+    ///
+    /// 磁盘慢时，不是每个都能在连接池和 SQLite 的 5 秒时限内轮到，这时可以再问一次；但必须真的等满时限，
+    /// 立刻返回的错误仍算失败。
+    async fn in_the_end<T, F: std::future::Future<Output = ResultType<T>>>(
+        ask: impl Fn() -> F,
+    ) -> T {
+        loop {
+            let begun = std::time::Instant::now();
+            match ask().await {
+                Ok(v) => return v,
+                Err(e) => {
+                    let busy = is_busy(&e) || e.to_string().contains("database is locked");
+                    assert!(
+                        busy && begun.elapsed() >= POOL_TIMEOUT,
+                        "{:?}: {e:?}",
+                        begun.elapsed()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Inserts one row that may be asked again after a timeout. A first insert can have committed
+    /// even though its caller got busy/locked; asking again then meets UNIQUE on `peer.id`. Only
+    /// that error, with this id's row present, counts as written. Any other error must have waited
+    /// the pool timeout and be busy.
+    ///
+    /// 超时可重发的插入：第一次可能已落库却返回 busy/locked，重发撞 `peer.id` UNIQUE 时核对本 id 的行
+    /// 确已存在即算成功；其余错误仍须等满 5 秒且属 busy 才重试。
+    async fn insert_in_the_end<F, Fut>(db: &Database, id: &str, ask: F)
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = ResultType<Vec<u8>>>,
+    {
+        loop {
+            let begun = std::time::Instant::now();
+            match ask().await {
+                Ok(_) => return,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("UNIQUE constraint failed: peer.id") {
+                        let row = in_the_end(|| db.get_peer(id)).await;
+                        assert!(row.is_some(), "UNIQUE on peer.id but row missing: {id}");
+                        return;
+                    }
+                    let busy = is_busy(&e) || msg.contains("database is locked");
+                    assert!(
+                        busy && begun.elapsed() >= POOL_TIMEOUT,
+                        "{:?}: {e:?}",
+                        begun.elapsed()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn insert_retry_tolerates_own_unique() {
+        let (_dir, db) = temp_db().await;
+        let id = "already-written";
+        db.insert_peer(id, &[], &[], "").await.unwrap();
+        // A bare insert of this id now fails with UNIQUE at once (no wait): treated as already written.
+        insert_in_the_end(&db, id, || db.insert_peer(id, &[], &[], "")).await;
+        assert_eq!(db.list_peers(1000).await.unwrap().len(), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn insert_and_get_concurrently() {
         let (_dir, db) = temp_db().await;
@@ -1787,8 +2805,8 @@ pub(crate) mod tests {
             let cloned = db.clone();
             let id = i.to_string();
             jobs.push(tokio::spawn(async move {
-                cloned.insert_peer(&id, &[], &[], "").await.unwrap();
-                cloned.get_peer(&id).await.unwrap().unwrap();
+                insert_in_the_end(&cloned, &id, || cloned.insert_peer(&id, &[], &[], "")).await;
+                in_the_end(|| cloned.get_peer(&id)).await.unwrap();
             }));
         }
         for j in jobs {
@@ -1856,9 +2874,8 @@ pub(crate) mod tests {
         for i in 0..100 {
             let db = if i % 2 == 0 { a.clone() } else { b.clone() };
             jobs.push(tokio::spawn(async move {
-                db.insert_peer(&format!("c{i}"), &[], &[], "")
-                    .await
-                    .unwrap();
+                let id = format!("c{i}");
+                insert_in_the_end(&db, &id, || db.insert_peer(&id, &[], &[], "")).await;
             }));
         }
         for j in jobs {
@@ -2095,6 +3112,486 @@ pub(crate) mod tests {
             .unwrap()
             .get(0);
         assert_eq!(n, SCHEMA_VERSION);
+    }
+
+    /// Doc 66 §1, §3, §4: a v8 database gains the two tables and keeps its data; the triggers of
+    /// the mirrored one are there after the open.
+    #[tokio::test]
+    async fn v8_upgrades_to_v9() {
+        let (dir, db) = temp_db().await;
+        let url = dir.path().join("db_v2.sqlite3");
+        {
+            let mut c = db.conn().await.unwrap();
+            for sql in [
+                "drop table qrd_temp_limit",
+                "drop table qrd_path_stat",
+                "drop table qrd_totp_mark",
+                "delete from schema_version where version > 8",
+            ] {
+                sqlx::query(sql).execute(c.deref_mut()).await.unwrap();
+            }
+        }
+        db.insert_user("old", "hash", true).await.unwrap();
+        db.insert_peer("dev-a", b"u", b"k", "{}").await.unwrap();
+        drop(db);
+        assert_eq!(
+            peek_schema_version(&format!("sqlite:{}", url.display()))
+                .await
+                .unwrap(),
+            8
+        );
+        let db = Database::open(url.to_str().unwrap(), OpenMode::Existing)
+            .await
+            .unwrap();
+        assert!(db.get_user_by_name("old").await.unwrap().unwrap().is_admin);
+        assert!(db.get_peer("dev-a").await.unwrap().is_some());
+        let mut c = db.conn().await.unwrap();
+        assert_eq!(schema_version(&mut c).await.unwrap(), SCHEMA_VERSION);
+        for t in ["qrd_temp_limit", "qrd_path_stat"] {
+            let n: i64 = sqlx::query_scalar(&format!("select count(*) from {t}"))
+                .fetch_one(c.deref_mut())
+                .await
+                .unwrap();
+            assert_eq!(n, 0, "{t}");
+        }
+        let n: i64 = sqlx::query_scalar(
+            "select count(*) from sqlite_master where type='trigger' and tbl_name='qrd_temp_limit'",
+        )
+        .fetch_one(c.deref_mut())
+        .await
+        .unwrap();
+        assert_eq!(n, 3);
+        apply_step(&mut c, 9).await.unwrap();
+    }
+
+    /// Doc 70 §7: marks for the accounts that have two-step verification, their password-only
+    /// console sessions end, and a mirror is made to take a snapshot -- each side in its way.
+    #[tokio::test]
+    async fn v9_upgrades_to_v10() {
+        use crate::cluster::store::{log_id, meta_get, meta_set};
+        for role in [None, Some("P"), Some("B")] {
+            let (_dir, db) = temp_db().await;
+            let a = db.insert_user("a", "h", true).await.unwrap();
+            let b = db.insert_user("b", "h", true).await.unwrap();
+            let c = db.insert_user("c", "h", true).await.unwrap();
+            for (t, k, g) in [
+                ("w-a", TokenKind::Web, &a),
+                ("x-a", TokenKind::WebCtl, &a),
+                ("w-b", TokenKind::Web, &b),
+            ] {
+                let end = "2099-01-01 00:00:00";
+                db.insert_token(t, k, t, g, "", end).await.unwrap();
+            }
+            if let Some(r) = role {
+                meta_set(&db, "origin", r).await.unwrap();
+            }
+            meta_set(&db, "peer_cursor", "ab:7").await.unwrap();
+            let log = log_id(&db).await.unwrap();
+            {
+                let mut x = db.conn().await.unwrap();
+                sqlx::query(
+                    "insert into qrd_totp(user_guid, secret, state, created_at, enabled_at)
+                     values(?, x'00', 'on', 5, 6), (?, x'00', 'pending', 5, null)",
+                )
+                .bind(&a)
+                .bind(&c)
+                .execute(x.deref_mut())
+                .await
+                .unwrap();
+                for sql in [
+                    "drop table qrd_totp_mark",
+                    "drop table qrd_device_proof",
+                    "drop table qrd_selfcheck",
+                    "delete from schema_version where version > 9",
+                ] {
+                    sqlx::query(sql).execute(x.deref_mut()).await.unwrap();
+                }
+            }
+            let backup = role == Some("B");
+            // The second time, the step meets its own result.
+            for again in [false, true] {
+                if again {
+                    let mut x = db.conn().await.unwrap();
+                    sqlx::query("delete from schema_version where version > 9")
+                        .execute(x.deref_mut())
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(db.migrate().await.unwrap(), SCHEMA_VERSION);
+                let marks: Vec<(Vec<u8>, i64)> =
+                    sqlx::query_as("select user_guid, enabled_at from qrd_totp_mark")
+                        .fetch_all(db.conn().await.unwrap().deref_mut())
+                        .await
+                        .unwrap();
+                let want = if backup { vec![] } else { vec![(a.clone(), 6)] };
+                assert_eq!(marks, want, "{role:?}");
+                assert_eq!(log_id(&db).await.unwrap() == log, backup, "{role:?}");
+                assert!(!log_id(&db).await.unwrap().is_empty());
+                let cursor = meta_get(&db, "peer_cursor").await.unwrap();
+                assert_eq!(cursor.is_none(), backup, "{role:?}");
+                let left: Vec<String> =
+                    sqlx::query_scalar("select login_id from user_token order by login_id")
+                        .fetch_all(db.conn().await.unwrap().deref_mut())
+                        .await
+                        .unwrap();
+                assert_eq!(left, ["w-b", "x-a"]);
+            }
+        }
+    }
+
+    /// Doc 63 §3.7, doc 66: a v7 database with data gains the two-step tables,
+    /// `audit_conn.source` and the v9 tables; nothing already there changes.
+    #[tokio::test]
+    async fn v7_upgrades_to_v9() {
+        let (dir, db) = temp_db().await;
+        let url = dir.path().join("db_v2.sqlite3");
+        // Back to v7: without the step's tables and column.
+        {
+            let mut c = db.conn().await.unwrap();
+            for sql in [
+                "drop table qrd_totp",
+                "drop table qrd_totp_recovery",
+                "drop table qrd_totp_bind",
+                "drop table qrd_device_owner",
+                "drop table qrd_admin_demoted",
+                "alter table audit_conn drop column source",
+                "drop table qrd_temp_limit",
+                "drop table qrd_path_stat",
+                "drop table qrd_totp_mark",
+                "drop table qrd_device_proof",
+                "drop table qrd_selfcheck",
+                "delete from schema_version where version > 7",
+            ] {
+                sqlx::query(sql).execute(c.deref_mut()).await.unwrap();
+            }
+        }
+        let old = db.insert_user("old", "hash", true).await.unwrap();
+        db.insert_peer("dev-a", b"u", b"k", "{}").await.unwrap();
+        {
+            let mut c = db.conn().await.unwrap();
+            sqlx::query("insert into audit_conn(device_id, conn_id, action, nonce) values('dev-a', 1, 'new', 'n1')")
+                .execute(c.deref_mut())
+                .await
+                .unwrap();
+            sqlx::query("update peer set user=?")
+                .bind(&old)
+                .execute(c.deref_mut())
+                .await
+                .unwrap();
+        }
+        drop(db);
+        let db = Database::open(url.to_str().unwrap(), OpenMode::Existing)
+            .await
+            .unwrap();
+        let mut c = db.conn().await.unwrap();
+        assert_eq!(schema_version(&mut c).await.unwrap(), SCHEMA_VERSION);
+        let src: String = sqlx::query("select source from audit_conn where nonce='n1'")
+            .fetch_one(c.deref_mut())
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(src, "");
+        for t in [
+            "qrd_totp",
+            "qrd_totp_recovery",
+            "qrd_totp_bind",
+            "qrd_temp_limit",
+            "qrd_path_stat",
+        ] {
+            let n: i64 = sqlx::query(&format!("select count(*) from {t}"))
+                .fetch_one(c.deref_mut())
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(n, 0, "{t}");
+        }
+        drop(c);
+        assert!(db.get_user_by_name("old").await.unwrap().unwrap().is_admin);
+        // A device bound before the upgrade is known to its account.
+        let bind = |g: Option<Vec<u8>>| {
+            let db = db.clone();
+            async move { db.set_peer_user("dev-a", g.as_deref()).await.unwrap() }
+        };
+        assert_eq!(bind(Some(old.clone())).await, Binding::Same);
+        assert_eq!(bind(None).await, Binding::Cleared);
+        assert_eq!(bind(Some(old.clone())).await, Binding::Again);
+        bind(None).await;
+        db.forget_device_owners("dev-a").await.unwrap();
+        assert_eq!(bind(Some(old)).await, Binding::New);
+        // The step may meet its own result (an interrupted earlier attempt).
+        let mut c = db.conn().await.unwrap();
+        apply_step(&mut c, 8).await.unwrap();
+    }
+
+    /// Doc 72: a v10 database gains two tables and nothing else changes; the step may run
+    /// again, and a server that is behind the database still opens it.
+    #[tokio::test]
+    async fn v10_upgrades_to_v11() {
+        let (dir, db) = temp_db().await;
+        let url = dir.path().join("db_v2.sqlite3");
+        db.insert_peer("dev-a", b"u", b"k", "{}").await.unwrap();
+        let dump = |db: Database| async move {
+            let mut c = db.conn().await.unwrap();
+            let v: Vec<(String, String)> = sqlx::query_as(
+                "select name, coalesce(sql, '') from sqlite_master order by type, name",
+            )
+            .fetch_all(c.deref_mut())
+            .await
+            .unwrap();
+            v
+        };
+        let new = dump(db.clone()).await;
+        {
+            let mut c = db.conn().await.unwrap();
+            for sql in [
+                "drop table qrd_device_proof",
+                "drop table qrd_selfcheck",
+                "delete from schema_version where version > 10",
+            ] {
+                sqlx::query(sql).execute(c.deref_mut()).await.unwrap();
+            }
+        }
+        let old = dump(db.clone()).await;
+        drop(db);
+        let db = Database::open(url.to_str().unwrap(), OpenMode::Existing)
+            .await
+            .unwrap();
+        assert_eq!(dump(db.clone()).await, new);
+        let added: Vec<&str> = new
+            .iter()
+            .filter(|x| !old.contains(x))
+            .map(|x| x.0.as_str())
+            .collect();
+        assert_eq!(
+            added,
+            [
+                // The primary key of a text column is an index of its own.
+                "sqlite_autoindex_qrd_device_proof_1",
+                "qrd_device_proof",
+                "qrd_selfcheck"
+            ]
+        );
+        assert_eq!(db.get_peer("dev-a").await.unwrap().unwrap().pk, b"k");
+        // A second row of the self-check is refused.
+        let mut c = db.conn().await.unwrap();
+        for (id, ok) in [(1, true), (2, false)] {
+            let r = sqlx::query("insert into qrd_selfcheck(id, at) values(?, 1)")
+                .bind(id)
+                .execute(c.deref_mut())
+                .await;
+            assert_eq!(r.is_ok(), ok, "{id}");
+        }
+        apply_step(&mut c, 11).await.unwrap();
+        drop(c);
+        assert_eq!(db.migrate().await.unwrap(), SCHEMA_VERSION);
+        assert_eq!(dump(db.clone()).await, new);
+    }
+
+    /// The step to v12 only adds two tables; nothing that was there changes, and a server that
+    /// goes back to the version before runs on it.
+    #[tokio::test]
+    async fn v11_upgrades_to_v12() {
+        let (dir, db) = temp_db().await;
+        let url = dir.path().join("db_v2.sqlite3");
+        db.insert_peer("dev-a", b"u", b"k", "{}").await.unwrap();
+        let dump = |db: Database| async move {
+            let mut c = db.conn().await.unwrap();
+            let v: Vec<(String, String)> = sqlx::query_as(
+                "select name, coalesce(sql, '') from sqlite_master order by type, name",
+            )
+            .fetch_all(c.deref_mut())
+            .await
+            .unwrap();
+            v
+        };
+        let new = dump(db.clone()).await;
+        {
+            let mut c = db.conn().await.unwrap();
+            for sql in [
+                "insert into qrd_device_proof(device_id, pk, proven_at, last_at)
+                 values('dev-a', x'6b', 1, 2)",
+                "drop table qrd_rekey_pending",
+                // Its triggers go with it, as they were not there at v11.
+                "drop table qrd_rekey_ok",
+                "delete from schema_version where version > 11",
+            ] {
+                sqlx::query(sql).execute(c.deref_mut()).await.unwrap();
+            }
+        }
+        let old = dump(db.clone()).await;
+        drop(db);
+        let db = Database::open(url.to_str().unwrap(), OpenMode::Existing)
+            .await
+            .unwrap();
+        assert_eq!(dump(db.clone()).await, new);
+        let added: Vec<&str> = new
+            .iter()
+            .filter(|x| !old.contains(x))
+            .map(|x| x.0.as_str())
+            .collect();
+        assert_eq!(
+            added,
+            [
+                "sqlite_autoindex_qrd_rekey_pending_1",
+                "qrd_rekey_ok",
+                "qrd_rekey_pending",
+                "qrd_cl_qrd_rekey_ok_d",
+                "qrd_cl_qrd_rekey_ok_i",
+                "qrd_cl_qrd_rekey_ok_u",
+            ]
+        );
+        assert_eq!(db.get_peer("dev-a").await.unwrap().unwrap().pk, b"k");
+        let mut c = db.conn().await.unwrap();
+        let n: i64 = sqlx::query_scalar("select count(*) from qrd_device_proof")
+            .fetch_one(c.deref_mut())
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        apply_step(&mut c, 12).await.unwrap();
+        drop(c);
+        assert_eq!(db.migrate().await.unwrap(), SCHEMA_VERSION);
+        assert_eq!(dump(db.clone()).await, new);
+    }
+
+    /// Doc 83 §7: at v13 what is bound works as before, of unknown origin; a server that goes back
+    /// to v12 writes the tables the way it did, and the way forward again finds the same database.
+    #[tokio::test]
+    async fn v12_upgrades_to_v13() {
+        let (dir, db) = temp_db().await;
+        let url = dir.path().join("db_v2.sqlite3");
+        db.insert_user("alice", "h", false).await.unwrap();
+        db.insert_user("bob", "h", false).await.unwrap();
+        db.insert_user("carol", "h", false).await.unwrap();
+        let dump = |db: Database| async move {
+            let mut c = db.conn().await.unwrap();
+            let v: Vec<(String, String)> = sqlx::query_as(
+                "select m.name || '.' || p.name, p.type || p.\"notnull\" || coalesce(p.dflt_value, '')
+                 from sqlite_master m join pragma_table_info(m.name) p
+                 where m.type = 'table' order by 1",
+            )
+            .fetch_all(c.deref_mut())
+            .await
+            .unwrap();
+            v
+        };
+        let new = dump(db.clone()).await;
+        // The tables as v12 had them, with an account that is on, one pending, one with a code.
+        let v12 = [
+            "drop table qrd_totp_next",
+            "drop table qrd_totp",
+            "drop table qrd_totp_bind",
+            "create table qrd_totp (user_guid blob primary key, secret blob not null,
+             state text not null, last_step integer not null default 0,
+             created_at integer not null, enabled_at integer)",
+            "create table qrd_totp_bind (code_hash blob primary key, user_guid blob not null,
+             expires_at integer not null)",
+            "insert into qrd_totp select guid, x'01', 'on', 7, 5, 6 from user where name = 'alice'",
+            "insert into qrd_totp select guid, x'02', 'pending', 0, 5, null from user where name = 'bob'",
+            "insert into qrd_totp_bind select x'03', guid, 4000000000 from user where name = 'bob'",
+            "insert into qrd_totp_recovery select guid, x'04', null from user where name = 'alice'",
+            "delete from schema_version where version > 12",
+        ];
+        for sql in v12 {
+            let mut c = db.conn().await.unwrap();
+            sqlx::query(sql).execute(c.deref_mut()).await.unwrap();
+        }
+        drop(db);
+        let db = Database::open(url.to_str().unwrap(), OpenMode::Existing)
+            .await
+            .unwrap();
+        assert_eq!(dump(db.clone()).await, new);
+        let now = crate::qrd::now_secs();
+        let g = |n: &'static str| {
+            let db = db.clone();
+            async move { db.get_user_by_name(n).await.unwrap().unwrap().guid }
+        };
+        let (alice, bob, carol) = (g("alice").await, g("bob").await, g("carol").await);
+        let s = crate::totp::status(&db, &alice).await.unwrap();
+        assert_eq!((s.on, s.recovery_left, s.created_at), (true, 1, 5));
+        let cards = crate::totp::cards(&db, None, now).await.unwrap();
+        assert!(cards[&alice].on && !cards[&alice].by_admin);
+        assert!(!cards[&bob].on && cards[&bob].link.is_some());
+        let run = |sql: &'static str| {
+            let db = db.clone();
+            async move {
+                let mut c = db.conn().await.unwrap();
+                sqlx::query(sql).execute(c.deref_mut()).await.unwrap();
+            }
+        };
+        // The statements of v12, on this database: an account bound there, and one that was lost.
+        run("insert or replace into qrd_totp(user_guid, secret, state, last_step, created_at, enabled_at)
+             select guid, x'05', 'pending', 0, 8, null from user where name = 'carol'")
+        .await;
+        run("update qrd_totp set state = 'on', last_step = 1, enabled_at = 9 where created_at = 8")
+            .await;
+        run("insert into qrd_totp_bind(code_hash, user_guid, expires_at)
+             select x'06', guid, 4000000000 from user where name = 'alice'")
+        .await;
+        assert!(crate::totp::status(&db, &carol).await.unwrap().on);
+        // Run twice, as after a way back: nothing is lost.
+        run("delete from schema_version where version > 12").await;
+        assert_eq!(db.migrate().await.unwrap(), SCHEMA_VERSION);
+        assert_eq!(dump(db.clone()).await, new);
+        assert!(crate::totp::status(&db, &alice).await.unwrap().on);
+        assert!(crate::totp::status(&db, &carol).await.unwrap().on);
+    }
+
+    /// Doc 86a §6: the admins of a v13 database go on as before, whoever becomes one later does not;
+    /// a second upgrade of a database that has been at v14 lists nobody anew.
+    #[tokio::test]
+    async fn v13_upgrades_to_v14() {
+        let (dir, db) = temp_db().await;
+        let url = dir.path().join("db_v2.sqlite3");
+        for (n, admin) in [
+            ("bound", true),
+            ("old", true),
+            ("carol", false),
+            ("late", true),
+        ] {
+            db.insert_user(n, "h", admin).await.unwrap();
+        }
+        let run = |db: &Database, sql: &'static str| {
+            let db = db.clone();
+            async move {
+                let mut c = db.conn().await.unwrap();
+                sqlx::query(sql).execute(c.deref_mut()).await.unwrap();
+            }
+        };
+        for sql in [
+            "drop table qrd_totp_exempt",
+            "drop table qrd_totp_policy",
+            "drop table qrd_totp_policy_user",
+            "drop table qrd_totp_temp",
+            "delete from schema_version where version > 13",
+            "update user set is_admin = 0 where name = 'late'",
+            "insert into qrd_totp(user_guid, secret, state, created_at)
+             select guid, x'01', 'on', 5 from user where name = 'bound'",
+            "insert into qrd_totp_recovery(user_guid, code_hash)
+             select guid, x'04' from user where name = 'bound'",
+        ] {
+            run(&db, sql).await;
+        }
+        drop(db);
+        let db = Database::open(url.to_str().unwrap(), OpenMode::Existing)
+            .await
+            .unwrap();
+        let state = |n: &'static str| {
+            let db = db.clone();
+            async move {
+                let u = db.get_user_by_name(n).await.unwrap().unwrap();
+                crate::totp::status(&db, &u.guid).await.unwrap()
+            }
+        };
+        let s = state("bound").await;
+        assert_eq!((s.on, s.recovery_left, s.must_bind), (true, 1, false));
+        assert!(!state("old").await.must_bind && !state("carol").await.must_bind);
+        // Back to v13 with this database: it makes an admin its own way, and the way forward does
+        // not take that one for an admin from before.
+        run(&db, "update user set is_admin = 1 where name = 'late'").await;
+        run(&db, "delete from schema_version where version > 13").await;
+        assert_eq!(db.migrate().await.unwrap(), SCHEMA_VERSION);
+        assert!(state("late").await.must_bind);
+        assert!(!state("old").await.must_bind);
     }
 
     #[tokio::test]

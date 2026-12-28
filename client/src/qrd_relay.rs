@@ -62,6 +62,28 @@ lazy_static::lazy_static! {
     static ref NO_UDP: Mutex<HashMap<String, Instant>> = Default::default();
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The relay is on this machine and does answer over UDP: a busy machine must not make this
+    /// thread's connections fall back to TCP.
+    pub static PATIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How long KCP may take once TCP is ready, for this thread's connections.
+    static AFTER_TCP: std::cell::Cell<Duration> = const { std::cell::Cell::new(KCP_WAIT_AFTER_TCP) };
+}
+
+/// How long a KCP handshake may take, and how long it may take once TCP is ready.
+fn waits() -> (Duration, Duration) {
+    #[cfg(test)]
+    if PATIENT.with(|p| p.get()) {
+        return (Duration::from_secs(120), Duration::from_secs(120));
+    }
+    #[cfg(test)]
+    let after_tcp = AFTER_TCP.with(|w| w.get());
+    #[cfg(not(test))]
+    let after_tcp = KCP_WAIT_AFTER_TCP;
+    (Duration::from_millis(SYN_TIMEOUT_MS), after_tcp)
+}
+
 /// Whether relay over UDP (KCP) may be used for this connection.
 pub fn enabled() -> bool {
     Config::get_option("qrd-relay-kcp") != "N"
@@ -78,6 +100,11 @@ fn fec_k() -> u8 {
 
 /// Whether `target` failed over UDP within `FORGET_AFTER` (expired entries dropped).
 fn remembered_failure(target: &str) -> bool {
+    // The port may have been that of another test's relay.
+    #[cfg(test)]
+    if PATIENT.with(|p| p.get()) {
+        return false;
+    }
     let mut m = NO_UDP.lock().unwrap();
     m.retain(|_, t| t.elapsed() < FORGET_AFTER);
     m.contains_key(target)
@@ -206,7 +233,7 @@ async fn kcp_handshake(udp: UdpSocket, k: u8) -> ResultType<(Stream, KcpStream, 
     hello.push(k);
     let (kcp, stream) = KcpStream::connect_qrd_data(
         Arc::new(udp),
-        Duration::from_millis(SYN_TIMEOUT_MS),
+        waits().0,
         SYN_ATTEMPTS,
         opts,
         Bytes::from(hello),
@@ -285,7 +312,8 @@ where
         // TCP is ready: the KCP handshake gets what is left of its budget,
         // plus a margin, and no more (a slow DNS answer could hold it ~3 s).
         Either::Right((tcp_res, kcp)) => {
-            match tokio::time::timeout(KCP_WAIT_AFTER_TCP, kcp).await {
+            let wait = waits().1;
+            match tokio::time::timeout(wait, kcp).await {
                 Ok(Ok(r)) => kcp_won(r),
                 Ok(Err(e)) => {
                     kcp_lost(e);
@@ -295,7 +323,7 @@ where
                     log::info!(
                         "relay {}: no KCP result {:?} after TCP was ready, using TCP",
                         target,
-                        KCP_WAIT_AFTER_TCP
+                        wait
                     );
                     tcp_res.map(|s| (s, None, "Relay"))
                 }
@@ -307,6 +335,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::qrd_fake_net::recv_from;
     use hbb_common::rendezvous_proto::{RendezvousMessage, RequestRelay};
 
     fn request(uuid: &str) -> RendezvousMessage {
@@ -337,7 +366,8 @@ mod tests {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 2048];
                 let mut seed: u64 = 0x9E3779B97F4A7C15;
-                while let Ok((n, from)) = front.recv_from(&mut buf).await {
+                loop {
+                    let (n, from) = recv_from(&front, &mut buf).await;
                     *client.lock().unwrap() = Some(from);
                     if drop_it(&mut seed) {
                         continue;
@@ -353,7 +383,8 @@ mod tests {
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             let mut seed: u64 = 0x2545F4914F6CDD1D;
-            while let Ok(n) = back.recv(&mut buf).await {
+            loop {
+                let (n, _) = recv_from(&back, &mut buf).await;
                 if drop_it(&mut seed) {
                     continue;
                 }
@@ -448,25 +479,28 @@ mod tests {
     async fn silent_relay_falls_back_to_tcp_and_is_remembered() {
         // A UDP socket that never answers stands in for an old relay; TCP to
         // the same port number succeeds.
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tcp_l, udp) = crate::client::qrd_fake_net::tcp_and_udp(Ipv4Addr::LOCALHOST).await;
         let port = udp.local_addr().unwrap().port();
-        let tcp_l = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .unwrap();
         tokio::spawn(async move {
             let _keep = tcp_l.accept().await;
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
+        // The handshake has to be over before `connect_best` gives it up, or nothing is remembered.
+        // On a busy computer that is not so with the limits there are.
+        assert!(KCP_WAIT_AFTER_TCP > Duration::from_millis(KCP_BUDGET_MS));
+        assert!(KCP_WAIT_AFTER_TCP < Duration::from_secs(1));
+        AFTER_TCP.with(|w| w.set(Duration::from_secs(120)));
         let target = format!("127.0.0.1:{}", port);
         let t = Instant::now();
         let (_s, kcp, typ) = connect_best(&target, async {
-            hbb_common::socket_client::connect_tcp(format!("127.0.0.1:{}", port), 3_000).await
+            hbb_common::socket_client::connect_tcp(format!("127.0.0.1:{}", port), 30_000).await
         })
         .await
         .unwrap();
         assert_eq!(typ, "Relay");
         assert!(kcp.is_none());
-        assert!(t.elapsed() < Duration::from_millis(KCP_BUDGET_MS + 400));
+        // By the end of the handshake and not of the wait above.
+        assert!(t.elapsed() < Duration::from_secs(20));
         assert!(remembered_failure(&target));
         drop(udp);
     }

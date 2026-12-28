@@ -387,16 +387,25 @@ fn make_tray() -> hbb_common::ResultType<()> {
 #[cfg(windows)]
 #[tokio::main(flavor = "current_thread")]
 async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
+    use crate::qrd_ipc_wait::{self, Wait};
+    use std::time::Instant;
     let mut last_count = 0;
+    let mut wait = Wait::new(Instant::now());
     loop {
-        if let Ok(mut c) = crate::ipc::connect(1000, "").await {
+        let active = qrd_ipc_wait::session_active();
+        let server = crate::ipc::connect(1000, "");
+        let other = crate::ipc::qrd_server_in_other_session;
+        if let Some(mut c) = wait.connect(Instant::now, active, server, other).await {
             let mut timer = crate::rustdesk_interval(tokio::time::interval(Duration::from_secs(1)));
             loop {
                 tokio::select! {
                     res = c.next() => {
+                        if wait.received(Instant::now(), &res) {
+                            wait.log();
+                        }
                         match res {
                             Err(err) => {
-                                log::error!("ipc connection closed: {}", err);
+                                log::debug!("ipc connection closed: {}", err);
                                 break;
                             }
 
@@ -416,6 +425,7 @@ async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
                 }
             }
         }
+        wait.log();
         hbb_common::sleep(1.).await;
     }
 }

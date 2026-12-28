@@ -87,6 +87,7 @@ class RustdeskImpl {
       required String password,
       required bool isSharedPassword,
       String? connToken,
+      required bool qrdDrop,
       dynamic hint}) {
     return js.context.callMethod('setByName', [
       'session_add_sync',
@@ -183,6 +184,9 @@ class RustdeskImpl {
       {required UuidValue sessionId, required bool start, dynamic hint}) {
     throw UnimplementedError("sessionRecordScreen");
   }
+
+  void sessionSetVisible(
+      {required UuidValue sessionId, required bool visible, dynamic hint}) {}
 
   bool sessionGetIsRecording({required UuidValue sessionId, dynamic hint}) {
     return false;
@@ -508,6 +512,12 @@ class RustdeskImpl {
       {required UuidValue sessionId, required String value, dynamic hint}) {
     return Future(
         () => js.context.callMethod('setByName', ['input_os_password', value]));
+  }
+
+  Future<void> sessionQrdOsPasswordAnyway(
+      {required UuidValue sessionId, dynamic hint}) {
+    // The web client of upstream asks no such question.
+    throw UnimplementedError("sessionQrdOsPasswordAnyway");
   }
 
   Future<void> sessionReadRemoteDir(

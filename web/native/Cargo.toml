@@ -1,0 +1,30 @@
+# Native test programs only: the page's encryption against the product's own (`interop`), and a
+# simulated device for the browser test (`testhost`). Nothing here is shipped. Not a member of the
+# workspace above, whose crates must not pick up native libraries.
+[package]
+name = "qrd-web-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+qrd-e2e = { path = "../crates/qrd-e2e", features = ["host"] }
+qrd-keymap = { path = "../crates/qrd-keymap" }
+qrd-proto = { path = "../crates/qrd-proto" }
+hbb_common = { path = "../../client/libs/hbb_common" }
+# The same revision as in client/Cargo.toml.
+rdev = { git = "https://github.com/rustdesk-org/rdev", rev = "23e24dd6b35452a495dae0ae6d99395e9755ab0f" }
+sodiumoxide = "0.2"
+rand = "0.8"
+serde_json = "1.0"
+base64 = "0.22"
+zstd = "0.13"
+
+[patch.crates-io]
+libxdo-sys = { path = "../../client/libs/libxdo-sys-stub" }
+
+[profile.dev]
+opt-level = 1
+debug = 0

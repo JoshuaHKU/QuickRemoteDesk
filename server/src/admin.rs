@@ -53,6 +53,7 @@ use crate::api::{db_error, json_err, rate_limited, JSON_LIMIT};
 use crate::database::{self, User};
 use crate::listener::{self, ClientIp, PeerAddr};
 use crate::qrd::{self, QrdState};
+use crate::totp::{Operator, Write};
 use crate::{account, ddns, relays, switches};
 use axum::{
     extract::{ConnectInfo, ContentLengthLimit, Extension, Query},
@@ -77,6 +78,12 @@ use std::{
 pub const COOKIE: &str = "qrd_admin";
 /// The header carrying the CSRF token on writes.
 pub const CSRF_HEADER: &str = "x-qrd-csrf";
+/// Marks a request the page made by itself, with nobody there perhaps: it does not put off the
+/// idle limit. A page that leaves it out only keeps its own session, as anyone with the cookie can.
+///
+/// 标明请求是页面自动发出的，电脑前可能没有人，因此不顺延空闲期限。不带它也只能延长自己的会话，持有
+/// Cookie 的人本来就能做到。
+pub const AUTO_HEADER: &str = "x-qrd-auto";
 /// Release upload headers: the admin's password (base64 of its UTF-8), the
 /// manifest (base64 of its exact bytes) and the signature file's text.
 pub const UPLOAD_PASSWORD_HEADER: &str = "x-qrd-password";
@@ -107,6 +114,25 @@ lazy_static::lazy_static! {
 pub fn mark_started() {
     lazy_static::initialize(&STARTED);
 }
+/// The one route with a large body.
+const UPLOAD_PATH: &str = "/admin/api/release/upload";
+/// Takes a certificate chain, which may be longer than other bodies.
+const CERT_UPLOAD_PATH: &str = "/admin/api/cert/upload";
+const CERT_UPLOAD_LIMIT: u64 = 2 * JSON_LIMIT;
+
+/// The longest body the write route `path` takes; `None` for the release upload, which has limits
+/// of its own. `writes::to_the_end` refuses by it before it reads anything, and the
+/// `ContentLengthLimit` of the routes is made of the same constants.
+///
+/// 写接口 `path` 接受的最长正文；安装包上传另有自己的限制，返回 `None`。`writes::to_the_end` 读正文之前
+/// 就按它拒绝，各接口的 `ContentLengthLimit` 用的也是同样的常量。
+fn body_limit(path: &str) -> Option<u64> {
+    match path {
+        UPLOAD_PATH => None,
+        CERT_UPLOAD_PATH => Some(CERT_UPLOAD_LIMIT),
+        _ => Some(JSON_LIMIT),
+    }
+}
 /// Records per page of the audit list, and per CSV export.
 pub const AUDIT_PAGE_MAX: i64 = 500;
 /// Records per CSV export of the audit list.
@@ -123,9 +149,10 @@ const APP_JS: &str = include_str!("admin_web/app.js");
 const I18N: &str = include_str!("admin_web/i18n.json");
 
 /// The pages the shell serves; the name selects the script's view.
-pub const PAGES: [&str; 19] = [
-    "overview", "devices", "device", "audit", "alarms", "users", "user", "sessions", "releases",
-    "updates", "relays", "idsrv", "ddns", "health", "certs", "backup", "config", "access", "oplog",
+pub const PAGES: [&str; 22] = [
+    "overview", "devices", "device", "live", "audit", "alarms", "users", "user", "sessions",
+    "releases", "updates", "relays", "idsrv", "limits", "ddns", "health", "certs", "backup",
+    "config", "access", "oplog", "security",
 ];
 /// Whitelist entries at most.
 pub const ALLOW_MAX: usize = 64;
@@ -140,6 +167,12 @@ pub struct AdminState {
     /// The default-password self-check's last answer and when it was
     /// computed. Held while computing, so concurrent refreshes wait for one run.
     default_pw: std::sync::Arc<tokio::sync::Mutex<Option<(std::time::Instant, Vec<String>)>>>,
+    /// Sign-ins that gave the right password and still owe the code.
+    waiting: std::sync::Arc<login::Waiting>,
+    /// How long such a sign-in may take before it is reported (tests shorten it).
+    pub(crate) code_wait: Duration,
+    /// The writes under way.
+    writes: std::sync::Arc<writes::Writes>,
 }
 
 impl AdminState {
@@ -151,6 +184,9 @@ impl AdminState {
             key,
             rendezvous_port,
             default_pw: Default::default(),
+            waiting: Default::default(),
+            code_wait: login::CODE_WAIT,
+            writes: writes::shared(),
         }
     }
 }
@@ -160,7 +196,8 @@ pub fn router(st: AdminState) -> Router {
     // The release upload is the one route with a large body: its own cap and
     // deadline instead of the 1 MiB / 15 s every other route has.
     let upload = Router::new()
-        .route("/admin/api/release/upload", post(release_upload))
+        .route(UPLOAD_PATH, post(release_upload))
+        .layer(middleware::from_fn(writes::to_the_end))
         .layer(listener::BodyGuardWith {
             max: UPLOAD_MAX,
             timeout: UPLOAD_TIMEOUT,
@@ -170,6 +207,7 @@ pub fn router(st: AdminState) -> Router {
         .route("/admin/", get(|| async { page("overview") }))
         .route("/admin/devices", get(|| async { page("devices") }))
         .route("/admin/devices/:id", get(|| async { page("device") }))
+        .route("/admin/live", get(|| async { page("live") }))
         .route("/admin/audit", get(|| async { page("audit") }))
         .route("/admin/alarms", get(|| async { page("alarms") }))
         .route("/admin/users", get(|| async { page("users") }))
@@ -179,6 +217,7 @@ pub fn router(st: AdminState) -> Router {
         .route("/admin/updates", get(|| async { page("updates") }))
         .route("/admin/relays", get(|| async { page("relays") }))
         .route("/admin/idsrv", get(|| async { page("idsrv") }))
+        .route("/admin/limits", get(|| async { page("limits") }))
         .route("/admin/ddns", get(|| async { page("ddns") }))
         .route("/admin/health", get(|| async { page("health") }))
         .route("/admin/certs", get(|| async { page("certs") }))
@@ -186,6 +225,7 @@ pub fn router(st: AdminState) -> Router {
         .route("/admin/config", get(|| async { page("config") }))
         .route("/admin/access", get(|| async { page("access") }))
         .route("/admin/oplog", get(|| async { page("oplog") }))
+        .route("/admin/security", get(|| async { page("security") }))
         // b51 (doc 34 §3.1): the whitelist moved to "console access".
         .route(
             "/admin/settings",
@@ -207,10 +247,16 @@ pub fn router(st: AdminState) -> Router {
             "/admin/static/i18n.json",
             get(|| async { asset("application/json", I18N) }),
         )
-        .route("/admin/api/login", post(login))
+        .route("/admin/api/login", post(login::login))
+        .route("/admin/api/totp/bind", post(login::totp_bind))
+        .route("/admin/api/totp/confirm", post(login::totp_confirm))
         .route("/admin/api/logout", post(logout))
         .route("/admin/api/me", get(me))
         .route("/admin/api/overview", get(overview))
+        .route("/admin/api/load", get(limits::load_view))
+        .route("/admin/api/limits", get(limits::limits_view))
+        .route("/admin/api/live", get(live::live_view))
+        .route("/admin/api/rekey", get(rekey::rekey_view))
         .route("/admin/api/devices", get(views::devices))
         .route("/admin/api/device/:id", get(views::device_detail))
         .route("/admin/api/alarms", get(views::alarms))
@@ -227,7 +273,7 @@ pub fn router(st: AdminState) -> Router {
         .route("/admin/api/config", get(ops::config_view))
         .route("/admin/api/update-source", get(ops::update_source_view))
         .route("/admin/api/acme", get(ops::acme_view))
-        .route("/admin/api/cert/upload", post(ops::cert_upload))
+        .route(CERT_UPLOAD_PATH, post(ops::cert_upload))
         .route("/admin/api/audit", get(audit))
         .route("/admin/api/users", get(users))
         .route("/admin/api/releases", get(releases))
@@ -239,6 +285,8 @@ pub fn router(st: AdminState) -> Router {
         .route("/admin/api/ifaces", get(ifaces))
         .route("/admin/api/allow", get(allow_view))
         .route("/admin/api/action", post(action))
+        .merge(setup::routes())
+        .layer(middleware::from_fn(writes::to_the_end))
         .layer(listener::BodyGuardLayer)
         .merge(upload)
         .layer(Extension(st))
@@ -485,7 +533,7 @@ fn clear_cookie() -> String {
 
 /// The signed-in admin, with the same budgets as a Bearer: unknown sessions
 /// counted per client IP (refused once over), at most `BEARER_PER_MIN` calls
-/// per session.
+/// per session. Puts off the idle limit unless the request says [`AUTO_HEADER`].
 async fn admin(st: &AdminState, headers: &HeaderMap, ip: IpAddr) -> Result<User, Response> {
     let limits = &st.qrd.limits;
     let Some(token) = cookie_token(headers) else {
@@ -495,7 +543,8 @@ async fn admin(st: &AdminState, headers: &HeaderMap, ip: IpAddr) -> Result<User,
     if !limits.bearer_fail.has_budget(&ip_key) {
         return Err(rate_limited());
     }
-    match st.qrd.db.web_session_user(&token).await {
+    let by_hand = !headers.contains_key(AUTO_HEADER);
+    match st.qrd.db.web_session_user(&token, by_hand).await {
         Ok(Some(u)) => {
             if !limits.bearer.allow(&database::token_hash(&token)) {
                 return Err(rate_limited());
@@ -524,104 +573,28 @@ macro_rules! signed_in {
 mod elevate;
 #[cfg(test)]
 pub use elevate::clear_all as clear_windows;
+#[cfg(test)]
+pub(crate) use elevate::coded as coded_for_test;
 pub use elevate::{confirm_expected, level as action_level};
+pub use ops::oplog_from;
+pub use writes::finish_writes;
+mod limits;
+mod live;
+mod login;
 mod ops;
+mod rekey;
+mod setup;
+mod totp;
 mod views;
+mod writes;
 
 /// Records a server alarm in the background, so the answer does not wait on
 /// the database or on notification channels.
 fn alarm_later(st: &AdminState, typ: i64, info: Value, text: String, ip: IpAddr) {
     let qrd = st.qrd.clone();
-    tokio::spawn(async move {
+    st.writes.later(async move {
         qrd::record_server_alarm(&qrd, typ, info, text, ip.to_string()).await;
     });
-}
-
-/// `POST /admin/api/login`: admin sign-in; sets the session cookie.
-///
-/// 与 `/api/login` 共用同一套限速和锁定；只有启用的管理员能登录。
-async fn login(
-    Extension(st): Extension<AdminState>,
-    ClientIp(ip): ClientIp,
-    ContentLengthLimit(Json(body)): ContentLengthLimit<Json<Value>, JSON_LIMIT>,
-) -> Response {
-    let limits = &st.qrd.limits;
-    if !limits.login.ip_allowed(ip) {
-        log::warn!("admin console login: request rate exceeded from {ip}");
-        return rate_limited();
-    }
-    let name = body["username"].as_str().unwrap_or("").trim().to_owned();
-    let password = body["password"].as_str().unwrap_or("").to_owned();
-    if name.is_empty() || password.is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "empty");
-    }
-    // The name as it goes into logs, alarms and pushes -- at most 64
-    // characters, no control characters (no forged log lines).
-    let shown = qrd::log_safe(&name, 64);
-    if limits.login.locked(&name, ip) {
-        return json_err(StatusCode::TOO_MANY_REQUESTS, "locked");
-    }
-    if let Some(d) = limits.login.name_delay(&name) {
-        tokio::time::sleep(d).await;
-    }
-    let user = match account::authenticate(&st.qrd.db, &limits.hash, &name, &password).await {
-        // Same rule as /api/login: a legacy pre-1.8 default password works from the
-        // server itself only.
-        Ok(Some(_)) if account::default_password_refused(&password, ip) => {
-            log::error!("admin console login for {shown} from {ip} refused: default password");
-            None
-        }
-        Ok(u) => u,
-        Err(account::AuthError::Busy) => return rate_limited(),
-        Err(account::AuthError::Db(e)) => return db_error(&e),
-    };
-    let Some(user) = user else {
-        limits.login.note_failure(&name, ip);
-        log::warn!("admin console login failed: {shown} from {ip}");
-        alarm_later(
-            &st,
-            qrd::ALARM_ADMIN_LOGIN_FAIL,
-            json!({"user": shown, "ip": ip.to_string(), "reason": "wrong_credentials"}),
-            format!("【QRDesk】网页管理台登录失败：{shown}，来自 {ip}"),
-            ip,
-        );
-        return json_err(StatusCode::UNAUTHORIZED, "wrong_credentials");
-    };
-    limits.login.clear(&name, ip);
-    if !user.is_admin {
-        log::warn!("admin console login refused: {shown} from {ip} is not an admin");
-        alarm_later(
-            &st,
-            qrd::ALARM_ADMIN_LOGIN_FAIL,
-            json!({"user": shown, "ip": ip.to_string(), "reason": "not_admin"}),
-            format!("【QRDesk】网页管理台登录被拒（非管理员）：{shown}，来自 {ip}"),
-            ip,
-        );
-        return json_err(StatusCode::FORBIDDEN, "not_admin");
-    }
-    let token = account::generate_token();
-    if let Err(e) = st
-        .qrd
-        .db
-        .insert_web_session(&token, &user.guid, &format!("web {ip}"))
-        .await
-    {
-        return db_error(&e);
-    }
-    log::info!("admin console login ok: {shown} from {ip}");
-    alarm_later(
-        &st,
-        qrd::ALARM_ADMIN_LOGIN_OK,
-        json!({"user": shown, "ip": ip.to_string()}),
-        format!("【QRDesk】网页管理台登录：{shown}，来自 {ip}"),
-        ip,
-    );
-    let mut r =
-        Json(json!({"ok": true, "name": user.name, "csrf": csrf_for(&token)})).into_response();
-    if let Ok(v) = HeaderValue::from_str(&session_cookie(&token)) {
-        r.headers_mut().insert(header::SET_COOKIE, v);
-    }
-    r
 }
 
 /// `POST /admin/api/logout`: ends the session and clears the cookie. Needs
@@ -656,9 +629,19 @@ async fn me(
     } else {
         "primary"
     };
-    let (l1, l2) = elevate::remaining(&headers);
-    Json(json!({"name": u.name, "csrf": csrf, "role": role, "windows": {"l1": l1, "l2": l2}}))
-        .into_response()
+    // Until when the admin has to have two-step verification, if they have none.
+    let bind_by = match crate::totp::status(&st.qrd.db, &u.guid).await {
+        Ok(s) => s.bind_by,
+        Err(e) => return db_error(&e),
+    };
+    Json(json!({
+        "name": u.name,
+        "csrf": csrf,
+        "role": role,
+        "windows": elevate::view(&headers),
+        "bind_by": bind_by,
+    }))
+    .into_response()
 }
 
 // ------------------------------------------------------------------ helpers
@@ -740,21 +723,19 @@ async fn overview(
             .fetch_one(c.deref_mut())
             .await?
             .get(0);
-            let alarms: i64 = sqlx::query(
-                "select count(*) from audit_alarm where created_at >= datetime('now', '-1 day') and typ not in (?, ?)",
-            )
-            .bind(qrd::ALARM_ADMIN_LOGIN_OK)
-            .bind(qrd::ALARM_ADMIN_ACTION)
+            let alarms: i64 = sqlx::query(&format!(
+                "select count(*) from audit_alarm where created_at >= datetime('now', '-1 day') and typ not in ({})",
+                qrd::RECORD_ONLY_SQL
+            ))
             .fetch_one(c.deref_mut())
             .await?
             .get(0);
             // Alarms nobody has marked handled (console sign-ins and
             // console changes are records, not alarms to act on).
-            let unhandled: i64 = sqlx::query(
-                "select count(*) from audit_alarm where handled_at is null and typ not in (?, ?)",
-            )
-            .bind(qrd::ALARM_ADMIN_LOGIN_OK)
-            .bind(qrd::ALARM_ADMIN_ACTION)
+            let unhandled: i64 = sqlx::query(&format!(
+                "select count(*) from audit_alarm where handled_at is null and typ not in ({})",
+                qrd::RECORD_ONLY_SQL
+            ))
             .fetch_one(c.deref_mut())
             .await?
             .get(0);
@@ -779,7 +760,7 @@ async fn overview(
             // in case some were refused before authenticating.
             let rows = sqlx::query(
                 "select id, device_id, conn_id, session_id, action, peer_id, peer_name, ip, conn_type,
-                        primary_auth, same_account, created_at
+                        primary_auth, same_account, source, created_at
                  from audit_conn order by id desc limit ?",
             )
             .bind((RECENT_CONNS * 4) as i64)
@@ -908,6 +889,7 @@ pub fn csv_columns(kind: &str) -> &'static [&'static str] {
             "type",
             "auth",
             "session_id",
+            "source",
         ],
     }
 }
@@ -983,7 +965,7 @@ async fn audit(
         .collect();
     let (cols, table) = if kind == "conn" {
         (
-            "id, device_id, conn_id, session_id, action, peer_id, peer_name, ip, conn_type, primary_auth, same_account, created_at",
+            "id, device_id, conn_id, session_id, action, peer_id, peer_name, ip, conn_type, primary_auth, same_account, source, created_at",
             "audit_conn",
         )
     } else {
@@ -1062,7 +1044,7 @@ async fn users(
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
 ) -> Response {
-    let _u = signed_in!(st, headers, ip);
+    let me = signed_in!(st, headers, ip);
     let db = &st.qrd.db;
     let list = match db.list_users().await {
         Ok(l) => l,
@@ -1099,8 +1081,14 @@ async fn users(
             .map(|t| t > now)
             .unwrap_or(false)
     };
+    let secs = qrd::now_secs();
+    let totp = match crate::totp::cards(db, None, secs).await {
+        Ok(t) => t,
+        Err(e) => return db_error(&e),
+    };
     let mut out = Vec::new();
     for u in list {
+        let card = totp.get(&u.guid).cloned().unwrap_or_default();
         // An api login always has an rdv sibling; list the login once.
         let logins: Vec<Value> = tokens
             .iter()
@@ -1130,6 +1118,8 @@ async fn users(
             "name": u.name,
             "is_admin": u.is_admin,
             "enabled": u.status == 1,
+            "totp": totp::view(&st, &u.guid, &card, secs),
+            "strict": crate::totp::is_strict(db, &u.guid, secs).await.unwrap_or(true),
             "devices": counts.get(&u.guid).copied().unwrap_or(0),
             "active_logins": api,
             "web_sessions": web,
@@ -1137,7 +1127,16 @@ async fn users(
             "channels": channels,
         }));
     }
-    Json(json!({"items": out})).into_response()
+    let policy = match crate::totp_policy::get(db).await {
+        Ok(p) => p,
+        Err(e) => return db_error(&e),
+    };
+    let policy = match crate::totp::rules_rest(db).await {
+        Ok(rests) => totp::policy_view(&policy, rests),
+        Err(e) => return db_error(&e),
+    };
+    let ask_code = totp.get(&me.guid).is_some_and(|c| c.on);
+    Json(json!({"items": out, "ask_code": ask_code, "policy": policy})).into_response()
 }
 
 // ------------------------------------------------------------------ releases
@@ -1318,22 +1317,135 @@ pub(crate) fn primary_only_action(act: &str) -> bool {
             | "user_delete"
             | "user_admin"
             | "token_revoke"
+            | "device_rekey_once"
+            | "device_rekey_all"
     ) || act.starts_with("release_")
         || (act.starts_with("relay_") && act != "relay_test")
         || act.starts_with("idsrv_")
+        || act.starts_with("limit_")
+        || act.starts_with("user_totp_")
+        || act.starts_with("rekey_")
+}
+
+/// Before a write that could get around somebody's second step: an admin who has two-step
+/// verification must give a code of it. Used up and counted like at the browser entrance (same
+/// counter). These are making an account an admin, and changing the password of another admin,
+/// enabling or deleting one (or an account that was one until lately, `totp::is_strict`); each
+/// would otherwise yield an admin without a second step. Changes of two-step
+/// verification itself ask for more (`totp::proven`) and check the code here.
+///
+/// True when a code was checked. False when the admin has no two-step verification, for the
+/// writing transaction to judge (`totp::refuse_write`): it may have gone since the request came,
+/// with a lost phone or a reset, and then the session is over and nothing is written.
+///
+/// 有些写操作能绕过别人的第二步，执行前，自己开了两步验证的管理员必须给出验证码。与网页入口一样用过
+/// 即废、错误计入同一个计数。这些操作是：把账号设为管理员；改别的管理员的密码，启用或删除别的管理员（包
+/// 括不久前还是管理员的账号，`totp::is_strict`）。不加这一步，每一个都能得到一个没有第二步的管理员。修
+/// 改两步验证本身要求更严（`totp::proven`），验证码也在这里核对。
+///
+/// 核对过验证码返回 true。操作者没有开两步验证时返回 false，由写入的事务判断（`totp::refuse_write`）：可能
+/// 是请求到达之后才因报失或重置而没有的，那时会话已经结束，什么都不会写入。
+async fn issuer_code(st: &AdminState, by: &User, ip: IpAddr, code: &str) -> Result<bool, Response> {
+    use crate::totp::TotpError;
+    let db = &st.qrd.db;
+    match crate::totp::status(db, &by.guid).await {
+        // Reported lost, or on at the primary only: not somebody who never had it.
+        // 已报失，或只在主服务器上开启：不是“从未开启”。
+        Ok(s) if s.must_rebind || s.elsewhere => return Err(totp::refusal(TotpError::SignedOut)),
+        Ok(s) if !s.on => return Ok(false),
+        Ok(_) => {}
+        Err(e) => return Err(db_error(&e)),
+    }
+    // 403 throughout: a 401 would send the page to the sign-in.
+    if code.is_empty() {
+        return Err(json_err(StatusCode::FORBIDDEN, "totp_code_required"));
+    }
+    let check = crate::totp::use_code(db, &by.guid, code, qrd::now_secs());
+    match crate::totp::limited(db, &st.qrd.limits.totp, &by.guid, check).await {
+        Ok(()) => Ok(true),
+        Err(TotpError::Db(e)) => Err(db_error(&e)),
+        Err(e) => {
+            log::warn!(
+                "admin console: code refused for {} from {ip}: {}",
+                qrd::log_safe(&by.name, 64),
+                e.code()
+            );
+            // Somebody else may be using this admin's session.
+            // 可能有别人在用这个管理员的会话。
+            let words = match &e {
+                TotpError::BadCode => "验证码错误",
+                TotpError::RecoveryOnly => "验证码错误次数过多，24 小时内不能再用验证码",
+                _ => return Err(json_err(StatusCode::FORBIDDEN, e.code())),
+            };
+            crate::web::second_step_failed(&st.qrd, by, ip, "console", (e.code(), words));
+            Err(json_err(StatusCode::FORBIDDEN, e.code()))
+        }
+    }
+}
+
+/// The write `op` makes on account `u`, with the code it takes when `u` is or lately was an admin.
+/// The transaction judges that again. For one's own password see `totp::own_write`.
+///
+/// 操作者对账号 `u` 的写操作；`u` 是管理员（或不久前还是）时要验证码。事务里会再判断一次。改自己的密码见
+/// `totp::own_write`。
+async fn coded_write(
+    st: &AdminState,
+    by: &User,
+    op: &Operator,
+    u: &User,
+    ip: IpAddr,
+    code: &str,
+) -> Result<Write, Response> {
+    let strict = crate::totp::is_strict(&st.qrd.db, &u.guid, qrd::now_secs())
+        .await
+        .map_err(totp::refusal)?;
+    Ok(Write {
+        op: op.clone(),
+        coded: strict && issuer_code(st, by, ip, code).await?,
+    })
+}
+
+/// Whether the rules of two-step verification rest on `u` alone, so that a code has to be asked
+/// for before it is disabled.
+///
+/// 两步验证的规则是否只靠 `u` 维持；是的话，停用它之前要收验证码。
+async fn rules_rest_on(st: &AdminState, u: &User) -> Result<bool, Response> {
+    let guid = u.guid.clone();
+    st.qrd
+        .db
+        .with_conn(|mut c| async move { Ok(crate::totp_policy::is_last(&mut c, &guid).await?) })
+        .await
+        .map_err(|e| db_error(&e))
 }
 
 /// One change, already authorised. Returns the target for the record.
-async fn apply_action(st: &AdminState, act: &str, b: &Value, by: &str) -> Result<String, Response> {
+///
+/// 执行一项已授权的管理写操作并返回目标名供记操作日志。调用者（`action`）必须先过 `elevate::guard`
+/// 对应 `level` 的口令/权限校验和 L3 的 `confirm` 复述确认才能调这里；本函数只补充备机只读拦截和分支内的业务校验。
+/// 分支里构造的 `Write { coded: true }` 只能来自已验证的动态码（`issuer_code` / `coded_write`）；停用的最后
+/// 规则维持账号仍靠事务内 `totp::refuse_removal` 复核，防事务外预检的并发竞态（TOCTOU）。
+async fn apply_action(
+    st: &AdminState,
+    act: &str,
+    b: &Value,
+    by: &User,
+    op: &Operator,
+    ip: IpAddr,
+) -> Result<String, Response> {
     let s = |k: &str| b[k].as_str().unwrap_or("").trim().to_owned();
     let db = &st.qrd.db;
+    let plain = Write {
+        op: op.clone(),
+        coded: false,
+    };
     if crate::cluster::is_backup() && primary_only_action(act) {
         return Err(json_err(StatusCode::CONFLICT, "backup_readonly"));
     }
-    if let Some(r) = ops::apply(st, act, b, by).await {
+    if let Some(r) = ops::apply(st, act, b, by, op, ip).await {
         return r;
     }
     match act {
+        "conn_disconnect" => live::disconnect(st, b).await,
         "user_create" => {
             let name = s("name");
             if !valid_user_name(&name) {
@@ -1343,53 +1455,80 @@ async fn apply_action(st: &AdminState, act: &str, b: &Value, by: &str) -> Result
                 return Err(json_err(StatusCode::CONFLICT, "user_exists"));
             }
             let h = hash_new(st, b["new_password"].as_str().unwrap_or("")).await?;
-            db.insert_user(&name, &h, false)
+            db.insert_user_console(&name, &h, &plain)
                 .await
-                .map_err(|e| db_error(&e))?;
+                .map_err(|e| db_error(&e))?
+                .map_err(totp::refusal)?;
             Ok(name)
         }
         "user_passwd" => {
             let name = s("name");
             let u = target_user(st, &name).await?;
             let h = hash_new(st, b["new_password"].as_str().unwrap_or("")).await?;
+            let w = if u.guid == by.guid {
+                totp::own_write(st, by, op, b, ip).await?
+            } else {
+                coded_write(st, by, op, &u, ip, &s("totp_code")).await?
+            };
             // Drops every token of that user, the console session included
             // when it is the admin's own account.
-            db.set_user_password(&u.guid, &h)
+            db.set_user_password_console(&u.guid, &h, &w)
                 .await
-                .map_err(|e| db_error(&e))?;
+                .map_err(|e| db_error(&e))?
+                .map_err(totp::refusal)?;
             account::on_password_changed(&name);
             Ok(name)
         }
         "user_enable" | "user_disable" => {
             let name = s("name");
-            target_user(st, &name).await?;
+            let u = target_user(st, &name).await?;
             let want = if act == "user_enable" { 1 } else { 0 };
+            let w = if want == 1 && u.status != 1 {
+                coded_write(st, by, op, &u, ip, &s("totp_code")).await?
+            } else if want == 0 && rules_rest_on(st, &u).await? {
+                // With this account the rules would end: `totp::refuse_removal` judges it again.
+                // 停用这个账号后规则就失效；`totp::refuse_removal` 在事务里会再判断一次。
+                Write {
+                    coded: issuer_code(st, by, ip, &s("totp_code")).await?,
+                    ..plain
+                }
+            } else {
+                plain
+            };
             // The last enabled admin stays (same rule as `QRDesk-utils`),
             // checked inside the update's transaction.
-            db.set_user_status_keep_admin(&name, want)
+            db.set_user_status_console(&name, want, &w)
                 .await
-                .map_err(|e| {
-                    if e.downcast_ref::<crate::database::LastAdmin>().is_some() {
-                        json_err(StatusCode::CONFLICT, "last_admin")
-                    } else {
-                        db_error(&e)
-                    }
-                })?;
+                .map_err(|e| ops::last_admin_or_db(&e))?
+                .map_err(totp::refusal)?;
             Ok(name)
         }
         "device_bind" => {
             let id = s("id");
             let u = target_user(st, &s("user")).await?;
+            let name = u.name.clone();
             target_device(st, &id).await?;
-            qrd::apply_binding(db, &id, Some(&u.guid))
+            let changed = qrd::apply_binding(db, &id, Some(&u.guid))
                 .await
                 .map_err(|e| db_error(&e))?;
-            Ok(format!("{id} -> {}", u.name))
+            // Doc 63 item 23: the account hears of it like of any new device.
+            if changed != crate::database::Binding::Same {
+                let (st, id, by) = (st.qrd.clone(), id.clone(), by.name.clone());
+                tokio::spawn(async move {
+                    let ip = ip.to_string();
+                    let n = qrd::note_device_bound(&st.db, &id, &u.guid, changed, Some(&by), &ip);
+                    qrd::push(&st, n.await).await;
+                });
+            }
+            Ok(format!("{id} -> {name}"))
         }
         "device_unbind" => {
             let id = s("id");
             target_device(st, &id).await?;
             qrd::apply_binding(db, &id, None)
+                .await
+                .map_err(|e| db_error(&e))?;
+            db.forget_device_owners(&id)
                 .await
                 .map_err(|e| db_error(&e))?;
             Ok(id)
@@ -1444,7 +1583,7 @@ async fn apply_action(st: &AdminState, act: &str, b: &Value, by: &str) -> Result
         "device_pin" | "device_unpin" | "device_note" | "device_group" => {
             let id = s("id");
             target_device(st, &id).await?;
-            views::device_mark(db, act, &id, b, by).await
+            views::device_mark(db, act, &id, b, &by.name).await
         }
         "alarm_handle" => {
             let ids: Vec<i64> = b["ids"]
@@ -1732,7 +1871,7 @@ pub fn macs_from(v: &Value) -> Result<Vec<String>, Response> {
     Ok(out)
 }
 
-/// Mark alarms handled; console records (2002 / 2004) are not alarms.
+/// Mark alarms handled; records (`RECORD_ONLY_SQL`) are not alarms.
 async fn mark_handled(st: &AdminState, ids: Vec<i64>, by: &str) -> Result<u64, Response> {
     let by = by.to_owned();
     st.qrd
@@ -1740,14 +1879,13 @@ async fn mark_handled(st: &AdminState, ids: Vec<i64>, by: &str) -> Result<u64, R
         .with_conn(|mut c| async move {
             let mut n = 0;
             for id in ids {
-                n += sqlx::query(
+                n += sqlx::query(&format!(
                     "update audit_alarm set handled_at = current_timestamp, handled_by = ?
-                     where id = ? and handled_at is null and typ not in (?, ?)",
-                )
+                     where id = ? and handled_at is null and typ not in ({})",
+                    qrd::RECORD_ONLY_SQL
+                ))
                 .bind(&by)
                 .bind(id)
-                .bind(qrd::ALARM_ADMIN_LOGIN_OK)
-                .bind(qrd::ALARM_ADMIN_ACTION)
                 .execute(c.deref_mut())
                 .await?
                 .rows_affected();
@@ -1759,9 +1897,10 @@ async fn mark_handled(st: &AdminState, ids: Vec<i64>, by: &str) -> Result<u64, R
 }
 
 /// `POST /admin/api/action`: `{"action": ..., "password": <admin's>, ...}`.
+/// Comes through `writes::to_the_end`: it is carried out and recorded even if the client hangs up.
 ///
 /// 管理台写操作的唯一入口：先过会话、CSRF、来源和级别检查，L3 还要再输入一遍
-/// 操作对象；无论成败都写操作记录。
+/// 操作对象；无论成败都写操作记录。请求经 `writes::to_the_end` 进来，对方断线也会做完并留下记录。
 async fn action(
     Extension(st): Extension<AdminState>,
     ClientIp(ip): ClientIp,
@@ -1782,13 +1921,48 @@ async fn action(
             return json_err(StatusCode::BAD_REQUEST, "confirm_mismatch");
         }
     }
-    let target = match apply_action(&st, &act, &body, &u.name).await {
+    let mut notes = vec![];
+    let (mut totp_extra, mut quiet) = (json!({}), false);
+    // These record themselves, in the transaction of the change.
+    // 这些操作在修改的同一事务里自己写记录。
+    let recorded = totp::is_ours(&act) || act == "user_admin";
+    let done = if act.starts_with("limit_") {
+        limits::apply(&st, &act, &body, &u, ip).await.map(|d| {
+            notes = d.notes;
+            d.target
+        })
+    } else if totp::is_ours(&act) {
+        totp::apply(&st, &act, &body, &u, &headers, ip)
+            .await
+            .map(|d| {
+                (totp_extra, quiet) = (d.extra, d.quiet);
+                d.target
+            })
+    } else if act == "user_admin" {
+        let op = totp::operator(&u, &headers);
+        totp::set_admin(&st, &body, &u, &op, ip).await.map(|d| {
+            totp_extra = d.extra;
+            d.target
+        })
+    } else {
+        let op = totp::operator(&u, &headers);
+        apply_action(&st, &act, &body, &u, &op, ip).await
+    };
+    let target = match done {
         Ok(t) => t,
+        Err(r) if r.extensions().get::<limits::Asked>().is_some() => return r,
         Err(r) => {
             let code = r.status().as_u16().to_string();
             // The target is not known when the write failed: what L3 named, else nothing.
             let tgt = elevate::confirm_expected(&act, &body);
-            let tgt = if tgt == act { String::new() } else { tgt };
+            let tgt = match act.as_str() {
+                "user_totp_policy" => totp::policy_wanted(&body),
+                // May be an attempt to end the rules for two-step verification: say for whom.
+                // 可能是有人想让动态码的规则失效：写明是哪个账号。
+                "user_disable" => qrd::log_safe(body["name"].as_str().unwrap_or(""), 64),
+                _ if tgt == act => String::new(),
+                _ => tgt,
+            };
             ops::oplog(
                 &st,
                 &u.name,
@@ -1803,8 +1977,13 @@ async fn action(
             return r;
         }
     };
-    ops::oplog(&st, &u.name, ip, &headers, &act, level, &target, "ok").await;
+    if !recorded {
+        ops::oplog(&st, &u.name, ip, &headers, &act, level, &target, "ok").await;
+    }
     let mut extra = json!({});
+    if !notes.is_empty() {
+        extra = json!({"notes": notes});
+    }
     if act == "ddns_test" {
         if let Ok(Some(c)) = ddns::by_name(&st.qrd.db, &target).await {
             let (ok, lines) = ddns::test(&st.qrd.db, &c).await;
@@ -1838,13 +2017,16 @@ async fn action(
             Err(r) => return r,
         }
     } else {
+        if recorded {
+            extra = totp_extra;
+        }
         // Same effect as the CLI's SIGUSR1, in-process.
         qrd::refresh_now(&st.qrd).await;
     }
     log::info!("admin console: {} {act} {target} from {ip}", u.name);
     let info = json!({"user": u.name, "action": act, "target": target, "ip": ip.to_string()});
-    if level <= 1 {
-        // Everyday (L1), tests and bookkeeping: recorded, not pushed.
+    if level <= 1 || quiet {
+        // Everyday (L1), tests and bookkeeping, or nothing changed yet: recorded, not pushed.
         qrd::insert_server_alarm(&st.qrd, qrd::ALARM_ADMIN_ACTION, &info).await;
     } else {
         alarm_later(
@@ -1858,9 +2040,8 @@ async fn action(
             ip,
         );
     }
-    let (l1, l2) = elevate::remaining(&headers);
     let mut r =
-        json!({"ok": true, "action": act, "target": target, "windows": {"l1": l1, "l2": l2}});
+        json!({"ok": true, "action": act, "target": target, "windows": elevate::view(&headers)});
     if let (Some(a), Some(b)) = (r.as_object_mut(), extra.as_object()) {
         a.extend(b.clone());
     }
@@ -2172,10 +2353,28 @@ fn check(ok: bool, item: &str, detail: impl Into<String>) -> Value {
     json!({"ok": ok, "item": item, "detail": detail.into()})
 }
 
-/// Newest backup file in `dir`: (name, modified, size).
-pub fn latest_backup(dir: &Path) -> Option<(String, std::time::SystemTime, u64)> {
-    std::fs::read_dir(dir)
-        .ok()?
+/// A backup file: name, modified, size.
+pub type BackupFile = (String, std::time::SystemTime, u64);
+
+/// Newest backup file in `dir`, if one can be seen.
+pub fn latest_backup(dir: &Path) -> Option<BackupFile> {
+    newest_backup(dir, std::time::SystemTime::now())
+        .ok()
+        .flatten()
+}
+
+/// Newest backup file in `dir`; an error when the directory cannot be read, as nothing is
+/// known about it then. One dated after `now` does not count, as it would pass for the newest
+/// long after backups have stopped; ten minutes are allowed for clocks of two machines.
+///
+/// `dir` 里最新的备份；目录读不到时返回错误，因为那时什么都不知道。日期晚于 `now` 的不算，否则备份停了
+/// 以后它还会一直冒充最新的；留十分钟给两台机器的时钟误差。
+pub fn newest_backup(
+    dir: &Path,
+    now: std::time::SystemTime,
+) -> std::io::Result<Option<BackupFile>> {
+    let latest = now + Duration::from_secs(600);
+    Ok(std::fs::read_dir(dir)?
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -2187,7 +2386,8 @@ pub fn latest_backup(dir: &Path) -> Option<(String, std::time::SystemTime, u64)>
             let m = e.metadata().ok()?;
             Some((name, m.modified().ok()?, m.len()))
         })
-        .max_by_key(|x| x.1)
+        .filter(|x| x.1 <= latest)
+        .max_by_key(|x| x.1))
 }
 
 /// Where the health page looks for encrypted backups (`QRD_BACKUP_DIR`).
@@ -2198,8 +2398,10 @@ pub fn backup_dir() -> PathBuf {
     ))
 }
 
-/// A backup older than this is reported.
-const BACKUP_WARN_DAYS: u64 = 2;
+/// Whether a backup of this age is too old (`QRD_BACKUP_MAX_AGE_HOURS`).
+pub(crate) fn backup_too_old(age_secs: u64) -> bool {
+    switches::backup_max_age().is_some_and(|max| age_secs >= max)
+}
 
 /// True if a TCP connection to `ip:port` succeeds within 2 s.
 async fn tcp_open(ip: IpAddr, port: i32) -> bool {
@@ -2221,8 +2423,10 @@ struct FileChecks {
     cert_days: Result<i64, String>,
     /// `deep` only: the certificate and key checks.
     cert_lines: Vec<(bool, String)>,
-    backup: Option<(String, std::time::SystemTime, u64)>,
+    backup: std::io::Result<Option<BackupFile>>,
     initial_password_file: bool,
+    /// Of the disk with the database (the working directory).
+    disk: Option<crate::diskspace::Space>,
 }
 
 impl FileChecks {
@@ -2231,8 +2435,9 @@ impl FileChecks {
         Self {
             cert_days: Err("self-check task failed".to_owned()),
             cert_lines: Vec::new(),
-            backup: None,
+            backup: Ok(None),
             initial_password_file: false,
+            disk: None,
         }
     }
 
@@ -2249,8 +2454,9 @@ impl FileChecks {
         Self {
             cert_days: listener::cert_days_left(cert),
             cert_lines,
-            backup: latest_backup(&backup_dir()),
+            backup: newest_backup(&backup_dir(), std::time::SystemTime::now()),
             initial_password_file: Path::new(account::INITIAL_ADMIN_FILE).exists(),
+            disk: crate::diskspace::read(Path::new(".")),
         }
     }
 }
@@ -2299,6 +2505,9 @@ async fn run_checks(st: &AdminState, deep: bool) -> Vec<Value> {
         out.push(check(ok, "cert", line));
     }
     out.push(check(st.qrd.has_key(), "server_key", ""));
+    for (item, ok, detail) in st.qrd.selfcheck.checks() {
+        out.push(check(ok, item, detail));
+    }
     // 1.0 b31: the plain-HTTP API should be off; every QRDesk client
     // uses HTTPS.
     let plain = switches::plain_api();
@@ -2342,15 +2551,65 @@ async fn run_checks(st: &AdminState, deep: bool) -> Vec<Value> {
         format!("v{schema} / v{}", database::SCHEMA_VERSION),
     ));
     match files.backup {
-        Some((name, at, _)) => {
-            let age = at.elapsed().map(|d| d.as_secs() / 86400).unwrap_or(0);
+        Ok(Some((name, at, _))) => {
+            let age = at.elapsed().map(|d| d.as_secs()).unwrap_or(0);
             out.push(check(
-                age < BACKUP_WARN_DAYS,
+                !backup_too_old(age),
                 "backup",
-                format!("{name} ({age})"),
+                format!("{name} ({})", age / 86400),
             ));
         }
-        None => out.push(check(false, "backup", backup_dir().display().to_string())),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => out.push(check(
+            false,
+            "backup_dir",
+            format!("{}: {e}", backup_dir().display()),
+        )),
+        // None, or no directory. With the age check off nobody expects backups here.
+        _ => out.push(check(
+            switches::backup_max_age().is_none(),
+            "backup",
+            backup_dir().display().to_string(),
+        )),
+    }
+    if let Some(s) = files.disk {
+        out.push(check(!s.low(), "disk", s.text()));
+    }
+    if switches::web() {
+        let port = listener::WEB_TLS_PORT.load(std::sync::atomic::Ordering::Relaxed);
+        let (ok, detail) = match listener::web_problem() {
+            Some((code, detail)) => (false, format!("{code} {detail}").trim().to_owned()),
+            None => (listener::web_open(), format!("{port}")),
+        };
+        out.push(check(ok, "web_entrance", detail));
+        // For information: hiding the names is optional, so neither answer is a fault.
+        let private = if switches::caps_private() { "Y" } else { "N" };
+        let detail = format!("QRD_CAPS_PRIVATE={private}");
+        out.push(check(true, "web_caps", detail));
+    }
+    // The browser entrance, only while it is served (doc 63 item 26).
+    if let Some(u) = crate::web::relay::usage() {
+        let (n, max) = (u["sessions"].as_u64(), u["sessions_max"].as_u64());
+        let (c, c_max) = (u["conns"].as_u64(), u["conns_max"].as_u64());
+        out.push(check(
+            n < max && c < c_max,
+            "web_sessions",
+            format!(
+                "{} / {}; HTTPS {} / {}; ≤ {} MiB",
+                n.unwrap_or(0),
+                max.unwrap_or(0),
+                c.unwrap_or(0),
+                c_max.unwrap_or(0),
+                u["mem_max_mb"]
+            ),
+        ));
+    }
+    if let Some(u) = crate::web::relay::usage() {
+        // For information: it is off unless asked for, and a full house is no fault.
+        let detail = match u["files_max"].as_u64() {
+            Some(max) if max > 0 => format!("Y; {} / {max}", u["files"]),
+            _ => "N".to_owned(),
+        };
+        out.push(check(true, "web_files", detail));
     }
     if files.initial_password_file {
         out.push(check(
@@ -2398,6 +2657,12 @@ async fn health(
             "plain_api": rp - 2,
             "plain_api_mode": format!("{:?}", switches::plain_api()).to_lowercase(),
             "tls_api": tls_port,
+            // Only while it is open.
+            "web": if listener::web_open() {
+                listener::WEB_TLS_PORT.load(std::sync::atomic::Ordering::Relaxed)
+            } else {
+                0
+            },
         },
         "switches": {
             "QRD_LOGIN_PLAIN": format!("{:?}", switches::login_plain()).to_lowercase(),
@@ -2412,6 +2677,7 @@ async fn health(
             &crate::cluster::config(),
             crate::cluster::store::log_stats(&st.qrd.db).await.ok(),
         ),
+        "web": crate::web::relay::usage(),
         "backup": backup,
         "backup_dir": backup_dir().display().to_string(),
         "server_version": crate::version::VERSION,

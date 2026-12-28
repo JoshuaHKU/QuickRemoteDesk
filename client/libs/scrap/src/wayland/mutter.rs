@@ -257,6 +257,12 @@ pub fn take_resize_announce(display: usize) -> bool {
     RESIZE_ANNOUNCE.lock().unwrap().remove(&display)
 }
 
+/// The next captures of `displays` displays belong to another session than the clients know, whose
+/// sizes may differ: tell them (`take_resize_announce`).
+pub fn announce_sizes(displays: usize) {
+    RESIZE_ANNOUNCE.lock().unwrap().extend(0..displays);
+}
+
 /// End a Mutter RemoteDesktop session now (its ScreenCast session and virtual monitor go with
 /// it). Other holders of the connection (input) would otherwise keep it alive.
 ///
@@ -794,6 +800,9 @@ pub enum SessionState {
 /// The session was ended by a lock. Holds until the next session.
 static ENDED_BY_LOCK: AtomicBool = AtomicBool::new(false);
 
+/// Somebody has been told that the user stopped the session. Holds until the next session.
+static USER_STOP_TAKEN: AtomicBool = AtomicBool::new(false);
+
 lazy_static::lazy_static! {
     /// The layout's serial when the session was last seen alive.
     static ref LAYOUT_SERIAL: Mutex<Option<u32>> = Mutex::new(None);
@@ -859,12 +868,21 @@ fn ended_state(can_create: bool, was_locked: bool, layout_changed: bool) -> Sess
 /// For a new session.
 fn forget_last_end() {
     ENDED_BY_LOCK.store(false, Ordering::SeqCst);
+    USER_STOP_TAKEN.store(false, Ordering::SeqCst);
     *LAYOUT_SERIAL.lock().unwrap() = None;
 }
 
-/// For the video service, on `SessionState::Ended`: start capture again.
+/// For the video service, on `SessionState::StoppedByUser`: true for one caller per session. The
+/// state itself stays, also for those who connect later.
+///
+/// 每个会话只有一个调用方得到 true；状态本身会一直保持，之后连入的人也会看到。
+pub fn take_user_stop() -> bool {
+    !USER_STOP_TAKEN.swap(true, Ordering::SeqCst)
+}
+
+/// For the video service, when the session has ended: start capture again.
 pub fn restart_ended_session() {
-    log::info!("mutter: the session was ended by the desktop; starting capture again");
+    log::info!("mutter: the session has ended; starting capture again");
     request_restart();
 }
 
@@ -915,7 +933,9 @@ pub fn restore_modes() {
     }
 }
 
-pub use super::mutter_modes::resolutions;
+pub use super::mutter_modes::{
+    adopt, forget_restore, is_restore_pending, resolutions, set_on_change, OnChange, SavedLayout,
+};
 
 #[cfg(test)]
 mod tests {

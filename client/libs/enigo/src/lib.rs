@@ -65,6 +65,8 @@ mod win;
 pub use win::Enigo;
 #[cfg(target_os = "windows")]
 pub use win::ENIGO_INPUT_EXTRA_VALUE;
+#[cfg(target_os = "windows")]
+pub use win::take_refused;
 
 #[cfg(target_os = "macos")]
 mod macos;

@@ -211,6 +211,20 @@ class UserModel {
     // Send one-time proofs instead of the raw rdv token.
     await bind.mainSetLocalOption(
         key: 'qrd-rdv-proof', value: resp.rdv_proof == 'p1' ? 'p1' : '');
+    unawaited(_releaseKeyThenBind());
+  }
+
+  /// Doc 72 §6.4: a device whose new key waits is told to sign in again, so signing in releases the
+  /// key. Nothing is sent unless one waits; why it did not work is said by the button of
+  /// [QrdKeyPendingBanner].
+  static Future<void> _releaseKeyThenBind() async {
+    if (qrdReleasesKeyAfterLogin()) {
+      try {
+        await bind.mainGetCommon(key: 'qrd-key-release');
+      } catch (e) {
+        debugPrint('releasing the key failed: $e');
+      }
+    }
     notifyQrdBind('bind');
   }
 
@@ -226,6 +240,9 @@ class UserModel {
       debugPrint('qrd-bind $action failed: $e');
     });
   }
+
+  /// Doc 72 §6.4: the account has just released this device's new key, which removed the binding.
+  static void bindAgain() => notifyQrdBind('bind');
 
   /// b31: change this account's password (`POST /api/password`, sealed like
   /// login when a server key is set). The server signs every session of the
@@ -360,3 +377,12 @@ class UserModel {
         .toList();
   }
 }
+
+/// Doc 89f 3b: whether signing in releases a waiting device key here. The desktop asks `--server`,
+/// which holds the key; Android holds it in this process. Not on iOS or the web, which are never
+/// controlled. The arguments are for tests.
+///
+/// 文档 89f 3b：在这里登录是否放行待放行的设备密钥。桌面经持有密钥的 `--server`；安卓在本进程。
+/// iOS 和网页从不被控，不放行。参数供测试用。
+bool qrdReleasesKeyAfterLogin({bool? desktop, bool? android}) =>
+    (desktop ?? isDesktop) || (android ?? isAndroid);

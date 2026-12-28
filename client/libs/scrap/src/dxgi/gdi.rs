@@ -51,6 +51,9 @@ impl CapturerGDI {
             if name.is_empty() {
                 return Err("Empty display name".into());
             }
+            if width <= 0 || height <= 0 {
+                return Err("Empty display".into());
+            }
             let screen_dc = CreateDCW(&name[0], 0 as _, 0 as _, 0 as _);
             if screen_dc.is_null() {
                 return Err("Failed to create dc from monitor name".into());

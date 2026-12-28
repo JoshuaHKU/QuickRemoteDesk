@@ -537,10 +537,13 @@ impl PasteTaskHandle {
             return Ok(());
         }
 
-        if let Err(e) = file.flush() {
-            log::error!("Failed to flush file: {:?}", e);
-        }
+        // The end of the file may be written only here.
+        let flushed = file.flush();
         self.progress.file_handle = None;
+        flushed.map_err(|err| CliprdrError::FileError {
+            path: self.progress.download_file_path.clone(),
+            err,
+        })?;
 
         let Some(file_desc) = self.files.get(self.progress.download_file_index as usize) else {
             // unreachable

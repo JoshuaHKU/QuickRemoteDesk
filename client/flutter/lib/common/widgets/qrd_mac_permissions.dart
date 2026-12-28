@@ -45,6 +45,89 @@ int qrdMacMissingPermissions() {
   return qrdMacPermissions().where((p) => !p.check(prompt: false)).length;
 }
 
+/// How often the state is read again while something is missing.
+const kQrdPermissionEvery = Duration(seconds: 2);
+
+/// The home page's card about missing permissions: [card] while [missing] says that some are.
+/// It looks again every two seconds, as the dialog does, but only while there is something to
+/// wait for and [shown] says that the card is on screen. [wake]: what may change that.
+class QrdMacPermissionCard extends StatefulWidget {
+  final int Function() missing;
+  final bool Function() shown;
+  final Listenable wake;
+  final WidgetBuilder card;
+
+  /// The last one was granted.
+  final VoidCallback? onComplete;
+  const QrdMacPermissionCard(
+      {Key? key,
+      this.missing = qrdMacMissingPermissions,
+      required this.shown,
+      required this.wake,
+      required this.card,
+      this.onComplete})
+      : super(key: key);
+
+  @override
+  State<QrdMacPermissionCard> createState() => _QrdMacPermissionCardState();
+}
+
+class _QrdMacPermissionCardState extends State<QrdMacPermissionCard> {
+  Timer? _timer;
+  late int _missing = widget.missing();
+
+  @override
+  void initState() {
+    super.initState();
+    widget.wake.addListener(_look);
+    _setTimer();
+  }
+
+  @override
+  void didUpdateWidget(QrdMacPermissionCard old) {
+    super.didUpdateWidget(old);
+    if (old.wake != widget.wake) {
+      old.wake.removeListener(_look);
+      widget.wake.addListener(_look);
+    }
+    // The page is being built anyway.
+    if (widget.shown()) _missing = widget.missing();
+    _setTimer();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    widget.wake.removeListener(_look);
+    super.dispose();
+  }
+
+  void _look() {
+    if (!mounted) return;
+    if (widget.shown()) {
+      final now = widget.missing();
+      if (now != _missing) {
+        setState(() => _missing = now);
+        if (now == 0) widget.onComplete?.call();
+      }
+    }
+    _setTimer();
+  }
+
+  void _setTimer() {
+    if (_missing > 0 && widget.shown()) {
+      _timer ??= Timer.periodic(kQrdPermissionEvery, (_) => _look());
+    } else {
+      _timer?.cancel();
+      _timer = null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _missing > 0 ? widget.card(context) : const SizedBox.shrink();
+}
+
 /// The permission checklist; [onChanged] runs when a state changes.
 void showQrdMacPermissionDialog({VoidCallback? onChanged}) {
   final perms = qrdMacPermissions();
@@ -54,7 +137,7 @@ void showQrdMacPermissionDialog({VoidCallback? onChanged}) {
   var closed = false;
   var states = perms.map((p) => p.check(prompt: false)).toList();
   gFFI.dialogManager.show((setState, close, context) {
-    timer ??= Timer.periodic(const Duration(seconds: 2), (_) {
+    timer ??= Timer.periodic(kQrdPermissionEvery, (_) {
       if (closed) return;
       final now = perms.map((p) => p.check(prompt: false)).toList();
       if (now.join() != states.join()) {

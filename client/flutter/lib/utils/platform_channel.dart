@@ -50,6 +50,13 @@ class RdPlatformChannel {
         {"disableClose": disableClose, "hideAll": hideAll});
   }
 
+  /// macOS: the pixels of the panel this window is on, [width, height]; null
+  /// when the display does not say.
+  Future<List<int>?> qrdScreenPixels() {
+    assert(isMacOS);
+    return _hostMethodChannel.invokeListMethod<int>("qrdScreenPixels");
+  }
+
   /// Terminate .app manually.
   Future<void> terminate() {
     assert(isMacOS);

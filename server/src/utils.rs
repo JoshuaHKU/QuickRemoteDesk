@@ -40,6 +40,10 @@ Available Commands:
     user disable [name]                          Disable an account (signs it out everywhere)
     user enable [name]                           Enable an account
     user delete [name]                           Delete an account, its sign-ins and bindings
+    user totp bind|status|reset [name]           Two-step verification of browser control and
+                                                 the web console: issue a bind code (24 hours,
+                                                 once), show the state, or turn it off (lost
+                                                 phone and codes). The web console does it too
     user admin [name] on|off                     Grant / revoke admin (one enabled admin stays)
     user devices [name]                          List the devices bound to an account
     user bind [name] [device-id]                 Bind a device to an account
@@ -64,6 +68,8 @@ Available Commands:
                                                  Show access records (newest first)
     audit purge --days N                         Delete records older than N days
     peer nics [device-id] [mac,mac,...]          Register MACs by hand for remote wake
+    peer proof-reset                             After restoring an older database: let every
+                                                 device register again once (doc 72)
 
   Releases:
     release add <manifest.json> <manifest.sig> <file> [--pubkey B64]
@@ -625,6 +631,62 @@ async fn open_db() -> qrdeskserver::database::Database {
     }
 }
 
+/// Who and where, in notifications about something done with this tool.
+const CLI: &str = "QRDesk-utils";
+
+/// Sends `n` and says in the outcome how that went: a channel on a private
+/// address works only with the service's environment, which this tool lacks.
+async fn pushed(
+    db: &qrdeskserver::database::Database,
+    n: qrdeskserver::qrd::Notice,
+    mut done: Done,
+) -> Done {
+    let (sent, failed) = qrdeskserver::qrd::push_now(db, n).await;
+    if sent > 0 {
+        done.lines
+            .push(format!("(told {sent} notification channel(s))"));
+    }
+    if failed > 0 {
+        done.warnings.push(format!(
+            "{failed} notification channel(s) could not be reached"
+        ));
+    }
+    done
+}
+
+/// Whether the account can no longer sign in with a browser before two-step verification is set
+/// up for it.
+async fn totp_needed(
+    db: &qrdeskserver::database::Database,
+    u: &qrdeskserver::database::User,
+) -> Result<bool, CliError> {
+    let s = qrdeskserver::totp::status(db, &u.guid).await;
+    Ok(s.map_err(fail)?.must_bind)
+}
+
+/// Runs `change` and, if it took away the last admin the rules on two-step verification rest on
+/// (`totp::rules_rest`), returns the line that says so.
+///
+/// 执行 `change`；若因此没有了维持两步验证规则的最后一位管理员（`totp::rules_rest`），返回一行说明。
+async fn pausing<T>(
+    db: &qrdeskserver::database::Database,
+    change: impl std::future::Future<Output = Result<T, CliError>>,
+) -> Result<(T, Option<String>), CliError> {
+    let rest = || qrdeskserver::totp::rules_rest(db);
+    let before = rest().await.map_err(fail)?;
+    let done = change.await?;
+    let paused = !before && rest().await.map_err(fail)?;
+    Ok((
+        done,
+        paused.then(|| {
+            "no enabled admin has two-step verification now: the requirement set on the console and \
+             the rule that new admins need it first are paused, and every admin signs in with the \
+             password alone, until one has it again: `user totp bind [name]`"
+                .to_owned()
+        }),
+    ))
+}
+
 /// The account `name`, or a failure naming it.
 async fn account(
     db: &qrdeskserver::database::Database,
@@ -714,6 +776,9 @@ async fn user_run(
             if let Ok(Some(_)) = db.get_user_by_name(name).await {
                 return Err(fail(format!("account '{name}' already exists")));
             }
+            if account::name_too_long(name) {
+                return Err(fail("that name is too long"));
+            }
             let pw = password(args.get(4)).map_err(fail)?;
             let hash = account::hash_password(&pw).map_err(fail)?;
             db.insert_user(name, &hash, false).await.map_err(fail)?;
@@ -740,31 +805,40 @@ async fn user_run(
                 return Err(usage("Usage: user disable|enable [name]"));
             };
             let want = if sub == "enable" { 1 } else { 0 };
-            match db.set_user_status_keep_admin(name, want).await {
-                Ok(true) => Ok(Done::notify(format!(
-                    "'{name}' is now {}",
-                    if want == 1 {
-                        "enabled (it signs in again)"
-                    } else {
-                        "disabled and signed out everywhere"
-                    }
-                ))),
-                Ok(false) => Err(fail(format!("no such account '{name}'"))),
-                Err(e) => Err(admin_guard(e, name, "disable")),
+            let (found, paused) = pausing(db, async {
+                let r = db.set_user_status_keep_admin(name, want).await;
+                r.map_err(|e| admin_guard(e, name, "disable"))
+            })
+            .await?;
+            if !found {
+                return Err(fail(format!("no such account '{name}'")));
             }
+            let mut done = Done::notify(format!(
+                "'{name}' is now {}",
+                if want == 1 {
+                    "enabled (it signs in again)"
+                } else {
+                    "disabled and signed out everywhere"
+                }
+            ));
+            done.lines.extend(paused);
+            Ok(done)
         }
         "delete" => {
             let Some(name) = args.get(3) else {
                 return Err(usage("Usage: user delete [name]"));
             };
             let u = account(db, name).await?;
-            let n = db
-                .delete_user_keep_admin(&u.guid)
-                .await
-                .map_err(|e| admin_guard(e, name, "delete"))?;
-            Ok(Done::notify(format!(
+            let (n, paused) = pausing(db, async {
+                let r = db.delete_user_keep_admin(&u.guid).await;
+                r.map_err(|e| admin_guard(e, name, "delete"))
+            })
+            .await?;
+            let mut done = Done::notify(format!(
                 "deleted '{name}'; {n} device(s) unbound, its sign-ins revoked"
-            )))
+            ));
+            done.lines.extend(paused);
+            Ok(done)
         }
         "admin" => {
             let (Some(name), Some(flag)) = (args.get(3), args.get(4)) else {
@@ -776,13 +850,134 @@ async fn user_run(
                 _ => return Err(usage("Usage: user admin [name] on|off")),
             };
             let u = account(db, name).await?;
-            db.set_user_admin_keep_admin(&u.guid, on)
-                .await
-                .map_err(|e| admin_guard(e, name, "demote"))?;
-            Ok(Done::say(format!(
+            let (cleared, paused) = pausing(db, async {
+                let r = db.set_user_admin_keep_admin(&u.guid, on).await;
+                r.map_err(|e| admin_guard(e, name, "demote"))
+            })
+            .await?;
+            let mut done = Done::say(format!(
                 "'{name}' is {} an admin",
                 if on { "now" } else { "no longer" }
-            )))
+            ));
+            if on && totp_needed(db, &u).await? {
+                done.lines.push(format!(
+                    "another admin has two-step verification, so '{name}' cannot sign in to the web \
+                     console before it is set up: from the web console, or `user totp bind {name}`"
+                ));
+            }
+            if cleared {
+                done.lines.push(format!(
+                    "its two-step verification, bind code, console and browser sessions were cleared; \
+                     `user totp bind {name}` issues a new bind code"
+                ));
+            }
+            done.lines.extend(paused);
+            Ok(done)
+        }
+        // Doc 63 §3.7, doc 70 §7: two-step verification of the browser entrance and the console.
+        // Works on a backup server too: secrets are not mirrored, so an admin binds there as well.
+        "totp" => {
+            use qrdeskserver::totp;
+            let (Some(what), Some(name)) = (args.get(3), args.get(4)) else {
+                return Err(usage("Usage: user totp bind|status|reset [name]"));
+            };
+            let u = account(db, name).await?;
+            match what.to_lowercase().as_str() {
+                "bind" => {
+                    let now = qrdeskserver::common::now() as i64;
+                    let code = match totp::issue_bind_code(db, &u.guid, now).await {
+                        Ok(c) => c,
+                        Err(totp::TotpError::AlreadyOn) => {
+                            return Err(fail(format!(
+                                "two-step verification is already on for '{name}'; \
+                                 replace the phone on the web console, where a recovery code will \
+                                 do without the old phone, or `user totp reset {name}` first"
+                            )))
+                        }
+                        Err(e) => return Err(fail(e)),
+                    };
+                    let n = qrdeskserver::qrd::note_bind_code(db, &u, CLI, CLI, true).await;
+                    qrdeskserver::admin::oplog_from(db, CLI, "", "totp_cli_bind", name).await;
+                    let done = Done::lines(
+                        vec![
+                            format!("bind code for '{name}': {code}"),
+                            "valid for 24 hours, once; it replaces any earlier one and is not shown again"
+                                .to_owned(),
+                        ],
+                        "",
+                    );
+                    Ok(pushed(db, n, done).await)
+                }
+                "status" => {
+                    let s = totp::status(db, &u.guid).await.map_err(fail)?;
+                    let mut done = Done::say(if s.on {
+                        format!(
+                            "two-step verification is on for '{name}'; {} recovery code(s) left",
+                            s.recovery_left
+                        )
+                    } else {
+                        format!("two-step verification is off for '{name}'")
+                    });
+                    if s.on && u.is_admin {
+                        done.lines
+                            .push("this account needs a code for the web console too".to_owned());
+                        done.lines.push(format!(
+                            "make sure that the authenticator still gives codes or that an unused \
+                             recovery code is at hand; with neither, `user totp reset {name}` first"
+                        ));
+                    } else if s.must_rebind {
+                        done.lines.push(format!(
+                            "its phone was reported lost: it cannot sign in to the web console or \
+                             control a computer from a browser until it is set up again: \
+                             with a link from the web console or `user totp bind {name}`"
+                        ));
+                    } else if s.must_bind && !s.elsewhere {
+                        done.lines.push(format!(
+                            "it cannot sign in to the web console or control a computer from a \
+                             browser until it is set up: from the web console by another admin, or \
+                             `user totp bind {name}`"
+                        ));
+                    } else if s.elsewhere {
+                        done.lines.push(format!(
+                            "it is on at the primary server, so the web console here refuses this \
+                             account until it is set up here: `user totp bind {name}`"
+                        ));
+                    }
+                    Ok(done)
+                }
+                "reset" => {
+                    let reset = async { totp::reset(db, &u.guid).await.map_err(fail) };
+                    let (reset, paused) = pausing(db, reset).await?;
+                    if !reset {
+                        let text = format!("two-step verification was not set up for '{name}'");
+                        return Ok(Done::notify(text));
+                    }
+                    let mut done = Done::notify(format!(
+                        "two-step verification reset for '{name}'; its console and browser sessions ended. \
+                         `user totp bind {name}` issues a new bind code"
+                    ));
+                    if totp_needed(db, &u).await? {
+                        done.lines.push(format!(
+                            "'{name}' cannot sign in to the web console with the password alone, \
+                             because another admin has two-step verification: bind it first"
+                        ));
+                    }
+                    if let Some(line) = paused {
+                        done.lines.push(line);
+                        done.lines.push(
+                            "another time, change a phone without a reset, which pauses nothing: \
+                             sign in to the web console, with a recovery code if the old phone is \
+                             gone, and choose \"New phone\" under \"My security\""
+                                .to_owned(),
+                        );
+                    }
+                    qrdeskserver::admin::oplog_from(db, CLI, "", "totp_cli_reset", name).await;
+                    let n =
+                        qrdeskserver::qrd::note_totp_change(db, &u, CLI, CLI, "off", true).await;
+                    Ok(pushed(db, n, done).await)
+                }
+                _ => Err(usage("Usage: user totp bind|status|reset [name]")),
+            }
         }
         // LOCAL FORK: a device normally reports its account with the heartbeat
         // after someone signs in on it. These commands let an admin bind it on
@@ -831,14 +1026,21 @@ async fn user_run(
                 }
                 Err(e) => return Err(fail(e)),
             }
-            db.set_peer_user(id, Some(&u.guid)).await.map_err(fail)?;
-            Ok(Done::notify(format!("bound {id} to {name}")))
+            let changed = db.set_peer_user(id, Some(&u.guid)).await.map_err(fail)?;
+            let done = Done::notify(format!("bound {id} to {name}"));
+            if changed == qrdeskserver::database::Binding::Same {
+                return Ok(done);
+            }
+            let n = qrdeskserver::qrd::note_device_bound(db, id, &u.guid, changed, Some(CLI), CLI)
+                .await;
+            Ok(pushed(db, n, done).await)
         }
         "unbind" => {
             let Some(id) = args.get(3) else {
                 return Err(usage("usage: user unbind [device-id]"));
             };
             db.set_peer_user(id, None).await.map_err(fail)?;
+            db.forget_device_owners(id).await.map_err(fail)?;
             Ok(Done::notify(format!("unbound {id}")))
         }
         _ => Err(usage("Unknown user subcommand")),
@@ -1258,6 +1460,16 @@ async fn qrd_run(db: &qrdeskserver::database::Database, args: &[String]) -> CliR
                 Err(e) => Err(fail(e)),
             }
         }
+        // Doc 72 §6.6. A running server also has the proofs in memory, and would go on by those.
+        // 设计 72 §6.6。运行中的服务在内存里还有一份证明记录，会继续照那份判断。
+        ("peer", "proof-reset") => {
+            let n = qrdeskserver::regproof::reset(db).await.map_err(fail)?;
+            Ok(Done::say(format!(
+                "Registration proofs of {n} device(s) cleared: until a device has proved its key \
+                 again, it can register a new one. Restart QRDeskServer if it is running, or use \
+                 \"Allow all to register again once\" on the console's device page instead."
+            )))
+        }
         ("release", "add") => {
             let (Some(m), Some(s), Some(f)) = (args.get(3), args.get(4), args.get(5)) else {
                 return Err(usage(
@@ -1322,6 +1534,35 @@ async fn ddns_command(args: &[String]) {
     let db = open_db().await;
     let secret = || rpassword::prompt_password("Provider secret: ").unwrap_or_default();
     finish(ddns_run(&db, args, &secret).await);
+}
+
+/// `upgrade look DB [--quick] | copy DB TO | rehearse COPY | settle DB | proof-reset DB | probe PUBKEY_FILE
+/// ADDR:PORT...`, and `upgrade api`:
+/// see `qrdeskserver::upgrade`.
+#[tokio::main(flavor = "current_thread")]
+async fn upgrade_command(args: &[String]) {
+    use qrdeskserver::upgrade;
+    sodiumoxide::init().ok();
+    let rest: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
+    let r = match rest[..] {
+        ["look", db] => upgrade::look(db, true).await,
+        ["look", db, "--quick"] => upgrade::look(db, false).await,
+        ["admins", db] => upgrade::admins(db).await,
+        ["copy", db, to] => upgrade::copy(db, to).await.map(|_| Vec::new()),
+        ["rehearse", copy] => upgrade::rehearse(copy).await,
+        ["settle", db] => upgrade::settle(db).await,
+        ["proof-reset", db] => upgrade::proof_reset(db).await,
+        ["api"] => Ok(vec![upgrade::API.to_owned()]),
+        ["probe", key, ..] => match std::fs::read_to_string(key) {
+            Ok(k) => upgrade::probe(&k, &args[4..]).await,
+            Err(e) => die(format!("{key}: {e}")),
+        },
+        _ => die("usage: upgrade api|look|admins|copy|rehearse|settle|proof-reset|probe ... (for upgrade.sh)"),
+    };
+    match r {
+        Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
+        Err(e) => die(e),
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -1913,6 +2154,11 @@ fn main() {
     let command = args[1].to_lowercase();
     match command.as_str() {
         "genkeypair" => gen_keypair(),
+        "--version" | "-v" | "version" => {
+            println!("QRDesk-utils {}", qrdeskserver::common::version_text());
+        }
+        // Not in the help: for upgrade.sh, which chooses the user and the paths itself.
+        "upgrade" => upgrade_command(&args),
         "validatekeypair" => {
             if args.len() <= 3 {
                 error_then_help("You must supply both the public and the secret key");
@@ -2132,6 +2378,155 @@ mod tests {
         ));
     }
 
+    /// Doc 63 §3.7: issuing a bind code, showing the state, resetting.
+    #[hbb_common::tokio::test]
+    async fn user_totp_commands() {
+        use qrdeskserver::totp;
+        let (_d, db) = db().await;
+        let pw = |_: Option<&String>| Ok("long enough password".to_owned());
+        let guid = db.insert_user("carl", "h", false).await.unwrap();
+        let run = |s: &'static str| {
+            let db = db.clone();
+            async move { user_run(&db, &args(s), &pw).await }
+        };
+        assert!(is_usage(&run("user totp bind").await));
+        assert!(is_usage(&run("user totp frob carl").await));
+        assert!(is_fail(&run("user totp bind nobody").await));
+        let out = run("user totp bind carl").await.unwrap();
+        let code = out.lines[0].rsplit(' ').next().unwrap().to_owned();
+        assert_eq!(code.len(), 19, "{out:?}");
+        use sqlx::Row;
+        let n = |sql: &'static str| {
+            let db = db.clone();
+            async move {
+                sqlx::query(sql)
+                    .fetch_one(db.conn().await.unwrap().deref_mut())
+                    .await
+                    .unwrap()
+                    .get::<i64, _>(0)
+            }
+        };
+        assert_eq!(n("select count(*) from qrd_totp_bind").await, 1);
+        // On record and reported; the unreachable channel is a warning.
+        let told =
+            "select count(*) from audit_alarm where typ = 2024 and info like '%QRDesk-utils%'";
+        assert_eq!(n(told).await, 1);
+        sqlx::query("update user set notify = ?")
+            .bind(r#"{"channels":[{"kind":"bark","url":"http://127.0.0.1:1/x"}]}"#)
+            .execute(db.conn().await.unwrap().deref_mut())
+            .await
+            .unwrap();
+        db.insert_peer("dev-a", b"u", b"k", "{}").await.unwrap();
+        let bound = "select count(*) from audit_alarm where typ = 2008 and device_id = 'dev-a'";
+        assert_eq!(run("user bind carl dev-a").await.unwrap().warnings.len(), 1);
+        assert_eq!(n(bound).await, 1);
+        assert!(run("user bind carl dev-a")
+            .await
+            .unwrap()
+            .warnings
+            .is_empty());
+        assert_eq!(n(bound).await, 1);
+        run("user unbind dev-a").await.unwrap();
+        run("user bind carl dev-a").await.unwrap();
+        assert_eq!(
+            n("select count(*) from audit_alarm where info like '%\"again\":false%'").await,
+            2
+        );
+        assert!(!totp::status(&db, &guid).await.unwrap().on);
+        sqlx::query(
+            "insert into qrd_totp(user_guid, secret, state, created_at) values(?, x'00', 'on', 1)",
+        )
+        .bind(&guid)
+        .execute(db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
+        match run("user totp bind carl").await {
+            Err(CliError::Fail(m)) => assert!(m.contains("user totp reset carl"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let out = run("user totp status carl").await.unwrap();
+        assert!(
+            out.lines[0].contains("is on") && out.lines.len() == 1,
+            "{out:?}"
+        );
+        // Made an admin here: cleared like on the console, and said so.
+        let out = run("user admin carl on").await.unwrap();
+        assert!(out.lines[1].contains("cleared"), "{out:?}");
+        assert_eq!(n("select count(*) from qrd_totp").await, 0);
+        assert_eq!(run("user admin carl on").await.unwrap().lines.len(), 1);
+        run("user totp bind carl").await.unwrap();
+        assert!(run("user totp reset carl").await.unwrap().notify);
+        assert_eq!(n("select count(*) from qrd_totp").await, 0);
+        assert_eq!(n("select count(*) from qrd_totp_bind").await, 0);
+        // An admin with it needs a code for the console too.
+        sqlx::query(
+            "insert into qrd_totp(user_guid, secret, state, created_at) values(?, x'00', 'on', 1)",
+        )
+        .bind(&guid)
+        .execute(db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
+        let out = run("user totp status carl").await.unwrap();
+        assert!(out.lines[1].contains("web console"), "{out:?}");
+        assert!(out.lines[2].contains("user totp reset carl"), "{out:?}");
+        // The only one: what nobody can turn on for others is not asked of anybody, and it says so.
+        let on = "insert or replace into qrd_totp(user_guid, secret, state, created_at)
+                  select guid, x'00', 'on', 1 from user where name = ?";
+        let bind = |name: &'static str| {
+            let db = db.clone();
+            async move {
+                let q = sqlx::query(on).bind(name);
+                q.execute(db.conn().await.unwrap().deref_mut())
+                    .await
+                    .unwrap();
+            }
+        };
+        let paused = |d: &Done| d.lines.iter().any(|l| l.contains("are paused"));
+        let out = run("user totp reset carl").await.unwrap();
+        assert!(paused(&out), "{out:?}");
+        assert!(out.lines.last().unwrap().contains("New phone"), "{out:?}");
+        db.insert_user("dora", "h", true).await.unwrap();
+        bind("carl").await;
+        bind("dora").await;
+        assert!(!paused(&run("user totp reset dora").await.unwrap()));
+        bind("dora").await;
+        for (first, last) in [
+            ("user disable carl", "user totp reset dora"),
+            ("user totp reset carl", "user admin dora off"),
+            ("user totp reset carl", "user disable dora"),
+            ("user totp reset carl", "user delete dora"),
+        ] {
+            assert!(!paused(&run(first).await.unwrap()), "{first}");
+            let out = run(last).await.unwrap();
+            assert!(paused(&out), "{last}: {out:?}");
+            run("user enable carl").await.unwrap();
+            if last != "user delete dora" {
+                run("user enable dora").await.unwrap();
+                run("user admin dora on").await.unwrap();
+                bind("dora").await;
+            }
+            bind("carl").await;
+        }
+        run("user totp reset carl").await.unwrap();
+        // On a backup server: bound there by itself, as the console asks once the primary has it.
+        sqlx::query("insert into qrd_totp_mark(user_guid, enabled_at) values(?, 1)")
+            .bind(&guid)
+            .execute(db.conn().await.unwrap().deref_mut())
+            .await
+            .unwrap();
+        sqlx::query("insert or replace into qrd_cluster_meta(k, v) values('origin', 'B')")
+            .execute(db.conn().await.unwrap().deref_mut())
+            .await
+            .unwrap();
+        assert!(is_fail(&run("user passwd carl").await));
+        let out = run("user totp status carl").await.unwrap();
+        assert!(out.lines[1].contains("user totp bind carl"), "{out:?}");
+        run("user totp bind carl").await.unwrap();
+        // The mark is the primary's.
+        run("user totp reset carl").await.unwrap();
+        assert_eq!(n("select count(*) from qrd_totp_mark").await, 1);
+    }
+
     #[hbb_common::tokio::test]
     async fn audit_and_peer_commands_fail_with_an_error() {
         let (_d, db) = db().await;
@@ -2143,6 +2538,21 @@ mod tests {
         assert!(is_usage(&qrd_run(&db, &args("audit purge --days 0")).await));
         assert!(qrd_run(&db, &args("audit purge --days 30")).await.is_ok());
         assert!(is_usage(&qrd_run(&db, &args("peer nics 123")).await));
+        db.with_conn(|mut c| async move {
+            sqlx::query("insert into qrd_device_proof(device_id, pk, proven_at, last_at) values('1', x'01', 1, 1)")
+                .execute(std::ops::DerefMut::deref_mut(&mut c))
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let said = |n| format!("Registration proofs of {n} device(s) cleared");
+        for n in [1, 0] {
+            match qrd_run(&db, &args("peer proof-reset")).await {
+                Ok(d) => assert!(d.lines[0].starts_with(&said(n)), "{:?}", d.lines),
+                Err(_) => panic!("proof-reset"),
+            }
+        }
         assert!(is_fail(&qrd_run(&db, &args("peer nics 123 zz:zz")).await));
         assert!(is_fail(
             &qrd_run(&db, &args("peer nics 123456789 00:11:22:33:44:55")).await

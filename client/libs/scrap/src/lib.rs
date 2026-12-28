@@ -30,3 +30,15 @@ pub mod dxgi;
 pub mod android;
 
 mod common;
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod qrd_test_root {
+    /// Doc 89c C3-3. On Windows these tests are built as a release, where only the feature
+    /// `hbb_common/qrd_test_root` keeps them off the config of the installed program. Writes nothing.
+    #[test]
+    fn qrd_the_config_is_that_of_the_test() {
+        let root = std::env::var_os("QRD_TEST_CONFIG_ROOT").expect("set by .cargo/config.toml");
+        let file = hbb_common::config::Config::file();
+        assert!(file.starts_with(root), "{}", file.display());
+    }
+}

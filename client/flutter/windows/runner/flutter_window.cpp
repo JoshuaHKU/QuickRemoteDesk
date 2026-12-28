@@ -17,6 +17,7 @@
 #include <optional>
 #include <memory>
 
+#include "qrd_drop_target.h"
 #include "win32_desktop.h"
 
 namespace {
@@ -153,6 +154,7 @@ bool FlutterWindow::OnCreate() {
         registry->GetRegistrarForPlugin("TextureRgbaRendererPlugin"));
     FlutterGpuTextureRendererPluginCApiRegisterWithRegistrar(
         registry->GetRegistrarForPlugin("FlutterGpuTextureRendererPluginCApi"));
+    QrdRegisterDropTarget(flutter_view_controller);
   });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 

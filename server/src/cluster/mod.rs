@@ -198,6 +198,17 @@ thread_local! {
     static TEST_ROLE: std::cell::Cell<Option<Role>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PEER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: whether a cluster peer is configured, for this thread only.
+#[cfg(test)]
+pub fn set_test_peer(on: bool) {
+    TEST_PEER.with(|c| c.set(Some(on)));
+}
+
 /// Tests: act as `r` on this thread (`None`: the configured role).
 #[cfg(test)]
 pub fn set_test_role(r: Option<Role>) {
@@ -224,6 +235,10 @@ pub fn backup_refusal() -> &'static str {
 
 /// Whether a cluster peer is configured.
 pub fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PEER.with(|c| c.get()) {
+        return on;
+    }
     CFG.read().unwrap_or_else(|e| e.into_inner()).peer.is_some()
 }
 
@@ -553,6 +568,9 @@ pub struct Status {
     pub snapshot_ms: Option<i64>,
     pub conflicts: u64,
     pub peer_role: Option<String>,
+    /// The peer's schema and `QRD_REG_PROOF`; `None` from one before schema 12.
+    pub peer_schema: Option<i64>,
+    pub peer_reg_proof: Option<String>,
     pub inbound_ms: Option<i64>,
 }
 
@@ -581,6 +599,9 @@ pub fn status_json(s: &Status, cfg: &Config, log: Option<(i64, i64)>) -> Value {
         "snapshot": s.snapshot_ms,
         "conflicts": s.conflicts,
         "peer_role": s.peer_role,
+        "reg_proof": crate::switches::reg_proof().as_str(),
+        "peer_schema": s.peer_schema,
+        "peer_reg_proof": s.peer_reg_proof,
         "inbound": s.inbound_ms,
         "log_last": log.map(|l| l.0),
         "log_rows": log.map(|l| l.1),

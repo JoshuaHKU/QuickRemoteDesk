@@ -68,6 +68,17 @@ String passwordResultKey(QrdPasswordResult r) => switch (r) {
       QrdPasswordResult.failed => 'qrd_pw_err_failed',
     };
 
+/// Whether a change-password result ends the dialog (b86, doc 92 §J J2).
+/// `ok` and `signedOut` both leave every token of the account gone, so the
+/// device signs out; `ok` then says so in a box with a button that opens the
+/// sign-in dialog, `signedOut` only in a short notice. Every other result
+/// stays in the form with its message.
+///
+/// 改密结果是 `ok` 或 `signedOut` 时对话框收场并登出：`ok` 弹出说明框，框里的按钮可打开登录框；
+/// `signedOut` 只弹一句提示。其余留在表单里显示对应消息。
+bool qrdPasswordResultClosesDialog(QrdPasswordResult r) =>
+    r == QrdPasswordResult.ok || r == QrdPasswordResult.signedOut;
+
 /// Translation key of an update channel, or null when missing / unknown
 /// (the caller then shows "-", or the raw value for an unknown one).
 String? qrdChannelKey(dynamic channel) => switch (channel) {

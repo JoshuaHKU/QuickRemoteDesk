@@ -34,6 +34,7 @@ import 'package:window_size/window_size.dart' as window_size;
 import '../consts.dart';
 import 'common/qrd/qrd_link_confirm.dart';
 import 'common/widgets/overlay.dart';
+import 'common/widgets/qrd_key_compare.dart';
 import 'mobile/pages/file_manager_page.dart';
 import 'mobile/pages/remote_page.dart';
 import 'mobile/pages/view_camera_page.dart';
@@ -249,6 +250,50 @@ class ColorThemeExtension extends ThemeExtension<ColorThemeExtension> {
       divider: Color.lerp(shadow, other.divider, t),
     );
   }
+}
+
+/// The sizes and state colours of doc 75b §3, under the names it uses. The session toolbar,
+/// the cards of the home page and the device list take them from here; other places follow when
+/// they are changed anyway.
+class QrdTokens {
+  QrdTokens._();
+
+  static const double radiusSmall = 4; // small labels, input boxes
+  static const double radiusButton = 6; // buttons, menu entries
+  static const double radiusRow = 8; // menus, list rows, toolbars
+  static const double radiusCard = 12; // cards, dialogs, panels
+
+  static const double space4 = 4;
+  static const double space8 = 8;
+  static const double space12 = 12;
+  static const double space16 = 16;
+  static const double space24 = 24;
+  static const double space32 = 32;
+
+  static const double textNote = 12;
+  static const double textBody = 14;
+  static const double textHeading = 15; // bold
+
+  /// Smallest icon button for a mouse, and that of the session toolbar.
+  static const double iconButton = 28;
+  static const double toolbarButton = 32;
+
+  static const Duration tooltipWait = Duration(milliseconds: 500);
+
+  static const Color online = Color(0xFF12B76A);
+  static const Color offline = Color(0xFF98A2B3);
+
+  /// Only for buttons that end or delete something, never for a state.
+  static const Color danger = Color(0xFFD93025);
+  static const Color dangerHover = Color(0xFFB3261E);
+
+  /// The "view only" mark.
+  static Color watchBg(BuildContext context) => MyTheme.isDarkOf(context)
+      ? const Color(0xFF3A2F16)
+      : const Color(0xFFFFF3D9);
+  static Color watchText(BuildContext context) => MyTheme.isDarkOf(context)
+      ? const Color(0xFFF0C674)
+      : const Color(0xFF8A5A00);
 }
 
 class MyTheme {
@@ -855,11 +900,77 @@ class OverlayDialogManager {
         bind.getLocalFlutterOption(k: kOptionShowMobileAction) != 'N';
   }
 
+  /// Set if the dialogs belong to a connection that has no page of its own, but
+  /// shows them on another page: what to call it above them, and what
+  /// "Disconnect" means. It tells its progress elsewhere, so it opens no
+  /// "Loading" box.
+  ///
+  /// 设置条件：对话框属于一个没有自己页面的连接、由别的页面代为显示——栏头怎么称呼、
+  /// "断开"意味着什么。进度在别处汇报，所以不弹"加载中"框。
+  ({String heading, VoidCallback close})? qrdGuest;
+
+  /// What the buttons do that end the connection.
+  void qrdCloseConnection() => (qrdGuest?.close ?? closeConnection).call();
+
+  /// Whether a dialog covers the page.
+  bool get qrdAnyOpen => _dialogs.isNotEmpty;
+
   /// Whether [show] has an overlay to show on.
   bool get ready => _overlayKeyState.state != null;
 
   void setOverlayState(OverlayKeyState overlayKeyState) {
     _overlayKeyState = overlayKeyState;
+  }
+
+  /// The tag of the question [qrdAsk] opened last, and what waits behind it.
+  String? _question;
+  final List<({bool question, VoidCallback show})> _held = [];
+
+  bool get _asking => _question != null && _dialogs.containsKey(_question);
+
+  /// A question of a connection that waits for the answer is about to open as
+  /// [tag] ([qrdIsQuestion]).
+  void qrdAsk(String tag) => _question = tag;
+
+  /// Several ports of one session share these dialogs. While one of them waits
+  /// for an answer, the messages of the others must not take its question away:
+  /// true if the message has to wait, then [show] runs after the answer. [tag]:
+  /// the message is a question itself; the same one again needs no second
+  /// dialog, as the answer goes to all ports.
+  ///
+  /// 同一会话的几个端口共用这些对话框。其中一个在等回答时，别的端口的消息不能把它的询问盖掉：返回真表示这条
+  /// 消息要等，回答之后再执行 [show]。[tag] 表示这条消息本身也是询问；相同的询问不用再开一个，回答会发给所
+  /// 有端口。
+  bool qrdHold(VoidCallback show, {String? tag}) {
+    if (!_asking) {
+      _held.clear();
+      return false;
+    }
+    if (tag == _question) return true;
+    // Of plain messages the last one counts, as without a question.
+    if (tag == null) _held.removeWhere((h) => !h.question);
+    _held.add((question: tag != null, show: show));
+    return true;
+  }
+
+  /// The user has answered; [goOn]: did not disconnect.
+  void qrdAnswered(bool goOn) {
+    dismissAll();
+    _question = null;
+    final held = [..._held];
+    _held.clear();
+    if (!goOn) return;
+    for (final h in held) {
+      h.show();
+    }
+  }
+
+  /// Another port has connected: closes what it had open, but no question.
+  void qrdDismissOthers() {
+    final question = _question;
+    final open = _asking ? _dialogs.remove(question) : null;
+    dismissAll();
+    if (open != null) _dialogs[question!] = open;
   }
 
   void dismissAll() {
@@ -927,7 +1038,8 @@ class OverlayDialogManager {
               child: StatefulBuilder(builder: (context, setState) {
                 return Listener(
                   onPointerUp: (_) => innerClicked = true,
-                  child: builder(setState, close, overlayState.context),
+                  child: _qrdHeaded(
+                      builder(setState, close, overlayState.context)),
                 );
               })));
     });
@@ -941,11 +1053,33 @@ class OverlayDialogManager {
     return dialog.completer.future;
   }
 
+  CustomAlertDialog _qrdHeaded(CustomAlertDialog d) {
+    final guest = qrdGuest;
+    if (guest == null) return d;
+    return CustomAlertDialog(
+        title: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(guest.heading,
+                  style: const TextStyle(fontSize: 13, color: MyTheme.accent)),
+              if (d.title != null) d.title!,
+            ]),
+        titlePadding: d.titlePadding,
+        content: d.content,
+        actions: d.actions,
+        contentPadding: d.contentPadding,
+        contentBoxConstraints: d.contentBoxConstraints,
+        onSubmit: d.onSubmit,
+        onCancel: d.onCancel);
+  }
+
   String showLoading(String text,
       {bool clickMaskDismiss = false,
       bool showCancel = true,
       VoidCallback? onCancel,
       String? tag}) {
+    if (qrdGuest != null) return '';
     if (tag == null) {
       tag = _tagCount.toString();
       _tagCount++;
@@ -1228,6 +1362,21 @@ Widget createDialogContent(String text) {
   );
 }
 
+/// The offer to connect over the LAN carries, in braces, why connecting by ID
+/// failed: words to be translated themselves.
+String qrdLanOfferText(String text, String Function(String) translate) =>
+    text.replaceFirstMapped(RegExp(r'\{(.*?)\}'),
+        (m) => '{${translate(m[1]!).replaceAll(RegExp(r'[{}]'), '')}}');
+
+/// Whether a message box of this [type] asks something that a connection waits
+/// for before it logs in.
+bool qrdIsQuestion(String type) =>
+    type.contains('qrd-identity') || type.contains('insecure-connection');
+
+String qrdMsgBoxTag(SessionID sessionId, String type, String title, String text,
+        String link) =>
+    '$sessionId-$type-$title-$text-$link';
+
 void msgBox(SessionID sessionId, String type, String title, String text,
     String link, OverlayDialogManager dialogManager,
     {bool? hasCancel,
@@ -1242,7 +1391,9 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
         title: null,
-        content: SelectionArea(child: msgboxContent('error', title, text)),
+        content: SelectionArea(
+            child: msgboxContent(
+                'error', title, qrdLanOfferText(text, translate))),
         actions: [
           dialogButton('Cancel', onPressed: () {
             dialogManager.dismissAll();
@@ -1264,35 +1415,53 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     );
     return;
   }
-  if (type.contains('insecure-connection')) {
+  // Doc 72 §2: the device has another key than last time ('qrd-identity').
+  final identity = type.contains('qrd-identity');
+  if (qrdIsQuestion(type)) {
+    final answerKey =
+        identity ? 'qrd-identity-answer' : 'continue-insecure-connection';
     Future<void> closeSession() async {
       await bind.sessionSetCommon(
         sessionId: sessionId,
-        key: 'continue-insecure-connection',
+        key: answerKey,
         value: 'N',
       );
-      dialogManager.dismissAll();
-      closeConnection();
+      dialogManager.qrdAnswered(false);
+      dialogManager.qrdCloseConnection();
     }
 
+    var checked = false;
     void continueSession() {
       unawaited(
         bind.sessionSetCommon(
           sessionId: sessionId,
-          key: 'continue-insecure-connection',
-          value: 'Y',
+          key: answerKey,
+          value: identity && checked ? 'checked' : 'Y',
         ),
       );
-      dialogManager.dismissAll();
+      dialogManager.qrdAnswered(true);
     }
 
+    final tag = qrdMsgBoxTag(sessionId, type, title, text, link);
+    dialogManager.qrdAsk(tag);
     dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
         title: null,
-        content: SelectionArea(child: msgboxContent(type, title, text)),
+        content: SelectionArea(
+            child: identity && link.isNotEmpty
+                ? Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      msgboxContent(type, title, text),
+                      QrdKeyCompare(
+                          link, checked, (v) => setState(() => checked = v)),
+                    ],
+                  )
+                : msgboxContent(type, title, text)),
         actions: [
           dialogButton(
-            'Continue',
+            identity ? 'qrd_key_continue' : 'Continue',
             onPressed: continueSession,
             isOutline: true,
           ),
@@ -1301,7 +1470,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
         onSubmit: closeSession,
         onCancel: closeSession,
       ),
-      tag: '$sessionId-$type-$title-$text-$link',
+      tag: tag,
     );
     return;
   }
@@ -2661,7 +2830,8 @@ connectMainDesktop(String id,
     bool? forceRelay,
     String? password,
     String? connToken,
-    bool? isSharedPassword}) async {
+    bool? isSharedPassword,
+    bool viewOnly = false}) async {
   if (isFileTransfer) {
     await rustDeskWinManager.newFileTransfer(id,
         password: password,
@@ -2690,6 +2860,7 @@ connectMainDesktop(String id,
     await rustDeskWinManager.newRemoteDesktop(id,
         password: password,
         isSharedPassword: isSharedPassword,
+        viewOnly: viewOnly,
         forceRelay: forceRelay);
   }
 }
@@ -2708,7 +2879,8 @@ connect(BuildContext context, String id,
     bool forceRelay = false,
     String? password,
     String? connToken,
-    bool? isSharedPassword}) async {
+    bool? isSharedPassword,
+    bool viewOnly = false}) async {
   if (id == '') return;
   if (!isDesktop || desktopType == DesktopType.main) {
     try {
@@ -2756,6 +2928,7 @@ connect(BuildContext context, String id,
         password: password,
         isSharedPassword: isSharedPassword,
         forceRelay: forceRelay,
+        viewOnly: viewOnly,
       );
     } else {
       await rustDeskWinManager.call(WindowType.Main, kWindowConnect, {
@@ -2769,6 +2942,7 @@ connect(BuildContext context, String id,
         'isSharedPassword': isSharedPassword,
         'forceRelay': forceRelay,
         'connToken': connToken,
+        'viewOnly': viewOnly,
       });
     }
   } else {

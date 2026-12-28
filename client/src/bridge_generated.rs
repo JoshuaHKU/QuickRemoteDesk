@@ -128,6 +128,7 @@ fn wire_session_add_sync_impl(
     password: impl Wire2Api<String> + UnwindSafe,
     is_shared_password: impl Wire2Api<bool> + UnwindSafe,
     conn_token: impl Wire2Api<Option<String>> + UnwindSafe,
+    qrd_drop: impl Wire2Api<bool> + UnwindSafe,
 ) -> support::WireSyncReturn {
     FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync(
         WrapInfo {
@@ -148,6 +149,7 @@ fn wire_session_add_sync_impl(
             let api_password = password.wire2api();
             let api_is_shared_password = is_shared_password.wire2api();
             let api_conn_token = conn_token.wire2api();
+            let api_qrd_drop = qrd_drop.wire2api();
             Ok(session_add_sync(
                 api_session_id,
                 api_id,
@@ -161,6 +163,7 @@ fn wire_session_add_sync_impl(
                 api_password,
                 api_is_shared_password,
                 api_conn_token,
+                api_qrd_drop,
             ))
         },
     )
@@ -213,6 +216,23 @@ fn wire_session_start_with_displays_impl(
                     api_displays,
                 )
             }
+        },
+    )
+}
+fn wire_session_set_visible_impl(
+    session_id: impl Wire2Api<uuid::Uuid> + UnwindSafe,
+    visible: impl Wire2Api<bool> + UnwindSafe,
+) -> support::WireSyncReturn {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync(
+        WrapInfo {
+            debug_name: "session_set_visible",
+            port: None,
+            mode: FfiCallMode::Sync,
+        },
+        move || {
+            let api_session_id = session_id.wire2api();
+            let api_visible = visible.wire2api();
+            Ok(session_set_visible(api_session_id, api_visible))
         },
     )
 }
@@ -1420,6 +1440,22 @@ fn wire_session_input_os_password_impl(
             let api_session_id = session_id.wire2api();
             let api_value = value.wire2api();
             move |task_callback| Ok(session_input_os_password(api_session_id, api_value))
+        },
+    )
+}
+fn wire_session_qrd_os_password_anyway_impl(
+    port_: MessagePort,
+    session_id: impl Wire2Api<uuid::Uuid> + UnwindSafe,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap::<_, _, _, ()>(
+        WrapInfo {
+            debug_name: "session_qrd_os_password_anyway",
+            port: Some(port_),
+            mode: FfiCallMode::Normal,
+        },
+        move || {
+            let api_session_id = session_id.wire2api();
+            move |task_callback| Ok(session_qrd_os_password_anyway(api_session_id))
         },
     )
 }

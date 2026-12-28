@@ -16,6 +16,7 @@
     <a href="/admin/devices" data-nav="devices device"><span data-i18n="nav_devices">设备</span><span class="badge" data-badge="devices"></span></a>
     <details class="grp" data-grp="activity" open>
       <summary><span data-i18n="grp_activity">活动</span><span class="dot" data-dot="activity"></span></summary>
+      <a href="/admin/live" data-nav="live" data-i18n="nav_live">正在连接</a>
       <a href="/admin/audit" data-nav="audit" data-i18n="nav_audit">访问记录</a>
       <a href="/admin/alarms" data-nav="alarms"><span data-i18n="nav_alarms">告警</span><span class="badge badge-red" data-badge="alarms"></span></a>
     </details>
@@ -33,6 +34,7 @@
       <summary><span data-i18n="grp_network">网络</span><span class="dot" data-dot="network"></span></summary>
       <a href="/admin/relays" data-nav="relays"><span data-i18n="nav_relays">中继</span><span class="dot" data-dot="relays"></span></a>
       <a href="/admin/idsrv" data-nav="idsrv" data-i18n="nav_idsrv">ID 服务器</a>
+      <a href="/admin/limits" data-nav="limits" data-i18n="nav_limits">临时限制</a>
       <a href="/admin/ddns" data-nav="ddns" data-i18n="nav_ddns">DDNS</a>
     </details>
     <details class="grp" data-grp="system">
@@ -54,7 +56,7 @@
   <span class="spacer"></span>
   <span class="window-tag" id="window" hidden></span>
   <span class="who" id="who"></span>
-  <button type="button" class="btn-plain btn-small" id="own-passwd" data-i18n="act_own_passwd">修改我的密码</button>
+  <a class="btn-plain btn-small" href="/admin/security" data-i18n="title_security">我的安全</a>
   <button type="button" class="btn-plain" id="logout" data-i18n="logout">退出</button>
 </header>
 <main>

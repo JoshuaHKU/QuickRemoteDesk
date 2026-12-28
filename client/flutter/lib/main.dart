@@ -24,6 +24,7 @@ import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:window_manager/window_manager.dart';
 
+import 'package:flutter_hbb/common/qrd_window_lifecycle.dart';
 import 'common.dart';
 import 'consts.dart';
 import 'mobile/pages/home_page.dart';
@@ -32,8 +33,7 @@ import 'models/platform_model.dart';
 
 import 'package:flutter_hbb/common/widgets/qrd_agent.dart';
 import 'package:flutter_hbb/desktop/pages/qrd_cm_window.dart';
-import 'package:flutter_hbb/plugin/handlers.dart'
-    if (dart.library.html) 'package:flutter_hbb/web/plugin/handlers.dart';
+import 'package:flutter_hbb/desktop/pages/qrd_power_notice.dart';
 
 /// Basic window and launch properties.
 int? kWindowId;
@@ -52,6 +52,7 @@ Future<void> main(List<String> args) async {
     runMobileApp();
     return;
   }
+  if (isMacOS) QrdWindowLifecycle.install();
   // main window
   if (args.isNotEmpty && args.first == 'multi_window') {
     kWindowId = int.parse(args[1]);
@@ -147,8 +148,6 @@ void runMainApp(bool startService) async {
   await bind.mainCheckConnectStatus();
   if (startService) {
     gFFI.serverModel.startService();
-    bind.pluginSyncUi(syncTo: kAppTypeMain);
-    bind.pluginListReload();
   }
   await gFFI.abModel.loadCache();
   gFFI.userModel.refreshCurrentUser();
@@ -307,6 +306,8 @@ void runMultiWindow(
 
 void runConnectionManagerScreen() async {
   await initEnv(kAppTypeConnectionManager);
+  qrdPowerNotice.value =
+      QrdPowerNotice.parse(bind.mainGetCommonSync(key: 'qrd-power-notice'));
   _runApp(
     '',
     const DesktopServerPage(),
@@ -355,6 +356,10 @@ showCmWindow({bool isStartup = false}) async {
 }
 
 hideCmWindow({bool isStartup = false}) async {
+  // The computer is about to restart, and the user may stop it (doc 72 §7.5).
+  //
+  // 电脑即将重启，用户可以取消（文档 72 §7.5）。
+  if (!isStartup && qrdPowerNoticeShown) return;
   // A window started on demand (doc 58) quits when it has nothing to show.
   //
   // 按需启动的窗口（文档 58）没有东西可显示就退出。
@@ -594,12 +599,6 @@ _registerEventHandler() {
     });
     platformFFI.registerEventHandler('language', 'language', (_) async {
       reloadAllWindows();
-    });
-  }
-  // Register native handlers.
-  if (isDesktop) {
-    platformFFI.registerEventHandler('native_ui', 'native_ui', (evt) async {
-      NativeUiHandler.instance.onEvent(evt);
     });
   }
 }

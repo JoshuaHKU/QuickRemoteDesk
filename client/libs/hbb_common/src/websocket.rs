@@ -17,6 +17,7 @@ use std::{
     io::{Error, ErrorKind},
     net::SocketAddr,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{net::TcpStream, time::timeout};
@@ -235,6 +236,10 @@ impl WsFramedStream {
         self.send_timeout = ms;
     }
 
+    pub(crate) fn send_timeout(&self) -> u64 {
+        self.send_timeout
+    }
+
     #[inline]
     pub fn set_key(&mut self, key: Key) {
         self.set_encrypt(Encrypt::new(key));
@@ -248,6 +253,10 @@ impl WsFramedStream {
     #[inline]
     pub fn enc_version(&self) -> u32 {
         self.encrypt.as_ref().map_or(0, |e| e.version())
+    }
+
+    pub(crate) fn encryption(&mut self) -> Option<&mut Encrypt> {
+        self.encrypt.as_mut()
     }
 
     #[inline]
@@ -270,17 +279,42 @@ impl WsFramedStream {
     }
 
     pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
-        let msg = WsMessage::Binary(bytes);
-        if self.send_timeout > 0 {
-            timeout(
-                Duration::from_millis(self.send_timeout),
-                self.stream.send(msg),
-            )
-            .await??
-        } else {
-            self.stream.send(msg).await?
-        };
+        // As over TCP, see `FramedStream::send_bytes`.
+        self.queue_bytes(bytes)?;
+        crate::qrd_hurry::limited(self.send_timeout, self.stream.flush()).await??;
         Ok(())
+    }
+
+    /// See [`crate::Stream::queue_tunnel`].
+    pub(crate) fn queue_tunnel(&mut self, bytes: Bytes) -> ResultType<()> {
+        for c in crate::tcp::tunnel_chunks(bytes) {
+            let c = match self.encrypt.as_mut() {
+                Some(key) => key.enc(&c).into(),
+                None => c,
+            };
+            self.queue_bytes(c)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn queue_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
+        Ok(self.stream.start_send_unpin(WsMessage::Binary(bytes))?)
+    }
+
+    /// See [`crate::Stream::break_off`].
+    pub(crate) fn queue_break(&mut self) -> ResultType<()> {
+        Ok(self
+            .stream
+            .start_send_unpin(WsMessage::Text(Default::default()))?)
+    }
+
+    pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<ResultType<()>> {
+        self.stream.poll_flush_unpin(cx).map_err(Into::into)
+    }
+
+    /// Says that nothing more is sent. What the peer still sends can be read.
+    pub(crate) async fn close_write(&mut self) -> ResultType<()> {
+        Ok(self.stream.close(None).await?)
     }
 
     #[inline]
@@ -423,8 +457,86 @@ mod tests {
     use super::*;
     use crate::config::{keys, Config};
 
+    /// What `test_check_ws` touches of the shared config, put back when it ends — even on a
+    /// panic. The test root is one file for every test of every later run in the same tree, and
+    /// these four tell a client where to connect: a value left behind (as this test used to
+    /// leave `allow-websocket=Y` with `relay-server=127.0.0.1:34567` and
+    /// `custom-rendezvous-server=127.0.0.1:23456`) turns the next suite's local servers into
+    /// the wrong ports, which fails the relay and port-forward tests without a word of blame.
+    ///
+    /// test_check_ws 动过的共享配置项在测试结束时放回——panic 也放回。测试配置根是同一棵树里
+    /// 后续每次运行所有测试共用的一份文件，这四项决定客户端往哪里连：留下的值（本测试过去就
+    /// 留下 `allow-websocket=Y`、`relay-server=127.0.0.1:34567`、
+    /// `custom-rendezvous-server=127.0.0.1:23456`）会把下一轮套件的本地服务器指到错误的端口，
+    /// relay 与端口转发测试就这般无声地挂掉。
+    struct OptionsBack {
+        saved: Vec<(String, String)>,
+    }
+
+    impl OptionsBack {
+        fn of(keys: &[&str]) -> Self {
+            Self {
+                saved: keys
+                    .iter()
+                    .map(|k| ((*k).to_owned(), Config::get_option(k)))
+                    .collect(),
+            }
+        }
+    }
+
+    impl Drop for OptionsBack {
+        fn drop(&mut self) {
+            for (k, v) in self.saved.drain(..) {
+                Config::set_option(k, v);
+            }
+        }
+    }
+
+    /// A tunnel that is broken off says so after what was sent before, in a way every version with
+    /// encrypted sessions takes for an error.
+    #[tokio::test]
+    async fn qrd_a_tunnel_that_is_broken_off_says_so() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for v2 in [true, false] {
+            let a = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+            let (b, addr) = l.accept().await.unwrap();
+            let near = WsFramedStream::from_tcp_stream(a, addr).await.unwrap();
+            let mut near = crate::Stream::WebSocket(near);
+            let key = sodiumoxide::crypto::secretbox::gen_key();
+            near.set_encrypt(match v2 {
+                true => Encrypt::new_v2(key, &[b"t"], true).unwrap(),
+                false => Encrypt::new(key),
+            });
+            near.start_tunnel();
+            let b = MaybeTlsStream::Plain(b);
+            let mut far = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+            near.queue_tunnel(b"part"[..].into()).unwrap();
+            assert_eq!(near.break_off(), v2);
+            let end = tokio::spawn(async move {
+                near.close_and_wait(std::time::Duration::from_secs(5), &|| {})
+                    .await
+            });
+            assert!(matches!(far.next().await, Some(Ok(WsMessage::Binary(_)))));
+            if v2 {
+                let said = far.next().await.unwrap().unwrap();
+                assert_eq!(said, WsMessage::Text("".into()));
+            }
+            assert!(matches!(far.next().await, Some(Ok(WsMessage::Close(_)))));
+            drop(far);
+            end.await.unwrap();
+        }
+    }
+
     #[test]
     fn test_check_ws() {
+        // Whatever this test leaves in the config, the guard above puts back.
+        // 无论本测试在配置里留下什么，上面的守卫都会放回原处。
+        let _back = OptionsBack::of(&[
+            keys::OPTION_ALLOW_WEBSOCKET,
+            "custom-rendezvous-server",
+            "relay-server",
+            "api-server",
+        ]);
         // enable websocket
         Config::set_option(keys::OPTION_ALLOW_WEBSOCKET.to_string(), "Y".to_string());
 

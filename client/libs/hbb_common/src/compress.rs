@@ -35,10 +35,16 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
 }
 
 pub fn decompress(data: &[u8]) -> Vec<u8> {
-    decompress_with_limit(data, MAX_DECOMPRESSED_SIZE).unwrap_or_default()
+    try_decompress(data).unwrap_or_default()
 }
 
-fn decompress_with_limit(data: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+/// For data that must not get lost without notice.
+pub fn try_decompress(data: &[u8]) -> io::Result<Vec<u8>> {
+    decompress_with_limit(data, MAX_DECOMPRESSED_SIZE)
+}
+
+/// An error if there is more than `limit` in it; no more than that is unpacked.
+pub fn decompress_with_limit(data: &[u8], limit: usize) -> io::Result<Vec<u8>> {
     let decoder = zstd::Decoder::new(data)?;
     let mut output = Vec::new();
     decoder

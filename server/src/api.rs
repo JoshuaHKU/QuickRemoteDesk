@@ -31,6 +31,8 @@ use crate::database::{self, Database, TokenKind, User};
 use crate::listener::{self, ClientIp};
 use crate::ratelimit::Limits;
 use crate::switches::{self, LoginPlain};
+use crate::templimit;
+use crate::totp::{self, TotpError};
 use axum::{
     extract::{ContentLengthLimit, Extension},
     http::{HeaderMap, StatusCode},
@@ -238,6 +240,13 @@ fn user_payload(u: &User) -> Value {
 ///
 /// 顺序是：按 IP 限速、解密、锁定检查、减速、最后才算密码散列，
 /// 越便宜的检查越靠前，猜密码的请求拖不垮服务。
+///
+/// A device whose new key waits (doc 72 §6.4) says `qrd_code`: with two-step verification on, it is
+/// asked for the code, and the token then may release the key. Every other sign-in with a client
+/// takes the password alone, as before.
+///
+/// 新密钥在等待放行的设备（设计 72 §6.4）会带上 `qrd_code`：账号开了两步验证时就要动态码，换得的令牌才能放行
+/// 密钥。客户端的其他登录仍只凭密码，与以前相同。
 async fn login(
     Extension(state): Extension<ApiState>,
     ClientIp(ip): ClientIp,
@@ -248,6 +257,9 @@ async fn login(
     if !limits.login.ip_allowed(ip) {
         log::warn!("login: request rate exceeded from {ip}");
         return rate_limited();
+    }
+    if templimit::refuse_source(ip, "sign-in") {
+        return ok(json!({"error": templimit::REFUSED}));
     }
     // Encrypted form: {"sealed": "<base64>"} where the plaintext carries the
     // usual fields plus `ts` (anti-replay) and `reply_pk` (where to seal the
@@ -265,6 +277,9 @@ async fn login(
 
     if name.is_empty() || password.is_empty() {
         return ok(json!({"error": "Username or password is empty"}));
+    }
+    if account::name_too_long(&name) {
+        return ok(json!({"error": "Wrong username or password"}));
     }
 
     if limits.login.locked(&name, ip) {
@@ -316,9 +331,42 @@ async fn login(
         // response cannot be used to discover which usernames exist.
         return ok(json!({"error": "Wrong username or password"}));
     };
+    // Sealed to the caller's one-shot key, so an answer is no more readable on the wire than the
+    // password was.
+    let reply = |v: Value| match &reply_pk {
+        Some(pk) => {
+            let bytes = serde_json::to_vec(&v).unwrap_or_default();
+            ok(json!({"sealed": sealed::seal_to(&bytes, pk)}))
+        }
+        None => ok(v),
+    };
+    let coded = if body["qrd_code"].as_bool() == Some(true) {
+        match check_second_step(&state, &user, &body).await {
+            Ok(SecondStep::Off) => false,
+            Ok(SecondStep::Done) => true,
+            // The client opens its dialog for the code on this answer.
+            Ok(SecondStep::Asked) => {
+                return reply(json!({"type": "email_check", "tfa_type": "tfa_check"}))
+            }
+            Err(TotpError::Db(e)) => return db_error(&e),
+            Err(e) => {
+                log::warn!(
+                    "login: two-step code of {name} from {ip} refused: {}",
+                    e.code()
+                );
+                limits.login.note_failure(&name, ip);
+                return ok(json!({"error": "Wrong 2FA Code"}));
+            }
+        }
+    } else {
+        false
+    };
     limits.login.clear(&name, ip);
     match account::issue_tokens(&state.db, &user, &device_id).await {
         Ok(t) => {
+            if coded {
+                limits.coded.add(&t.api);
+            }
             log::info!("login ok: {name} from device {device_id} ({ip})");
             let payload = json!({
                 "access_token": t.api,
@@ -330,15 +378,7 @@ async fn login(
                 "type": "access_token",
                 "user": user_payload(&user),
             });
-            // Seal the answer to the caller's one-shot key, so the tokens are
-            // no more readable on the wire than the password was.
-            match reply_pk {
-                Some(pk) => {
-                    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-                    ok(json!({"sealed": sealed::seal_to(&bytes, &pk)}))
-                }
-                None => ok(payload),
-            }
+            reply(payload)
         }
         Err(e) => {
             if database::is_busy(&e) {
@@ -348,6 +388,39 @@ async fn login(
             ok(json!({"error": "Server error"}))
         }
     }
+}
+
+enum SecondStep {
+    /// The account has no two-step verification.
+    Off,
+    Asked,
+    Done,
+}
+
+/// The two-step code in a client's sign-in: from the authenticator or a recovery code, as at the
+/// browser entrance, with the same limit of wrong codes.
+///
+/// 客户端登录时的动态码：验证器的码或恢复码，与网页入口相同，错误次数的限制也共用。
+async fn check_second_step(
+    state: &ApiState,
+    user: &User,
+    body: &Value,
+) -> Result<SecondStep, TotpError> {
+    let (db, now) = (&state.db, crate::qrd::now_secs());
+    if !totp::status(db, &user.guid).await?.on {
+        return Ok(SecondStep::Off);
+    }
+    let code = body["tfaCode"].as_str().unwrap_or("").trim();
+    if code.is_empty() {
+        return Ok(SecondStep::Asked);
+    }
+    if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
+        let check = totp::use_code(db, &user.guid, code, now);
+        totp::limited(db, &state.limits.totp, &user.guid, check).await?;
+    } else {
+        totp::use_recovery(db, &user.guid, code, now).await?;
+    }
+    Ok(SecondStep::Done)
 }
 
 /// `POST /api/currentUser`: the account behind the Bearer token.
@@ -461,6 +534,10 @@ async fn change_password(
     if crate::cluster::is_backup() {
         return ok(json!({"error": crate::cluster::backup_refusal()}));
     }
+    // Changing a password proves the account like a sign-in does.
+    if templimit::refuse_source(ip, "password change") {
+        return ok(json!({"error": templimit::REFUSED}));
+    }
     let user = match bearer(&state.db, &state.limits, &headers, ip).await {
         Ok(u) => u,
         Err(r) => return r,
@@ -531,9 +608,21 @@ async fn login_options() -> Json<Value> {
     Json(json!([]))
 }
 
-/// `GET /api/health`: liveness probe.
-async fn health() -> &'static str {
-    "ok"
+/// `GET /api/health`: 200 `ok`, or 503 `unhealthy` while the self-check finds this server stuck
+/// (doc 72 §3.3). Answered from memory, so that asking costs nothing; the reason is only on the
+/// console and in the log. A client with a backup server asks only after a request to the account API has
+/// failed, and goes there if this one does not answer 200. Also 503 while the main UDP port is
+/// not open: that alone moves nobody to the backup, but nobody comes back from there either.
+///
+/// `GET /api/health`：正常 200 `ok`；自检判定卡住时 503 `unhealthy`（设计 72 §3.3）。只读内存，请求
+/// 本身没有开销；原因只在管理台和日志里。配了备用服务器的客户端只在账号接口请求失败后才来问，不是 200 就切到
+/// 备用。主 UDP 端口还没打开时也回 503：仅凭这一点不会有客户端切走，但已在备用上的也不会切回来。
+async fn health(Extension(qrd): Extension<crate::qrd::QrdState>) -> (StatusCode, &'static str) {
+    if qrd.selfcheck.healthy() && !crate::selfcheck::signal_shut() {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "unhealthy")
+    }
 }
 
 /// The full API router: account endpoints plus the device API, with body limits.
@@ -559,6 +648,8 @@ pub fn router(state: ApiState, qrd: crate::qrd::QrdState) -> Router {
         .route("/api/audit/file", post(qrd::audit_file))
         .route("/api/audit/alarm", post(qrd::audit_alarm))
         .route("/api/qrd/bind", post(qrd::bind))
+        .route("/api/qrd/rekey", post(crate::rekey::self_release))
+        .route("/api/qrd/path-stat", post(crate::pathstat::report))
         .route("/api/qrd/wake", post(qrd::wake))
         .route("/api/qrd/wake/:task", get(qrd::wake_status))
         .route("/api/qrd/audit", get(qrd::audit_list))
@@ -580,6 +671,7 @@ pub fn router(state: ApiState, qrd: crate::qrd::QrdState) -> Router {
         .route("/api/qrd/update/report", post(crate::qrd_update::report))
         .route("/api/qrd/update/device", get(crate::qrd_update::device))
         .route("/api/qrd/update/push", post(crate::qrd_update::push))
+        .route("/api/health", get(health))
         .layer(Extension(qrd))
         .route("/api/login", post(login))
         .route("/api/currentUser", post(current_user))
@@ -587,7 +679,6 @@ pub fn router(state: ApiState, qrd: crate::qrd::QrdState) -> Router {
         .route("/api/login-options", get(login_options))
         .route("/api/ab", get(get_ab).post(post_ab))
         .route("/api/password", post(change_password))
-        .route("/api/health", get(health))
         .layer(Extension(state))
         // Against request smuggling: no chunked bodies, streaming byte cap and read timeout.
         .layer(listener::BodyGuardLayer)
@@ -639,6 +730,7 @@ pub fn install_signal_handlers() {
                     while s.recv().await.is_some() {
                         log::info!("SIGHUP: reloading TLS certificate");
                         listener::RELOAD.notify_one();
+                        listener::WEB_RELOAD.notify_one();
                     }
                 });
             }
@@ -683,21 +775,111 @@ fn write_pidfile() {
     }
 }
 
-/// Start the API servers. Failure is logged and swallowed: the rendezvous service
-/// must keep running even if a port is taken, since remote control does not
-/// depend on it.
+/// The ports this deployment uses by itself; a relay on the same host included.
+fn own_ports(rendezvous_port: i32, tls_port: u16) -> Vec<u16> {
+    let near = (-2..=3).filter_map(|d| u16::try_from(rendezvous_port + d).ok());
+    near.chain((tls_port != 0).then_some(tls_port)).collect()
+}
+
+/// The browser entrance (doc 63 §3.5) on its own port; `None`, with nothing
+/// touched, unless `QRD_WEB=Y`. Settings with which it could harm the native
+/// service, or make it easier to find, keep it closed: the reason is logged and
+/// shown in the self-check, and everything else runs as without it.
+///
+/// * Its port is one of the server's own: whichever opened first would keep the
+///   other out, and the HTTPS API could be the loser.
+/// * Its certificate directory is the API's (`certmgr::web_dir_conflict`).
+/// * The API has no key-bound certificate: it would then show its domain to
+///   everybody who connects to the address (§3.12).
+/// * Its host is the API's, or not covered by the names its certificate is
+///   ordered for (`acme::web_may_start`).
+///
+/// 网页入口，用自己的端口。没有 `QRD_WEB=Y` 就返回 `None`，什么都不动。凡是会影响原生服务、或让
+/// 原生服务更容易被发现的设置，都不开端口，只记日志并在自检里说明，其余照常运行：端口与本服务
+/// 自己的端口相同（谁先打开谁占住，账号接口可能打不开）；证书目录与账号接口的重叠；账号接口没有
+/// 密钥绑定证书（那样任何人连上这个地址都会看到它的域名）；主机名与账号接口相同，或证书的申请名单
+/// 盖不住它。
+fn start_web(
+    qrd: &crate::qrd::QrdState,
+    ip: std::net::IpAddr,
+    matcher: crate::rendezvous_server::WebMatch,
+    rendezvous_port: i32,
+    tls_port: u16,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !switches::web() {
+        return None;
+    }
+    let refuse = |code: &'static str, detail: String| {
+        listener::set_web_problem(Some((code, detail)));
+        None
+    };
+    let (Some(host), Some(port), Some(_)) = (
+        switches::web_host(),
+        switches::web_port(),
+        switches::web_origin(),
+    ) else {
+        return refuse("web_bad_settings", "QRD_WEB_HOST / QRD_WEB_PORT".to_owned());
+    };
+    if own_ports(rendezvous_port, tls_port).contains(&port) {
+        return refuse("web_port_conflict", format!("QRD_WEB_PORT={port}"));
+    }
+    if let Some(dirs) = crate::certmgr::web_dir_conflict() {
+        return refuse("web_dir_conflict", dirs);
+    }
+    if tls_port != 0 && !(crate::tls_pinned::enabled() && qrd.has_key()) {
+        return refuse(
+            "web_api_not_pinned",
+            "QRD_TLS_PINNED / id_ed25519".to_owned(),
+        );
+    }
+    let limits = switches::web_limits();
+    let qrd = qrd.clone();
+    Some(tokio::spawn(async move {
+        // The API makes its key-bound certificate as it starts.
+        let mut tries = 0;
+        while tls_port != 0 && crate::tls_pinned::fingerprint().is_empty() {
+            tries += 1;
+            if tries == 40 {
+                let detail = "no certificate could be made".to_owned();
+                listener::set_web_problem(Some(("web_api_not_pinned", detail)));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        // Can be put right on the console, without a restart.
+        while let Err(why) = crate::acme::web_may_start(&qrd.db).await {
+            listener::set_web_problem(Some(why));
+            tokio::time::sleep(listener::BIND_RETRY).await;
+        }
+        listener::set_web_problem(None);
+        crate::web::relay::warn_at_start(qrd.has_key());
+        let hub = crate::web::relay::Hub::new(matcher, limits);
+        crate::web::relay::set_hub(Some(hub.clone()));
+        let st = crate::web::WebState::new(qrd.with_scheme("https")).with_hub(hub);
+        listener::WEB_TLS_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
+        let addr = SocketAddr::new(ip, port);
+        listener::run_web(addr, crate::web::router(st), host, limits).await
+    }))
+}
+
+/// Start the API servers. The rendezvous service must keep running even if a port is
+/// taken, since remote control does not depend on it; the port is tried until it is free.
 pub(crate) async fn serve(
     db: Database,
     pm: crate::peer::PeerMap,
     rendezvous_port: i32,
     sk: Option<sign::SecretKey>,
+    web: crate::rendezvous_server::WebMatch,
 ) {
     crate::admin::mark_started();
     let limits = Arc::new(Limits::default());
     let qrd = crate::qrd::QrdState::new(db.clone(), pm, sk.clone(), limits.clone()).await;
     install_signal_handlers();
+    // Before anything listens: a limit set before the restart is in force at once.
+    crate::templimit::reload(&db).await;
+    crate::web::relay::close_interrupted(&db).await;
     spawn_refresher(qrd.clone());
     write_pidfile();
+    crate::secret::remove_left();
     crate::qrd::spawn_maintenance(qrd.clone());
     crate::svcconfig::spawn_good_start();
     let reverted = crate::svcconfig::reverted();
@@ -725,6 +907,9 @@ pub(crate) async fn serve(
     }
     crate::update_source::spawn(qrd.clone());
     crate::acme::spawn(qrd.clone());
+    crate::diskspace::spawn(qrd.clone());
+    crate::load::spawn();
+    crate::selfcheck::spawn(qrd.clone());
     match account::default_password_admins(&db).await {
         Ok(names) if !names.is_empty() => log::error!(
             "admin account(s) {:?} still use the default password; it is accepted from \
@@ -748,7 +933,7 @@ pub(crate) async fn serve(
             let app = router(state.clone(), qrd.with_scheme("http"))
                 .layer(listener::PlainScopeLayer::new(mode));
             let addr = SocketAddr::new(ip, plain_port);
-            log::info!("API server listening on {addr} (plain, QRD_PLAIN_API={mode:?})");
+            log::info!("plain-HTTP API: QRD_PLAIN_API={mode:?}");
             tasks.push(tokio::spawn(async move {
                 if let Err(e) = listener::serve_plain(addr, app, None).await {
                     log::error!("API server stopped: {e}");
@@ -760,6 +945,9 @@ pub(crate) async fn serve(
     let tport = tls_port(rendezvous_port);
     if tport == 0 {
         log::info!("HTTPS API disabled (QRD_TLS_PORT=0)");
+        if switches::web() {
+            crate::qrd::spawn_web_cert_check(qrd.clone());
+        }
     } else {
         listener::TLS_PORT.store(tport, std::sync::atomic::Ordering::Relaxed);
         // b51: the console-managed pair under <data>/tls/live when there is one.
@@ -782,6 +970,9 @@ pub(crate) async fn serve(
             key,
             sk.clone(),
         )));
+    }
+    if let Some(t) = start_web(&qrd, ip, web, rendezvous_port, tport) {
+        tasks.push(t);
     }
     for t in tasks {
         let _ = t.await;

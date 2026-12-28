@@ -7,7 +7,8 @@ class _Network extends StatefulWidget {
   State<_Network> createState() => _NetworkState();
 }
 
-class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
+class _NetworkState extends State<_Network>
+    with AutomaticKeepAliveClientMixin, _FollowsOptions {
   @override
   bool get wantKeepAlive => true;
   bool locked = !isWeb && bind.mainIsInstalled();
@@ -36,8 +37,11 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
         bind.mainGetBuildinOption(key: kOptionHideServerSetting) == 'Y';
     final hideProxy =
         isWeb || bind.mainGetBuildinOption(key: kOptionHideProxySetting) == 'Y';
-    final hideWebSocket = isWeb ||
-        bind.mainGetBuildinOption(key: kOptionHideWebSocketSetting) == 'Y';
+    final webSocketRow = qrdWebSocketRow(
+        isWeb: isWeb,
+        hideOption: bind.mainGetBuildinOption(key: kOptionHideWebSocketSetting),
+        on: mainGetBoolOptionSync(kOptionAllowWebSocket));
+    final hideWebSocket = webSocketRow == QrdWebSocketRow.hidden;
 
     if (hideServer && hideProxy && hideWebSocket) {
       return Offstage();
@@ -207,7 +211,19 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                     ),
                   ),
                 if (!outgoingOnly) divider,
-                if (!hideWebSocket)
+                if (webSocketRow == QrdWebSocketRow.notice)
+                  QrdWebSocketNotice(
+                    text: translate('qrd_ws_on_notice'),
+                    buttonText: translate('Disable'),
+                    onTurnOff: locked || isOptionFixed(kOptionAllowWebSocket)
+                        ? null
+                        : () async {
+                            await mainSetBoolOption(
+                                kOptionAllowWebSocket, false);
+                            setState(() {});
+                          },
+                  ),
+                if (webSocketRow == QrdWebSocketRow.toggle)
                   switchWidget(Icons.web_asset_outlined, 'Use WebSocket',
                       'qrd_websocket_tip', kOptionAllowWebSocket),
                 if (!hideWebSocket) divider,

@@ -151,6 +151,7 @@ pub fn is_audited_permission(name: &str) -> bool {
             | "recording"
             | "block_input"
             | "privacy_mode"
+            | "web_files"
     )
 }
 

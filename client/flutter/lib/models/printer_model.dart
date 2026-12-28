@@ -2,6 +2,17 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 
+/// Whether this package carries the remote printer driver (doc 74 A2). The only place
+/// that decides if the UI offers to install the printer.
+bool isPrinterDriverBundled() =>
+    bind.mainGetCommonSync(key: 'is-printer-driver-bundled') == 'true';
+
+/// "Outgoing Print Jobs" in the settings: shown when the printer can be installed, or is
+/// installed already (by a package that had the driver).
+bool showOutgoingPrintJobs(
+        {required bool driverBundled, required bool printerInstalled}) =>
+    driverBundled || printerInstalled;
+
 class PrinterOptions {
   String action;
   List<String> printerNames;

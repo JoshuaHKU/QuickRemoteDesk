@@ -443,6 +443,46 @@ int32_t fr_vd_has_battery(void) {
     return found;
 }
 
+// 1 mains (also a Mac without a battery), 2 battery or UPS, 0 unknown. `*percent` is the charge of
+// the source in use, -1 when it does not say. What the Copy functions return is released here;
+// the strings and descriptions inside belong to it and are not used afterwards.
+//
+// 1 接通电源（没有电池的 Mac 也是），2 电池或 UPS，0 未知。`*percent` 是正在使用的电源的电量，没有
+// 时为 -1。Copy 函数返回的对象在这里释放；其中的字符串和说明归它所有，之后不再使用。
+int32_t fr_power_source(int32_t *percent) {
+    *percent = -1;
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    if (!info) return 0;
+    int32_t source = 0;
+    CFStringRef type = IOPSGetProvidingPowerSourceType(info);
+    if (!type) {
+        source = 0;
+    } else if (CFEqual(type, CFSTR(kIOPMACPowerKey))) {
+        source = 1;
+    } else if (CFEqual(type, CFSTR(kIOPMBatteryPowerKey)) || CFEqual(type, CFSTR(kIOPMUPSPowerKey))) {
+        source = 2;
+        CFStringRef wanted = CFEqual(type, CFSTR(kIOPMUPSPowerKey)) ? CFSTR(kIOPSUPSType)
+                                                                    : CFSTR(kIOPSInternalBatteryType);
+        CFArrayRef list = IOPSCopyPowerSourcesList(info);
+        for (CFIndex i = 0; list && i < CFArrayGetCount(list); i++) {
+            CFDictionaryRef d = IOPSGetPowerSourceDescription(info, CFArrayGetValueAtIndex(list, i));
+            CFTypeRef kind = d ? CFDictionaryGetValue(d, CFSTR(kIOPSTypeKey)) : NULL;
+            if (!kind || !CFEqual(kind, wanted)) continue;
+            CFTypeRef now = CFDictionaryGetValue(d, CFSTR(kIOPSCurrentCapacityKey));
+            CFTypeRef max = CFDictionaryGetValue(d, CFSTR(kIOPSMaxCapacityKey));
+            int32_t n = 0, m = 0;
+            if (now && max && CFGetTypeID(now) == CFNumberGetTypeID() &&
+                CFGetTypeID(max) == CFNumberGetTypeID() &&
+                CFNumberGetValue(now, kCFNumberSInt32Type, &n) &&
+                CFNumberGetValue(max, kCFNumberSInt32Type, &m) && n >= 0 && m > 0 && n <= m)
+                *percent = (int32_t)((int64_t)n * 100 / m);
+        }
+        if (list) CFRelease(list);
+    }
+    CFRelease(info);
+    return source;
+}
+
 // Fallback main-thread loop for --server when the tray could not start: display
 // notifications are delivered through the NSEvent stream, so a bare CFRunLoop is
 // not enough (measured). Never returns.

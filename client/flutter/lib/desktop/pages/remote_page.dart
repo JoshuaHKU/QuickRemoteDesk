@@ -6,12 +6,15 @@ import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
+import 'package:flutter_hbb/common/qrd_session_visible.dart';
+import 'package:flutter_hbb/common/qrd_window_lifecycle.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 
 import '../../consts.dart';
 import '../../common/widgets/overlay.dart';
 import '../../common/widgets/qrd_agent.dart';
 import '../../common/widgets/qrd_diag_panel.dart';
+import '../../common/widgets/qrd_picture_hint.dart';
 import '../../common/widgets/remote_input.dart';
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
@@ -19,8 +22,12 @@ import '../../common/widgets/toolbar.dart';
 import '../../models/model.dart';
 import '../../models/input_model.dart';
 import '../../models/platform_model.dart';
+import '../../models/qrd_drop_model.dart';
+import '../../models/qrd_drop_rules.dart';
 import '../../common/shared_state.dart';
 import '../../utils/image.dart';
+import '../widgets/qrd_drop_panel.dart';
+import '../widgets/qrd_file_drop.dart';
 import '../widgets/remote_toolbar.dart';
 import '../widgets/kb_layout_type_chooser.dart';
 import '../widgets/tabbar_widget.dart';
@@ -46,6 +53,7 @@ class RemotePage extends StatefulWidget {
     this.displays,
     this.tabController,
     this.switchUuid,
+    this.viewOnly = false,
     this.forceRelay,
     this.isSharedPassword,
   }) : super(key: key) {
@@ -60,12 +68,22 @@ class RemotePage extends StatefulWidget {
   final String? password;
   final ToolbarState toolbarState;
   final String? switchUuid;
+
+  /// Start only to watch.
+  final bool viewOnly;
   final bool? forceRelay;
   final bool? isSharedPassword;
   final SimpleWrapper<State<RemotePage>?> _lastState = SimpleWrapper(null);
   final DesktopTabController? tabController;
 
   FFI get ffi => (_lastState.value! as _RemotePageState)._ffi;
+
+  /// Null until the page has been built for the first time.
+  FFI? get ffiOrNull => (_lastState.value as _RemotePageState?)?._ffi;
+
+  /// Dropped files that would not arrive if the page closed now.
+  int get qrdUnfinishedDrops =>
+      (_lastState.value as _RemotePageState?)?._drop.unfinished ?? 0;
 
   void releaseMacOSInputForTabTransfer() {
     if (!isMacOS) return;
@@ -108,6 +126,12 @@ class _RemotePageState extends State<RemotePage>
   final _macOSFullScreenFocusRecovery = MacOSFullScreenFocusRecovery();
   bool _macOSExplicitFocusRequestPending = false;
   StreamSubscription<DesktopTabState>? _tabStateSubscription;
+  // Doc 70 §5: whether this page can be seen, and what the Rust side was told.
+  StreamSubscription<DesktopTabState>? _qrdTabSubscription;
+  bool _qrdWindowGone = false;
+  bool _qrdPointerInside = false;
+  bool _qrdVisible = true;
+  Timer? _qrdFactsTimer;
   final _cursorOverImage = false.obs;
   DateTime _enteredAt = DateTime(0);
   late RxBool _showRemoteCursor;
@@ -130,6 +154,13 @@ class _RemotePageState extends State<RemotePage>
   Function(bool)? _onEnterOrLeaveImage4Toolbar;
 
   late FFI _ffi;
+  // Doc 89e §2: files dropped on the picture.
+  late final _drop = QrdDropModel(
+      id: widget.id,
+      refusal: _qrdDropRefusal,
+      connToken: () => bind.sessionGetConnToken(sessionId: sessionId),
+      overlay: () => _blockableOverlayState,
+      forceRelay: widget.forceRelay);
   Worker? _waylandKeyboardModeWorker;
   bool _waylandKeyboardModeNormalized = false;
   bool _waylandKeyboardModeNormalizing = false;
@@ -172,6 +203,7 @@ class _RemotePageState extends State<RemotePage>
       _ffi.canvasModel.activateLocalCursor();
       showKBLayoutTypeChooserIfNeeded(
           _ffi.ffiModel.pi.platform, _ffi.dialogManager);
+      _qrdReportVisible(again: true);
       _ffi.recordingModel
           .updateStatus(bind.sessionGetIsRecording(sessionId: _ffi.sessionId));
     });
@@ -181,6 +213,7 @@ class _RemotePageState extends State<RemotePage>
       password: widget.password,
       isSharedPassword: widget.isSharedPassword,
       switchUuid: widget.switchUuid,
+      viewOnly: widget.viewOnly,
       forceRelay: widget.forceRelay,
       tabWindowId: widget.tabWindowId,
       display: widget.display,
@@ -192,9 +225,9 @@ class _RemotePageState extends State<RemotePage>
           .showLoading(translate('Connecting...'), onCancel: closeConnection);
     });
     WakelockManager.enable(_uniqueKey);
+    _ffi.ffiModel.addListener(_qrdOnSessionChanged);
 
     _ffi.ffiModel.updateEventListener(sessionId, widget.id);
-    if (!isWeb) bind.pluginSyncUi(syncTo: kAppTypeDesktopRemote);
     _ffi.dialogManager.loadMobileActionsOverlayVisible();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       // Session option should be set after models.dart/FFI.start
@@ -204,6 +237,9 @@ class _RemotePageState extends State<RemotePage>
           sessionId: sessionId, arg: kOptionZoomCursor);
     });
     DesktopMultiWindow.addListener(this);
+    _qrdTabSubscription =
+        widget.tabController?.state.listen((_) => _qrdReportVisible());
+    QrdWindowLifecycle.facts.addListener(_qrdReportVisible);
     // if (!_isCustomCursorInited) {
     //   customCursorController.registerNeedUpdateCursorCallback(
     //       (String? lastKey, String? currentKey) async {
@@ -234,6 +270,18 @@ class _RemotePageState extends State<RemotePage>
     if (_ffi.ffiModel.pi.isSet.value) {
       unawaited(_normalizeWaylandKeyboardModeIfNeeded());
     }
+  }
+
+  bool get _qrdMayTransfer => _ffi.ffiModel.permissions['file'] != false;
+
+  String? _qrdDropRefusal() => qrdDropRefusal(
+      connected: _ffi.ffiModel.pi.isSet.value,
+      viewOnly: _ffi.ffiModel.viewOnly,
+      connType: _ffi.connType,
+      mayTransfer: _qrdMayTransfer);
+
+  void _qrdOnSessionChanged() {
+    if (!_qrdMayTransfer) _drop.stopAll('qrd_drop_no_permission');
   }
 
   Future<void> _normalizeWaylandKeyboardModeIfNeeded() async {
@@ -273,6 +321,51 @@ class _RemotePageState extends State<RemotePage>
   void _cancelPointerLockCenterDebounceTimer() {
     _pointerLockCenterDebounceTimer?.cancel();
     _pointerLockCenterDebounceTimer = null;
+  }
+
+  /// Tells the Rust side when this page comes into view or goes out of it, see
+  /// [qrdSessionVisible]. [again] repeats it: a session can be told only once
+  /// it has started.
+  void _qrdReportVisible({bool again = false}) {
+    if (!mounted) return;
+    final tabs = widget.tabController?.state.value;
+    // A tab that has left this window is not ours to speak for.
+    if (tabs != null && !tabs.tabs.any((t) => t.key == widget.id)) return;
+    final otherTab = tabs != null &&
+        tabs.selected >= 0 &&
+        tabs.selected < tabs.tabs.length &&
+        tabs.tabs[tabs.selected].key != widget.id;
+    final visible = qrdSessionVisible(
+      otherTab: otherTab,
+      pointerInside: _qrdPointerInside,
+      isMacOS: isMacOS,
+      facts: QrdWindowLifecycle.facts.value,
+      windowGone: _qrdWindowGone,
+    );
+    // macOS can miss telling that a covered window is back (see
+    // MainFlutterWindow.swift), so ask while it counts as hidden. Behind another
+    // tab the answer would change nothing.
+    if (isMacOS && !visible && !otherTab) {
+      _qrdFactsTimer ??= Timer.periodic(
+          const Duration(seconds: 1), (_) => QrdWindowLifecycle.refresh());
+    } else {
+      _qrdFactsTimer?.cancel();
+      _qrdFactsTimer = null;
+    }
+    if (visible == _qrdVisible && !again) return;
+    _qrdVisible = visible;
+    bind.sessionSetVisible(sessionId: sessionId, visible: visible);
+  }
+
+  @override
+  void onWindowEvent(String eventName) {
+    super.onWindowEvent(eventName);
+    _qrdWindowGone = qrdWindowGone(_qrdWindowGone, eventName);
+    // The pointer may leave without a word when the window goes.
+    if (eventName == 'minimize' || eventName == 'hide' || eventName == 'blur') {
+      _qrdPointerInside = false;
+    }
+    _qrdReportVisible();
   }
 
   bool get _isSelectedTab {
@@ -329,7 +422,8 @@ class _RemotePageState extends State<RemotePage>
         _ffi.inputModel.enterOrLeave(false);
         _macOSInputActive = false;
       }
-      if (_isMacOSKeyboardContextActive) {
+      if (_isMacOSKeyboardContextActive &&
+          !qrdFocusSuspended(WidgetsBinding.instance.lifecycleState)) {
         _macOSLocalFocusLost = true;
       }
     }
@@ -642,6 +736,11 @@ class _RemotePageState extends State<RemotePage>
   @override
   Future<void> dispose() async {
     final closeSession = closeSessionOnDispose.remove(widget.id) ?? true;
+    _qrdTabSubscription?.cancel();
+    _qrdFactsTimer?.cancel();
+    QrdWindowLifecycle.facts.removeListener(_qrdReportVisible);
+    _ffi.ffiModel.removeListener(_qrdOnSessionChanged);
+    _drop.dispose();
 
     // https://github.com/flutter/flutter/issues/64935
     if (isMacOS) {
@@ -785,6 +884,12 @@ class _RemotePageState extends State<RemotePage>
               _ffi.ffiModel.pi.isSet.isFalse ? emptyOverlay() : Offstage(),
             ],
           ),
+          QrdDropPanel(
+              model: _drop,
+              openWindow: () => connect(context, widget.id,
+                  isFileTransfer: true,
+                  forceRelay: widget.forceRelay ?? false,
+                  connToken: bind.sessionGetConnToken(sessionId: sessionId))),
         ],
       );
     }
@@ -828,13 +933,23 @@ class _RemotePageState extends State<RemotePage>
           clientClose(sessionId, _ffi);
           return false;
         },
-        child: MultiProvider(providers: [
-          ChangeNotifierProvider.value(value: _ffi.ffiModel),
-          ChangeNotifierProvider.value(value: _ffi.imageModel),
-          ChangeNotifierProvider.value(value: _ffi.cursorModel),
-          ChangeNotifierProvider.value(value: _ffi.canvasModel),
-          ChangeNotifierProvider.value(value: _ffi.recordingModel),
-        ], child: buildBody(context)));
+        child: MultiProvider(
+            providers: [
+              ChangeNotifierProvider.value(value: _ffi.ffiModel),
+              ChangeNotifierProvider.value(value: _ffi.imageModel),
+              ChangeNotifierProvider.value(value: _ffi.cursorModel),
+              ChangeNotifierProvider.value(value: _ffi.canvasModel),
+              ChangeNotifierProvider.value(value: _ffi.recordingModel),
+            ],
+            child: QrdFileDrop(
+                active: () =>
+                    mounted &&
+                    qrdIsFrontTab(widget.tabController, widget.id) &&
+                    !_ffi.dialogManager.qrdAnyOpen &&
+                    !_drop.asking,
+                hover: _drop.hover,
+                onDrop: _drop.drop,
+                child: buildBody(context))));
   }
 
   void enterView(PointerEnterEvent evt) {
@@ -842,6 +957,8 @@ class _RemotePageState extends State<RemotePage>
     _ffi.canvasModel.rearmEdgeScroll();
 
     _cursorOverImage.value = true;
+    _qrdPointerInside = true;
+    _qrdReportVisible();
     _firstEnterImage.value = true;
     if (_onEnterOrLeaveImage4Toolbar != null) {
       try {
@@ -872,6 +989,8 @@ class _RemotePageState extends State<RemotePage>
     }
 
     _cursorOverImage.value = false;
+    _qrdPointerInside = false;
+    _qrdReportVisible();
     _firstEnterImage.value = false;
     if (_onEnterOrLeaveImage4Toolbar != null) {
       try {
@@ -986,10 +1105,16 @@ class _RemotePageState extends State<RemotePage>
                   zoomCursor: _zoomCursor,
                 )));
     }
+    paints.add(Positioned(
+        top: 8,
+        right: 8,
+        child: QrdPictureHint(picture: _ffi.ffiModel.qrdPicture)));
     paints.add(Positioned.fill(child: QrdPanelLayer(ffi: _ffi)));
+    final tabs = widget.tabController?.state;
     paints.add(Positioned.fill(
         child: QrdAgentLayer(
             ffi: _ffi,
+            tab: tabs == null ? null : () => QrdCurrentTab(tabs, widget.id),
             onAsking: () => widget.tabController?.jumpToByKey(widget.id))));
     return Stack(
       children: paints,

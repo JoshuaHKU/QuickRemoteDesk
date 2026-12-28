@@ -890,17 +890,11 @@ impl DesktopManager {
         // tag the marker with this boot's id: a logind session id is only unique within a
         // boot (the counter lives in /run and resets), so recovery must not reap a recorded
         // scope path after a reboot, when it may name a different live session.
-        let boot_id = Self::current_boot_id().unwrap_or_default();
+        let boot_id = crate::qrd_boot::boot_id().unwrap_or_default();
         hbb_common::config::LocalConfig::set_option(
             Self::ORPHANED_SESSION_KEY.to_owned(),
             format!("{};{};{}", scope_dir, display_num, boot_id),
         );
-    }
-
-    fn current_boot_id() -> Option<String> {
-        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .ok()
-            .map(|s| s.trim().to_owned())
     }
 
     fn clear_orphaned_marker() {
@@ -929,7 +923,7 @@ impl DesktopManager {
             // cgroup cannot outlive a reboot, so cross-boot there is nothing legitimate to
             // reap, and the recorded "session-N.scope" may by then name a different live
             // session. the X lock cleanup is pid-guarded, so run it either way.
-            let same_boot = Self::current_boot_id().map_or(false, |b| b == boot_id);
+            let same_boot = crate::qrd_boot::boot_id().map_or(false, |b| b == boot_id);
             log::info!(
                 "Recovering leaked headless session from a previous run: scope {}, display {} (same boot: {})",
                 scope_dir,

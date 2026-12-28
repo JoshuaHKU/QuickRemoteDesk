@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
 };
 
 #[cfg(windows)]
@@ -46,6 +47,10 @@ static KEYBOARD_HOOKED: AtomicBool = AtomicBool::new(false);
 static EXIT_SHORTCUT_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 /// The M of the collapse-toolbar shortcut went down and was kept from
 /// the peer; keep its key-up too.
+#[cfg(all(
+    feature = "flutter",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
 static QRD_TOOLBAR_SHORTCUT_DOWN: AtomicBool = AtomicBool::new(false);
 
 // Track whether relative mouse mode is currently active.
@@ -77,6 +82,9 @@ static IS_RDEV_ENABLED: AtomicBool = AtomicBool::new(false);
 
 lazy_static::lazy_static! {
     static ref TO_RELEASE: Arc<Mutex<HashMap<Key, Event>>> = Arc::new(Mutex::new(HashMap::new()));
+    /// Keys whose last press became a command (Ctrl+Alt+Del, lock screen).
+    /// 最近一次按下变成了命令（Ctrl+Alt+Del、锁屏）的键。
+    static ref QRD_COMMAND_KEYS: Mutex<HashMap<Key, QrdCommandKey>> = Default::default();
     static ref MODIFIERS_STATE: Mutex<HashMap<Key, bool>> = {
         let mut m = HashMap::new();
         m.insert(Key::ShiftLeft, false);
@@ -350,7 +358,15 @@ pub mod client {
             return;
         }
         let peer = get_peer_platform().to_lowercase();
-        for key_event in event_to_key_events(peer, &event, keyboard_mode, lock_modes) {
+        #[cfg(feature = "flutter")]
+        let session = flutter::get_cur_session().map_or(0, |s| qrd_session_id(&s));
+        #[cfg(not(feature = "flutter"))]
+        let session = CUR_SESSION
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |s| qrd_session_id(s));
+        for key_event in event_to_key_events(peer, &event, keyboard_mode, lock_modes, session) {
             send_key_event(&key_event);
         }
     }
@@ -367,7 +383,8 @@ pub mod client {
             return;
         }
         let peer = session.peer_platform().to_lowercase();
-        for key_event in event_to_key_events(peer, &event, keyboard_mode, lock_modes) {
+        let id = qrd_session_id(session);
+        for key_event in event_to_key_events(peer, &event, keyboard_mode, lock_modes, id) {
             session.send_key_event(&key_event);
         }
     }
@@ -584,7 +601,7 @@ fn can_exit_relative_mouse_mode_from_grab_loop() -> bool {
         return false;
     }
     let lc = session.lc.read().unwrap();
-    if lc.view_only.v {
+    if lc.qrd_view_only() {
         return false;
     }
 
@@ -1005,22 +1022,142 @@ fn update_modifiers_state(event: &Event) {
     };
 }
 
+/// Tells sessions apart for as long as they are open.
+fn qrd_session_id<T: InvokeUiSession>(session: &Session<T>) -> usize {
+    Arc::as_ptr(&session.lc) as usize
+}
+
+/// A held key is repeated by the system. Its press became a command, and one hold is one command, so the
+/// repeats and the release are kept from the peer. But a release may never come: it went to another
+/// window, or the session was closed. So a press is taken for a repeat only if it can be one:
+/// - it follows the last one within [`QRD_REPEAT_LIMIT`]; systems wait 2 s at most;
+/// - no other ordinary key was pressed since, as that ends the repeating;
+/// - after a release: right after it, as X11 repeats with a release and a press together;
+/// - in another session or keyboard mode: only with a modifier held. A plain key there is typed.
+///
+/// Anything else is a new press. A lost release thus costs one press at most, right after it.
+///
+/// 按住不放时系统会重复按键。按下已变成命令，而一次按住只算一次命令，所以重复和松开都不发给对端。但松开可能永远收不到：
+/// 它去了别的窗口，或会话已关闭。因此只有确实可能是重复的按下才算重复：
+/// - 离上一次不超过 [`QRD_REPEAT_LIMIT`]（系统最多等 2 秒）；
+/// - 期间没有按过别的普通键（按了别的键，系统就不再重复原来的键）；
+/// - 松开之后：必须紧挨着，因为 X11 的重复是“松开、按下”成对送来；
+/// - 换了会话或键盘模式：必须还按着修饰键。不带修饰键的就是在打字。
+///
+/// 其余都是新的一次按下。所以漏掉一次松开，最多只丢紧随其后的一次按键。
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+struct QrdCommandKey {
+    /// The peer has the key down, as it was pressed before the rest of the combination.
+    /// 该键先于组合键的其余部分按下，所以对端也按着它。
+    peer_down: bool,
+    /// The last press or release.
+    last: SystemTime,
+    released: bool,
+    other_key: bool,
+    /// The session and the keyboard mode.
+    place: (usize, KeyboardMode),
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const QRD_REPEAT_LIMIT: Duration = Duration::from_secs(3);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const QRD_X11_REPEAT: Duration = Duration::from_millis(10);
+
+/// Whether this press only repeats a command. `held`: the peer has the key down.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn qrd_repeats_command(
+    key: Key,
+    time: SystemTime,
+    place: (usize, KeyboardMode),
+    held: &mut bool,
+) -> bool {
+    #[cfg(test)]
+    use qrd_command_tests::get_key_state;
+
+    let mut keys = QRD_COMMAND_KEYS.lock().unwrap();
+    if !is_modifier(&key) {
+        for (k, c) in keys.iter_mut() {
+            c.other_key |= *k != key;
+        }
+    }
+    let Some(c) = keys.get_mut(&key) else {
+        return false;
+    };
+    let limit = if c.released {
+        QRD_X11_REPEAT
+    } else {
+        QRD_REPEAT_LIMIT
+    };
+    // The clock may have been set back: that is no proof of a repeat.
+    let mut repeats = !c.other_key && time.duration_since(c.last).is_ok_and(|t| t <= limit);
+    if repeats && c.place != place {
+        #[cfg(windows)]
+        let win = crate::platform::windows::get_win_key_state();
+        #[cfg(not(windows))]
+        let win = get_key_state(enigo::Key::Meta);
+        repeats = win
+            || get_key_state(enigo::Key::Alt)
+            || get_key_state(enigo::Key::Control)
+            || get_key_state(enigo::Key::RightControl);
+    }
+    if repeats {
+        c.last = time;
+        c.released = false;
+    } else {
+        // Of a press that became a command the peer knows nothing.
+        *held &= c.peer_down;
+        keys.remove(&key);
+    }
+    repeats
+}
+
+/// Whether this release belongs to a command and the peer never got the press, whatever is still held and
+/// whatever the mode is by now.
+///
+/// 这次松开是否属于命令、且对端没有收到过按下；不管其他键是否还按着、键盘模式有没有变。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn qrd_releases_command(key: Key, time: SystemTime) -> bool {
+    match QRD_COMMAND_KEYS.lock().unwrap().get_mut(&key) {
+        Some(c) => {
+            c.last = time;
+            c.released = true;
+            !std::mem::take(&mut c.peer_down)
+        }
+        None => false,
+    }
+}
+
 pub fn event_to_key_events(
     mut peer: String,
     event: &Event,
     keyboard_mode: KeyboardMode,
     _lock_modes: Option<i32>,
+    _session: usize,
 ) -> Vec<KeyEvent> {
     peer.retain(|c| !c.is_whitespace());
 
     update_modifiers_state(event);
 
+    // The peer already has this key down.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let mut held = false;
     match event.event_type {
         EventType::KeyPress(key) => {
-            TO_RELEASE.lock().unwrap().insert(key, event.clone());
+            let _before = TO_RELEASE.lock().unwrap().insert(key, event.clone());
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                held = _before.is_some();
+                if qrd_repeats_command(key, event.time, (_session, keyboard_mode), &mut held) {
+                    return Vec::new();
+                }
+            }
         }
         EventType::KeyRelease(key) => {
             TO_RELEASE.lock().unwrap().remove(&key);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if qrd_releases_command(key, event.time) {
+                return Vec::new();
+            }
         }
         _ => {}
     }
@@ -1034,7 +1171,17 @@ pub fn event_to_key_events(
         _ => {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
-                legacy_keyboard_mode(event, key_event)
+                legacy_keyboard_mode(event, key_event, |key, command| {
+                    let c = QrdCommandKey {
+                        peer_down: held,
+                        last: event.time,
+                        released: false,
+                        other_key: false,
+                        place: (_session, keyboard_mode),
+                    };
+                    QRD_COMMAND_KEYS.lock().unwrap().insert(key, c);
+                    qrd_send_command(command);
+                })
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]
             {
@@ -1083,7 +1230,28 @@ pub fn get_peer_platform() -> String {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn legacy_keyboard_mode(event: &Event, mut key_event: KeyEvent) -> Vec<KeyEvent> {
+fn qrd_send_command(command: ControlKey) {
+    #[cfg(test)]
+    if qrd_command_tests::sent(command) {
+        return;
+    }
+    match command {
+        ControlKey::CtrlAltDel => client::ctrl_alt_del(),
+        _ => client::lock_screen(),
+    }
+}
+
+/// `command`: pressing this key completes that command.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn legacy_keyboard_mode(
+    event: &Event,
+    mut key_event: KeyEvent,
+    send_command: impl FnOnce(Key, ControlKey),
+) -> Vec<KeyEvent> {
+    // Tests say what is held; the keyboard of this computer is none of their business.
+    #[cfg(test)]
+    use qrd_command_tests::get_key_state;
+
     let mut events = Vec::new();
     // legacy mode(0): Generate characters locally, look for keycode on other side.
     let (mut key, down_or_up) = match event.event_type {
@@ -1093,6 +1261,7 @@ pub fn legacy_keyboard_mode(event: &Event, mut key_event: KeyEvent) -> Vec<KeyEv
             return events;
         }
     };
+    let physical = key;
 
     let peer = get_peer_platform();
     let is_win = peer == "Windows";
@@ -1166,8 +1335,8 @@ pub fn legacy_keyboard_mode(event: &Event, mut key_event: KeyEvent) -> Vec<KeyEv
         Key::Tab => Some(ControlKey::Tab),
         Key::UpArrow => Some(ControlKey::UpArrow),
         Key::Delete => {
-            if is_win && ctrl && alt {
-                client::ctrl_alt_del();
+            if is_win && ctrl && alt && down_or_up {
+                send_command(physical, ControlKey::CtrlAltDel);
                 return events;
             }
             Some(ControlKey::Delete)
@@ -1291,13 +1460,13 @@ pub fn legacy_keyboard_mode(event: &Event, mut key_event: KeyEvent) -> Vec<KeyEv
             }
         }
         if chr != '\0' {
-            if chr == 'l' && is_win && command {
-                client::lock_screen();
+            if chr == 'l' && is_win && command && down_or_up {
+                send_command(physical, ControlKey::LockScreen);
                 return events;
             }
             key_event.set_chr(chr as _);
         } else {
-            log::error!("Unknown key {:?}", &event);
+            log::error!("Unknown key {:?}", event.event_type);
             return events;
         }
     }
@@ -1705,5 +1874,261 @@ pub mod input_source {
                 CONFIG_INPUT_SOURCE_2_TIP.to_string(),
             ),
         ]
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod qrd_command_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// How long after the event before it an event comes, unless a test says otherwise.
+    const STEP: u64 = 50;
+
+    fn after(ms: u64) {
+        NOW.with(|n| n.set(n.get() + Duration::from_millis(ms)));
+    }
+
+    thread_local! {
+        static HELD: RefCell<Vec<enigo::Key>> = Default::default();
+        static SENT: RefCell<Vec<ControlKey>> = Default::default();
+        static NOW: Cell<SystemTime> = Cell::new(SystemTime::now());
+    }
+
+    pub(super) fn get_key_state(key: enigo::Key) -> bool {
+        HELD.with(|h| h.borrow().contains(&key))
+    }
+
+    /// Counted instead of sent: true.
+    pub(super) fn sent(command: ControlKey) -> bool {
+        SENT.with(|s| s.borrow_mut().push(command));
+        true
+    }
+
+    /// A combination: the modifiers held, the key that completes it, the command.
+    type Case = (&'static [enigo::Key], Key, ControlKey);
+    #[cfg(not(windows))]
+    const LOCK: Case = (&[enigo::Key::Meta], Key::KeyL, ControlKey::LockScreen);
+    const CAD: Case = (
+        &[enigo::Key::Control, enigo::Key::Alt],
+        Key::Delete,
+        ControlKey::CtrlAltDel,
+    );
+    // Windows asks the system for the Windows key itself.
+    #[cfg(windows)]
+    const CASES: &[Case] = &[CAD];
+    #[cfg(not(windows))]
+    const CASES: &[Case] = &[CAD, LOCK];
+
+    const HERE: (usize, KeyboardMode) = (1, KeyboardMode::Legacy);
+
+    /// What is held is known for the whole process, so one test at a time.
+    fn each(test: impl Fn(&dyn Fn(bool), Key, ControlKey)) {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        for (modifiers, key, command) in CASES {
+            take_remote_keys();
+            QRD_COMMAND_KEYS.lock().unwrap().clear();
+            let hold =
+                |on| HELD.with(|h| *h.borrow_mut() = if on { modifiers.to_vec() } else { vec![] });
+            hold(true);
+            test(&hold, *key, *command);
+            hold(false);
+        }
+    }
+
+    /// Returns the ordinary keys sent, as whether they go down.
+    fn key_in(place: (usize, KeyboardMode), key: Key, down: bool) -> Vec<bool> {
+        after(STEP);
+        key_now(place, key, down)
+    }
+
+    fn key_now(place: (usize, KeyboardMode), key: Key, down: bool) -> Vec<bool> {
+        let event = Event {
+            time: NOW.with(|n| n.get()),
+            unicode: None,
+            platform_code: 0,
+            position_code: 0,
+            event_type: if down {
+                EventType::KeyPress(key)
+            } else {
+                EventType::KeyRelease(key)
+            },
+            usb_hid: 0,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            extra_data: 0,
+        };
+        event_to_key_events("windows".to_owned(), &event, place.1, Some(0), place.0)
+            .iter()
+            .map(|e| e.down)
+            .collect()
+    }
+
+    fn key(key: Key, down: bool) -> Vec<bool> {
+        key_in(HERE, key, down)
+    }
+
+    fn commands() -> Vec<ControlKey> {
+        SENT.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+
+    #[test]
+    fn qrd_a_combination_is_one_command_for_each_hold() {
+        each(|_, k, command| {
+            for _ in 0..2 {
+                // The first one and what the system repeats.
+                for _ in 0..4 {
+                    assert!(key(k, true).is_empty(), "{command:?}");
+                }
+                assert!(key(k, false).is_empty(), "{command:?}");
+                assert_eq!(commands(), vec![command]);
+            }
+        });
+    }
+
+    /// The modifier may go up first; the key must not turn into an ordinary one then.
+    #[test]
+    fn qrd_the_key_of_a_command_stays_swallowed_without_the_modifiers() {
+        each(|hold, k, command| {
+            key(k, true);
+            hold(false);
+            assert!(key(k, true).is_empty(), "{command:?}");
+            assert!(key(k, false).is_empty(), "{command:?}");
+            assert_eq!(commands(), vec![command]);
+            // An ordinary key again.
+            assert_eq!([key(k, true), key(k, false)], [vec![true], vec![false]]);
+            assert!(commands().is_empty());
+        });
+    }
+
+    /// The window loses the focus: `release_remote_keys_for_events` makes up the release.
+    #[test]
+    fn qrd_losing_the_focus_sends_no_command() {
+        each(|_, k, command| {
+            key(k, true);
+            assert_eq!(commands(), vec![command]);
+            let made_up: Vec<_> = take_remote_keys().into_keys().collect();
+            assert_eq!(made_up, vec![k]);
+            assert!(key(k, false).is_empty());
+            // The real one, if it still comes.
+            key(k, false);
+            assert!(commands().is_empty(), "{command:?}");
+            key(k, true);
+            assert_eq!(commands(), vec![command]);
+        });
+    }
+
+    /// The key was down before the modifiers: the peer has it down and must hear that it went up.
+    #[test]
+    fn qrd_a_key_the_peer_has_down_goes_up_there() {
+        each(|hold, k, command| {
+            hold(false);
+            assert_eq!(key(k, true), vec![true]);
+            hold(true);
+            assert!(key(k, true).is_empty());
+            assert!(key(k, true).is_empty());
+            assert_eq!(commands(), vec![command]);
+            assert_eq!(key(k, false), vec![false], "{command:?}");
+
+            // Let go of before anything was repeated.
+            hold(false);
+            key(k, true);
+            hold(true);
+            assert_eq!(key(k, false), vec![false], "{command:?}");
+            assert!(commands().is_empty(), "{command:?}");
+        });
+    }
+
+    /// The release clears it in every keyboard mode, or the next press would be lost.
+    #[test]
+    fn qrd_a_change_of_the_keyboard_mode_does_not_lose_a_command() {
+        each(|_, k, command| {
+            key(k, true);
+            assert!(key_in((1, KeyboardMode::Map), k, false).is_empty());
+            key(k, true);
+            assert_eq!(commands(), vec![command; 2]);
+        });
+    }
+
+    /// The release never came. Later the key is pressed again, however much later that is.
+    #[test]
+    fn qrd_a_lost_release_does_not_cost_a_later_press() {
+        for later in [4_000, 600_000] {
+            each(|hold, k, command| {
+                // An ordinary key.
+                key(k, true);
+                hold(false);
+                after(later);
+                assert_eq!(key(k, true), vec![true], "{command:?}");
+                assert_eq!(key(k, false), vec![false], "{command:?}");
+                assert_eq!(commands(), vec![command]);
+                // The combination again.
+                hold(true);
+                key(k, true);
+                after(later);
+                assert!(key(k, true).is_empty());
+                assert!(key(k, false).is_empty());
+                assert_eq!(commands(), vec![command; 2]);
+            });
+        }
+    }
+
+    /// Something else was typed since, so the system does not repeat the key any more.
+    #[test]
+    fn qrd_a_lost_release_does_not_cost_a_press_after_another_key() {
+        each(|hold, k, command| {
+            key(k, true);
+            hold(false);
+            assert_eq!(key(Key::KeyA, true), vec![true]);
+            assert_eq!(key(Key::KeyA, false), vec![false]);
+            assert_eq!(key(k, true), vec![true], "{command:?}");
+            assert_eq!(key(k, false), vec![false], "{command:?}");
+            assert_eq!(commands(), vec![command]);
+        });
+    }
+
+    /// In another session or keyboard mode a plain key is typed at once. With the modifiers still held it
+    /// may be the same hold: no second command, and no such key for a mode that would pass it on.
+    ///
+    /// 换了会话或键盘模式：不带修饰键的按下立即照常发出；修饰键还按着时可能是同一次按住，不再发命令。
+    #[test]
+    fn qrd_a_lost_release_does_not_cost_a_press_elsewhere() {
+        for there in [
+            (2, KeyboardMode::Legacy),
+            (1, KeyboardMode::Map),
+            (2, KeyboardMode::Map),
+        ] {
+            each(|hold, k, command| {
+                key(k, true);
+                assert!(key_in(there, k, true).is_empty());
+                hold(false);
+                // Nothing is known of the position here, so Map mode has nothing to send.
+                let typed = key_in(there, k, true);
+                assert!(typed == vec![true] || there.1 == KeyboardMode::Map);
+                assert!(!QRD_COMMAND_KEYS.lock().unwrap().contains_key(&k));
+                key_in(there, k, false);
+                assert_eq!(commands(), vec![command], "{there:?}");
+            });
+        }
+    }
+
+    /// The slowest a system can be set to, and the way of X11: a release and a press for each repeat.
+    #[test]
+    fn qrd_a_repeat_is_no_second_command() {
+        each(|_, k, command| {
+            key(k, true);
+            for _ in 0..4 {
+                after(2_000);
+                assert!(key(k, true).is_empty());
+            }
+            for _ in 0..4 {
+                assert!(key(k, false).is_empty());
+                assert!(key_now(HERE, k, true).is_empty());
+            }
+            assert!(key(k, false).is_empty());
+            assert_eq!(commands(), vec![command]);
+            key(k, true);
+            assert_eq!(commands(), vec![command]);
+        });
     }
 }

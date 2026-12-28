@@ -10,7 +10,12 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter_hbb/common/qrd/qrd_diagpack.dart';
+import 'package:flutter_hbb/common/qrd/qrd_write_failed.dart';
+import 'package:flutter_hbb/common/qrd_connect_again.dart';
+import 'package:flutter_hbb/common/widgets/qrd_connect_failed.dart';
 import 'package:flutter_hbb/common/widgets/qrd_features.dart';
+import 'package:flutter_hbb/common/widgets/qrd_picture_hint.dart';
 import 'package:flutter_hbb/common/qrd_last_path.dart';
 import 'package:flutter_hbb/common/qrd_quality.dart';
 import 'package:flutter_hbb/common/widgets/qrd_multi_display.dart';
@@ -29,9 +34,6 @@ import 'package:flutter_hbb/models/user_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
-import 'package:flutter_hbb/plugin/event.dart';
-import 'package:flutter_hbb/plugin/manager.dart';
-import 'package:flutter_hbb/plugin/widgets/desc_ui.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:tuple/tuple.dart';
@@ -62,6 +64,10 @@ final _constSessionId = Uuid().v4obj();
 const _restartReconnectSilentDelaySecs = 5;
 // After a login-window to desktop hand-over (doc 52) the host is back in seconds.
 const _switchReconnectDelaySecs = 2;
+
+/// A device that this computer has woken: how often and how long to try.
+const kQrdStartingEvery = Duration(seconds: 5);
+const kQrdStartingFor = Duration(seconds: 60);
 
 class CachedPeerData {
   Map<String, dynamic> updatePrivacyMode = {};
@@ -126,13 +132,22 @@ class FfiModel with ChangeNotifier {
   /// remote page, called for Ctrl+Shift+M (macOS: Cmd+Shift+M).
   VoidCallback? qrdOnToggleToolbar;
   // legacy 1.6.0: this session is "become a second screen" (qrd_features.dart).
-  bool qrdSecondScreen = false;
+  bool _qrdSecondScreen = false;
+  bool get qrdSecondScreen => _qrdSecondScreen;
+  set qrdSecondScreen(bool v) {
+    if (_qrdSecondScreen == v) return;
+    _qrdSecondScreen = v;
+    notifyListeners();
+  }
 
   /// Doc 44: see [CachedPeerData.encryption].
   final qrdEncryption = ''.obs;
 
-  /// Input blocked in this window only (second screen without "allow input",
-  /// or the device card's "Watch"). Not the persisted view-only toggle.
+  /// Doc 70 §5: one of the `kQrdPicture*` values.
+  final qrdPicture = kQrdPictureLive.obs;
+
+  /// Input blocked in this window only: a second screen without "allow input". Not the
+  /// persisted view-only toggle, nor the toolbar's choice for the session (qrd_view_only.dart).
   bool qrdLocalViewOnly = false;
   Timer? qrdSecondScreenTimer;
   PeerInfo _pi = PeerInfo();
@@ -151,6 +166,9 @@ class FfiModel with ChangeNotifier {
   Timer? _restartReconnectDelayTimer;
   // Doc 54: the FileVault probe ran in this session.
   bool _qrdFvProbed = false;
+
+  /// The disk unlock dialog (doc 54) is open.
+  bool _qrdFvUnlocking = false;
   var _reconnects = 1;
   DateTime? _offlineReconnectStartTime;
   bool _viewOnly = false;
@@ -362,7 +380,13 @@ class FfiModel with ChangeNotifier {
   }
 
   // todo: why called by two position
+  /// Set for a session without a page: it takes the events itself. Those that
+  /// this class handles would change the page of the same device.
+  StreamEventHandler? qrdEvents;
+
   StreamEventHandler startEventListener(SessionID sessionId, String peerId) {
+    final own = qrdEvents;
+    if (own != null) return own;
     return (evt) async {
       var name = evt['name'];
       if (name == 'msgbox') {
@@ -386,6 +410,14 @@ class FfiModel with ChangeNotifier {
         parent.target?.qualityMonitorModel.reset();
       } else if (name == 'qrd_encryption') {
         qrdEncryption.value = cachedPeerData.encryption = evt['v'] ?? '';
+      } else if (name == 'qrd-closed-by-user') {
+        // "Disconnect and ask for a lock": the session is over in all its windows.
+        closeConnection(id: peerId);
+      } else if (name == 'qrd_picture') {
+        qrdPicture.value = evt['state'] ?? kQrdPictureLive;
+      } else if (name == 'qrd_os_password_result') {
+        final dm = parent.target?.dialogManager;
+        if (dm != null) handleQrdOsPasswordResult(sessionId, dm, evt);
       } else if (name == 'qrd_agent') {
         // Doc 38 B: an AI assistant asks for or operates this session.
         final wasAsking = qrdAgentAsking;
@@ -440,10 +472,16 @@ class FfiModel with ChangeNotifier {
         }
       } else if (name == 'job_error') {
         parent.target?.fileModel.handleJobError(evt);
+        if (QrdWriteFailed.matches('${evt['err']}')) {
+          // The other files of the transfer are there.
+          parent.target?.fileModel.refreshAll();
+        }
       } else if (name == 'override_file_confirm') {
         parent.target?.fileModel.postOverrideFileConfirm(evt);
       } else if (name == 'load_last_job') {
         parent.target?.fileModel.jobController.loadLastJob(evt);
+      } else if (name == 'qrd_files_skipped') {
+        parent.target?.fileModel.jobController.qrdFilesSkipped(evt);
       } else if (name == 'update_folder_files') {
         parent.target?.fileModel.jobController.updateFolderFiles(evt);
       } else if (name == 'add_connection') {
@@ -454,6 +492,8 @@ class FfiModel with ChangeNotifier {
         parent.target?.serverModel.onQrdInputActivity(evt);
       } else if (name == 'qrd_cm_show') {
         parent.target?.serverModel.onQrdCmShow(evt);
+      } else if (name == 'qrd_power_notice') {
+        parent.target?.serverModel.onQrdPowerNotice('${evt['notice'] ?? ''}');
       } else if (name == 'update_quality_status') {
         parent.target?.qualityMonitorModel.updateQualityStatus(evt);
       } else if (name == 'update_block_input_state') {
@@ -491,15 +531,6 @@ class FfiModel with ChangeNotifier {
         parent.target?.serverModel.updateVoiceCallState(evt);
       } else if (name == 'fingerprint') {
         FingerprintState.find(peerId).value = evt['fingerprint'] ?? '';
-      } else if (name == 'plugin_manager') {
-        pluginManager.handleEvent(evt);
-      } else if (name == 'plugin_event') {
-        handlePluginEvent(evt,
-            (Map<String, dynamic> e) => handleMsgBox(e, sessionId, peerId));
-      } else if (name == 'plugin_reload') {
-        handleReloading(evt);
-      } else if (name == 'plugin_option') {
-        handleOption(evt);
       } else if (name == "sync_peer_hash_password_to_personal_ab") {
         if (desktopType == DesktopType.main || isWeb || isMobile) {
           final id = evt['id'];
@@ -570,12 +601,38 @@ class FfiModel with ChangeNotifier {
         close();
         Future.delayed(Duration.zero, () async {
           final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-          String? outputFile = await FilePicker.platform.saveFile(
-            dialogTitle: '${translate('Save as')}...',
-            fileName: 'screenshot_$ts.png',
-            allowedExtensions: ['png'],
-            type: FileType.custom,
-          );
+          final name = 'screenshot_$ts.png';
+          final String? outputFile;
+          try {
+            outputFile = await FilePicker.platform.saveFile(
+              dialogTitle: '${translate('Save as')}...',
+              fileName: name,
+              allowedExtensions: ['png'],
+              type: FileType.custom,
+            );
+          } catch (e) {
+            // Linux without zenity, kdialog and qarma.
+            debugPrint('no save dialog: $e');
+            final answer = await qrdSaveWithoutDialog(
+                qrdFoldersWithoutDialog(),
+                name,
+                (path) => bind.sessionHandleScreenshot(
+                    sessionId: sessionId, action: '3:$path'));
+            final saved = answer.startsWith('OK:');
+            if (!saved) {
+              bind.sessionHandleScreenshot(sessionId: sessionId, action: '2');
+            }
+            msgBox(
+                sessionId,
+                saved ? msgBoxType : 'custom-nook-nocancel-hasclose-error',
+                msgBoxTitle,
+                saved
+                    ? '${translate('qrd_screenshot_saved_to')}\n${answer.substring(3)}'
+                    : answer.replaceFirst('ERR:', ''),
+                '',
+                dialogManager);
+            return;
+          }
           if (outputFile == null) {
             bind.sessionHandleScreenshot(sessionId: sessionId, action: '2');
           } else {
@@ -802,7 +859,9 @@ class FfiModel with ChangeNotifier {
     final k = evt['k'];
     final v = evt['v'];
     if (k == kOptionToggleViewOnly) {
-      setViewOnly(peer, v as bool);
+      // A second screen without "allow input" stays so, whatever the session's other windows do.
+      // 没有允许输入的第二屏保持不发输入，不随本会话其他窗口改变。
+      setViewOnly(peer, (v as bool) || qrdLocalViewOnly);
     } else if (k == 'keyboard_mode') {
       parent.target?.inputModel.updateKeyboardMode();
     } else if (k == 'input_source') {
@@ -960,6 +1019,15 @@ class FfiModel with ChangeNotifier {
     final title = evt['title'];
     final text = evt['text'];
     final link = evt['link'];
+    // Only here several connections share one window's dialogs.
+    if (_qrdIsTunnel &&
+        dialogManager.qrdHold(() => handleMsgBox(evt, sessionId, peerId),
+            tag: qrdIsQuestion(type)
+                ? qrdMsgBoxTag(sessionId, type, title, text, link)
+                : null)) {
+      return;
+    }
+    qrdBeforeMsgBox?.call();
 
     // Disable relative mouse mode on any error-type message to ensure cursor is released.
     // This includes connection errors, session-ending messages, elevation errors, etc.
@@ -1035,6 +1103,9 @@ class FfiModel with ChangeNotifier {
       showWaitUacDialog(sessionId, dialogManager, type);
     } else if (type == 'elevation-error') {
       showElevationError(sessionId, type, title, text, dialogManager);
+    } else if ((type == 'relay-hint' || type == 'relay-hint2') &&
+        (_qrdFvUnlocking || _qrdFailShown != null)) {
+      // An attempt that was under way failed, see [qrdFailRoute].
     } else if (type == 'relay-hint' || type == 'relay-hint2') {
       showRelayHintDialog(sessionId, type, title, text, dialogManager, peerId);
     } else if (text == kMsgboxTextWaitingForImage) {
@@ -1052,14 +1123,23 @@ class FfiModel with ChangeNotifier {
       // QRDesk doc 54: an offline FileVault Mac may wait at its pre-boot
       // screen; look whether we can unlock it.
       if (isDesktop && type == 'error' && _qrdFvOfflineText(text)) {
-        _qrdFvProbe(sessionId, peerId, dialogManager);
+        _qrdFvProbe(sessionId, peerId, dialogManager,
+            qrdConnectFailOf(text) ?? QrdConnectFail.offline);
       }
     }
   }
 
+  bool get _qrdIsTunnel =>
+      parent.target?.connType == ConnType.portForward ||
+      parent.target?.connType == ConnType.rdp;
+
+  /// Called before a message box of this session opens. For a page whose boxes
+  /// only show in its own tab, to bring that tab up.
+  VoidCallback? qrdBeforeMsgBox;
+
   bool _qrdFvOfflineText(String text) {
     final t = text.toLowerCase();
-    return text == 'Remote desktop is offline' ||
+    return qrdDeviceAway(text) ||
         t.contains('timeout') ||
         t.contains('timed out');
   }
@@ -1069,8 +1149,8 @@ class FfiModel with ChangeNotifier {
   /// reported LAN address with its reported host key). Doc 54 §5.6: only for
   /// a connection the user opened, at most once per session, and only with
   /// the "unlock FileVault Macs" setting on, so nothing probes in the background.
-  void _qrdFvProbe(
-      SessionID sessionId, String peerId, OverlayDialogManager dialogManager) {
+  void _qrdFvProbe(SessionID sessionId, String peerId,
+      OverlayDialogManager dialogManager, QrdConnectFail fail) {
     if (_qrdFvProbed) return;
     _qrdFvProbed = true;
     if (!mainGetLocalBoolOptionSync(kOptionQrdFvAuto)) return;
@@ -1093,10 +1173,25 @@ class FfiModel with ChangeNotifier {
       if (state == 'locked') {
         // Stop the automatic retries while the user types the password.
         _timer?.cancel();
+        _qrdStartingUntil = null;
+        _qrdOnce = false;
         dialogManager.dismissAll();
+        _qrdFvUnlocking = true;
+        var online = false;
         showQrdFvUnlockDialog(
             peerId, st['addr'] ?? '', st['user'] ?? '', dialogManager, () {
+          online = true;
           reconnect(dialogManager, sessionId, false);
+        }).whenComplete(() {
+          _qrdFvUnlocking = false;
+          if (qrdUnlockGivenUp(
+              online: online,
+              closed: parent.target?.closed != false,
+              tunnel: parent.target?.connType == ConnType.portForward,
+              connState: bind.sessionGetCommonSync(
+                  sessionId: sessionId, key: 'qrd-conn-state', param: ''))) {
+            _qrdShowConnectFailed(dialogManager, sessionId, fail);
+          }
         });
       } else if (state == 'key_mismatch') {
         bind.mainSetCommon(key: 'qrd-fv-clear', value: peerId);
@@ -1125,7 +1220,8 @@ class FfiModel with ChangeNotifier {
     _restartReconnectDelayTimer = null;
   }
 
-  /// Auto-retry check for "Remote desktop is offline" error.
+  /// Auto-retry check for the errors that say the device is away or the server
+  /// cannot be reached.
   /// returns true to auto-retry, false otherwise.
   bool shouldAutoRetryOnOffline(
     String type,
@@ -1134,7 +1230,7 @@ class FfiModel with ChangeNotifier {
   ) {
     if (type == 'error' &&
         title == 'Connection Error' &&
-        text == 'Remote desktop is offline' &&
+        qrdMayPass(text) &&
         _pi.isSet.isTrue) {
       // Auto retry for ~30s (server's peer offline threshold) when controlled peer's account changes
       // (e.g., signout, switch user, login into OS) causes temporary offline via websocket/tcp connection.
@@ -1194,20 +1290,144 @@ class FfiModel with ChangeNotifier {
       {bool? hasCancel}) async {
     // The delayed "waiting for image" box must not open on top of this one.
     waitForImageShowTimer?.cancel();
+    // A port forward keeps listening after a failed connection, and the next
+    // local connection tries again; a timer here would only hide the error.
+    if (parent.target?.connType == ConnType.portForward) hasRetry = false;
+    final failed = type == 'error' && title == 'Connection Error';
+    final fail = failed &&
+            !isWeb &&
+            parent.target != null &&
+            parent.target?.connType != ConnType.portForward
+        ? qrdConnectFailOf(text)
+        : null;
+    final route = failed
+        ? qrdFailRoute(fail,
+            unlocking: _qrdFvUnlocking,
+            shown: _qrdFailShown != null,
+            starting: _qrdStillStarting,
+            retry: hasRetry,
+            once: _qrdOnce)
+        : QrdFailRoute.box;
+    switch (route) {
+      case QrdFailRoute.none:
+        return;
+      case QrdFailRoute.starting:
+        _qrdTryAgainSoon(dialogManager, sessionId, fail!);
+        return;
+      case QrdFailRoute.dialog:
+        _qrdShowConnectFailed(dialogManager, sessionId, fail!);
+        return;
+      case QrdFailRoute.box:
+        break;
+    }
+    if (failed) {
+      _qrdStartingUntil = null;
+      _qrdOnce = false;
+    }
     msgBox(sessionId, type, title, text, link, dialogManager,
         hasCancel: hasCancel,
         reconnect: hasRetry ? qrdReconnectByUser : null,
         reconnectTimeout: hasRetry ? _reconnects : null);
+    qrdReconnectLater(
+        hasRetry, () => reconnect(dialogManager, sessionId, false));
+  }
+
+  /// Runs [connect] after a while, and each time after a longer one, until it
+  /// has worked; not [again]: no more by itself.
+  void qrdReconnectLater(bool again, VoidCallback connect) {
     _timer?.cancel();
-    if (hasRetry) {
-      _timer = Timer(Duration(seconds: _reconnects), () {
-        reconnect(dialogManager, sessionId, false);
-      });
+    if (again) {
+      _timer = Timer(Duration(seconds: _reconnects), connect);
       _reconnects *= 2;
     } else {
       _reconnects = 1;
       _offlineReconnectStartTime = null;
     }
+  }
+
+  /// What [handlePeerInfo] does that a session with [qrdEvents] needs.
+  void qrdPeerInfoOnly(Map<String, dynamic> evt) {
+    _timer?.cancel();
+    _reconnects = 1;
+    _offlineReconnectStartTime = null;
+    _pi.version = evt['version'] ?? '';
+    _pi.platform = evt['platform'] ?? '';
+    _pi.isSet.value = true;
+  }
+
+  /// Doc 70 §3.4: until when we try to connect to a device that this computer
+  /// has woken; null when we do not.
+  DateTime? _qrdStartingUntil;
+
+  /// Whether there is time for another attempt.
+  bool get _qrdStillStarting {
+    final until = _qrdStartingUntil;
+    return until != null &&
+        DateTime.now().add(kQrdStartingEvery).isBefore(until);
+  }
+
+  /// The attempt under way is the only one: the server saw the device come up.
+  bool _qrdOnce = false;
+
+  /// The dialog of [_qrdShowConnectFailed] while it is open.
+  Object? _qrdFailShown;
+
+  void _qrdShowConnectFailed(OverlayDialogManager dialogManager,
+      SessionID sessionId, QrdConnectFail fail) {
+    _qrdStartingUntil = null;
+    _qrdOnce = false;
+    _reconnects = 1;
+    _offlineReconnectStartTime = null;
+    _timer?.cancel();
+    dialogManager.dismissAll();
+    final shown = _qrdFailShown = Object();
+    showQrdConnectFailed(
+      fail: fail,
+      id: parent.target!.id,
+      dialogManager: dialogManager,
+      onRetry: () => qrdReconnectByUser(dialogManager, sessionId, false),
+      onClose: () {
+        dialogManager.dismissAll();
+        closeConnection();
+      },
+      // Once; if it fails the dialog is back.
+      onOnline: () {
+        if (parent.target?.closed == true || _qrdFvUnlocking) return;
+        _qrdOnce = true;
+        qrdReconnectByUser(dialogManager, sessionId, false);
+      },
+      onSentHere: () {
+        if (parent.target?.closed == true || _qrdFvUnlocking) return;
+        _qrdStartingUntil = DateTime.now().add(kQrdStartingFor);
+        _qrdTryAgainSoon(dialogManager, sessionId, fail);
+      },
+    ).whenComplete(() {
+      // Another one may be open by now.
+      if (identical(_qrdFailShown, shown)) _qrdFailShown = null;
+    });
+  }
+
+  /// Nobody tells when a device that we woke ourselves is up, so try every few
+  /// seconds.
+  ///
+  /// 由本机直接唤醒的设备，上线时没有人通知，所以每隔几秒试连一次。
+  void _qrdTryAgainSoon(OverlayDialogManager dialogManager, SessionID sessionId,
+      QrdConnectFail fail) {
+    void waiting() {
+      dialogManager.dismissAll();
+      dialogManager.showLoading(translate('qrd_cf_starting'), onCancel: () {
+        // The attempt under way goes on, but its failure changes nothing.
+        _qrdShowConnectFailed(dialogManager, sessionId, fail);
+      });
+    }
+
+    waiting();
+    _timer?.cancel();
+    _timer = Timer(kQrdStartingEvery, () {
+      if (parent.target?.closed == true || _qrdStartingUntil == null) return;
+      qrdReconnectByUser(dialogManager, sessionId, false);
+      waiting();
+    });
   }
 
   void _cancelPendingMonitorRestore() {
@@ -1234,6 +1454,31 @@ class FfiModel with ChangeNotifier {
     reconnect(dialogManager, sessionId, forceRelay);
   }
 
+  /// "Connect" was used for a device whose tab is this one. Reconnects here if
+  /// the session is over; a session that lives, or is about to connect again by
+  /// itself, is left alone. [request] is what `newSession` sent.
+  ///
+  /// 对已有标签页的设备再点“连接”：会话已结束就在原处重连；还活着或即将自动重连的不动。
+  /// [request] 是 `newSession` 发来的内容。
+  void qrdConnectAgainHere(Map<String, dynamic> request) {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed) return;
+    final sessionId = ffi.sessionId;
+    final action = qrdConnectAgain(
+        connState: bind.sessionGetCommonSync(
+            sessionId: sessionId, key: 'qrd-conn-state', param: ''),
+        retryPending: (_timer?.isActive ?? false) ||
+            (_restartReconnectDelayTimer?.isActive ?? false),
+        unlocking: _qrdFvUnlocking);
+    if (action == QrdConnectAgain.raise) return;
+    bind.sessionGetCommonSync(
+        sessionId: sessionId,
+        key: 'qrd-conn-request',
+        param: jsonEncode(qrdLoginOfRequest(request)));
+    qrdReconnectByUser(
+        ffi.dialogManager, sessionId, request['forceRelay'] == true);
+  }
+
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
       bool forceRelay) {
     waitForImageShowTimer?.cancel();
@@ -1243,6 +1488,8 @@ class FfiModel with ChangeNotifier {
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
     dialogManager.dismissAll();
+    // Nothing connects before a local program does, so there is nothing to wait for.
+    if (parent.target?.connType == ConnType.portForward) return;
     dialogManager.showLoading(translate('Connecting...'),
         onCancel: closeConnection);
   }
@@ -1377,6 +1624,8 @@ class FfiModel with ChangeNotifier {
     // fallback retry would only cover the coming image with "Connecting...". A later
     // drop sends "restarting" again and arms a new one.
     if (!isCache) resetRestartReconnectState();
+    _qrdStartingUntil = null;
+    _qrdOnce = false;
 
     // Map clone is required here, otherwise "evt" may be changed by other threads through the reference.
     // Because this function is asynchronous, there's an "await" in this function.
@@ -1387,7 +1636,11 @@ class FfiModel with ChangeNotifier {
     // Recent peer is updated by handle_peer_info(ui_session_interface.rs) --> handle_peer_info(client.rs) --> save_config(client.rs)
     bind.mainLoadRecentPeers();
 
-    parent.target?.dialogManager.dismissAll();
+    if (_qrdIsTunnel) {
+      parent.target?.dialogManager.qrdDismissOthers();
+    } else {
+      parent.target?.dialogManager.dismissAll();
+    }
     _pi.version = evt['version'];
     // Note: Relative mouse mode is NOT auto-enabled on connect.
     // Users must manually enable it via toolbar or keyboard shortcut (Ctrl+Alt+Shift+M).
@@ -1499,14 +1752,10 @@ class FfiModel with ChangeNotifier {
       }
       parent.target?.elevationModel.onPeerInfo(_pi);
     }
-    // What the device card asked this connection for ("watch" / "restart").
+    // What the device card asked this connection for.
     final qrdIntent = !isCache && connType == ConnType.defaultConn
         ? await qrdTakeConnectIntent(peerId)
         : null;
-    if (qrdIntent == kQrdIntentWatch) {
-      qrdLocalViewOnly = true;
-      showToast(translate('qrd_watch_tip'));
-    }
     if (connType == ConnType.defaultConn) {
       setViewOnly(
           peerId,
@@ -3820,11 +4069,18 @@ class QualityMonitorModel with ChangeNotifier {
     } catch (_) {}
   }
 
+  /// Doc 70 §5: no picture is asked for, so its rate and size say nothing.
+  bool get _pictureStopped {
+    final v = parent.target?.ffiModel.qrdPicture.value;
+    return v == kQrdPicturePaused || v == kQrdPictureResuming;
+  }
+
   QrdQualitySample sample() {
     final pi = parent.target?.ffiModel.pi;
     final canvas = parent.target?.canvasModel;
     (int, int)? frame, display, view;
-    if (pi != null && pi.currentDisplay != kAllDisplayValue) {
+    final stopped = _pictureStopped;
+    if (!stopped && pi != null && pi.currentDisplay != kAllDisplayValue) {
       frame = _data.frameSize[pi.currentDisplay];
       final r = pi.getDisplayRect(pi.currentDisplay);
       if (r != null) display = (r.width.toInt(), r.height.toInt());
@@ -3839,7 +4095,7 @@ class QualityMonitorModel with ChangeNotifier {
       fpsHeld: _lowFpsSince != null &&
           now.difference(_lowFpsSince!) >= kQrdLowFpsHold,
       delayMs: int.tryParse(_data.delay ?? ''),
-      fps: qrdParseFps(_data.fps),
+      fps: stopped ? null : qrdParseFps(_data.fps),
       speedKBs: qrdParseSpeed(_data.speed),
       targetFps: _targetFps,
       frame: frame,
@@ -3996,7 +4252,9 @@ class QualityMonitorModel with ChangeNotifier {
           _heard = true;
         }
       }
-      if (evt.containsKey('fps') && (evt['fps'] as String).isNotEmpty) {
+      if (!_pictureStopped &&
+          evt.containsKey('fps') &&
+          (evt['fps'] as String).isNotEmpty) {
         final fps = jsonDecode(evt['fps']) as Map<String, dynamic>;
         final pi = parent.target?.ffiModel.pi;
         if (pi != null) {
@@ -4213,6 +4471,7 @@ class FFI {
     bool isRdp = false,
     bool isTerminal = false,
     String? switchUuid,
+    bool viewOnly = false,
     String? password,
     bool? isSharedPassword,
     String? connToken,
@@ -4220,6 +4479,7 @@ class FFI {
     int? tabWindowId,
     int? display,
     List<int>? displays,
+    bool qrdDrop = false,
   }) {
     closed = false;
     if (isMobile) mobileReset();
@@ -4265,7 +4525,15 @@ class FFI {
         password: password ?? '',
         isSharedPassword: isSharedPassword ?? false,
         connToken: connToken,
+        qrdDrop: qrdDrop,
       );
+      // Before the connection starts: the saved OS password and the clipboard go out as soon as
+      // the host has let us in.
+      // 必须在开始连接之前：对方一放行，保存的系统密码和剪贴板就会发出。
+      if (viewOnly) {
+        bind.sessionGetCommonSync(
+            sessionId: sessionId, key: 'qrd-start-watching', param: '');
+      }
     } else if (display != null) {
       if (displays == null) {
         debugPrint(

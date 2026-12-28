@@ -227,12 +227,21 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
     };
 
     std::thread::spawn(move || {
+        // Doc 74 A1: only a bundle signed like the running one loses its quarantine mark.
+        //
+        // 只有签名身份与正在运行的应用相同的应用包，才去掉隔离标记。
+        let requirement = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.ancestors().nth(3)?.to_string_lossy().into_owned()))
+            .and_then(|app| crate::qrd_update::designated_requirement(&app).ok())
+            .unwrap_or_default();
         match std::process::Command::new("osascript")
             .arg("-e")
             .arg(install_script_body)
             .arg(daemon_plist_body)
             .arg(agent_plist_body)
             .arg(&get_active_username())
+            .arg(requirement)
             .status()
         {
             Err(e) => {
@@ -399,6 +408,8 @@ pub fn uninstall_service(show_new_window: bool, sync: bool) -> bool {
                     uninstalled
                 );
                 if uninstalled {
+                    // The person has authorised it; the agent still runs until `launchctl remove`.
+                    crate::qrd_stop_service::run();
                     if !show_new_window {
                         let _ = crate::ipc::close_all_instances();
                         // leave ipc a little time
@@ -446,6 +457,53 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
     pt.y -= frame.origin.y;
     Some((pt.x as _, pt.y as _))
     */
+}
+
+/// Moves with every change of the general pasteboard. Cheap, and allowed on any thread.
+pub fn clipboard_change_count() -> i64 {
+    // SAFETY: `generalPasteboard` is a shared object that is never freed, `changeCount` returns
+    // an NSInteger, and the pool frees what the calls autorelease on this thread.
+    autoreleasepool(|| unsafe {
+        let board: id = msg_send![class!(NSPasteboard), generalPasteboard];
+        if board == nil {
+            return 0;
+        }
+        let count: isize = msg_send![board, changeCount];
+        count as i64
+    })
+}
+
+/// Empties the general pasteboard. Returns the change count after that.
+pub fn clipboard_clear() -> i64 {
+    // SAFETY: as in `clipboard_change_count`; `clearContents` returns an NSInteger, and a message
+    // to nil answers 0.
+    autoreleasepool(|| unsafe {
+        let board: id = msg_send![class!(NSPasteboard), generalPasteboard];
+        let count: isize = msg_send![board, clearContents];
+        count as i64
+    })
+}
+
+/// Waits until whoever changed the pasteboard has most likely finished. An app first clears it,
+/// which moves the change count, and then puts its data there, which does not: read in between,
+/// the copy would be missed for good. False: it is still empty.
+pub fn clipboard_settled() -> bool {
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(15);
+    // Cleared and left empty on purpose looks the same; that costs this much once.
+    for _ in 0..12 {
+        std::thread::sleep(PAUSE);
+        // SAFETY: as in `clipboard_change_count`; `types` is an NSArray or nil, and a message to
+        // nil answers 0.
+        let types: usize = autoreleasepool(|| unsafe {
+            let board: id = msg_send![class!(NSPasteboard), generalPasteboard];
+            let types: id = msg_send![board, types];
+            msg_send![types, count]
+        });
+        if types > 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Warp the mouse cursor to the specified screen position.
@@ -887,6 +945,7 @@ pub fn run_as_user(arg: Vec<&str>) -> ResultType<Option<std::process::Child>> {
     Ok(Some(task))
 }
 
+#[cfg(not(test))]
 pub fn lock_screen() {
     std::process::Command::new(
         "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
@@ -906,6 +965,7 @@ pub fn start_os_service() {
     {
         log::error!("login hand-over: cannot start the watcher: {e}");
     }
+    crate::qrd_stay_awake::start_in_service();
     // Silent auto-update — runs as root via LaunchDaemon, no osascript dialog needed
     crate::updater::start_auto_update_macos();
     // Doc 53: the session broker owns the network side of remote sessions.
@@ -1059,6 +1119,56 @@ fn start_desktop_agent_on_login() {
     }
 }
 
+/// Ends the desktop agent of `uid` and starts it again, from the program that is there now. An
+/// update that could not load it into `gui/` has loaded it into `user/`. False if that failed.
+///
+/// 结束 `uid` 的桌面 agent 并用磁盘上现在的程序重新启动。升级时登记不进 `gui/` 的会登记在 `user/`，
+/// 所以两处都试。失败返回 false。
+pub fn qrd_restart_desktop_agent(uid: u32) -> bool {
+    restart_agent(uid, |target| {
+        match std::process::Command::new("/bin/launchctl")
+            .args(["kickstart", "-k", target])
+            .output()
+        {
+            Ok(o) if o.status.success() => true,
+            Ok(o) => {
+                log::warn!("cannot restart {target}: {}", o.status);
+                false
+            }
+            Err(e) => {
+                log::warn!("cannot run launchctl: {e}");
+                false
+            }
+        }
+    })
+}
+
+fn restart_agent(uid: u32, mut kickstart: impl FnMut(&str) -> bool) -> bool {
+    ["gui", "user"].iter().any(|domain| {
+        let target = format!("{domain}/{uid}/{}", server_agent_label());
+        let ok = kickstart(&target);
+        if ok {
+            log::info!("restarted {target}, which is of an older version");
+        }
+        ok
+    })
+}
+
+#[test]
+fn qrd_an_agent_is_restarted_in_whichever_domain_it_is() {
+    let run = |works: &str| {
+        let mut tried = vec![];
+        let ok = restart_agent(501, |t| {
+            tried.push(t.split('/').next().unwrap_or_default().to_owned());
+            t.starts_with(works)
+        });
+        (ok, tried.join(" "))
+    };
+    assert_eq!(run("gui/501/"), (true, "gui".to_owned()));
+    assert_eq!(run("user/501/"), (true, "gui user".to_owned()));
+    assert_eq!(run("none"), (false, "gui user".to_owned()));
+}
+
 /// Retries until the agent runs, for at most `DESKTOP_AGENT_START_TIMEOUT`.
 ///
 /// 反复尝试直到该用户的 agent 运行起来，最多等 `DESKTOP_AGENT_START_TIMEOUT`。
@@ -1097,15 +1207,17 @@ fn bring_up_desktop_agent(uid: u32) {
 
 /// For the login-window `--server` (root, nobody logged in): on a SIGTERM
 /// because somebody logged in, hand the controllers over to the desktop side
-/// (see above) before exiting. A SIGTERM while nobody is logged in (shutdown,
-/// restart of the agent) exits at once. Must be called within a tokio runtime
+/// (see above) before exiting. On a SIGTERM while nobody is logged in (shutdown,
+/// restart of the agent) they are told of a restart. Any other `--server` only does the
+/// latter. Must be called within a tokio runtime
 /// that lives as long as the process.
 ///
 /// 只用于登录窗口里的 `--server`（root，还没有人登录）：一发现有人登录就通知控制端交接，
-/// 收到 SIGTERM 时再补发一次；没有人登录时的 SIGTERM（关机、重启 agent）直接退出。必须在
-/// 与进程同寿命的 tokio 运行时里调用。
+/// 收到 SIGTERM 时再补发一次；没有人登录时的 SIGTERM（关机、重启 agent）则通知“正在重启”。
+/// 其他的 `--server` 只做后一件事。必须在与进程同寿命的 tokio 运行时里调用。
 pub fn hand_over_at_login() {
     if !is_root() || console_uid().is_some() {
+        tell_sessions_on_sigterm();
         return;
     }
     // b64: tell the controllers as soon as a user is logging in. Waiting for
@@ -1117,6 +1229,10 @@ pub fn hand_over_at_login() {
         .name("qrd-login-notice".into())
         .spawn(|| loop {
             if let Some(uid) = console_uid() {
+                // A countdown to a restart ends with this process; its device hears of that now, for the
+                // same reason. The desktop side takes the next request.
+                // 重启倒计时随本进程结束，同样要现在就告诉发起的设备。之后的请求由桌面一侧受理。
+                crate::qrd_power::jobs::JOBS.leave();
                 let told = crate::server::notify_session_switch(LOGIN_HANDOVER_WAIT_SECS);
                 log::info!("login of uid {uid} began: {told} controller(s) handed over to the desktop side");
                 break;
@@ -1129,6 +1245,12 @@ pub fn hand_over_at_login() {
         Ok(mut term) => {
             hbb_common::tokio::spawn(async move {
                 term.recv().await;
+                // Nobody logs in: an update, or the computer goes down.
+                // 没有人登录：是升级，或电脑正在关机、重启。
+                if console_uid().is_none() {
+                    let limit = crate::server::QRD_RESTART_LIMIT;
+                    crate::server::qrd_end_sessions_for_restart(limit).await;
+                }
                 let _ = hbb_common::tokio::task::spawn_blocking(|| {
                     if let Some(uid) = console_uid() {
                         let told = crate::server::notify_session_switch(
@@ -1137,12 +1259,18 @@ pub fn hand_over_at_login() {
                         log::info!(
                             "SIGTERM at login of uid {uid}: {told} controller(s) handed over to the desktop side"
                         );
-                        if told > 0 {
-                            std::thread::sleep(LOGIN_HANDOVER_FLUSH);
+                        let jobs = &crate::qrd_power::jobs::JOBS;
+                        jobs.leave();
+                        let start = std::time::Instant::now();
+                        while (told > 0 || jobs.untold() > 0)
+                            && start.elapsed() < LOGIN_HANDOVER_FLUSH
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
                         }
                     } else {
                         log::info!("SIGTERM at the login window");
                     }
+                    crate::qrd_host_exits::leaving(crate::qrd_host_exits::Kind::Restarted);
                     crate::server::input_service::fix_key_down_timeout_at_exit();
                 })
                 .await;
@@ -1150,6 +1278,71 @@ pub fn hand_over_at_login() {
             });
         }
         Err(e) => log::error!("cannot handle SIGTERM: {e}"),
+    }
+}
+
+/// The desktop `--server`: launchd ends it with SIGTERM when an update removes or restarts its job, and
+/// when the user logs out. Its sessions are told first.
+///
+/// 桌面用户的 `--server`：升级时卸载或重启任务、用户注销，launchd 都用 SIGTERM 结束它。先通知各会话。
+fn tell_sessions_on_sigterm() {
+    let limit = crate::server::QRD_RESTART_LIMIT;
+    before_sigterm(limit * 2, move || {
+        crate::server::qrd_end_sessions_for_restart(limit)
+    });
+}
+
+/// Runs `work` on a SIGTERM, for at most `limit`, and then ends as the signal does without a handler:
+/// launchd starts the agent again only after an end that was no success, and the exit records tell a
+/// restart by the signal. In a thread and a runtime of its own, so that a stuck process still ends.
+///
+/// 收到 SIGTERM 时执行 `work`，最多 `limit`，然后仍像没有处理程序那样被该信号结束：launchd 只在非正常退出后
+/// 重新启动 agent，退出记录也靠这个信号识别重启。用单独的线程和运行时，进程其他部分卡住时也能结束。
+fn before_sigterm<F: std::future::Future>(
+    limit: std::time::Duration,
+    work: impl FnOnce() -> F + Send + 'static,
+) {
+    use hbb_common::tokio::{
+        runtime::Builder,
+        signal::unix::{signal, SignalKind},
+    };
+    let run = move || {
+        let runtime = match Builder::new_current_thread().enable_all().build() {
+            Ok(r) => r,
+            Err(e) => return log::error!("no runtime for SIGTERM: {e}"),
+        };
+        runtime.block_on(async {
+            let mut term = match signal(SignalKind::terminate()) {
+                Ok(t) => t,
+                Err(e) => return log::error!("cannot handle SIGTERM: {e}"),
+            };
+            term.recv().await;
+            let late = std::thread::Builder::new().spawn(move || {
+                std::thread::sleep(limit);
+                end_by_sigterm();
+            });
+            log::info!("SIGTERM");
+            if late.is_ok() {
+                work().await;
+            }
+            end_by_sigterm();
+        });
+    };
+    let thread = std::thread::Builder::new().name("qrd-sigterm".into());
+    if let Err(e) = thread.spawn(run) {
+        log::error!("no thread for SIGTERM: {e}");
+    }
+}
+
+fn end_by_sigterm() -> ! {
+    use hbb_common::libc;
+    // SAFETY: neither call takes a pointer. The default action of SIGTERM ends the process; should it
+    // be blocked in this thread, `_exit` does, with the status a shell gives for it.
+    // SAFETY：两个调用都不涉及指针。SIGTERM 的默认动作就是结束进程；万一本线程屏蔽了它，则由 `_exit` 结束。
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        libc::raise(libc::SIGTERM);
+        libc::_exit(128 + libc::SIGTERM)
     }
 }
 
@@ -1188,6 +1381,19 @@ pub fn quit_gui() {
     unsafe {
         let () = msg_send!(NSApp(), terminate: nil);
     };
+}
+
+/// Ends a process that has a Flutter window, from any thread; the system takes its windows away.
+///
+/// `_exit`, not `exit`, which is also how `terminate:` ends: it destroys what Flutter's display
+/// link thread still uses, and the process aborts there every now and then. See also
+/// `applicationWillTerminate` in `AppDelegate.swift`, and `exit_gui` for Linux.
+pub fn exit_gui(code: i32) -> ! {
+    log::logger().flush();
+    // SAFETY: only a number is passed and it does not return. No exit handler or destructor runs;
+    // the log was flushed above.
+    // SAFETY：只传一个数值，且不会返回。不执行任何退出处理和析构；日志已在上面写完。
+    unsafe { hbb_common::libc::_exit(code) }
 }
 
 #[inline]
@@ -1847,7 +2053,18 @@ stop_daemon() {{
     for _ in $(/usr/bin/seq 1 30); do
         if daemon_stopped; then
             sleep 2
-            daemon_stopped && return 0
+            if daemon_stopped; then
+                # A killed daemon leaves its socket behind, and daemon_ready would take a
+                # `service` that is only waiting to exit for a running one (doc 74 A1).
+                # 被结束的后台会留下套接字；不删掉的话，daemon_ready 会把加载失败、正在等待退出
+                # 的 `service` 当成已就绪。
+                service_dir="/tmp/{app_name}-service"
+                if [ -d "$service_dir" ] && [ ! -L "$service_dir" ] && \
+                   [ "$(/usr/bin/stat -f %u "$service_dir")" = "0" ]; then
+                    rm -f "$service_dir/ipc_service"
+                fi
+                return 0
+            fi
         fi
         sleep 1
     done
@@ -1969,6 +2186,7 @@ fi
 if [ ! -d "$staged_bundle/Contents/MacOS" ] || \
    [ ! -f "$staged_bundle/Contents/MacOS/{app_name}" ] || \
    [ ! -f "$staged_bundle/Contents/MacOS/service" ] || \
+   [ ! -f "$staged_bundle/Contents/Frameworks/liblibqrdesk.dylib" ] || \
    [ ! -f "$staged_bundle/Contents/Info.plist" ]; then
     echo "[root-update] staged bundle validation failed, aborting" >> {tmp_dir}/rustdesk_root_update.log
     rm -rf "$staged_bundle"
@@ -2445,6 +2663,38 @@ pub fn elevate(args: Vec<&str>, prompt: &str) -> ResultType<bool> {
     }
 }
 
+extern "C" {
+    fn fr_display_uuid(display: u32, out: *mut std::os::raw::c_char, cap: u32) -> i32;
+    fn fr_security_session() -> u32;
+    fn fr_power_source(percent: *mut i32) -> i32;
+}
+
+/// What the Mac runs on (1 mains, 2 battery or UPS, 0 unknown) and the charge in percent
+/// (-1 unknown).
+pub fn qrd_power_source() -> (i32, i32) {
+    let mut percent = -1;
+    // SAFETY: writes one i32 through a valid pointer.
+    let source = unsafe { fr_power_source(&mut percent) };
+    (source, percent)
+}
+
+/// What stays the same about a display when the system numbers it anew (doc 70 §2.3).
+pub fn qrd_display_uuid(display: u32) -> Option<String> {
+    let mut buf = [0u8; 64];
+    // SAFETY: at most `cap` bytes are written to `buf`, NUL included.
+    let ok = unsafe { fr_display_uuid(display, buf.as_mut_ptr() as *mut _, buf.len() as u32) };
+    let len = buf.iter().position(|b| *b == 0)?;
+    let id = std::str::from_utf8(&buf[..len]).ok()?;
+    (ok != 0 && !id.is_empty()).then(|| id.to_owned())
+}
+
+/// The login session of this process: display modes last as long as it does.
+pub fn qrd_security_session() -> Option<String> {
+    // SAFETY: no arguments, only asks for this process's own session.
+    let id = unsafe { fr_security_session() };
+    (id != 0).then(|| id.to_string())
+}
+
 pub struct WakeLock(Option<keepawake::AwakeHandle>);
 
 impl WakeLock {
@@ -2488,6 +2738,75 @@ fn get_bundle_id() -> Option<String> {
             .to_string_lossy()
             .to_string();
         Some(bundle_id_str)
+    }
+}
+
+#[cfg(test)]
+mod sigterm_tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::process::ExitStatusExt,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    const CHILD: &str = "QRD_TEST_SIGTERM";
+    const LIMIT: Duration = Duration::from_millis(600);
+
+    /// In a process of its own, which is this test again: what it did on the signal, and that it ended
+    /// by it, in time, although its work may never end.
+    #[test]
+    fn qrd_sigterm_tells_first_and_ends_all_the_same() {
+        if let Ok(work) = std::env::var(CHILD) {
+            before_sigterm(LIMIT, move || async move {
+                println!("told");
+                match &*work {
+                    "waits" => std::future::pending::<()>().await,
+                    "blocks" => std::thread::sleep(Duration::from_secs(60)),
+                    "panics" => panic!("as asked"),
+                    _ => {}
+                }
+            });
+            // Until the handler is there.
+            std::thread::sleep(Duration::from_millis(500));
+            println!("ready");
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        for (work, until_limit) in [
+            ("nothing", false),
+            ("waits", true),
+            ("blocks", true),
+            ("panics", true),
+        ] {
+            let name =
+                "platform::macos::sigterm_tests::qrd_sigterm_tells_first_and_ends_all_the_same";
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, work)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .map(|l| l.unwrap());
+            assert!(lines.any(|l| l.ends_with("ready")), "{work}");
+            let start = Instant::now();
+            // SAFETY: the child is ours and was not waited for, so the number is still its own.
+            unsafe { hbb_common::libc::kill(child.id() as _, hbb_common::libc::SIGTERM) };
+            let end = child.wait().unwrap();
+            let took = start.elapsed();
+            assert_eq!(
+                end.signal(),
+                Some(hbb_common::libc::SIGTERM),
+                "{work}: {end}"
+            );
+            assert_eq!(took >= LIMIT, until_limit, "{work}: {took:?}");
+            assert!(took < LIMIT * 3, "{work}: {took:?}");
+            assert!(lines.any(|l| l.ends_with("told")), "{work}");
+        }
     }
 }
 

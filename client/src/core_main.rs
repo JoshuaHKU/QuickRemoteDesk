@@ -3,6 +3,7 @@ use crate::client::translate;
 #[cfg(not(debug_assertions))]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::platform::breakdown_callback;
+use crate::qrd_status::{qrd_cli_exit, BAD_ARGUMENT, FAILED, NO_ACCESS, OK};
 #[cfg(not(debug_assertions))]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use hbb_common::platform::register_breakdown_handler;
@@ -35,6 +36,11 @@ pub fn core_main() -> Option<Vec<String>> {
         hbb_common::init_log(false, "mcp");
         crate::qrd_mcp::stdio::run();
     }
+    // Doc 72 §5: before the log, the configuration and the desktop session are touched.
+    if std::env::args().nth(1).as_deref() == Some("--status") {
+        crate::load_custom_client();
+        crate::qrd_status::run(&std::env::args().skip(2).collect::<Vec<_>>());
+    }
     if !crate::common::global_init() {
         return None;
     }
@@ -42,6 +48,11 @@ pub fn core_main() -> Option<Vec<String>> {
     #[cfg(windows)]
     if !crate::platform::windows::bootstrap() {
         // return None to terminate the process
+        return None;
+    }
+    // Before the log and the configuration are touched: this may run as root.
+    if std::env::args().nth(1).as_deref() == Some(crate::qrd_stop_service::ARG) {
+        crate::qrd_stop_service::run();
         return None;
     }
     let mut args = Vec::new();
@@ -196,9 +207,6 @@ pub fn core_main() -> Option<Vec<String>> {
         crate::platform::elevate_or_run_as_system(click_setup, _is_elevate, _is_run_as_system);
         return None;
     }
-    #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    init_plugins(&args);
     if args.is_empty() || crate::common::is_empty_uni_link(&args[0]) {
         #[cfg(target_os = "macos")]
         {
@@ -234,11 +242,17 @@ pub fn core_main() -> Option<Vec<String>> {
                     log::error!("Failed to uninstall: {}", err);
                 }
                 return None;
+            } else if args[0] == "--check-installed" {
+                if let Err(err) = platform::windows::check_installed() {
+                    log::error!("The files were not all installed: {err}");
+                }
+                return None;
             } else if args[0] == "--update" {
                 if config::is_disable_installation() {
                     return None;
                 }
 
+                let mut no_room = None;
                 let text = match crate::platform::prepare_custom_client_update() {
                     Err(e) => {
                         log::error!("Error preparing custom client update: {}", e);
@@ -249,17 +263,41 @@ pub fn core_main() -> Option<Vec<String>> {
                         Ok(_) => "Updated successfully!".to_string(),
                         Err(err) => {
                             log::error!("Failed with error: {err}");
-                            "qrd_update_failed".to_string()
+                            if err.to_string() == crate::qrd_update_job::STILL_RUNNING {
+                                "qrd_update_still_running".to_string()
+                            } else if let Some(n) =
+                                crate::qrd_update_job::NoRoom::parse(&err.to_string())
+                            {
+                                no_room = Some(n);
+                                "qrd_update_no_room".to_string()
+                            } else {
+                                "qrd_update_failed".to_string()
+                            }
                         }
                     },
                 };
-                Toast::new(Toast::POWERSHELL_APP_ID)
-                    .title(&config::APP_NAME.read().unwrap())
-                    .text1(&translate(text))
-                    .sound(Some(Sound::Default))
-                    .duration(Duration::Short)
-                    .show()
-                    .ok();
+                // With a limit too, so that this process ends whatever happens.
+                static TOAST: crate::qrd_update_job::Asker = crate::qrd_update_job::Asker::new();
+                let mut text = translate(text);
+                if let Some(n) = no_room {
+                    text = text
+                        .replace("{d}", &n.volume)
+                        .replace("{n}", &n.need_mb.to_string())
+                        .replace("{f}", &n.free_mb.to_string());
+                }
+                TOAST.ask(
+                    crate::qrd_update_job::ASK_LIMIT,
+                    "notification",
+                    move || {
+                        Toast::new(Toast::POWERSHELL_APP_ID)
+                            .title(&config::APP_NAME.read().unwrap())
+                            .text1(&text)
+                            .sound(Some(Sound::Default))
+                            .duration(Duration::Short)
+                            .show()
+                            .ok();
+                    },
+                );
                 return None;
             } else if args[0] == "--after-install" {
                 if let Err(err) = platform::run_after_install() {
@@ -278,6 +316,7 @@ pub fn core_main() -> Option<Vec<String>> {
                 let (printer_override, debug, path) = parse_silent_install_args(&args);
                 let options = platform::get_silent_install_options(printer_override);
                 let res = platform::install_me(options, path, true, debug);
+                let failed = res.is_err();
                 let text = match res {
                     Ok(_) => translate("Installation Successful!".to_string()),
                     Err(err) => {
@@ -292,18 +331,18 @@ pub fn core_main() -> Option<Vec<String>> {
                     .duration(Duration::Short)
                     .show()
                     .ok();
+                if failed {
+                    // For the script that runs it. (The package that unpacks this does not wait.)
+                    std::process::exit(FAILED);
+                }
                 return None;
             } else if args[0] == "--uninstall-cert" {
                 #[cfg(windows)]
                 hbb_common::allow_err!(crate::platform::windows::uninstall_cert());
                 return None;
             } else if args[0] == "--install-idd" {
-                #[cfg(windows)]
-                if crate::virtual_display_manager::is_virtual_display_supported() {
-                    hbb_common::allow_err!(
-                        crate::virtual_display_manager::rustdesk_idd::install_update_driver()
-                    );
-                }
+                // Its driver was never in our packages and its code is gone (doc 74 A7). Still
+                // taken, so that an old script does not open the main window instead.
                 return None;
             } else if args[0] == "--portable-service" {
                 crate::platform::elevate_or_run_as_system(
@@ -321,7 +360,7 @@ pub fn core_main() -> Option<Vec<String>> {
             } else if args[0] == "--install-remote-printer" {
                 #[cfg(windows)]
                 if crate::platform::is_win_10_or_greater() {
-                    match remote_printer::install_update_printer(&crate::get_app_name()) {
+                    match platform::windows::qrd_spooler::set_up(true) {
                         Ok(_) => {
                             log::info!("Remote printer installed/updated successfully");
                         }
@@ -336,8 +375,10 @@ pub fn core_main() -> Option<Vec<String>> {
             } else if args[0] == "--uninstall-remote-printer" {
                 #[cfg(windows)]
                 if crate::platform::is_win_10_or_greater() {
-                    remote_printer::uninstall_printer(&crate::get_app_name());
-                    log::info!("Remote printer uninstalled");
+                    match platform::windows::qrd_spooler::set_up(false) {
+                        Ok(_) => log::info!("Remote printer uninstalled"),
+                        Err(e) => log::error!("Failed to uninstall the remote printer: {}", e),
+                    }
                 }
                 return None;
             }
@@ -407,11 +448,7 @@ pub fn core_main() -> Option<Vec<String>> {
             #[cfg(target_os = "linux")]
             {
                 hbb_common::allow_err!(crate::platform::check_autostart_config());
-                std::process::Command::new("pkill")
-                    .arg("-f")
-                    .arg(&format!("{} --tray", crate::get_app_name().to_lowercase()))
-                    .status()
-                    .ok();
+                crate::platform::linux::stop_trays();
                 hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
             }
             #[cfg(windows)]
@@ -471,40 +508,48 @@ pub fn core_main() -> Option<Vec<String>> {
         } else if args[0] == "--password" {
             if is_cli_setting_change_disabled() {
                 println!("Settings are disabled!");
-                return None;
+                qrd_cli_exit(NO_ACCESS);
             }
             if config::Config::is_disable_change_permanent_password() {
                 println!("Changing permanent password is disabled!");
-                return None;
+                qrd_cli_exit(NO_ACCESS);
             }
             if args.len() == 2 {
                 if crate::platform::is_installed() && is_root() {
                     if let Err(err) = crate::ipc::set_permanent_password(args[1].to_owned()) {
                         println!("{err}");
+                        qrd_cli_exit(FAILED);
                     } else {
                         println!("Done!");
                     }
                 } else {
                     println!("Installation and administrative privileges required!");
+                    qrd_cli_exit(NO_ACCESS);
                 }
+            } else {
+                qrd_cli_exit(BAD_ARGUMENT);
             }
             return None;
         } else if args[0] == "--set-unlock-pin" {
             if config::Config::is_disable_unlock_pin() {
                 println!("Unlock PIN is disabled!");
-                return None;
+                qrd_cli_exit(NO_ACCESS);
             }
             #[cfg(feature = "flutter")]
             if args.len() == 2 {
                 if crate::platform::is_installed() && is_root() {
                     if let Err(err) = crate::ipc::set_unlock_pin(args[1].to_owned(), false) {
                         println!("{err}");
+                        qrd_cli_exit(FAILED);
                     } else {
                         println!("Done!");
                     }
                 } else {
                     println!("Installation and administrative privileges required!");
+                    qrd_cli_exit(NO_ACCESS);
                 }
+            } else {
+                qrd_cli_exit(BAD_ARGUMENT);
             }
             return None;
         } else if args[0] == "--get-id" {
@@ -513,23 +558,30 @@ pub fn core_main() -> Option<Vec<String>> {
         } else if args[0] == "--set-id" {
             if is_cli_setting_change_disabled() {
                 println!("Settings are disabled!");
-                return None;
+                qrd_cli_exit(NO_ACCESS);
             }
             if config::Config::is_disable_change_id() {
                 println!("Changing ID is disabled!");
-                return None;
+                qrd_cli_exit(NO_ACCESS);
             }
             if args.len() == 2 {
                 if crate::platform::is_installed() && is_root() {
                     let old_id = crate::ipc::get_id();
                     let mut res = crate::ui_interface::change_id_shared(args[1].to_owned(), old_id);
+                    let code = set_id_code(&res);
                     if res.is_empty() {
                         res = "Done!".to_owned();
                     }
                     println!("{}", res);
+                    if code != OK {
+                        qrd_cli_exit(code);
+                    }
                 } else {
                     println!("Installation and administrative privileges required!");
+                    qrd_cli_exit(NO_ACCESS);
                 }
+            } else {
+                qrd_cli_exit(BAD_ARGUMENT);
             }
             return None;
         } else if args[0] == "--config" {
@@ -541,41 +593,60 @@ pub fn core_main() -> Option<Vec<String>> {
                     } else {
                         format!("{}.exe", args[1])
                     };
-                    if let Ok(lic) = crate::custom_server::get_custom_server_from_string(&name) {
-                        if !lic.host.is_empty() {
-                            crate::ui_interface::set_option("key".into(), lic.key);
-                            crate::ui_interface::set_option(
-                                "custom-rendezvous-server".into(),
-                                lic.host,
-                            );
-                            crate::ui_interface::set_option("api-server".into(), lic.api);
-                            crate::ui_interface::set_option("relay-server".into(), lic.relay);
-                        }
+                    let lic = crate::custom_server::get_custom_server_from_string(&name);
+                    let Some(lic) = lic.ok().filter(|lic| !lic.host.is_empty()) else {
+                        qrd_cli_exit(BAD_ARGUMENT);
+                    };
+                    let mut written = Vec::new();
+                    for (k, v) in [
+                        ("key", lic.key),
+                        ("custom-rendezvous-server", lic.host),
+                        ("api-server", lic.api),
+                        ("relay-server", lic.relay),
+                    ] {
+                        written.push(crate::ipc::qrd_set_option_confirmed(k, &v));
                     }
+                    crate::qrd_status::finish_written(&written);
                 } else {
                     println!("Installation and administrative privileges required!");
+                    qrd_cli_exit(NO_ACCESS);
                 }
+            } else {
+                qrd_cli_exit(BAD_ARGUMENT);
             }
             return None;
         } else if args[0] == "--option" {
             if is_cli_setting_change_disabled() {
                 println!("Settings are disabled!");
-                return None;
+                qrd_cli_exit(NO_ACCESS);
             }
             if crate::platform::is_installed() && is_root() {
+                // Doc 72 §7.3: not a setting like the others, and never written among them.
+                // 它不是普通配置，绝不写进配置文件。
+                if args.len() > 1 && args[1] == crate::qrd_power::switch::NAME {
+                    qrd_cli_exit(crate::qrd_power::switch::command_line(&args[2..]));
+                }
                 if args.len() == 2 {
                     let options = crate::ipc::get_options();
                     println!("{}", options.get(&args[1]).unwrap_or(&"".to_owned()));
                 } else if args.len() == 3 {
-                    crate::ipc::set_option(&args[1], &args[2]);
+                    if !crate::qrd_option_keys::may_write(&args[1], &args[2]) {
+                        qrd_cli_exit(BAD_ARGUMENT);
+                    }
+                    let written = crate::ipc::qrd_set_option_confirmed(&args[1], &args[2]);
+                    crate::qrd_status::finish_written(&[written]);
+                } else {
+                    qrd_cli_exit(BAD_ARGUMENT);
                 }
             } else {
                 println!("Installation and administrative privileges required!");
+                qrd_cli_exit(NO_ACCESS);
             }
             return None;
         } else if args[0] == "--assign" {
             if config::Config::no_register_device() {
                 println!("Cannot assign an unregistrable device!");
+                qrd_cli_exit(NO_ACCESS);
             } else if crate::platform::is_installed() && is_root() {
                 let max = args.len() - 1;
                 let pos = args.iter().position(|x| x == "--token").unwrap_or(max);
@@ -625,6 +696,7 @@ pub fn core_main() -> Option<Vec<String>> {
   --device_username
   --device_name"#
                         );
+                        qrd_cli_exit(BAD_ARGUMENT);
                     } else {
                         if let Some(name) = user_name {
                             body["user_name"] = serde_json::json!(name);
@@ -661,26 +733,33 @@ pub fn core_main() -> Option<Vec<String>> {
                         }
                         let url = crate::ui_interface::get_api_server() + "/api/devices/cli";
                         match crate::post_request_sync(url, body.to_string(), &header) {
-                            Err(err) => println!("{}", err),
+                            Err(err) => {
+                                println!("{}", err);
+                                qrd_cli_exit(FAILED);
+                            }
                             Ok(text) => {
                                 if text.is_empty() {
                                     println!("Done!");
                                 } else {
+                                    // The server answers with a text only when it refused.
                                     println!("{}", text);
+                                    qrd_cli_exit(FAILED);
                                 }
                             }
                         }
                     }
                 } else {
                     println!("--token is required!");
+                    qrd_cli_exit(BAD_ARGUMENT);
                 }
             } else {
                 println!("Installation and administrative privileges required!");
+                qrd_cli_exit(NO_ACCESS);
             }
             return None;
         } else if args[0] == "--check-hwcodec-config" {
             #[cfg(feature = "hwcodec")]
-            crate::ipc::hwcodec_process();
+            crate::ipc::hwcodec_process(args.get(1).cloned());
             return None;
         } else if args[0] == "--terminal-helper" {
             // Terminal helper process - runs as user to create ConPTY
@@ -718,22 +797,6 @@ pub fn core_main() -> Option<Vec<String>> {
                 crate::platform::gtk_sudo::exec();
             }
             return None;
-        } else {
-            #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if args[0] == "--plugin-install" {
-                if args.len() == 2 {
-                    crate::plugin::change_uninstall_plugin(&args[1], false);
-                } else if args.len() == 3 {
-                    crate::plugin::install_plugin_with_url(&args[1], &args[2]);
-                }
-                return None;
-            } else if args[0] == "--plugin-uninstall" {
-                if args.len() == 2 {
-                    crate::plugin::change_uninstall_plugin(&args[1], true);
-                }
-                return None;
-            }
         }
     }
     //_async_logger_holder.map(|x| x.flush());
@@ -741,23 +804,6 @@ pub fn core_main() -> Option<Vec<String>> {
     return Some(flutter_args);
     #[cfg(not(feature = "flutter"))]
     return Some(args);
-}
-
-#[inline]
-#[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn init_plugins(args: &Vec<String>) {
-    if args.is_empty() || "--server" == (&args[0] as &str) {
-        #[cfg(debug_assertions)]
-        let load_plugins = true;
-        #[cfg(not(debug_assertions))]
-        let load_plugins = crate::platform::is_installed();
-        if load_plugins {
-            crate::plugin::init();
-        }
-    } else if "--service" == (&args[0] as &str) {
-        hbb_common::allow_err!(crate::plugin::remove_uninstalled());
-    }
 }
 
 fn import_config(path: &str) {
@@ -924,6 +970,15 @@ fn is_user_main_ipc_scope_cli_command(args: &[String]) -> bool {
     )
 }
 
+/// The exit code for what `--set-id` was told.
+fn set_id_code(answer: &str) -> i32 {
+    match answer {
+        "" => OK,
+        crate::ui_interface::INVALID_FORMAT => BAD_ARGUMENT,
+        _ => FAILED,
+    }
+}
+
 #[inline]
 fn is_cli_setting_change_disabled() -> bool {
     let option = config::keys::OPTION_ALLOW_COMMAND_LINE_SETTINGS_WHEN_SETTINGS_DISABLED;
@@ -960,6 +1015,13 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn qrd_codes_of_set_id() {
+        assert_eq!(set_id_code(""), 0);
+        assert_eq!(set_id_code("Invalid format"), 2);
+        assert_eq!(set_id_code("Not available"), 1);
     }
 
     #[test]

@@ -1,0 +1,35 @@
+# The browser controller (doc 63 §3.4). Its own workspace: nothing here is part of the client or
+# the server build. The server serves what `build.sh` makes, see README.md.
+[workspace]
+resolver = "2"
+members = ["crates/qrd-proto", "crates/qrd-e2e", "crates/qrd-keymap", "crates/qrd-web-core", "crates/qrd-web"]
+exclude = ["native"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0"
+publish = false
+
+[workspace.dependencies]
+protobuf = { version = "=3.7.2", features = ["with-bytes"] }
+rand_core = "0.6"
+zeroize = "1.8"
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo" # wasm-bindgen still needs the target_features section
+
+# Frames are decrypted here; size does not matter for this one, speed does.
+[profile.release.package.salsa20]
+opt-level = 3
+[profile.release.package.poly1305]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1
+debug = 0

@@ -28,6 +28,8 @@ pub struct ServiceInner<T: Subscriber + From<ConnInner>> {
     handle: Option<JoinHandle<()>>,
     subscribes: HashMap<i32, T>,
     new_subscribes: HashMap<i32, T>,
+    /// The number of each subscription. See `subscriptions`.
+    numbers: HashMap<i32, u64>,
     active: bool,
     need_snapshot: bool,
     options: HashMap<String, String>,
@@ -153,6 +155,9 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
         if lock.subscribes.get(&sub.id()).is_some() {
             return;
         }
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let number = LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        lock.numbers.insert(sub.id(), number);
         if lock.need_snapshot {
             lock.new_subscribes.insert(sub.id(), sub.into());
         } else {
@@ -162,6 +167,7 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
 
     fn on_unsubscribe(&self, id: i32) {
         let mut lock = self.0.write().unwrap();
+        lock.numbers.remove(&id);
         if let None = lock.subscribes.remove(&id) {
             lock.new_subscribes.remove(&id);
         }
@@ -232,6 +238,28 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         self.0.read().unwrap().has_subscribes()
     }
 
+    /// Whether a subscriber is waiting for `snapshot`.
+    #[inline]
+    pub fn has_waiting(&self) -> bool {
+        !self.0.read().unwrap().new_subscribes.is_empty()
+    }
+
+    /// The connections that subscribed, also those waiting for `snapshot`.
+    pub fn subscriber_ids(&self) -> HashSet<i32> {
+        let lock = self.0.read().unwrap();
+        let ids = lock.subscribes.keys().chain(lock.new_subscribes.keys());
+        ids.copied().collect()
+    }
+
+    /// The connections that subscribed, each with a number that no other subscription in this
+    /// process has: a connection that left and came back is not the same subscriber any more.
+    ///
+    /// 订阅了的连接，各带一个本进程内不重复的编号：离开过又回来的连接，不再算原来那个订阅者。
+    pub fn subscriptions(&self) -> HashSet<(i32, u64)> {
+        let lock = self.0.read().unwrap();
+        lock.numbers.iter().map(|(id, n)| (*id, *n)).collect()
+    }
+
     pub fn snapshot<F>(&self, callback: F) -> ResultType<()>
     where
         F: FnMut(ServiceSwap<T>) -> ResultType<()>,
@@ -253,6 +281,21 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         if let Some(s) = self.0.write().unwrap().subscribes.get_mut(&id) {
             s.send(Arc::new(msg));
         }
+    }
+
+    /// To those of `subscriptions` that are still there. Returns how many that are.
+    pub fn send_to_those(&self, msg: Message, to: &HashSet<(i32, u64)>) -> usize {
+        let msg = Arc::new(msg);
+        let mut lock = self.0.write().unwrap();
+        let lock = &mut *lock;
+        let mut n = 0;
+        for (id, s) in lock.subscribes.iter_mut() {
+            if matches!(lock.numbers.get(id), Some(number) if to.contains(&(*id, *number))) {
+                s.send(msg.clone());
+                n += 1;
+            }
+        }
+        n
     }
 
     pub fn send_to_others(&self, msg: Message, id: i32) {

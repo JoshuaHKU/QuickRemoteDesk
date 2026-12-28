@@ -14,7 +14,7 @@
   let T = {};
   let CSRF = '';
   // Alarm types the server never lets anyone mark handled (relay summary, console log).
-  const UNHANDLEABLE = [2002, 2004];
+  const UNHANDLEABLE = [2002, 2004, 2006, 2009, 2024, 2025, 2033];
 
   function t(k) {
     return Object.prototype.hasOwnProperty.call(T, k) ? T[k] : k;
@@ -99,30 +99,85 @@
     return t(k) !== k ? t(k) : t('err_generic') + (code ? ' (' + code + ')' : '');
   }
 
+  // `lost`: nobody knows whether the server did what it was asked.
+  function noAnswer() {
+    const err = new Error(t('err_network'));
+    err.lost = true;
+    return err;
+  }
+
+  // For a change that hands something out once. When its answer is lost, that and every later
+  // refusal come with `hint`, what to do now. `gone` are the refusals a second try gets when an
+  // earlier one was carried out: the hint alone then, whether or not a lost answer was noticed.
+  function onlyOnce(send, hint, gone) {
+    let lost = false;
+    return async () => {
+      try {
+        return await send();
+      } catch (e) {
+        const why = e.body && e.body.error;
+        e.maybe = gone.indexOf(why) >= 0;
+        lost = lost || !!e.lost;
+        if (e.lost || e.maybe) e.message = t(hint);
+        else if (lost) e.message += ' ' + t(hint);
+        throw e;
+      }
+    };
+  }
+  const BOUND = ['wrong_bind_code', 'totp_not_started', 'totp_already_enabled'];
+
   async function api(path, opts) {
     let r;
+    const o = Object.assign({ credentials: 'same-origin', headers: { Accept: 'application/json' } }, opts || {});
+    // A browser may send a request again by itself, untold. The number lets the server see that.
+    if (o.method === 'POST') o.headers = Object.assign({ 'X-QRD-Once': crypto.getRandomValues(new Uint32Array(4)).join('-') }, o.headers);
     try {
-      r = await fetch(path, Object.assign({ credentials: 'same-origin', headers: { Accept: 'application/json' } }, opts || {}));
+      r = await fetch(path, o);
     } catch (e) {
-      throw new Error(t('err_network'));
+      throw noAnswer();
     }
     let body = null;
     try { body = await r.json(); } catch (e) { body = null; }
+    // Cut off on the way, or the answer of something in between: a write may have been made.
+    if (!body && opts && opts.method === 'POST' && (r.ok || r.status >= 500)) throw noAnswer();
+    if (body && body.error === 'repeated') throw noAnswer();
     if (r.status === 401 && body && body.error === 'elevate') {
       // The write needs the password (doc 34 §7): the dialog asks for it.
       const err = new Error(t('need_password'));
       err.elevate = body.level || 3;
       throw err;
     }
-    if (r.status === 401 && page !== 'login') {
+    if (r.status === 401 && page !== 'login' && page !== 'setup') {
       location.href = '/admin/login';
       throw new Error('');
     }
     if (!r.ok) {
       const msg = errText(body && body.error ? body.error : String(r.status));
-      throw new Error(body && body.detail ? msg + ': ' + body.detail : msg);
+      const err = new Error(body && body.detail ? msg + ': ' + body.detail : msg);
+      err.body = body;
+      throw err;
     }
     return body;
+  }
+
+  // Whether somebody has typed or clicked since the server last heard so.
+  let used = false;
+  ['keydown', 'input', 'pointerdown'].forEach(n =>
+    window.addEventListener(n, () => { used = true; }, { capture: true, passive: true }));
+
+  // For what the page asks by itself: it does not keep the sign-in alive. Unless the page was
+  // used since the last time, so that filling in a long form counts as being there.
+  async function poll(path) {
+    const headers = { Accept: 'application/json' };
+    const tell = used;
+    if (!tell) headers['X-QRD-Auto'] = '1';
+    used = false;
+    try {
+      return await api(path, { headers: headers });
+    } catch (e) {
+      used = used || tell;
+      throw e;
+    }
   }
 
   // cols: [{ k: i18n key, v: row => string | Node, cls?: 'num' | 'mono' }]
@@ -149,6 +204,8 @@
     const tr = el('tr');
     cols.forEach(c => {
       const td = el('td', c.cls || null);
+      // On a phone a row is a card and each cell says what it is.
+      if (c.k) td.dataset.label = t(c.k);
       const v = c.v(row);
       if (v instanceof Node) td.appendChild(v);
       else if (v !== undefined && v !== null) td.textContent = String(v);
@@ -192,7 +249,8 @@
     'update_offer_ignore', 'update_check_now'];
   const L2 = ['user_create', 'user_passwd', 'user_disable', 'token_revoke', 'release_upload', 'release_promote', 'release_reissue',
     'backup_now', 'audit_purge', 'config_set', 'cert_csr_create', 'cert_upload', 'update_offer_accept', 'update_source_set',
-    'acme_renew_now'];
+    'acme_renew_now', 'limit_set', 'limit_end', 'conn_disconnect',
+    'rekey_release', 'rekey_drop', 'device_rekey_once'];
   function levelOf(act) {
     if (L1.indexOf(act) >= 0) return 1;
     if (L2.indexOf(act) >= 0 || /^(relay|idsrv|ddns)_/.test(act)) return 2;
@@ -205,17 +263,20 @@
     if (act === 'allow_add' || act === 'allow_remove') return String(x.cidr || '');
     if (act === 'release_withdraw') return x.platform + ' ' + x.build;
     if (act === 'cert_publish') return String(x.name || '');
-    const words = { cert_rollback: 'rollback', service_restart: 'restart', cert_pinned_rotate: 'rotate', acme_set: 'ACME', cluster_resync: 'resync' };
+    const words = { cert_rollback: 'rollback', service_restart: 'restart', cert_pinned_rotate: 'rotate', acme_set: 'ACME', cluster_resync: 'resync', device_rekey_all: 'allow-all' };
     return words[act] || act;
   }
   // Confirmation windows of this session: time (ms) until L1 / L2 writes need the password again.
-  const WIN = { l1: 0, l2: 0 };
+  // `code`: until when a two-step code given before covers ordinary accounts (doc 83).
+  const WIN = { l1: 0, l2: 0, code: 0 };
   let ME = '';
+  let ROLE = '';
   function setWindows(w) {
     if (!w) return;
     const now = Date.now();
     WIN.l1 = now + (w.l1 || 0) * 1000;
     WIN.l2 = now + (w.l2 || 0) * 1000;
+    WIN.code = now + (w.code || 0) * 1000;
     showWindow();
   }
   function windowOpen(level) {
@@ -237,7 +298,8 @@
   // A confirmation dialog for one write. fields: [{ name, label, type, value }].
   // The password is asked for when the write's level needs it (always for L3,
   // otherwise only outside an open window); L3 also asks for the target again.
-  function actionDialog(action, titleKey, target, fields, extra, onDone) {
+  // `more(close)`, if given, returns what is shown under the title; `okKey` labels the button.
+  function actionDialog(action, titleKey, target, fields, extra, onDone, more, okKey) {
     const level = levelOf(action);
     const needPw = level >= 3 || !windowOpen(level);
     if (!needPw && !(fields && fields.length) && level === 1) {
@@ -261,7 +323,26 @@
     }
 
     function done(resp) {
-      if (onDone) onDone(resp); else location.reload();
+      const after = () => { if (onDone) onDone(resp); else location.reload(); };
+      // A new admin binds an authenticator right away (doc 83).
+      if (resp && resp.enrol) return totpNewAdmin(target, resp, after);
+      if (resp && resp.totp_cleared) return tell([t('totp_cleared').replace(/\{x\}/g, target)], after);
+      // Done, but not all of it as wished.
+      if (resp && resp.notes) return tell(resp.notes.map(t), after);
+      after();
+    }
+
+    function tell(lines, then) {
+      const dlg = el('dialog', 'action-dialog');
+      lines.forEach(l => dlg.appendChild(el('p', null, l)));
+      const btns = el('div', 'dialog-buttons');
+      const ok = el('button', 'btn', t('confirm'));
+      ok.addEventListener('click', () => dlg.close());
+      btns.appendChild(ok);
+      dlg.appendChild(btns);
+      dlg.addEventListener('close', () => { dlg.remove(); then(); });
+      document.body.appendChild(dlg);
+      dlg.showModal();
     }
 
     function openDialog(withPw) {
@@ -274,7 +355,9 @@
         p.textContent = t('confirm_target') + ': ' + target;
         form.appendChild(p);
       }
+      if (more) form.appendChild(more(() => close()));
       if (level >= 3) form.appendChild(el('p', 'warn-note', t('l3_note')));
+      if (action === 'user_admin') form.appendChild(el('p', 'sub', t(extra.on ? 'admin_on_note' : 'admin_off_note')));
       const inputs = {};
       const addField = (name, label, type, value, labelText, options) => {
         const l = el('label', type === 'checkbox' ? 'check-label' : null, type === 'checkbox' ? '' : (labelText || t(label)));
@@ -300,7 +383,7 @@
         form.appendChild(l);
         inputs[name] = i;
       };
-      (fields || []).forEach(f => addField(f.name, f.label, f.type, f.value, null, f.options));
+      (fields || []).forEach(f => addField(f.name, f.label, f.type, f.value, f.text || null, f.options));
       let pwShown = false;
       const showPw = () => {
         if (pwShown) return;
@@ -320,7 +403,7 @@
       const btns = el('div', 'dialog-buttons');
       const cancel = el('button', 'btn-plain', t('cancel'));
       cancel.type = 'button';
-      const ok = el('button', level >= 3 ? 'btn btn-danger' : 'btn', t('confirm'));
+      const ok = el('button', level >= 3 ? 'btn btn-danger' : 'btn', t(okKey || 'confirm'));
       ok.type = 'submit';
       btns.appendChild(cancel);
       btns.appendChild(ok);
@@ -345,6 +428,11 @@
         } catch (e) {
           if (e.elevate) showPw();
           err.textContent = e.message;
+          if (e.body && e.body.error === 'limit_many') {
+            // Goes through when confirmed once more; another address is asked about again.
+            extra.sure = e.body.value;
+            err.textContent = t('limit_many').replace('{x}', e.body.value).replace('{n}', e.body.devices);
+          }
           err.hidden = !e.message;
           ok.disabled = false;
           if (inputs.password) { inputs.password.value = ''; inputs.password.focus(); }
@@ -376,24 +464,722 @@
 
   // ---------------------------------------------------------------- login
 
+  // Painted here: no image address, so the page's content policy stays as strict as it was.
+  function paint(qr) {
+    const c = el('canvas', 'qr');
+    const edge = 4; // the light border a reader needs
+    const dot = 5;
+    c.width = c.height = (qr.size + 2 * edge) * dot;
+    const g = c.getContext('2d');
+    g.fillStyle = '#fff';
+    g.fillRect(0, 0, c.width, c.height);
+    g.fillStyle = '#000';
+    for (let i = 0; i < qr.dots.length; i++) {
+      if (qr.dots[i] === '1') g.fillRect((i % qr.size + edge) * dot, (Math.floor(i / qr.size) + edge) * dot, dot, dot);
+    }
+    return c;
+  }
+
+  // Steps: the password; a code or recovery code, if the server asks for one. Or, to set up an
+  // authenticator: password and setup code; the QR code and a first code; the recovery codes.
   function initLogin() {
-    const form = document.getElementById('login');
+    const $ = id => document.getElementById(id);
+    const form = $('login');
+    const second = $('second');
+    let step = 'password';
+    let input = null;
+    let unsaved = false;
+    let confirm = null;
+
+    const field = (key, attrs) => {
+      const l = el('label');
+      l.appendChild(el('span', null, t(key)));
+      const i = el('input');
+      i.required = true;
+      i.autocomplete = 'off';
+      Object.assign(i, attrs || {});
+      l.appendChild(i);
+      second.appendChild(l);
+      return i;
+    };
+    const codeField = () => field('login_code', { inputMode: 'numeric', autocomplete: 'one-time-code', maxLength: 9 });
+
+    function show(next, resp) {
+      const bound = input;
+      step = next;
+      input = null;
+      showError('');
+      second.textContent = '';
+      second.hidden = step === 'password';
+      $('who').hidden = step !== 'password' && step !== 'bind';
+      $('bind').hidden = $('admin-only').hidden = step !== 'password';
+      $('back').hidden = step === 'password' || step === 'saved';
+      const asked = step === 'code' || step === 'recovery' || step === 'temp';
+      $('other').hidden = !asked;
+      $('temp').hidden = !asked || step === 'temp';
+      $('go').disabled = false;
+      $('go').textContent = t(step === 'bind' || step === 'scan' ? 'bind_next' : (step === 'saved' ? 'start_over' : 'sign_in'));
+      if (step === 'code') {
+        input = codeField();
+        $('other').textContent = t('use_recovery');
+      } else if (step === 'recovery') {
+        input = field('login_recovery');
+        $('other').textContent = t('use_code');
+      } else if (step === 'temp') {
+        input = field('login_temp');
+        $('other').textContent = t('use_code');
+      } else if (step === 'bind') {
+        second.appendChild(el('p', 'hint', t('bind_note')));
+        input = field('bind_code');
+      } else if (step === 'scan') {
+        const code = bound.value;
+        second.appendChild(el('p', 'hint', t('bind_scan')));
+        if (resp.qr) second.appendChild(paint(resp.qr));
+        second.appendChild(el('p', 'hint', t('bind_secret')));
+        second.appendChild(el('pre', 'mono token-box', resp.secret.replace(/(.{4})(?=.)/g, '$1 ')));
+        input = codeField();
+        confirm = onlyOnce(() => post('/admin/api/totp/confirm', { bind_code: code, code: input.value }), 'bind_maybe', BOUND);
+      } else if (step === 'saved') {
+        unsaved = true;
+        second.appendChild(el('p', 'hint', t('bind_done')));
+        second.appendChild(el('pre', 'mono token-box', resp.recovery.join('\n')));
+        const l = el('label', 'check-label');
+        const box = el('input');
+        box.type = 'checkbox';
+        box.addEventListener('change', () => { unsaved = !box.checked; $('go').disabled = unsaved; });
+        l.appendChild(box);
+        l.appendChild(document.createTextNode(' ' + t('bind_saved')));
+        second.appendChild(l);
+        $('go').disabled = true;
+      }
+      if (step === 'password') $('password').value = '';
+      ((step === 'bind' && !$('username').value) || step === 'password' ? $('username') : (input || $('go'))).focus();
+    }
+
+    const post = (path, more) => api(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(Object.assign({ username: $('username').value, password: $('password').value }, more)),
+    });
+
+    async function send() {
+      if (step === 'saved') return show('password');
+      if (step === 'bind') return show('scan', await post('/admin/api/totp/bind', { bind_code: input.value }));
+      if (step === 'scan') return show('saved', await confirm());
+      const more = {};
+      if (input) more[step] = input.value;
+      await post('/admin/api/login', more);
+      location.href = '/admin/';
+    }
+
     form.addEventListener('submit', async ev => {
       ev.preventDefault();
       showError('');
-      const username = document.getElementById('username').value;
-      const password = document.getElementById('password').value;
+      const go = $('go');
+      go.disabled = true;
       try {
-        await api('/admin/api/login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify({ username: username, password: password }),
-        });
-        location.href = '/admin/';
+        await send();
+        if (step !== 'saved') go.disabled = false;
       } catch (e) {
+        go.disabled = false;
+        const code = e.body && e.body.error;
+        if (step === 'password' && code === 'totp_required') return show('code');
+        if (code === 'recovery_only' && (step === 'code' || step === 'temp')) show('recovery');
+        if (code === 'totp_start_over' && step === 'scan') show('bind');
+        if (e.maybe) show('password');
+        if (code === 'wrong_credentials' && (step === 'code' || step === 'recovery' || step === 'temp')) show('password');
         showError(e.message);
+        if (input) { input.value = ''; input.focus(); }
       }
     });
+    $('other').addEventListener('click', () => show(step === 'code' ? 'recovery' : 'code'));
+    $('temp').addEventListener('click', () => show('temp'));
+    $('back').addEventListener('click', () => show('password'));
+    $('bind').addEventListener('click', () => show('bind'));
+    window.addEventListener('beforeunload', ev => { if (unsaved) { ev.preventDefault(); ev.returnValue = ''; } });
+  }
+
+  // ---------------------------------------------------------------- two-step verification (doc 83)
+
+  // A dialog of several steps. `page` fills it anew; `ask`, while set, is asked before closing.
+  function wizard(onClose) {
+    const dlg = el('dialog', 'action-dialog wide');
+    const w = { ask: null };
+    const mayClose = () => !w.ask || window.confirm(w.ask);
+    w.close = () => { if (mayClose()) dlg.close(); };
+    // nodes under the title; go: the main button (label, run, danger); cancel: another label.
+    w.page = (title, step, nodes, go, cancel) => {
+      clear(dlg);
+      const form = el('form');
+      form.method = 'dialog';
+      form.appendChild(el('h3', null, title));
+      if (step) {
+        const s = el('div', 'steps');
+        ['step_confirm', 'step_bind', 'step_codes'].forEach((k, i) => s.appendChild(el(i + 1 === step ? 'b' : 'span', null, t(k))));
+        form.appendChild(s);
+      }
+      nodes.filter(Boolean).forEach(n => form.appendChild(n));
+      const err = el('p', 'error');
+      err.setAttribute('role', 'alert');
+      err.hidden = true;
+      form.appendChild(err);
+      const btns = el('div', 'dialog-buttons');
+      if (cancel !== null) {
+        const c = el('button', 'btn-plain', t(cancel || 'cancel'));
+        c.type = 'button';
+        c.addEventListener('click', w.close);
+        btns.appendChild(c);
+      }
+      const ok = el('button', go.danger ? 'btn btn-danger' : 'btn', t(go.label));
+      ok.type = 'submit';
+      btns.appendChild(ok);
+      form.appendChild(btns);
+      w.ok = ok;
+      form.addEventListener('submit', async ev => {
+        ev.preventDefault();
+        if (ok.disabled) return;
+        err.hidden = true;
+        ok.disabled = true;
+        try {
+          await go.run();
+        } catch (e) {
+          if (go.failed) go.failed(e);
+          err.textContent = e.message;
+          err.hidden = !e.message;
+          err.scrollIntoView({ block: 'nearest' });
+        }
+        // Another page may have taken the place of this one meanwhile.
+        if (w.ok === ok && !w.hold) ok.disabled = false;
+      });
+      dlg.appendChild(form);
+      const first = form.querySelector('input:not([type=radio]):not([type=checkbox])');
+      (first || ok).focus({ preventScroll: true });
+    };
+    dlg.addEventListener('cancel', ev => { if (!mayClose()) ev.preventDefault(); });
+    dlg.addEventListener('close', () => { dlg.remove(); if (onClose) onClose(); });
+    document.body.appendChild(dlg);
+    dlg.showModal();
+    return w;
+  }
+
+  function labelled(text, note, attrs) {
+    const l = el('label');
+    l.appendChild(el('span', null, text));
+    if (note) l.appendChild(el('span', 'sub block', note));
+    const i = el('input');
+    i.autocomplete = 'off';
+    Object.assign(i, attrs || {});
+    l.appendChild(i);
+    return { box: l, input: i };
+  }
+
+  const SIX = { inputMode: 'numeric', maxLength: 9, className: 'code6', placeholder: '000000' };
+
+  // What the operator has to prove for a change of account `d`: their code, their password, the
+  // account's name. Only what the server will ask for as far as the page knows; should it ask for
+  // more, `failed` shows that too. The server decides.
+  function proof(d, off, noCode) {
+    const self = d.name === ME;
+    const always = off || self || d.strict;
+    const box = el('div');
+    const code = labelled(fill('totp_mine', { me: ME }), fill('totp_mine_note', { me: ME }), SIX);
+    const rec = labelled(t('login_recovery'), null, {});
+    const swap = smallBtn(t('proof_recovery'), () => {
+      const toRec = rec.box.hidden;
+      rec.box.hidden = !toRec;
+      code.box.hidden = toRec;
+      code.input.value = rec.input.value = '';
+      swap.textContent = t(toRec ? 'proof_code' : 'proof_recovery');
+      (toRec ? rec : code).input.focus();
+    });
+    const pw = labelled(fill('totp_mine_pw', { me: ME }), null, { type: 'password', autocomplete: 'current-password' });
+    const again = labelled(t('field_confirm').replace('{x}', d.name), null, {});
+    rec.box.hidden = true;
+    code.box.hidden = noCode || (!always && WIN.code > Date.now() + 5000);
+    pw.box.hidden = !always && windowOpen(2);
+    again.box.hidden = !off;
+    swap.hidden = !self || !!noCode;
+    [code.box, rec.box, swap, pw.box, again.box].forEach(x => box.appendChild(x));
+    return {
+      box: box,
+      values: () => {
+        const v = { password: pw.input.value };
+        if (code.input.value) v.totp_code = code.input.value;
+        if (rec.input.value) v.recovery = rec.input.value;
+        if (off) v.confirm = again.input.value;
+        return v;
+      },
+      failed: e => {
+        const why = e.elevate ? 'elevate' : (e.body && e.body.error);
+        // The code may have been used up.
+        if (e.lost) { code.input.value = ''; rec.input.value = ''; }
+        if (why === 'elevate') { pw.box.hidden = false; pw.input.focus(); }
+        if (why === 'wrong_password') { pw.input.value = ''; pw.input.focus(); }
+        if (why === 'totp_code_required' && rec.box.hidden) { code.box.hidden = false; swap.hidden = !self; code.input.focus(); }
+        if (why === 'wrong_code') { code.input.value = ''; code.input.focus(); }
+        if (why === 'wrong_recovery') { rec.input.value = ''; rec.input.focus(); }
+      },
+    };
+  }
+
+  async function totpSend(action, name, more) {
+    const resp = await api('/admin/api/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-QRD-CSRF': CSRF },
+      body: JSON.stringify(Object.assign({ action: action, name: name }, more)),
+    }).catch(e => {
+      // It may have been made: the page shows the state anew once the dialog is closed.
+      totpChanged = totpChanged || !!e.lost;
+      throw e;
+    });
+    setWindows(resp.windows);
+    totpChanged = true;
+    return resp;
+  }
+
+  function options(name, list, x) {
+    const box = el('div');
+    const radios = list.map((o, i) => {
+      const l = el('label', 'opt');
+      const r = el('input');
+      r.type = 'radio';
+      r.name = name;
+      r.checked = i === 0;
+      l.appendChild(r);
+      const words = el('span');
+      words.appendChild(el('span', null, t(o)));
+      words.appendChild(el('span', 'sub block', fill(o + '_note', { x: x })));
+      l.appendChild(words);
+      box.appendChild(l);
+      return r;
+    });
+    return { box: box, value: () => list[radios.findIndex(r => r.checked)], set: x => { radios[list.indexOf(x)].checked = true; } };
+  }
+
+  // What to scan, the same by hand, and the server's clock: codes depend on the time.
+  function scanBox(resp, note) {
+    const box = el('div');
+    box.appendChild(el('p', 'sub', t(note)));
+    if (resp.qr) box.appendChild(paint(resp.qr));
+    box.appendChild(el('p', 'sub', t('bind_secret')));
+    box.appendChild(el('pre', 'mono token-box', resp.secret.replace(/(.{4})(?=.)/g, '$1 ')));
+    return box;
+  }
+
+  function serverClock(input, now) {
+    const from = Date.now();
+    const show = () => {
+      if (!input.box.isConnected && Date.now() - from > 1500) return clearInterval(timer);
+      const d = new Date(now * 1000 + Date.now() - from);
+      input.box.children[1].textContent = t('server_time').replace('{t}', d.toLocaleTimeString(lang === 'zh' ? 'zh-CN' : 'en-GB', { hour12: false }));
+    };
+    const timer = setInterval(show, 1000);
+    show();
+  }
+
+  function copyBtn(label, text) {
+    const b = smallBtn(t(label), async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        b.textContent = t('copied');
+      } catch (e) {
+        b.textContent = t('copy_failed');
+      }
+      setTimeout(() => { b.textContent = t(label); }, 2000);
+    });
+    return b;
+  }
+
+  // The recovery codes with the ways to keep them. `saved(true)` once the box is ticked.
+  function recoveryBox(name, codes, saved) {
+    const box = el('div', 'printable');
+    box.appendChild(el('p', null, t('codes_note')));
+    box.appendChild(el('p', 'print-only', 'QRDesk · ' + name));
+    box.appendChild(el('pre', 'mono token-box rec', codes.join('\n')));
+    const text = 'QRDesk ' + name + '\n' + codes.join('\n') + '\n';
+    box.appendChild(rowButtons([
+      copyBtn('copy', text),
+      smallBtn(t('download_txt'), () => {
+        const a = el('a');
+        a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+        a.download = 'QRDesk-' + name.replace(/[^\p{L}\p{N}._-]/gu, '_') + '-recovery.txt';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      }),
+      smallBtn(t('print'), () => window.print()),
+    ]));
+    const l = el('label', 'check-label');
+    const tick = el('input');
+    tick.type = 'checkbox';
+    tick.addEventListener('change', () => saved(tick.checked));
+    l.appendChild(tick);
+    l.appendChild(document.createTextNode(' ' + t('bind_saved')));
+    box.appendChild(l);
+    return box;
+  }
+
+  function codesPage(w, name, codes, step, text) {
+    w.ask = t('codes_leave');
+    w.hold = true;
+    const good = el('p', 'good', fill(text, { x: name }));
+    w.page(t('codes_title'), step, [good, recoveryBox(name, codes, on => {
+      w.hold = !on;
+      w.ok.disabled = !on;
+      w.ask = on ? null : t('codes_leave');
+    })], { label: 'finish', run: async () => { w.close(); } }, null);
+    w.ok.disabled = true;
+  }
+
+  // The second and third step: scan, a first code, the recovery codes.
+  function scanPage(w, name, enrol, note) {
+    const six = labelled(fill('totp_first_code', { x: name }), ' ', SIX);
+    const pw = labelled(fill('totp_mine_pw', { me: ME }), null, { type: 'password', autocomplete: 'current-password' });
+    pw.box.hidden = true;
+    serverClock(six, enrol.now);
+    const send = onlyOnce(() => totpSend('user_totp_confirm', name, { code: six.input.value, password: pw.input.value }),
+      name === ME ? 'bind_maybe_own' : 'bind_maybe', BOUND);
+    w.page(fill('totp_scan_title', { x: name }), 2, [note ? el('p', 'warn-note', note) : null, scanBox(enrol, 'totp_scan_how'), six.box, pw.box], {
+      label: 'totp_confirm',
+      run: async () => {
+        const resp = await send();
+        codesPage(w, name, resp.recovery, 3, 'totp_now_on');
+      },
+      failed: e => {
+        if (e.elevate) { pw.box.hidden = false; pw.input.focus(); return; }
+        const why = e.body && e.body.error;
+        if (why === 'wrong_code') { six.input.value = ''; six.input.focus(); }
+        if (why === 'wrong_password') { pw.input.value = ''; pw.input.focus(); }
+      },
+    });
+    six.input.focus();
+  }
+
+  function linkPage(w, name, resp) {
+    const url = location.origin + '/account/setup#' + resp.bind_code;
+    const copy = copyBtn('link_copy', url);
+    w.page(fill('link_title', { x: name }), 0, [
+      el('pre', 'mono token-box', url), rowButtons([copy]), el('p', 'sub', fill('link_note', { n: resp.valid_hours })),
+    ], { label: 'finish', run: async () => { w.close(); } }, null);
+  }
+
+  function tempPage(w, name, resp) {
+    w.page(fill('temp_shown', { x: name }), 0, [
+      el('pre', 'mono token-box code6', resp.temp_code), rowButtons([copyBtn('copy', resp.temp_code)]),
+      el('p', 'sub', fill('temp_how', { x: name, n: resp.valid_minutes })),
+    ], { label: 'finish', run: async () => { w.close(); } }, null);
+  }
+
+  // After a change the page shows the new state; giving up before one leaves it alone.
+  let totpChanged = false;
+  const reload = () => { if (totpChanged) location.reload(); };
+
+  // Turning it on, or replacing the phone. For one's own account only by scanning, and the old
+  // phone works until the new one does.
+  function totpStart(d, replace) {
+    const w = wizard(reload);
+    const self = d.name === ME;
+    const how = options('how', ['totp_scan', 'totp_link'], d.name);
+    const which = options('which', ['totp_keep', 'totp_lost'], d.name);
+    const p = proof(d, false);
+    const title = self ? t('own_replace') : fill(replace ? 'totp_replace_title' : 'totp_on_title', { x: d.name });
+    const nodes = self ? [el('p', null, t('totp_keep_note'))] : [replace ? which.box : null, replace ? el('p', 'sub', t('totp_how')) : null, how.box];
+    w.page(title, 1, nodes.concat([p.box]), {
+      label: 'bind_next',
+      run: async () => {
+        const v = p.values();
+        if (!self && replace) v.lost = which.value() === 'totp_lost';
+        if (!self && how.value() === 'totp_link') return linkPage(w, d.name, await totpSend('user_totp_link', d.name, v));
+        scanPage(w, d.name, (await totpSend('user_totp_begin', d.name, v)).enrol);
+      },
+      failed: p.failed,
+    });
+  }
+
+  // A change of one step: withdraw a link, unlock, new recovery codes, off.
+  function totpOnce(d, action, title, note, label, danger) {
+    const w = wizard(reload);
+    const p = proof(d, action === 'user_totp_off');
+    let send = () => totpSend(action, d.name, p.values());
+    if (action === 'user_totp_recovery') send = onlyOnce(send, 'codes_maybe', []);
+    w.page(fill(title, { x: d.name }), 0, [note ? el('p', danger ? 'warn-note' : 'sub', fill(note, { x: d.name })) : null, p.box], {
+      label: label,
+      danger: danger,
+      run: async () => {
+        const resp = await send();
+        if (resp.recovery) codesPage(w, d.name, resp.recovery, 0, 'codes_new');
+        else if (resp.temp_code) tempPage(w, d.name, resp);
+        else if (resp.rests) w.page(t('rules_rest_title'), 0, [el('p', 'warn-note', t('rules_rest'))], { label: 'finish', run: async () => { w.close(); } }, null);
+        else w.close();
+      },
+      failed: p.failed,
+    });
+  }
+
+  const untilWhen = secs => fmtTime(new Date(secs * 1000).toISOString());
+
+  // Who has to have two-step verification: what is set, and the way to change it.
+  function policyPanel(d) {
+    const now = d.policy;
+    const p = el('div', 'panel');
+    p.appendChild(el('h2', null, t('policy_title')));
+    const scope = now.scope === 'some' ? t('policy_some') + ' (' + now.names.join(', ') + ')' : t('policy_' + now.scope);
+    p.appendChild(el('p', null, now.scope === 'off' ? t('policy_now_off') : fill('policy_now', { scope: scope, t: untilWhen(now.due), by: now.by })));
+    if (now.rests) p.appendChild(el('p', now.scope === 'off' ? 'sub' : 'warn-note', t('rules_rest')));
+    if (ROLE === 'backup') p.appendChild(el('p', 'sub', t('totp_on_primary')));
+    else if (d.ask_code) p.appendChild(rowButtons([smallBtn(t('policy_change'), () => policyDialog(d))]));
+    return p;
+  }
+
+  function policyDialog(d) {
+    const w = wizard(reload);
+    const now = d.policy;
+    const scope = options('scope', ['policy_off', 'policy_admins', 'policy_all', 'policy_some'], '');
+    const pick = el('div');
+    const picks = d.items.map(u => {
+      const l = el('label', 'check-label');
+      const i = el('input');
+      i.type = 'checkbox';
+      i.checked = now.names.includes(u.name);
+      l.appendChild(i);
+      l.appendChild(document.createTextNode(' ' + u.name + (u.is_admin ? ' · ' + t('col_admin') : '')));
+      pick.appendChild(l);
+      return { on: i, name: u.name };
+    });
+    const grace = el('label');
+    grace.appendChild(el('span', null, t('policy_grace')));
+    const days = el('select');
+    [0, 7, 30].forEach(n => {
+      const o = el('option', null, t('policy_days_' + n));
+      o.value = String(n);
+      days.appendChild(o);
+    });
+    days.value = String(now.scope === 'off' ? 7 : now.days);
+    grace.appendChild(days);
+    const hit = el('p', 'warn-note');
+    hit.setAttribute('role', 'status');
+    const chosen = () => picks.filter(x => x.on.checked).map(x => x.name);
+    // What the server will do, from the accounts this page was given; the server decides.
+    const show = () => {
+      const s = scope.value().slice(7);
+      pick.hidden = s !== 'some';
+      const names = chosen();
+      grace.hidden = s === 'off';
+      hit.hidden = s === 'off' || (s === 'some' && !names.length);
+      const who = d.items.filter(u => u.enabled && !u.totp.on && (s === 'all' || (s === 'admins' && u.is_admin) || (s === 'some' && names.includes(u.name))));
+      const n = Number(days.value);
+      hit.textContent = !who.length ? t('policy_hit_none')
+        : fill(n ? 'policy_hit' : 'policy_hit_now', { n: who.length, list: who.map(u => u.name).join(', '), t: untilWhen(Date.now() / 1000 + n * 86400) });
+    };
+    const p = proof({ name: '', strict: true }, false);
+    w.page(t('policy_dialog'), 0, [el('p', 'sub', t('policy_scope_note')), scope.box, pick, grace, hit, p.box], {
+      label: 'confirm',
+      run: async () => {
+        const s = scope.value().slice(7);
+        const names = s === 'some' ? chosen() : [];
+        if (s === 'some' && !names.length) throw new Error(t('policy_pick_first'));
+        await totpSend('user_totp_policy', '', Object.assign({ scope: s, days: s === 'off' ? 0 : Number(days.value), names: names }, p.values()));
+        w.close();
+      },
+      failed: p.failed,
+    });
+    scope.set('policy_' + now.scope);
+    [scope.box, pick, days].forEach(x => x.addEventListener('change', show));
+    show();
+  }
+
+  // Right after an account became an admin.
+  function totpNewAdmin(name, resp, then) {
+    const w = wizard(then);
+    scanPage(w, name, resp.enrol, fill(resp.totp_cleared ? 'admin_scan_cleared' : 'admin_scan', { x: name }));
+  }
+
+  function totpTag(s) {
+    const kind = { on: 'ok', off: 'off', waiting: 'info', rebind: 'warn', locked: 'warn', elsewhere: 'warn', needs: 'warn' }[s] || 'off';
+    return tag(t('totp_state_' + s), kind);
+  }
+
+  function hoursMinutes(secs) {
+    const h = Math.floor(secs / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    return (h ? h + t('unit_hour') + ' ' : '') + m + t('unit_min');
+  }
+
+  // The card on an account's page and on "my security". Every change is made from here.
+  function totpCard(d, askCode) {
+    const x = d.totp;
+    const acc = { name: d.name, strict: x.strict };
+    const self = d.name === ME;
+    const p = el('div', 'panel');
+    const h = el('h2', null, t('totp'));
+    h.appendChild(totpTag(x.state));
+    p.appendChild(h);
+    const at = s => fmtTime(new Date(s * 1000).toISOString());
+    const closing = x.last && self ? 'own_close_note_last'
+      : (self ? 'own_close_note' : (x.required || !d.is_admin ? 'totp_close_note' : 'totp_close_note_admin')) + (x.required ? '_needed' : '');
+    const say = (k, o) => p.appendChild(el('p', null, fill(k, Object.assign({ x: d.name }, o || {}))));
+    const facts = [
+      x.enabled_at ? (x.enabled_by ? fill('totp_since_by', { t: at(x.enabled_at), by: x.enabled_by }) : fill('totp_since', { t: at(x.enabled_at) })) : '',
+      x.on ? fill('totp_left', { n: x.recovery_left }) : '',
+      x.last_used ? fill('totp_used', { t: at(x.last_used) }) : '',
+    ].filter(Boolean).join('　·　');
+    if (x.state === 'needs') say('totp_card_needs');
+    if (x.state === 'off') say(d.is_admin ? 'totp_card_off_admin' : 'totp_card_off');
+    if (x.state === 'off' && x.bind_by) p.appendChild(el('p', 'warn-note', fill('policy_due', { t: at(x.bind_by) })));
+    if (x.state === 'elsewhere') p.appendChild(el('p', 'warn-note', t('err_totp_bind_here')));
+    if (x.state === 'rebind') say('totp_card_rebind');
+    if (x.state === 'locked') say('totp_card_locked', { left: hoursMinutes(x.locked_secs) });
+    if (facts) p.appendChild(el('p', 'sub', facts));
+    if (x.link) {
+      const o = { t: at(x.link.at), left: hoursMinutes(x.link.left_secs), by: x.link.by || t('server_cli') };
+      say(x.on ? 'totp_card_link_on' : (x.state === 'rebind' ? 'totp_card_link_rebind' : 'totp_card_waiting'), o);
+    }
+    if (x.temp) say('temp_card', { t: at(x.temp.at), left: hoursMinutes(x.temp.left_secs), by: x.temp.by });
+    if (ROLE === 'backup') {
+      p.appendChild(el('p', 'sub', t('totp_on_primary')));
+      return p;
+    }
+    if (!askCode) {
+      p.appendChild(el('p', 'warn-note', t(self ? 'totp_own_first' : 'totp_need_own').replace('{me}', ME)));
+      return p;
+    }
+    const once = (key, action, title, note, label, danger) =>
+      smallBtn(t(key), () => totpOnce(acc, action, title, note, label, danger), danger);
+    p.appendChild(rowButtons([
+      x.state === 'locked' ? once('totp_unlock', 'user_totp_unlock', 'totp_unlock_title', null, 'totp_unlock') : null,
+      x.on ? smallBtn(t(self ? 'own_replace_btn' : 'totp_replace'), () => totpStart(acc, true))
+        : smallBtn(t(x.state === 'off' || x.state === 'needs' ? 'totp_open' : 'totp_begin_again'), () => totpStart(acc, false)),
+      x.on ? once('codes_renew', 'user_totp_recovery', 'codes_renew_title', 'codes_renew_note', 'codes_renew_go') : null,
+      x.on && !self ? once('temp_issue', 'user_totp_temp', 'temp_title', 'temp_note', 'temp_go') : null,
+      x.temp ? once('temp_cancel', 'user_totp_temp_cancel', 'temp_cancel_title', null, 'temp_cancel', true) : null,
+      x.link ? once('link_cancel', 'user_totp_cancel', 'link_cancel_title', 'link_cancel_note', 'link_cancel', true) : null,
+      x.on || x.state === 'rebind'
+        ? once('totp_close', 'user_totp_off', 'totp_close_title', closing, 'totp_close_go', true) : null,
+    ]));
+    if (self) p.appendChild(el('p', 'sub', t('own_note')));
+    return p;
+  }
+
+  // Disabling the last admin who has two-step verification, which is oneself, pauses the rules
+  // and takes a code.
+  function disableDialog(d) {
+    const more = d.totp.last ? () => el('p', 'warn-note', t('disable_last')) : null;
+    actionDialog('user_disable', 'act_user_disable', d.name, d.totp.last ? [codeField()] : [], { name: d.name }, null, more);
+  }
+
+  // "Make admin": says whose phone will be needed, and goes on to it.
+  function adminDialog(d, askCode, then) {
+    const on = !d.is_admin;
+    const bind = on && askCode && !(d.totp.on && d.totp.by_admin);
+    const word = bind ? (d.totp.on ? 'admin_will_rebind' : 'admin_will_bind') : (on && !askCode ? 'admin_blocked' : '');
+    const more = word ? () => el('p', null, fill(word, { x: d.name })) : null;
+    actionDialog('user_admin', on ? 'act_user_admin_on' : 'act_user_admin_off', d.name, on && askCode ? [codeField()] : [],
+      { name: d.name, on: on }, then || null, more, bind ? 'admin_and_bind' : null);
+  }
+
+  // One's own code, for changes that could get around another admin's second step. An account
+  // that was an admin until lately counts as one (`strict`).
+  const codeField = () => ({ name: 'totp_code', text: fill('totp_mine', { me: ME }) + ' · ' + fill('totp_mine_note', { me: ME }) });
+
+  // One's own password: the one there is, and a code or a recovery code, every time. The password
+  // window does not count here.
+  function ownPassword(askCode) {
+    const w = wizard(() => {});
+    const next = labelled(t('field_new_password'), null, { type: 'password', autocomplete: 'new-password' });
+    const p = proof({ name: ME, strict: true }, false, !askCode);
+    w.page(t('act_own_passwd'), 0, [el('p', 'sub', t('own_passwd_note')), next.box, p.box], {
+      label: 'confirm',
+      run: async () => {
+        await totpSend('user_passwd', ME, Object.assign({ new_password: next.input.value }, p.values()));
+        location.href = '/admin/login';
+      },
+      failed: p.failed,
+    });
+    next.input.focus();
+  }
+
+  async function viewSecurity() {
+    const d = await api('/admin/api/user/' + encodeURIComponent(ME));
+    content().appendChild(totpCard(d, d.totp.ask_code));
+    const p = el('div', 'panel');
+    p.appendChild(el('h2', null, t('own_password')));
+    p.appendChild(rowButtons([smallBtn(t('act_own_passwd'), () => ownPassword(d.totp.ask_code))]));
+    content().appendChild(p);
+  }
+
+  // The page of a setup link. The code stands behind the "#", which browsers do not send; it goes
+  // out in the body of the requests only.
+  async function initSetup() {
+    const $ = id => document.getElementById(id);
+    const form = $('setup'), part = $('part'), go = $('go');
+    const link = location.hash.slice(1);
+    let step = '';
+    let password = '';
+    let input = null;
+    let unsaved = false;
+    let confirm = null;
+    const post = (what, more) => api('/account/api/setup/' + what, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(Object.assign({ bind_code: link }, more)),
+    });
+    const show = (next, nodes, field, label) => {
+      step = next;
+      input = field;
+      clear(part);
+      nodes.forEach(n => part.appendChild(n));
+      go.hidden = !label;
+      go.disabled = false;
+      if (label) go.textContent = t(label);
+      if (field) field.focus();
+    };
+    let name = '';
+    const first = () => {
+      password = '';
+      const pw = labelled(t('setup_password'), null, { type: 'password', autocomplete: 'current-password', required: true });
+      show('password', [pw.box], pw.input, 'bind_next');
+    };
+    window.addEventListener('beforeunload', ev => { if (unsaved) { ev.preventDefault(); ev.returnValue = ''; } });
+    window.addEventListener('hashchange', () => location.reload());
+    form.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      showError('');
+      go.disabled = true;
+      try {
+        if (step === 'password') {
+          password = input.value;
+          const resp = await post('begin', { password: password });
+          const open = el('a', 'btn', t('setup_open'));
+          open.href = resp.uri;
+          const six = labelled(t('login_code'), ' ', Object.assign({ required: true }, SIX, { autocomplete: 'one-time-code' }));
+          serverClock(six, resp.now);
+          confirm = onlyOnce(() => post('confirm', { password: password, code: input.value }), 'bind_maybe', BOUND);
+          show('scan', [open, scanBox(resp, 'setup_scan'), six.box], six.input, 'totp_confirm');
+        } else if (step === 'scan') {
+          const resp = await confirm();
+          password = '';
+          unsaved = true;
+          show('saved', [el('p', 'good', t('setup_done')), recoveryBox(name, resp.recovery, on => { unsaved = !on; go.disabled = !on; })], null, 'finish');
+          go.disabled = true;
+        } else if (step === 'saved') {
+          show('end', [el('p', null, t('setup_end'))], null, null);
+        }
+      } catch (e) {
+        go.disabled = false;
+        const why = e.body && e.body.error;
+        if (e.maybe || why === 'wrong_bind_code') show('dead', [], null, null);
+        else if (why === 'totp_start_over' || why === 'totp_not_started') first();
+        showError(why === 'wrong_bind_code' && !e.maybe ? t('setup_dead') : e.message);
+        if (input) { input.value = ''; input.focus(); }
+      }
+    });
+    try {
+      const d = await post('look', {});
+      name = d.name;
+      $('whose').textContent = fill('setup_whose', { x: d.name, left: hoursMinutes(d.left_secs) });
+      first();
+    } catch (e) {
+      showError(e.body && e.body.error === 'wrong_bind_code' ? t('setup_dead') : e.message);
+    }
   }
 
   // ---------------------------------------------------------------- pages
@@ -462,6 +1248,23 @@
       labels.forEach(l => x.appendChild(el('span', null, l)));
       box.appendChild(x);
     }
+    return box;
+  }
+
+  // One bar a day of two parts, the first at the bottom.
+  function bars2(days, a, b, names) {
+    const box = el('div', 'bars bars2');
+    const max = Math.max(1, ...days.map(d => d[a] + d[b]));
+    days.forEach(d => {
+      const col = el('span');
+      col.title = d.day + ' · ' + names[0] + ' ' + d[a] + ' · ' + names[1] + ' ' + d[b];
+      [[b, 'part-b'], [a, 'part-a']].forEach(p => {
+        const i = el('i', p[1]);
+        i.style.height = d[p[0]] / max * 100 + '%';
+        col.appendChild(i);
+      });
+      box.appendChild(col);
+    });
     return box;
   }
 
@@ -560,13 +1363,15 @@
     rp.appendChild(table(auditCols('conn'), d.recent_connections || []));
     left.appendChild(rp);
 
-    // Right column: certificates, trend, checks, versions
+    // Right column: load, certificates, trend, checks, versions
+    right.appendChild(loadPanel());
     right.appendChild(certPanel(d.certs, true));
     const trend = d.trend7 || [];
     const tr = el('div', 'panel');
     tr.appendChild(el('h2', null, t('trend7')));
     tr.appendChild(bars(trend.map(x => x.n), trend.map(x => x.day.slice(5))));
     right.appendChild(tr);
+    if (d.paths) right.appendChild(pathPanel(d.paths));
     const ck = el('div', 'panel');
     const ckh = el('h2', null, t('checks'));
     const cka = el('a', 'more-link', t('more'));
@@ -591,6 +1396,106 @@
       { k: 'col_devices', v: r => r.devices, cls: 'num' },
     ], d.versions));
     right.appendChild(vp);
+  }
+
+  // What the server is using, read again every ten seconds while the page is looked at (doc 66 §2).
+  function loadPanel() {
+    const box = el('div', 'panel');
+    box.appendChild(el('h2', null, t('load_title')));
+    const warn = el('p', 'warn-note');
+    warn.hidden = true;
+    box.appendChild(warn);
+    const body = el('div');
+    box.appendChild(body);
+    const pct = v => typeof v === 'number' ? v.toFixed(1) + '%' : '—';
+    const num = v => typeof v === 'number' ? String(v) : '—';
+    const of = (a, b) => (typeof a === 'number' ? fmtBytes(a) : '—') + ' / ' + (typeof b === 'number' ? fmtBytes(b) : '—');
+    const show = d => {
+      const high = d.warn || [];
+      box.classList.toggle('panel-warn', high.length > 0);
+      warn.hidden = !high.length;
+      warn.textContent = high.map(k => t('load_high_' + k)).join(' ');
+      clear(body);
+      body.appendChild(kv([
+        ['load_cpu', pct(d.cpu) + (d.cores ? ' · ' + t('load_cores').replace('{n}', d.cores) : '')],
+        ['load_avg', d.load ? d.load.map(x => x.toFixed(2)).join('  ') : '—'],
+        ['load_mem', of(d.mem_used, d.mem_total)],
+        ['load_own_cpu', pct(d.own_cpu)],
+        ['load_own_mem', typeof d.rss === 'number' ? fmtBytes(d.rss) : '—'],
+        ['load_unit_mem', of(d.unit_mem, d.unit_max)],
+        ['load_fds', num(d.fds) + ' / ' + num(d.fds_max)],
+        ['devices_online', num(d.devices_online)],
+        ['load_web', typeof d.web_sessions === 'number' ? String(d.web_sessions) : ''],
+      ]));
+      if ((d.relays || []).length) {
+        body.appendChild(table([
+          { k: 'load_relay', v: x => x.name },
+          { k: 'load_sessions', v: x => num(x.sessions), cls: 'num' },
+          { k: 'load_mbps', v: x => typeof x.mbps === 'number' ? x.mbps.toFixed(1) : '—', cls: 'num' },
+        ], d.relays));
+      }
+      if ((d.ports || []).length) {
+        body.appendChild(table([
+          { k: 'load_port', v: x => x.port + ' · ' + t('load_port_' + x.name) },
+          { k: 'load_conns', v: x => x.conns, cls: 'num' },
+        ], d.ports));
+      }
+    };
+    let timer = null;
+    let busy = false;
+    const stop = () => { clearInterval(timer); timer = null; };
+    const tick = async () => {
+      if (busy) return;
+      busy = true;
+      try { show(await poll('/admin/api/load')); } catch (e) { /* what is shown stays until the next one */ }
+      busy = false;
+    };
+    const follow = () => {
+      if (document.hidden) return stop();
+      if (timer !== null) return;
+      tick();
+      timer = setInterval(tick, 10000);
+    };
+    document.addEventListener('visibilitychange', follow);
+    follow();
+    return box;
+  }
+
+  // Sessions that went direct and that were relayed (doc 66 §3.3).
+  function pathPanel(p) {
+    const box = el('div', 'panel');
+    box.appendChild(el('h2', null, t('paths_title')));
+    const sum = k => p.days.reduce((n, d) => n + d[k], 0);
+    const direct = sum('direct');
+    const relay = sum('relay');
+    const browser = sum('browser');
+    if (!p.on) box.appendChild(el('p', 'warn-note', t('paths_off')));
+    if (direct + relay === 0) box.appendChild(el('div', 'empty', t('none')));
+    else {
+      const names = [t('paths_direct'), t('paths_relay')];
+      box.appendChild(bars2(p.days, 'direct', 'relay', names));
+      const x = el('div', 'bars-ends');
+      [p.days[0], p.days[p.days.length - 1]].forEach(d => x.appendChild(el('span', null, d.day.slice(5))));
+      box.appendChild(x);
+      const share = n => ' ' + n + ' (' + Math.round(n / (direct + relay) * 100) + '%)';
+      const legend = el('div', 'legend');
+      [[names[0] + share(direct), 'part-a'], [names[1] + share(relay), 'part-b']].forEach(l => {
+        const i = el('span', null, l[0]);
+        i.prepend(el('i', l[1]));
+        legend.appendChild(i);
+      });
+      box.appendChild(legend);
+    }
+    const why = Object.keys(p.why || {}).sort((a, b) => p.why[b] - p.why[a]);
+    if (why.length) {
+      box.appendChild(table([
+        { k: 'paths_why', v: k => t('why_' + k) },
+        { k: 'paths_sessions', v: k => p.why[k], cls: 'num' },
+      ], why));
+    }
+    if (browser) box.appendChild(el('p', 'sub', t('paths_browser').replace('{n}', browser)));
+    box.appendChild(el('p', 'sub', t('paths_note')));
+    return box;
   }
 
   function updateCell(u) {
@@ -649,7 +1554,316 @@
         [{ name: 'macs', label: 'field_macs' }], { id: r.id }, after)),
       r.online && r.build ? smallBtn(t('act_device_update_push'), () => actionDialog('device_update_push', 'act_device_update_push',
         r.id + (r.version ? ' · ' + versionText(r) : ''), [], { id: r.id }, after)) : null,
+      limitBtn('device', r.id, after),
+      // Only matters while keys are protected (doc 72 §6.4).
+      REG_PROOF === 'change' && r.proven_at ? smallBtn(t('act_device_rekey_once'), () => rekeyOnce(r.id, after)) : null,
     ]);
+  }
+
+  // ---------------------------------------------------------------- new device keys (doc 72 §6)
+
+  let REG_PROOF = 'record';
+
+  // The new keys waiting for a release, above the device list; nothing in `record` with none waiting.
+  // With one key waiting, that key is meant, and its fingerprint has to be compared first.
+  async function rekeyOnce(id, after) {
+    let waits;
+    try {
+      waits = (await api('/admin/api/rekey')).items.filter(x => x.id === id);
+    } catch (e) {
+      return showError(e.message);
+    }
+    if (waits.length > 1) return showError(t('err_several_rekeys'));
+    const extra = { id: id };
+    if (waits.length) extra.pk = waits[0].new_pk;
+    actionDialog('device_rekey_once', 'act_device_rekey_once', id, [], extra, after, () => {
+      const x = el('div');
+      if (waits.length) {
+        x.appendChild(el('p', null, t('rekey_check')));
+        x.appendChild(el('p', 'mono', waits[0].new_key));
+      }
+      x.appendChild(el('p', 'sub', t(waits.length ? 'rekey_once_waits' : 'rekey_once_note')));
+      return x;
+    });
+  }
+
+  async function rekeySection(box, after) {
+    const d = await api('/admin/api/rekey');
+    REG_PROOF = d.mode;
+    clear(box);
+    if (d.mode !== 'change' && !d.items.length) return;
+    const p = el('div', 'panel');
+    p.appendChild(el('h2', null, t('rekey_title') + ' (' + d.items.length + ')'));
+    p.appendChild(el('p', 'sub', t(d.backup ? 'rekey_on_primary' : 'rekey_note')));
+    if (d.peer_mode && d.peer_mode !== d.mode) p.appendChild(el('p', 'warn-note', t('rekey_peer_differs')));
+    if (d.full) p.appendChild(el('p', 'warn-note', t('rekey_full').replace('{n}', d.max)));
+    if (d.items.length) {
+      p.appendChild(table([
+        { k: 'col_device', v: r => stack(r.name || r.id, r.id + (r.account ? ' · ' + r.account : '')) },
+        { k: 'col_status', v: r => r.online ? stack(tag(t('online'), 'ok'), t('rekey_original_online'))
+          : stack(tag(t('offline'), 'off'), r.seen_secs === null ? t('rekey_seen_unknown') : fmtDuration(r.seen_secs)) },
+        { k: 'rekey_old_key', v: r => r.old_key, cls: 'mono' },
+        { k: 'rekey_new_key', v: r => r.new_key, cls: 'mono' },
+        { k: 'rekey_from', v: r => stack(r.ip, [r.asking_name, r.platform, r.vouched ? t('rekey_vouched') : ''].filter(Boolean).join(' · ')) },
+        { k: 'col_time', v: r => stack(fmtTime(new Date(r.last_at * 1000).toISOString()),
+          t('rekey_times').replace('{n}', r.n) + (r.full ? ' · ' + t('rekey_full_id') : '')) },
+        { k: 'actions', v: r => d.backup ? '' : rowButtons([
+          smallBtn(t('act_rekey_release'), () => actionDialog('rekey_release', 'act_rekey_release', r.id, [], { id: r.id, pk: r.new_pk }, after,
+            () => {
+              const x = el('div');
+              x.appendChild(el('p', null, t('rekey_check')));
+              x.appendChild(el('p', 'mono', r.new_key));
+              if (r.online) x.appendChild(el('p', 'warn-note', t('rekey_original_online')));
+              x.appendChild(el('p', 'sub', t('rekey_release_note')));
+              return x;
+            }), true),
+          smallBtn(t('act_rekey_drop'), () => actionDialog('rekey_drop', 'act_rekey_drop', r.id, [], { id: r.id, pk: r.new_pk }, after)),
+        ]) },
+      ], d.items));
+    }
+    if (d.mode === 'change' && !d.backup) {
+      p.appendChild(smallBtn(t('act_device_rekey_all'), () => actionDialog('device_rekey_all', 'act_device_rekey_all', '', [], {}, after,
+        () => el('p', 'sub', t('rekey_all_note'))), true));
+    }
+    box.appendChild(p);
+  }
+
+  // ---------------------------------------------------------------- temporary limits (doc 66 §4)
+
+  // `value` empty: asked for. `reason`: of the limit that is being changed.
+  function limitDialog(kind, value, after, reason) {
+    const fields = [];
+    if (!value) fields.push({ name: 'value', label: kind === 'source' ? 'limit_source' : 'limit_device' });
+    fields.push({ name: 'reason', label: 'limit_reason', value: reason || '' });
+    fields.push({ name: 'hours', label: 'limit_hours', type: 'select', value: '24', options:
+      [1, 24, 168, 720].map(h => ({ value: String(h), text: t('limit_h' + h) })) });
+    fields.push({ name: 'custom_hours', label: 'limit_custom', type: 'number', value: '0' });
+    if (kind === 'device') fields.push({ name: 'disconnect', label: 'limit_disconnect', type: 'checkbox' });
+    const extra = { kind: kind };
+    if (value) extra.value = value;
+    actionDialog('limit_set', kind === 'source' ? 'limit_new_source' : 'limit_new_device', value || '', fields, extra, after);
+  }
+
+  function limitBtn(kind, value, after) {
+    return smallBtn(t('nav_limits'), () => limitDialog(kind, value, after || (() => { location.href = '/admin/limits'; })));
+  }
+
+  async function viewLimits() {
+    const again = () => load().catch(e => showError(e.message));
+    const bar = toolbar();
+    bar.appendChild(smallBtn(t('limit_new_source'), () => limitDialog('source', '', again)));
+    bar.appendChild(smallBtn(t('limit_new_device'), () => limitDialog('device', '', again)));
+    const what = r => stack(r.value, t('limit_kind_' + r.kind));
+    const load = async () => {
+      const d = await api('/admin/api/limits');
+      const c = content();
+      clear(c);
+      ['limits_note', 'limits_gaps', 'limits_devices'].forEach(k => c.appendChild(el('p', 'sub', t(k))));
+      c.appendChild(el('h2', null, t('limits_active') + ' (' + d.active.length + ')'));
+      c.appendChild(table([
+        { k: 'col_target', v: what, cls: 'mono' },
+        { k: 'limit_reason', v: r => r.reason },
+        { k: 'limit_since', v: r => stack(fmtTime(r.created), r.by) },
+        { k: 'limit_until', v: r => fmtTime(r.expires) },
+        { k: 'actions', v: r => rowButtons([
+          smallBtn(t('limit_change'), () => limitDialog(r.kind, r.value, again, r.reason)),
+          smallBtn(t('limit_lift'), () => actionDialog('limit_end', 'limit_lift', r.value, [], { id: r.id }, again)),
+        ]) },
+      ], d.active));
+      c.appendChild(el('h2', null, t('limits_ended')));
+      c.appendChild(table([
+        { k: 'col_target', v: what, cls: 'mono' },
+        { k: 'limit_reason', v: r => r.reason },
+        { k: 'limit_since', v: r => stack(fmtTime(r.created), r.by) },
+        { k: 'col_end', v: r => stack(fmtTime(r.ended), r.ended_by ? t('limit_lifted_by').replace('{x}', r.ended_by) : t('limit_ran_out')) },
+      ], d.ended));
+    };
+    await load();
+  }
+
+  // ---------------------------------------------------------------- live connections (doc 70 §8)
+
+  async function viewLive() {
+    const narrow = matchMedia('(max-width: 700px)');
+    const c = content();
+    c.appendChild(el('p', 'sub', t('live_note')));
+    const backup = el('p', 'warn-note', t('live_backup'));
+    backup.hidden = true;
+    c.appendChild(backup);
+    // What became of the connections one has ended here.
+    const said = el('p', 'live-said');
+    said.setAttribute('aria-live', 'polite');
+    said.hidden = true;
+    c.appendChild(said);
+    const list = el('div');
+    c.appendChild(list);
+    const rest = el('p', 'sub');
+    c.appendChild(rest);
+
+    const ending = {}; // auth_id -> { at, who }
+    let data = null;
+    let got = 0;
+    const who = r => r.peer_name || r.peer_id || r.ip || '—';
+    const dev = r => r.device_name || r.device;
+    const age = id => Date.now() - ending[id].at;
+    const kind = r => webFiles(r) ? t('source_web_files') : t('live_type_' + (r.type >= 0 && r.type <= 4 ? r.type : 0)) + (r.source === 'browser' ? ' · ' + t('source_browser') : '');
+    const lasted = r => {
+      const s = r.secs + Math.round((Date.now() - got) / 1000);
+      return s < 60 ? s + t('unit_sec') : fmtDuration(s);
+    };
+
+    function state(r) {
+      const box = el('div');
+      box.appendChild(r.running ? tag(t('live'), 'ok') : tag(t('live_unknown'), 'off'));
+      if (!r.running) box.appendChild(el('div', 'sub', t('live_unknown_note')));
+      else if (ending[r.auth_id]) {
+        const a = age(r.auth_id);
+        box.appendChild(el('div', 'sub', t(a < 15000 ? 'live_ending' : (a < 60000 ? 'live_slow' : 'live_failed'))));
+      }
+      return box;
+    }
+
+    // Limits the controlling device when it is one of ours, else where it comes from; then asks
+    // about ending this connection again.
+    function limitToo(r, close) {
+      const id = String(r.peer_id || '');
+      const device = r.source !== 'browser' && /^[A-Za-z0-9_-]+$/.test(id);
+      if (!device && !r.ip) return null;
+      const b = el('button', 'linklike', t('live_limit_too'));
+      b.type = 'button';
+      b.addEventListener('click', () => {
+        close();
+        limitDialog(device ? 'device' : 'source', device ? id : r.ip, () => ask(r));
+      });
+      return b;
+    }
+
+    function ask(r) {
+      actionDialog('conn_disconnect', 'act_conn_disconnect', '', [],
+        { device: r.device, conn_id: r.conn_id, auth_id: r.auth_id },
+        () => { ending[r.auth_id] = { at: Date.now(), who: who(r) + ' → ' + dev(r) }; load(); },
+        close => {
+          const box = el('div');
+          box.appendChild(el('p', null, t('live_ask').replace('{a}', () => who(r)).replace('{b}', () => dev(r))));
+          const l = limitToo(r, close);
+          if (l) box.appendChild(l);
+          return box;
+        });
+    }
+
+    function endBtn(r) {
+      const b = smallBtn(t('act_conn_disconnect'), () => ask(r), true);
+      b.disabled = !r.running || (ending[r.auth_id] !== undefined && age(r.auth_id) < 60000);
+      b.dataset.id = r.auth_id;
+      return b;
+    }
+
+    function cardOf(r) {
+      const x = el('div', 'live-card');
+      const top = el('div', 'live-top');
+      top.appendChild(stack(dev(r), r.device_name ? r.device : ''));
+      top.appendChild(state(r));
+      x.appendChild(top);
+      x.appendChild(stack(who(r), r.peer_name ? r.peer_id : ''));
+      x.appendChild(el('div', 'sub', [kind(r), r.ip, lasted(r)].filter(Boolean).join(' · ')));
+      x.appendChild(endBtn(r));
+      return x;
+    }
+
+    // While a button is held down the list stays as it is: a new button under the finger would
+    // take the click away.
+    let held = false;
+    let late = false;
+    const hold = () => { held = true; };
+    const release = () => {
+      if (!held) return;
+      // The click comes after this, with a finger a little later.
+      setTimeout(() => {
+        held = false;
+        if (late) show();
+      }, 100);
+    };
+    list.addEventListener('pointerdown', e => { if (e.target.closest('button')) hold(); });
+    list.addEventListener('keydown', e => { if (e.key === ' ' && e.target.closest('button')) hold(); });
+    ['pointerup', 'pointercancel', 'keyup', 'blur'].forEach(n => window.addEventListener(n, release));
+
+    function show() {
+      if (!data) return;
+      late = held;
+      if (held) return;
+      const had = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.id : '';
+      clear(list);
+      const items = data.items || [];
+      if (!items.length) list.appendChild(el('div', 'empty', t('live_none')));
+      else if (narrow.matches) items.forEach(r => list.appendChild(cardOf(r)));
+      else {
+        list.appendChild(table([
+          { k: 'col_device', v: deviceCell },
+          { k: 'col_status', v: state },
+          { k: 'col_peer', v: r => stack(who(r), r.peer_name ? r.peer_id : '') },
+          { k: 'col_ip', v: r => r.ip || '', cls: 'mono' },
+          { k: 'col_type', v: kind },
+          { k: 'col_auth', v: r => r.auth || '' },
+          { k: 'live_start', v: r => fmtTime(r.auth_at) },
+          { k: 'live_since', v: lasted, cls: 'nowrap' },
+          { k: 'actions', v: endBtn },
+        ], items));
+      }
+      if (had) {
+        const b = list.querySelector('button[data-id="' + had + '"]');
+        if (b) b.focus();
+      }
+      backup.hidden = !data.backup;
+      rest.textContent = [data.others ? t('live_others').replace('{n}', data.others) : '',
+        data.more ? t('live_more').replace('{n}', data.more) : '', data.cut ? t('live_cut') : ''].filter(Boolean).join(' ');
+    }
+
+    let busy = false;
+    let timer = null;
+    async function load() {
+      clearTimeout(timer);
+      if (busy) return;
+      busy = true;
+      try {
+        data = await poll('/admin/api/live');
+        got = Date.now();
+        showError('');
+        const there = {};
+        (data.items || []).forEach(r => { there[r.auth_id] = true; });
+        const gone = Object.keys(ending).filter(id => !there[id]);
+        if (gone.length) {
+          said.textContent = gone.map(id => ending[id].who + ': ' + t('live_ended')).join(' ');
+          said.hidden = false;
+          gone.forEach(id => { delete ending[id]; });
+        }
+        show();
+      } catch (e) {
+        showError(e.message);
+      }
+      busy = false;
+      next();
+    }
+    // Every second for a while after one has been ended, else every five; not while hidden.
+    function next() {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      timer = setTimeout(load, Object.keys(ending).some(id => age(id) < 15000) ? 1000 : 5000);
+    }
+    document.addEventListener('visibilitychange', () => { if (document.hidden) clearTimeout(timer); else load(); });
+    narrow.addEventListener('change', show);
+    await load();
+  }
+
+  // On a phone the sidebar folds into a button.
+  function phoneMenu() {
+    const side = document.querySelector('.side');
+    const b = el('button', 'btn-plain menu-btn', t('menu'));
+    b.type = 'button';
+    b.setAttribute('aria-expanded', 'false');
+    b.addEventListener('click', () => {
+      b.setAttribute('aria-expanded', String(side.classList.toggle('open')));
+    });
+    document.querySelector('.top').prepend(b);
   }
 
   function groupActions(r, after) {
@@ -696,11 +1910,13 @@
       ['col_channel', r.channel],
       ['col_update', r.update ? updateCell(r.update) : ''],
       ['col_last_seen', fmtTime(r.last_seen)],
+      ['col_started', r.started ? fmtTime(r.started) : ''],
       ['col_last_ip', r.last_ip],
       ['col_api', r.api_scheme ? r.api_scheme + ' ' + (r.api_host || '') : ''],
       ['col_registered', fmtTime(r.created)],
       ['col_macs', (r.macs || []).join(' ')],
       ['col_uuid', r.uuid_hint],
+      ['col_proven', r.proven_at ? fmtTime(r.proven_at) : t('proven_not')],
       ['conn_30d', String(r.conn_30d || 0)],
     ]));
     box.appendChild(deviceActions(r, after));
@@ -735,7 +1951,7 @@
       { k: 'col_time', v: x => fmtTime(x.at) },
       { k: 'col_device', v: x => stack(x.device_name || x.device, x.device_name ? x.device : '') },
       { k: 'col_ip', v: x => x.ip || '', cls: 'mono' },
-      { k: 'col_auth', v: x => x.auth },
+      { k: 'col_auth', v: authCell },
     ], d.outgoing));
     box.appendChild(el('h3', null, t('kind_file')));
     box.appendChild(table(auditCols('file'), d.files));
@@ -785,6 +2001,7 @@
     const back = el('a', null, '← ' + t('nav_devices'));
     back.href = '/admin/devices';
     toolbar().appendChild(back);
+    REG_PROOF = await api('/admin/api/rekey').then(d => d.mode, () => REG_PROOF);
     const reload = () => deviceDetail(id, box, reload).catch(e => showError(e.message));
     await deviceDetail(id, box, reload);
     document.getElementById('title').textContent = t('title_device') + ' · ' + id;
@@ -811,17 +2028,21 @@
     const platformSel = sel('platform', []);
     const accountSel = sel('account', []);
     const channelSel = sel('channel', [{ value: 'stable', label: 'stable' }, { value: 'test', label: 'test' }]);
-    const flagSel = sel('flag', ['update_failed', 'outdated', 'alarm', 'old_ids', 'pin_offline'].map(f => ({ value: f, label: t('flag_' + f) })));
+    const flagSel = sel('flag', ['update_failed', 'outdated', 'alarm', 'old_ids', 'pin_offline', 'unproven'].map(f => ({ value: f, label: t('flag_' + f) })));
     const sortSel = sel('sort', ['frequent', 'name', 'last_seen', 'version', 'platform'].map(f => ({ value: f, label: t('sort_' + f) })));
     [q, platformSel, accountSel, channelSel, flagSel, sortSel].forEach(x => bar.appendChild(x));
     q.addEventListener('keydown', ev => { if (ev.key === 'Enter') { state.q = q.value; state.page = 1; load(); } });
     q.addEventListener('search', () => { state.q = q.value; state.page = 1; load(); });
     const c = content();
+    const rekey = el('div');
+    c.appendChild(rekey);
     c.appendChild(tabs);
     const body = el('div');
     c.appendChild(body);
     const pager = el('div', 'pager');
     c.appendChild(pager);
+    const proof = el('p', 'sub');
+    c.appendChild(proof);
     const fill = (s, values) => {
       const keep = s.value;
       while (s.options.length > 1) s.remove(1);
@@ -834,6 +2055,9 @@
       const p = {};
       Object.keys(state).forEach(k => { if (state[k] && !(k === 'page' && state[k] === 1)) p[k] = String(state[k]); });
       history.replaceState(null, '', '/admin/devices' + (Object.keys(p).length ? '?' + new URLSearchParams(p).toString() : ''));
+      const again = () => load().catch(e => showError(e.message));
+      // A fault there must not hide the devices.
+      await rekeySection(rekey, again).catch(e => showError(e.message));
       const d = await api('/admin/api/devices?' + new URLSearchParams(p).toString());
       clear(tabs);
       [['frequent', d.counts.machines], ['all', d.counts.machines], ['online', d.counts.online], ['duplicates', d.counts.duplicates]].forEach(x => {
@@ -843,11 +2067,11 @@
         a.addEventListener('click', ev => { ev.preventDefault(); state.view = x[0]; state.page = 1; load(); });
         tabs.appendChild(a);
       });
+      proof.textContent = d.proof ? t(REG_PROOF === 'change' ? 'proof_line_change' : 'proof_line').replace(/\{(\w+)\}/g, (m, k) => String(d.proof[k])) : '';
       fill(platformSel, d.facets.platforms || []);
       fill(accountSel, d.facets.accounts || []);
       clear(body);
       clear(pager);
-      const again = () => load().catch(e => showError(e.message));
       if (state.view === 'duplicates') {
         if (!d.groups.length) body.appendChild(el('div', 'panel empty', t('dup_none')));
         body.appendChild(el('p', 'sub', t('dup_note')));
@@ -900,8 +2124,45 @@
     if (typeof info === 'object' && info.cert && typeof info.days_left === 'number') {
       return t(info.days_left < 0 ? 'todo_cert_expired' : 'todo_cert').replace('{cert}', t('cert_' + info.cert)).replace('{days}', info.days_left);
     }
-    if (typeof info === 'string') return info;
-    try { return JSON.stringify(info); } catch (e) { return ''; }
+    if (typeof info !== 'object') return String(info);
+    // Anything else: its parts one after another.
+    const part = v => v === null || v === undefined ? '' : (typeof v === 'object' ? Object.keys(v).map(k => part(v[k])).filter(Boolean).join(', ') : String(v));
+    return Object.keys(info).filter(k => part(info[k]) !== '').map(k => k + ': ' + part(info[k])).join(' · ');
+  }
+
+  // {name} in a text, from `o`.
+  function fill(key, o) {
+    return t(key).replace(/\{(\w+)\}/g, (m, k) => o[k] === undefined || o[k] === null ? '—' : String(o[k]));
+  }
+
+  // The details of an alarm in words (doc 66 §6); other kinds part by part.
+  function alarmText(r) {
+    const i = r.info;
+    if (!i || typeof i !== 'object') return infoText(i);
+    switch (r.typ) {
+      case 2024: return fill('info_2024', i);
+      case 2025: {
+        if (['start', 'end', 'refused', 'left'].indexOf(i.event) < 0) return infoText(i);
+        const took = typeof i.secs !== 'number' ? '—' : (i.secs < 60 ? i.secs + t('unit_sec') : fmtDuration(i.secs));
+        const why = i.reason ? t('webend_' + i.reason) : (i.by ? t('webend_by_' + i.by) : '');
+        const size = typeof i.bytes === 'number' ? fmtBytes(i.bytes) : '—';
+        return fill('info_2025_' + (i.kind === 'files' ? 'files_' : '') + i.event, Object.assign({}, i, { took: took, why: why, size: size }));
+      }
+      case 2026: return fill('info_2026', { free: fmtBytes(i.free), total: fmtBytes(i.total) });
+      case 2027: {
+        const age = i.hours === undefined ? (i.days || 0) * 24 : i.hours;
+        const o = { age: age < 48 ? age + t('unit_hour') : Math.floor(age / 24) + t('unit_day'), why: i.unreadable };
+        return fill(i.unreadable ? 'info_2027_unreadable' : (i.found ? 'info_2027_old' : 'info_2027_none'), o);
+      }
+      case 2028: return i.event === 'recovered' ? t('info_2028_recovered')
+        : t('info_2028_stuck').replace('{what}', (i.what || []).map(x => t('item_self_' + x)).join(', ')) +
+          (i.times > 1 ? t('info_2028_times').replace('{n}', i.times) : '');
+      case 2029: return t('info_2029').replace('{what}', (i.what || []).map(x => t('high_' + x)).join(', '));
+      case 2030: return fill('info_2030', i);
+      case 2032: return fill('info_2032', i);
+      case 2033: return t('info_2033_' + i.what) === 'info_2033_' + i.what ? infoText(i) : fill('info_2033_' + i.what, i);
+      default: return infoText(i);
+    }
   }
 
   function deviceCell(r) {
@@ -916,13 +2177,35 @@
       r.name + ' #' + r.id, [], { ids: [r.id] }));
   }
 
+  // A limit on where the alarm came from, else on the device it is about.
+  function alarmLimit(r) {
+    const ip = r.info && typeof r.info === 'object' && typeof r.info.ip === 'string' ? r.info.ip : '';
+    if (ip) return limitBtn('source', ip);
+    return r.device ? limitBtn('device', r.device) : '';
+  }
+
+  // The file connection beside a browser's screen session (doc 71 §6.11).
+  function webFiles(r) {
+    return r.source === 'browser' && r.type === 1;
+  }
+
+  // How the peer signed in, marked when it was a browser (the server fills `source`).
+  function authCell(r) {
+    return r.source === 'browser' ? stack(r.auth || '', t(webFiles(r) ? 'source_web_files' : 'source_browser')) : (r.auth || '');
+  }
+
+  // A file record of a browser is marked; the device writes that into `info`.
+  function fileTypeCell(r) {
+    return r.info && r.info.via === 'browser' ? stack(String(r.typ), t('source_web_files')) : r.typ;
+  }
+
   function auditCols(kind) {
     if (kind === 'file') {
       return [
         { k: 'col_time', v: r => fmtTime(r.at) },
         { k: 'col_device', v: deviceCell },
         { k: 'col_peer', v: r => r.peer_id || '', cls: 'mono' },
-        { k: 'col_type', v: r => r.typ, cls: 'num' },
+        { k: 'col_type', v: fileTypeCell, cls: 'num' },
         { k: 'col_path', v: r => r.path || '', cls: 'mono' },
         { k: 'col_info', v: r => infoText(r.info), cls: 'mono' },
       ];
@@ -932,8 +2215,9 @@
         { k: 'col_time', v: r => fmtTime(r.at) },
         { k: 'col_device', v: deviceCell },
         { k: 'col_alarm', v: r => stack(alarmName(r), String(r.typ)), cls: 'nowrap' },
-        { k: 'col_info', v: r => infoText(r.info), cls: 'mono' },
+        { k: 'col_info', v: alarmText },
         { k: 'col_handled', v: handledCell },
+        { k: 'actions', v: alarmLimit },
       ];
     }
     return [
@@ -941,7 +2225,7 @@
       { k: 'col_device', v: deviceCell },
       { k: 'col_peer', v: r => stack(r.peer_name || r.peer_id || '', r.peer_name ? r.peer_id : '') },
       { k: 'col_ip', v: r => r.ip || '', cls: 'mono' },
-      { k: 'col_auth', v: r => r.auth_at ? r.auth : tag(t('refused'), 'warn') },
+      { k: 'col_auth', v: r => r.auth_at ? authCell(r) : tag(t('refused'), 'warn') },
       { k: 'col_end', v: r => r.end ? fmtTime(r.end) : (r.auth_at ? tag(t('live'), 'info') : '') },
     ];
   }
@@ -1014,36 +2298,63 @@
       [{ name: 'name', label: 'field_name' }, { name: 'new_password', label: 'field_new_password', type: 'password' }], {}));
     toolbar().appendChild(add);
     const d = await api('/admin/api/users');
+    content().appendChild(policyPanel(d));
+    const mine = need => need && d.ask_code ? [codeField()] : [];
+    // Folded away: what is behind a word in the row.
+    const folded = (label, node) => {
+      const f = el('details', 'fold');
+      f.appendChild(el('summary', null, label));
+      f.appendChild(node);
+      return f;
+    };
     content().appendChild(table([
       { k: 'col_account', v: r => { const a = el('a', null, r.name); a.href = '/admin/users/' + encodeURIComponent(r.name); return a; } },
-      { k: 'col_admin', v: r => r.is_admin ? tag(t('yes'), 'info') : t('no') },
+      {
+        k: 'col_admin', v: r => {
+          if (!r.is_admin) return t('no');
+          return tag(t('yes'), 'info');
+        },
+      },
       { k: 'col_status', v: r => r.enabled ? tag(t('enabled'), 'ok') : tag(t('disabled'), 'off') },
+      {
+        k: 'totp', v: r => {
+          const box = stack(totpTag(r.totp.state));
+          if (r.is_admin && r.totp.state === 'off') box.appendChild(el('div', 'warn-note', t('totp_unbound')));
+          if (r.totp.state === 'off' && r.totp.bind_by) box.appendChild(el('div', 'sub', fill('policy_due', { t: untilWhen(r.totp.bind_by) })));
+          return box;
+        },
+      },
       { k: 'col_devices', v: r => r.devices, cls: 'num' },
-      { k: 'col_logins', v: r => r.active_logins, cls: 'num' },
-      { k: 'col_web', v: r => r.web_sessions, cls: 'num' },
       {
         k: 'col_login_list', v: r => {
-          if (!r.logins.length) return '';
+          if (!r.logins.length) return '0';
           const ul = el('ul', 'list');
           r.logins.forEach(l => {
             const li = el('li', 'mono', l.id + ' · ' + t('kind_' + l.kind) + ' · ' + (l.device || '') + ' · ' + l.created);
             ul.appendChild(li);
           });
-          return ul;
+          return folded(t('n_items').replace('{n}', r.logins.length), ul);
         },
       },
       { k: 'col_channels', v: r => r.channels.map(channelText).join(', ') },
       {
-        k: 'actions', v: r => rowButtons([
-          smallBtn(t('act_user_passwd'), () => actionDialog('user_passwd', 'act_user_passwd', r.name,
-            [{ name: 'new_password', label: 'field_new_password', type: 'password' }], { name: r.name })),
-          r.enabled
-            ? smallBtn(t('act_user_disable'), () => actionDialog('user_disable', 'act_user_disable', r.name, [], { name: r.name }))
-            : smallBtn(t('act_user_enable'), () => actionDialog('user_enable', 'act_user_enable', r.name, [], { name: r.name })),
-          r.name === ME ? null : smallBtn(t(r.is_admin ? 'act_user_admin_off' : 'act_user_admin_on'), () => actionDialog('user_admin',
-            r.is_admin ? 'act_user_admin_off' : 'act_user_admin_on', r.name, [], { name: r.name, on: !r.is_admin }), true),
-          r.name === ME ? null : smallBtn(t('act_user_delete'), () => actionDialog('user_delete', 'act_user_delete', r.name, [], { name: r.name }), true),
-        ]),
+        k: 'actions', v: r => {
+          const pw = smallBtn(t('act_user_passwd'), () => actionDialog('user_passwd', 'act_user_passwd', r.name,
+            [{ name: 'new_password', label: 'field_new_password', type: 'password' }].concat(mine(r.strict)), { name: r.name }));
+          const status = r.enabled
+            ? smallBtn(t('act_user_disable'), () => disableDialog(r))
+            : smallBtn(t('act_user_enable'), () => actionDialog('user_enable', 'act_user_enable', r.name, mine(r.strict), { name: r.name }));
+          if (r.name === ME) {
+            return rowButtons([smallBtn(t('title_security'), () => { location.href = '/admin/security'; })]);
+          }
+          const del = smallBtn(t('act_user_delete'), () => actionDialog('user_delete', 'act_user_delete', r.name, mine(r.strict), { name: r.name }), true);
+          return rowButtons([
+            d.ask_code && ROLE !== 'backup' && ['off', 'needs', 'rebind'].includes(r.totp.state)
+              ? smallBtn(t(r.totp.state === 'rebind' ? 'totp_begin_again' : 'totp_open_list'), () => totpStart({ name: r.name, strict: r.strict }, false)) : null,
+            smallBtn(t(r.is_admin ? 'act_user_admin_off' : 'act_user_admin_on'), () => adminDialog(r, d.ask_code), r.is_admin),
+            folded(t('more_actions'), rowButtons([pw, status, del])),
+          ]);
+        },
       },
     ], d.items));
   }
@@ -1318,7 +2629,7 @@
     return table([
       { k: 'col_item', v: r => t('item_' + r.item) },
       { k: 'col_status', v: r => r.ok ? tag(t('ok'), 'ok') : tag(t('warn'), 'warn') },
-      { k: 'col_detail', v: r => r.detail, cls: 'mono' },
+      { k: 'col_detail', v: r => r.item === 'web_entrance' ? inWords(r.detail) : r.detail, cls: 'mono' },
     ], rows);
   }
 
@@ -1364,6 +2675,7 @@
         ['cluster_applied', String(cl.applied || 0)],
         ['cluster_snapshot', ago(cl.snapshot)],
         ['cluster_conflicts', String(cl.conflicts || 0)],
+        ['cluster_reg_proof', cl.reg_proof + (cl.peer_reg_proof ? ' / ' + cl.peer_reg_proof : '')],
         ['cluster_inbound', ago(cl.inbound)],
         ['cluster_log', (cl.log_rows === null || cl.log_rows === undefined) ? '—' : cl.log_rows + ' / #' + cl.log_last],
       ]));
@@ -1705,7 +3017,7 @@
       c.appendChild(logs);
       async function loadLogs() {
         try {
-          const l = await api('/admin/api/ddns/logs');
+          const l = await poll('/admin/api/ddns/logs');
           clear(logBox);
           const rows = (l.items || []).slice().reverse();
           if (!rows.length) logBox.appendChild(el('div', 'empty', t('none')));
@@ -1984,19 +3296,21 @@
       ['col_status', d.enabled ? tag(t('enabled'), 'ok') : tag(t('disabled'), 'off')],
       ['col_channels', d.channels.map(channelText).join(', ') || '—'],
     ]));
+    const mine = need => need && d.totp.ask_code ? [codeField()] : [];
     p.appendChild(rowButtons([
-      smallBtn(t('act_user_passwd'), () => actionDialog('user_passwd', 'act_user_passwd', d.name,
-        [{ name: 'new_password', label: 'field_new_password', type: 'password' }], { name: d.name })),
+      d.is_me ? smallBtn(t('act_own_passwd'), () => ownPassword(d.totp.ask_code))
+        : smallBtn(t('act_user_passwd'), () => actionDialog('user_passwd', 'act_user_passwd', d.name,
+          [{ name: 'new_password', label: 'field_new_password', type: 'password' }].concat(mine(d.totp.strict)), { name: d.name })),
       d.enabled
-        ? smallBtn(t('act_user_disable'), () => actionDialog('user_disable', 'act_user_disable', d.name, [], { name: d.name }))
-        : smallBtn(t('act_user_enable'), () => actionDialog('user_enable', 'act_user_enable', d.name, [], { name: d.name })),
+        ? smallBtn(t('act_user_disable'), () => disableDialog(d))
+        : smallBtn(t('act_user_enable'), () => actionDialog('user_enable', 'act_user_enable', d.name, mine(d.totp.strict), { name: d.name })),
       d.logins.length ? smallBtn(t('act_revoke_user'), () => actionDialog('token_revoke', 'act_revoke_user', d.name, [], { user: d.name })) : null,
-      d.name === ME ? null : smallBtn(t(d.is_admin ? 'act_user_admin_off' : 'act_user_admin_on'), () => actionDialog('user_admin',
-        d.is_admin ? 'act_user_admin_off' : 'act_user_admin_on', d.name, [], { name: d.name, on: !d.is_admin }), true),
-      d.name === ME ? null : smallBtn(t('act_user_delete'), () => actionDialog('user_delete', 'act_user_delete', d.name, [], { name: d.name },
+      d.name === ME ? null : smallBtn(t(d.is_admin ? 'act_user_admin_off' : 'act_user_admin_on'), () => adminDialog(d, d.totp.ask_code), d.is_admin),
+      d.name === ME ? null : smallBtn(t('act_user_delete'), () => actionDialog('user_delete', 'act_user_delete', d.name, mine(d.totp.strict), { name: d.name },
         () => { location.href = '/admin/users'; }), true),
     ]));
     c.appendChild(p);
+    c.appendChild(totpCard(d, d.totp.ask_code));
     c.appendChild(el('h2', null, t('nav_devices')));
     c.appendChild(table([
       { k: 'col_name', v: r => { const a = el('a', null, r.name || r.id); a.href = '/admin/devices/' + encodeURIComponent(r.id); return a; } },
@@ -2107,7 +3421,58 @@
     }
     sec.appendChild(bar);
     c.appendChild(sec);
+    if (d.web) webAcmeSection(c, d, ddnsOpts);
     if (d.running) setTimeout(() => location.reload(), 5000);
+  }
+
+  // "code detail" from the server: the code in words, the detail kept.
+  function inWords(s) {
+    const [code, ...rest] = String(s || '').split(' ');
+    const k = 'err_' + code;
+    return t(k) === k ? s : t(k) + (rest.length ? ' (' + rest.join(' ') + ')' : '');
+  }
+
+  // The browser entrance's own certificate (doc 63 §3.12), for QRD_WEB_HOST.
+  function webAcmeSection(c, d, ddnsOpts) {
+    const cfg = d.web.config, st = d.web.state;
+    const time = s => s ? fmtTime(new Date(s * 1000).toISOString()) : '—';
+    const sec = section('acme_web_title');
+    sec.appendChild(el('p', 'sub', t(d.web.locked ? 'acme_web_locked' : 'acme_web_hint')));
+    if (!d.web.locked) sec.appendChild(el('p', 'warn-note', t('acme_web_public')));
+    sec.appendChild(kv([
+      ['acme_state', cfg.enabled ? t('acme_web_on') : t('acme_off')],
+      ['acme_directory', t('acme_dir_' + cfg.directory)],
+      ['acme_names', (cfg.names || []).join(', ')],
+      ['acme_dns', ((d.ddns || []).find(x => x.id === cfg.ddns_id) || {}).name],
+      ['acme_last_run', d.running ? t('acme_running') : time(st.last_run)],
+      ['acme_last_ok', time(st.last_ok)],
+      ['acme_fails', st.fails ? String(st.fails) : ''],
+      ['acme_last_error', inWords(st.last_error)],
+      ['acme_test_ok', st.test_ok ? time(st.test_ok) : ''],
+      ['acme_waiting', d.web.issued_waiting ? t('acme_waiting_yes') : ''],
+    ]));
+    if (!d.web.locked) {
+      const bar = el('div', 'row-actions');
+      bar.appendChild(smallBtn(t('act_acme_set'), () => {
+        if (!ddnsOpts.length) { showError(t('acme_no_ddns')); return; }
+        actionDialog('acme_set', 'act_acme_set', '', [
+          { name: 'enabled', label: 'acme_field_enabled', type: 'checkbox', value: cfg.enabled },
+          { name: 'directory', label: 'acme_directory', type: 'select', value: cfg.directory,
+            options: [{ value: 'staging', text: t('acme_dir_staging') }, { value: 'production', text: t('acme_dir_production') }] },
+          { name: 'names_text', label: 'acme_names', value: (cfg.names || []).join(', ') },
+          { name: 'ddns_id', label: 'acme_dns', type: 'select', value: String(cfg.ddns_id || (ddnsOpts[0] || {}).value), options: ddnsOpts },
+          { name: 'email', label: 'acme_email', value: cfg.email || '' },
+        ], { cert: 'web' }, null);
+      }));
+      if (cfg.ddns_id && (cfg.names || []).length && !d.running) {
+        bar.appendChild(smallBtn(t('act_acme_renew_now'), () => actionDialog('acme_renew_now', 'act_acme_renew_now', cfg.names.join(', '), [], { cert: 'web' }, null)));
+      }
+      if (d.web.pending && !d.running) {
+        bar.appendChild(smallBtn(t('act_acme_discard'), () => actionDialog('cert_csr_discard', 'act_acme_discard', (cfg.names || []).join(', '), [], { cert: 'web' }, null), true));
+      }
+      sec.appendChild(bar);
+    }
+    c.appendChild(sec);
   }
 
   // Renewal of the API certificate (doc 34 §5.4): request, sign on the
@@ -2338,7 +3703,8 @@
       }
       const sel = el('select');
       const opts = [['', t('cfg_use_default') + ' (' + x.default + ')']];
-      if (x.policy === 'strict_only') opts.push([x.strict, x.strict]);
+      if (x.type === 'choice') x.choices.forEach(v => opts.push([v, v]));
+      else if (x.policy === 'strict_only') opts.push([x.strict, x.strict]);
       else opts.push(['Y', 'Y'], ['N', 'N']);
       opts.forEach(o => { const op = el('option', null, o[1]); op.value = o[0]; sel.appendChild(op); });
       sel.value = x.saved != null ? x.saved : '';
@@ -2347,7 +3713,21 @@
       w.appendChild(sel);
       if (x.policy === 'strict_only') w.appendChild(el('div', 'sub', t('cfg_strict_only')));
       if (shown !== x.current) w.appendChild(el('div', 'sub', t('cfg_now') + ' ' + x.current));
+      if (x.name === 'QRD_REG_PROOF') regProofHints(w, x);
       return w;
+    }
+    // Doc 72 §6.2: what stands in the way of `change` (the server refuses it), and what to look at first.
+    function regProofHints(w, x) {
+      w.appendChild(el('div', 'sub', t('reg_proof_note')));
+      if (x.current === 'change') return;
+      api('/admin/api/rekey').then(r => {
+        if (r.blocked) w.appendChild(el('div', 'warn-note', t('err_' + r.blocked)));
+        w.appendChild(el('div', 'sub', t('reg_proof_would').replace('{n}', r.counts.would_refuse)));
+        if (r.old_clients.length) {
+          w.appendChild(el('div', 'sub', t('reg_proof_old').replace('{n}', r.old_clients.length) + ' ' +
+            r.old_clients.slice(0, 20).map(o => o.name || o.id).join(', ')));
+        }
+      }).catch(() => {});
     }
     const doSave = after => actionDialog('config_set', 'act_config_set',
       Object.keys(changes).map(k => k + '=' + (changes[k] === null ? t('cfg_use_default') : changes[k])).join(', '),
@@ -2407,7 +3787,7 @@
     let tbody = null;
     const cols = [
       { k: 'col_time', v: r => fmtTime(r.at) },
-      { k: 'col_admin_user', v: r => stack(r.admin || '', r.session ? '#' + r.session : '') },
+      { k: 'col_admin_user', v: r => stack(r.admin || t('server_self'), r.session ? '#' + r.session : '') },
       { k: 'col_action', v: r => stack(actionName(r.action || ''), (r.action || '') + ' · L' + r.level) },
       { k: 'col_target', v: r => r.target || '', cls: 'mono' },
       { k: 'col_result', v: r => r.result === 'ok' ? tag(t('ok'), 'ok') : tag(r.result || '', 'warn') },
@@ -2456,6 +3836,7 @@
     overview: viewOverview,
     devices: viewDevices,
     device: viewDevice,
+    live: viewLive,
     audit: viewAudit,
     alarms: viewAlarms,
     users: viewUsers,
@@ -2465,6 +3846,7 @@
     updates: viewUpdates,
     relays: viewRelays,
     idsrv: viewIdsrv,
+    limits: viewLimits,
     ddns: viewDdns,
     health: viewHealth,
     certs: viewCerts,
@@ -2472,12 +3854,13 @@
     config: viewConfig,
     access: viewAccess,
     oplog: viewOplog,
+    security: viewSecurity,
   };
 
   // Sidebar counts and dots (doc 34 §3.1), refreshed every minute.
   async function loadBadges() {
     let b;
-    try { b = await api('/admin/api/badges'); } catch (e) { return; }
+    try { b = await poll('/admin/api/badges'); } catch (e) { return; }
     const set = (k, v) => document.querySelectorAll('[data-badge="' + k + '"]').forEach(x => { x.textContent = v ? String(v) : ''; });
     const dot = (k, cls) => document.querySelectorAll('[data-dot="' + k + '"]').forEach(x => {
       x.className = 'dot' + (cls ? ' on dot-' + cls : '');
@@ -2507,21 +3890,24 @@
       try { await fetch('/admin/api/logout', { method: 'POST', credentials: 'same-origin', headers: { 'X-QRD-CSRF': CSRF } }); } catch (e) { /* signed out anyway */ }
       location.href = '/admin/login';
     });
+    phoneMenu();
     try {
       const me = await api('/admin/api/me');
       ME = me.name;
+      ROLE = me.role;
       document.getElementById('who').textContent = me.name;
       CSRF = me.csrf || '';
       setWindows(me.windows);
-      const own = document.getElementById('own-passwd');
-      if (own) own.addEventListener('click', () => actionDialog('user_passwd', 'act_own_passwd', me.name,
-        [{ name: 'new_password', label: 'field_new_password', type: 'password' }], { name: me.name },
-        () => { location.href = '/admin/login'; }));
       if (me.role === 'backup') {
         // S6b: say so on every page; primary-only writes answer backup_readonly.
         const r = document.getElementById('role');
         r.textContent = t('backup_badge');
         r.hidden = false;
+      }
+      if (me.bind_by) {
+        const b = el('p', 'warn-note', fill('policy_banner', { t: untilWhen(me.bind_by) }));
+        b.setAttribute('role', 'status');
+        toolbar().before(b);
       }
       loadBadges();
       setInterval(loadBadges, 60000);
@@ -2542,6 +3928,7 @@
     }
     applyI18n();
     if (page === 'login') initLogin();
+    else if (page === 'setup') initSetup();
     else initShell();
   }
 

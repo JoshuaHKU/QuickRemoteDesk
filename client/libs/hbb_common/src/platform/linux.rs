@@ -3,6 +3,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 use users::{get_current_uid, get_user_by_uid, os::unix::UserExt};
 
@@ -104,13 +105,14 @@ pub fn is_kde() -> bool {
 // Don't use `hbb_common::platform::linux::is_kde()` here.
 // It's not correct in the server process.
 pub fn is_kde_session() -> bool {
-    std::process::Command::new(CMD_SH.as_str())
-        .arg("-c")
-        .arg("pgrep -f kded[0-9]+")
-        .stdout(std::process::Stdio::piped())
-        .output()
-        .map(|o| !o.stdout.is_empty())
-        .unwrap_or(false)
+    use crate::qrd_linux_procs;
+    // kded5, kded6. Not one in a container.
+    let numbered = |line: &str| {
+        line.match_indices("kded")
+            .any(|(i, k)| line[i + k.len()..].starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let proc = std::path::Path::new(qrd_linux_procs::PROC);
+    !qrd_linux_procs::own(proc, |p| numbered(&p.line())).is_empty()
 }
 
 #[inline]
@@ -390,24 +392,191 @@ pub fn run_cmds_trim_newline(cmds: &str) -> ResultType<String> {
     })
 }
 
-fn run_loginctl(args: Option<Vec<&str>>) -> std::io::Result<std::process::Output> {
+/// Where systemd-logind keeps a file for each session.
+const LOGIND_SESSIONS: &str = "/run/systemd/sessions";
+
+thread_local! {
+    /// Within [`asking_logind`]: whether a call of `loginctl` has failed.
+    static LOGINCTL_FAILED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static FAKE_LOGINCTL: std::cell::RefCell<Option<(Vec<String>, PathBuf)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// How long [`asking_logind`] waits for one call. An answer takes a few milliseconds; by itself
+/// `loginctl` gives up after 25 s only.
+const LOGINCTL_LIMIT: Duration = Duration::from_secs(3);
+
+/// For tests: `command` instead of `loginctl`, and `sessions` instead of the folder of logind, in this
+/// thread alone.
+#[doc(hidden)]
+pub fn use_fake_loginctl(command: Vec<String>, sessions: PathBuf) {
+    FAKE_LOGINCTL.with(|f| *f.borrow_mut() = Some((command, sessions)));
+}
+
+/// What `ask` finds out with `loginctl`, or `None` if a call failed. The functions here take a failure
+/// for an empty answer, as if nobody were logged in; whoever acts on that has to know the difference.
+/// After a failure no further call is made: each may take [`LOGINCTL_LIMIT`].
+///
+/// `ask` 用 `loginctl` 问到的结果；其中有一次调用失败就返回 `None`。这里的各个函数把失败当成空的回答，看上去就像
+/// 没有人登录；要据此行动的调用者必须分得清。失败之后不再继续调用：每次都可能要等满 [`LOGINCTL_LIMIT`]。
+pub fn asking_logind<T>(ask: impl FnOnce() -> T) -> Option<T> {
+    LOGINCTL_FAILED.with(|f| f.set(Some(false)));
+    let answer = ask();
+    let failed = LOGINCTL_FAILED.with(|f| f.replace(None));
+    (failed == Some(false)).then_some(answer)
+}
+
+/// Whether `loginctl` could not tell. It also reports an error when asked about a session that has
+/// ended, and that is an answer: the file of the session is gone then.
+///
+/// `loginctl` 是否没能回答。问的会话已经结束时它同样报错，但那是回答：这时会话的文件已经不在。
+fn could_not_tell(
+    out: &std::io::Result<std::process::Output>,
+    args: &[&str],
+    sessions: &Path,
+) -> bool {
+    match out {
+        Ok(o) if o.status.success() => false,
+        Ok(_) if args.first() == Some(&"show-session") => {
+            args[1..].iter().any(|a| sessions.join(a).exists())
+        }
+        _ => true,
+    }
+}
+
+/// Calls `loginctl`. A failure is noted for [`asking_logind`].
+pub fn run_loginctl(args: Option<Vec<&str>>) -> std::io::Result<std::process::Output> {
+    let failed = LOGINCTL_FAILED.with(|f| f.get());
+    if failed == Some(true) {
+        return Err(std::io::ErrorKind::Other.into());
+    }
+    let out = call_loginctl(args.clone(), failed.map(|_| LOGINCTL_LIMIT));
+    if failed.is_some() {
+        let args = args.unwrap_or_default();
+        let fake = FAKE_LOGINCTL.with(|f| f.borrow().as_ref().map(|f| f.1.clone()));
+        let sessions = fake.unwrap_or_else(|| LOGIND_SESSIONS.into());
+        let failed = could_not_tell(&out, &args, &sessions);
+        LOGINCTL_FAILED.with(|f| f.set(Some(failed)));
+    }
+    out
+}
+
+/// How much longer than `limit` the child may take to be gone after the time was up: the
+/// group has been asked to end, and this is only the wait for what cannot be hurried.
+///
+/// 时间到之后再给子进程这么多时间消失：进程组已被要求结束，这只是在等催不动的部分。
+const GONE_AFTER: Duration = Duration::from_secs(2);
+
+/// Ends the group that `child` was started in. The child may have left the pipe to a grandchild and be
+/// gone itself. Only before it was waited for: until then nobody else can have its number.
+///
+/// 结束 `child` 所在的整个进程组：它可能把管道留给了孙进程，自己已经不在了。只能在收尸之前调用：在那之前
+/// 它的编号不会给别人。
+fn end_group(child: &std::process::Child) {
+    let id = child.id() as libc::pid_t;
+    // SAFETY: only numbers; see above for whose they are. 安全性：只传数字；是谁的编号见上。
+    unsafe {
+        libc::kill(-id, libc::SIGKILL);
+        libc::kill(id, libc::SIGKILL);
+    }
+}
+
+/// `Command::output`, ended after `limit`. The child runs in a group of its own: when the
+/// time is up the whole group is asked to go — a grandchild that holds the pipe would keep
+/// the reader waiting otherwise — and the child itself is waited for only a little longer,
+/// never without end. Whatever is still there then is ended too, also a child that had closed its
+/// output long before.
+///
+/// `Command::output`，到 `limit` 为止。子进程单独成组：时间一到整组一起结束——不然占着管道的孙进程
+/// 会让读取线程一直等——子进程本身也只再等一小会儿，绝不无限等。到那时还在的也一并结束，包括早就关掉了
+/// 输出却没有退出的子进程。
+fn output_within(
+    cmd: &mut std::process::Command,
+    limit: Option<Duration>,
+) -> std::io::Result<std::process::Output> {
+    use std::{io::Read, os::unix::process::CommandExt, process::Stdio};
+    let Some(limit) = limit else {
+        return cmd.output();
+    };
+    let begun = std::time::Instant::now();
+    // Only a group holds every writer of the pipe, so only a group can be ended all at once.
+    // 只有组能涵盖管道的所有写者，也只有组能被一次性结束。
+    let mut child = cmd
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut pipe = child.stdout.take();
+    let (tell, told) = std::sync::mpsc::channel();
+    // Its output is read elsewhere, or a full pipe would stop it.
+    let reader = std::thread::Builder::new().spawn(move || {
+        let mut stdout = Vec::new();
+        let read = pipe.as_mut().map(|p| p.read_to_end(&mut stdout));
+        tell.send(read.transpose().map(|_| stdout)).ok();
+    });
+    let stdout = match reader {
+        Ok(_) => told.recv_timeout(limit),
+        Err(_) => Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+    };
+    if stdout.is_err() {
+        end_group(&child);
+    }
+    // Not `wait`, which has no end: a child in an unbreakable sleep (D state) cannot be
+    // hurried, and the answer is the same after this — the time was up.
+    // 不用没有尽头的 `wait`：不可中断睡眠（D 状态）的子进程催不动，过了这个时限答案也一样——
+    // 时间到了。
+    let deadline = begun + limit + GONE_AFTER;
+    let status = loop {
+        if let Some(end) = child.try_wait()? {
+            break end;
+        }
+        if std::time::Instant::now() >= deadline {
+            end_group(&child);
+            // Once more, or it would stay behind as a zombie. A signal takes a moment.
+            // 再收一次尸，不然会留下僵尸进程。信号要一点时间才生效。
+            std::thread::sleep(Duration::from_millis(100));
+            child.try_wait().ok();
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    match stdout {
+        Ok(stdout) => Ok(std::process::Output {
+            status,
+            stdout: stdout?,
+            stderr: Vec::new(),
+        }),
+        Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+    }
+}
+
+fn call_loginctl(
+    args: Option<Vec<&str>>,
+    limit: Option<Duration>,
+) -> std::io::Result<std::process::Output> {
+    if let Some((fake, _)) = FAKE_LOGINCTL.with(|f| f.borrow().clone()) {
+        let mut cmd = std::process::Command::new(&fake[0]);
+        cmd.args(&fake[1..]).args(args.unwrap_or_default());
+        return output_within(&mut cmd, limit);
+    }
     if std::env::var("FLATPAK_ID").is_ok() {
         let mut l_args = CMD_LOGINCTL.to_string();
         if let Some(a) = args.as_ref() {
             l_args = format!("{} {}", l_args, a.join(" "));
         }
-        let res = std::process::Command::new("flatpak-spawn")
-            .args(vec![String::from("--host"), l_args])
-            .output();
+        let mut cmd = std::process::Command::new("flatpak-spawn");
+        cmd.args(vec![String::from("--host"), l_args]);
+        let res = output_within(&mut cmd, limit);
         if res.is_ok() {
             return res;
         }
     }
     let mut cmd = std::process::Command::new(CMD_LOGINCTL.as_str());
     if let Some(a) = args {
-        return cmd.args(a).output();
+        cmd.args(a);
     }
-    cmd.output()
+    output_within(&mut cmd, limit)
 }
 
 /// forever: may not work
@@ -653,11 +822,127 @@ mod tests {
         assert_eq!(shell_quote("a && b"), "'a && b'");
         assert_eq!(shell_quote("a | b"), "'a | b'");
     }
+
+    /// Doc 92 A7 (93 N5): a grandchild that holds the pipe is ended with the command, and
+    /// the answer comes when the time is up, not when the system feels like it.
+    ///
+    /// 文档 92 A7（93 N5）：占着管道的孙进程随命令一起结束，答案在时间到时给出，而不是随系统的性子。
+    #[test]
+    fn qrd_a_grandchild_that_holds_the_pipe_is_ended_with_the_command() {
+        let token = format!("qrd-a7-{}", std::process::id());
+        // The child starts a grandchild that holds the pipe far past the limit, then leaves.
+        // 子进程启动一个占着管道远超时限的孙进程，然后自己退场。
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("sh -c 'sleep 30; echo {token}' & echo begun"));
+        let begun = std::time::Instant::now();
+        let out = output_within(&mut cmd, Some(Duration::from_millis(700)));
+        assert_eq!(out.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        // Within the limit and the grace, not a moment without end.
+        // 在时限与宽限之内，而不是没有尽头。
+        assert!(begun.elapsed() < GONE_AFTER + Duration::from_secs(1));
+        // The grandchild is gone with the group. 去孙进程所在的组里找它，它不在了。
+        let found = || {
+            std::fs::read_dir("/proc").map_or(false, |dir| {
+                dir.filter_map(|e| e.ok()).any(|e| {
+                    let name = e.file_name();
+                    let digits = name.to_string_lossy();
+                    digits.chars().all(|c| c.is_ascii_digit())
+                        && std::fs::read_to_string(e.path().join("cmdline"))
+                            .map_or(false, |c| c.contains(&token))
+                })
+            })
+        };
+        let mut gone = false;
+        for _ in 0..50 {
+            if !found() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(gone, "the grandchild is still holding the pipe");
+    }
 }
 
 #[cfg(test)]
 mod qrd_session_tests {
     use super::*;
+
+    #[test]
+    fn qrd_logind_a_failure_is_told_from_an_empty_answer() {
+        let dir = std::env::temp_dir().join(format!("qrd-logind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("2"), "").unwrap();
+        let exit = |code: &str| {
+            let args = ["-c", &format!("exit {code}")];
+            std::process::Command::new("sh").args(args).output()
+        };
+        let show = |sid| ["show-session", "-p", "State", sid];
+        assert!(
+            !could_not_tell(&exit("0"), &[], &dir),
+            "nobody is logged in"
+        );
+        assert!(could_not_tell(&exit("1"), &[], &dir), "no answer");
+        assert!(could_not_tell(&exit("1"), &show("2"), &dir));
+        assert!(
+            !could_not_tell(&exit("1"), &show("3"), &dir),
+            "it has ended"
+        );
+        let missing = || Err(std::io::ErrorKind::NotFound.into());
+        assert!(
+            could_not_tell(&missing(), &show("3"), &dir),
+            "could not run"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn qrd_logind_one_that_hangs_is_ended() {
+        let sh = |script: &str, ms: u64| {
+            let mut cmd = std::process::Command::new("sh");
+            output_within(cmd.args(["-c", script]), Some(Duration::from_millis(ms)))
+        };
+        let start = std::time::Instant::now();
+        let hung = sh("exec sleep 30", 100);
+        assert_eq!(hung.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        // More than a pipe holds.
+        let out = sh("head -c 200000 /dev/zero; exit 3", 20_000).unwrap();
+        assert_eq!((out.stdout.len(), out.status.code()), (200_000, Some(3)));
+    }
+
+    /// One that closes its output and stays is ended as well, and leaves no zombie.
+    ///
+    /// 关掉输出却不退出的同样会被结束，也不留僵尸进程。
+    #[test]
+    fn qrd_logind_one_that_only_closes_its_output_is_ended() {
+        let file = std::env::temp_dir().join(format!("qrd-closed-{}", std::process::id()));
+        let script = format!("echo $$ > '{}'; exec >&-; sleep 30", file.display());
+        let mut cmd = std::process::Command::new("sh");
+        let out = output_within(cmd.args(["-c", &script]), Some(Duration::from_millis(500)));
+        assert_eq!(out.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        let id = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).ok();
+        // SAFETY: only asks whether it is there. A zombie still is.
+        // 安全性：只问它在不在。僵尸进程也算在。
+        let there = unsafe { libc::kill(id.trim().parse().unwrap(), 0) } == 0;
+        assert!(!there, "it is still there");
+    }
+
+    /// One failed call spoils the whole answer, no more are made, and the next question is unaffected.
+    #[test]
+    fn qrd_logind_one_failure_counts_for_the_whole_question() {
+        let fail = || LOGINCTL_FAILED.with(|f| f.set(Some(true)));
+        assert_eq!(asking_logind(|| 1), Some(1));
+        let answer = asking_logind(|| {
+            fail();
+            assert!(run_loginctl(None).is_err());
+            get_values_of_seat0(&[0])
+        });
+        assert_eq!(answer, None);
+        assert_eq!(asking_logind(|| 2), Some(2));
+    }
 
     #[test]
     fn gdm_greeter_users_are_greeters() {

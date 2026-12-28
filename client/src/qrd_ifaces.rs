@@ -59,7 +59,117 @@ struct Cache {
 }
 
 lazy_static::lazy_static! {
-    static ref CACHE: Cache = Cache::new(default_net::get_interfaces, FIRST_WAIT);
+    static ref CACHE: Cache = Cache::new(list, FIRST_WAIT);
+}
+
+#[cfg(not(target_os = "android"))]
+fn list() -> Vec<Interface> {
+    default_net::get_interfaces()
+}
+
+/// Android: the interfaces that are up, with their addresses and prefixes, from `getifaddrs`.
+/// `default_net` asks netlink for the links, which Android 11+ refuses to apps: it found no
+/// address, so a phone host offered no candidates, took a LAN neighbour for a routed peer and
+/// never saw the network change (doc 86). `getifaddrs` exists from API 24 while we link against
+/// 21, so it is looked up at run time. No MAC addresses or gateways: nothing here needs them.
+///
+/// 安卓：用 `getifaddrs` 取已启用的网卡，连同地址和前缀长度。`default_net` 经 netlink 查网卡，
+/// Android 11 起不允许应用这样查，结果一个地址也拿不到：手机被控端不提供候选地址，把局域网邻居
+/// 当成经路由的对端，也察觉不到换了网络（文档 86）。`getifaddrs` 从 API 24 才有，而我们按 21
+/// 链接，所以运行时再查找这个函数。不取 MAC 和网关，这里用不到。
+#[cfg(target_os = "android")]
+fn list() -> Vec<Interface> {
+    use default_net::{
+        interface::InterfaceType,
+        ip::{Ipv4Net, Ipv6Net},
+    };
+    use hbb_common::libc;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    type GetIfAddrs = unsafe extern "C" fn(*mut *mut libc::ifaddrs) -> libc::c_int;
+    type FreeIfAddrs = unsafe extern "C" fn(*mut libc::ifaddrs);
+    let mut out: Vec<Interface> = Vec::new();
+    // SAFETY: dlsym with RTLD_DEFAULT and NUL-terminated names; the functions are only called
+    // when found, with the signatures bionic declares. Each entry and its addresses are read
+    // only between a successful getifaddrs and the freeifaddrs that ends every path after it;
+    // address pointers are checked for null and cast by their family.
+    // SAFETY：dlsym 用 RTLD_DEFAULT 和以 NUL 结尾的名字；只在找到时调用，签名与 bionic 的声明
+    // 一致。各条目及其地址只在 getifaddrs 成功之后、freeifaddrs 之前读取（其后每条路径都会释放）；
+    // 地址指针先判空，再按地址族转换。
+    unsafe {
+        let get = libc::dlsym(libc::RTLD_DEFAULT, b"getifaddrs\0".as_ptr() as _);
+        let free = libc::dlsym(libc::RTLD_DEFAULT, b"freeifaddrs\0".as_ptr() as _);
+        if get.is_null() || free.is_null() {
+            return out;
+        }
+        let get: GetIfAddrs = std::mem::transmute(get);
+        let free: FreeIfAddrs = std::mem::transmute(free);
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if get(&mut head) != 0 {
+            return out;
+        }
+        let mut p = head;
+        while !p.is_null() {
+            let ifa = &*p;
+            p = ifa.ifa_next;
+            if ifa.ifa_flags & libc::IFF_UP as libc::c_uint == 0
+                || ifa.ifa_addr.is_null()
+                || ifa.ifa_name.is_null()
+            {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
+                .to_string_lossy()
+                .into_owned();
+            let i = match out.iter().position(|i| i.name == name) {
+                Some(i) => i,
+                None => {
+                    out.push(Interface {
+                        index: libc::if_nametoindex(ifa.ifa_name),
+                        name,
+                        friendly_name: None,
+                        description: None,
+                        if_type: InterfaceType::Unknown,
+                        mac_addr: None,
+                        ipv4: Vec::new(),
+                        ipv6: Vec::new(),
+                        flags: ifa.ifa_flags as u32,
+                        transmit_speed: None,
+                        receive_speed: None,
+                        gateway: None,
+                    });
+                    out.len() - 1
+                }
+            };
+            let mask = ifa.ifa_netmask;
+            match (*ifa.ifa_addr).sa_family as libc::c_int {
+                libc::AF_INET => {
+                    let a = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let addr = Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr));
+                    let prefix = if mask.is_null() {
+                        32
+                    } else {
+                        let m = &*(mask as *const libc::sockaddr_in);
+                        u32::from_be(m.sin_addr.s_addr).count_ones() as u8
+                    };
+                    out[i].ipv4.push(Ipv4Net::new(addr, prefix));
+                }
+                libc::AF_INET6 => {
+                    let a = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                    let addr = Ipv6Addr::from(a.sin6_addr.s6_addr);
+                    let prefix = if mask.is_null() {
+                        128
+                    } else {
+                        let m = &*(mask as *const libc::sockaddr_in6);
+                        u128::from_be_bytes(m.sin6_addr.s6_addr).count_ones() as u8
+                    };
+                    out[i].ipv6.push(Ipv6Net::new(addr, prefix));
+                }
+                _ => {}
+            }
+        }
+        free(head);
+    }
+    out
 }
 
 impl Cache {
@@ -225,9 +335,15 @@ mod tests {
     }
 
     static STUCK_LISTINGS: AtomicUsize = AtomicUsize::new(0);
+    /// Whether the first listing may end, and whether it has.
+    static STUCK: (Mutex<(bool, bool)>, Condvar) = (Mutex::new((false, false)), Condvar::new());
     fn stuck_lister() -> Vec<Interface> {
-        STUCK_LISTINGS.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(400));
+        if STUCK_LISTINGS.fetch_add(1, Ordering::SeqCst) == 0 {
+            let stuck = STUCK.0.lock().unwrap();
+            let end = Duration::from_secs(20);
+            let (mut g, _) = STUCK.1.wait_timeout_while(stuck, end, |s| !s.0).unwrap();
+            g.1 = true;
+        }
         Vec::new()
     }
 
@@ -240,9 +356,18 @@ mod tests {
             Duration::from_millis(50),
         )));
         cache.prime();
-        let t = Instant::now();
+        // The first one to list is to be the one that is stuck.
+        let start = std::time::Instant::now();
+        while STUCK_LISTINGS.load(Ordering::SeqCst) == 0 {
+            let waited = start.elapsed();
+            assert!(waited.as_secs() < 20, "prime() lists nothing");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         cache.get();
         assert_eq!(STUCK_LISTINGS.load(Ordering::SeqCst), 2);
-        assert!(t.elapsed() < Duration::from_millis(1000));
+        let mut stuck = STUCK.0.lock().unwrap();
+        assert!(!stuck.1, "it was waited for");
+        stuck.0 = true;
+        STUCK.1.notify_all();
     }
 }

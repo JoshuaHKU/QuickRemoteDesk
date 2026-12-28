@@ -1,0 +1,5 @@
+{
+  "about": "Names as Windows takes them, the rules of wf_cliprdr.c. One component each; for the Dart and the Rust tests.",
+  "good": ["a.txt", "报告.pdf", ".hidden", "a b", "a..b", "CONSOLE", "CON1", "COM0", "COM10", "COMX.txt", "LPT", "NULL.txt", "x.CON", "CONIN$.txt", "CLOCK$.txt", "a'b", "a;b", "a\u00a0", "é"],
+  "bad": ["", ".", "..", "a.", "a ", " a", "a<b", "a>b", "a:b.txt", "a\"b", "a|b", "a?b", "a*b", "a\\b", "a/b", "a\u0000b", "a\u0001b", "a\nb", "a\u001fb", "CON", "con", "CON.txt", "con.tar.gz", "PRN", "PRN.x", "AUX", "aux.c", "NUL", "nul.txt", "COM1", "com9.log", "COM¹", "COM².txt", "LPT1", "lpt³.x", "CONIN$", "conout$", "CLOCK$"]
+}

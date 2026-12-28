@@ -384,6 +384,96 @@ async fn chunked_smuggling_refused_on_the_wire() {
     handle.shutdown();
 }
 
+/// What the server answers to `sent`, over TCP or, with `tls`, over TLS: until it closes, or says
+/// nothing for a while.
+async fn answer_to(
+    addr: std::net::SocketAddr,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    sent: &[u8],
+) -> Vec<u8> {
+    trait Conn: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {}
+    impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Conn for T {}
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut s: Box<dyn Conn> = match tls {
+        None => Box::new(tcp),
+        Some(cfg) => {
+            let name = rustls::ServerName::try_from("localhost").unwrap();
+            let c = tokio_rustls::TlsConnector::from(cfg).connect(name, tcp);
+            Box::new(c.await.unwrap())
+        }
+    };
+    let _ = s.write_all(sent).await;
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut got)).await;
+    got
+}
+
+/// What a connection may send before anybody knows who it is, on both listeners: HTTP/1.1 only,
+/// and a head of a bounded length. Large requests of the usual kind are served.
+#[tokio::test]
+async fn only_http1_with_a_bounded_head() {
+    use axum::{
+        body::Bytes,
+        extract::ContentLengthLimit,
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    let app = || {
+        Router::new()
+            .route(
+                "/head",
+                get(|h: HeaderMap| async move { h["x-long"].len().to_string() }),
+            )
+            .route(
+                "/body",
+                post(|ContentLengthLimit(b): ContentLengthLimit<Bytes, 1048576>| async move { b }),
+            )
+            .layer(listener::BodyGuardLayer)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let pki = make_pki((2049, 1, 1));
+    let (c, k) = write_pki(dir.path(), &pki);
+    let cfg = Arc::new(listener::server_config(&c, &k).unwrap());
+    let tls = axum_server::tls_rustls::RustlsConfig::from_config(cfg);
+    let (h1, h2) = (axum_server::Handle::new(), axum_server::Handle::new());
+    let any = || "127.0.0.1:0".parse().unwrap();
+    tokio::spawn(listener::serve_plain(any(), app(), Some(h1.clone())));
+    tokio::spawn(listener::serve_tls(any(), app(), tls, Some(h2.clone())));
+    let client = client_config(&pki.ca_der);
+    for (handle, tls) in [(h1, None), (h2, Some(client))] {
+        let addr = handle.listening().await.unwrap();
+        let shown = |b: &[u8]| String::from_utf8_lossy(&b[..b.len().min(60)]).into_owned();
+        // HTTP/2: its preface and an empty SETTINGS frame. The server's own SETTINGS would be
+        // the answer of one that speaks it.
+        let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        hello.extend([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        let r = answer_to(addr, tls.clone(), &hello).await;
+        assert!(r.is_empty() || r.starts_with(b"HTTP/1.1 4"), "{r:?}");
+        // A head without an end: refused at the bound, not collected until the time is up.
+        let mut endless = b"GET /head HTTP/1.1\r\nHost: x\r\nX-Long: ".to_vec();
+        endless.extend(vec![b'a'; 128 * 1024]);
+        let r = answer_to(addr, tls.clone(), &endless).await;
+        assert!(r.starts_with(b"HTTP/1.1 431"), "{}", shown(&r));
+        // A long one that is whole, and the longest body there is.
+        let whole = format!(
+            "GET /head HTTP/1.1\r\nHost: x\r\nX-Long: {}\r\nConnection: close\r\n\r\n",
+            "a".repeat(48 * 1024)
+        );
+        let r = answer_to(addr, tls.clone(), whole.as_bytes()).await;
+        assert!(r.starts_with(b"HTTP/1.1 200"), "{}", shown(&r));
+        assert!(r.ends_with(b"49152"), "{}", shown(&r));
+        let mut big = b"POST /body HTTP/1.1\r\nHost: x\r\nContent-Length: 1048576\r\n\
+            Connection: close\r\n\r\n"
+            .to_vec();
+        let body: Vec<u8> = (0..1048576u32).map(|i| (i % 251) as u8).collect();
+        big.extend(&body);
+        let r = answer_to(addr, tls, &big).await;
+        assert!(r.starts_with(b"HTTP/1.1 200"), "{}", shown(&r));
+        assert!(r.ends_with(&body), "{} bytes", r.len());
+        handle.shutdown();
+    }
+}
+
 /// b47 (doc 22): a verifier that accepts anything and keeps the leaf, to see
 /// which certificate the server picked.
 struct Capture(std::sync::Mutex<Vec<u8>>);

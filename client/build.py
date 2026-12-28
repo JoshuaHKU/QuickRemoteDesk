@@ -394,7 +394,7 @@ Priority: optional
 Version: %s
 Architecture: %s
 Maintainer: QuickRemoteDesk Ltd
-Depends: libgtk-3-0t64 | libgtk-3-0, libxcb-randr0, libxdo3 | libxdo4, libxfixes3, libxcb-shape0, libxcb-xfixes0, libasound2t64 | libasound2, libsystemd0, libpulse0, curl, libva2, libva-drm2, libva-x11-2, libgstreamer-plugins-base1.0-0, gstreamer1.0-pipewire, libpipewire-0.3-0t64 | libpipewire-0.3-0, xdg-desktop-portal-gnome | xdg-desktop-portal, libpam0g%s
+Depends: libgtk-3-0t64 | libgtk-3-0, libxcb-randr0, libxdo3 | libxdo4, libxfixes3, libxcb-shape0, libxcb-xfixes0, libasound2t64 | libasound2, libsystemd0, libpulse0, curl, libva2, libva-drm2, libva-x11-2, libgstreamer-plugins-base1.0-0, gstreamer1.0-pipewire, libpipewire-0.3-0t64 | libpipewire-0.3-0, xdg-desktop-portal-gnome | xdg-desktop-portal, libpam0g, sudo%s
 Recommends: libayatana-appindicator3-1, intel-media-va-driver, mesa-va-drivers
 Description: QRDesk remote desktop.
 
@@ -772,6 +772,7 @@ def stage_linux_deb(bundle_dir):
     system2(f'cp {LINUX_RES}/qrdesk.desktop {LINUX_RES}/qrdesk-link.desktop tmpdeb/usr/share/applications/')
     system2(f'cp {LINUX_RES}/pam.d/qrdesk tmpdeb/etc/pam.d/qrdesk')
     copy_legal_files('..', f'tmpdeb{LINUX_SHARE}')
+    drop_mobile_only_assets(f'tmpdeb{LINUX_SHARE}/data/flutter_assets')
 
 
 def finish_linux_deb(version, drm):
@@ -916,6 +917,24 @@ def copy_legal_files(client_dir, dest_dir):
         shutil.copyfile(path, os.path.join(dest_dir, name))
 
 
+# Doc 74 B2: pictures only the phone pages show (mobile/pages/server_page.dart). pubspec.yaml
+# cannot list assets per platform, so the desktop packages drop them after `flutter build`; the
+# phone builds do not come through here and keep them.
+MOBILE_ONLY_ASSETS = ['assets/scam.png']
+
+
+def drop_mobile_only_assets(flutter_assets_dir):
+    """Remove MOBILE_ONLY_ASSETS from a built flutter_assets directory. A wrong directory fails
+    the build; a file that is already gone does not (a repeated build may keep the last result)."""
+    if not os.path.isfile(os.path.join(flutter_assets_dir, 'AssetManifest.json')):
+        print(f'{flutter_assets_dir} is not a flutter_assets directory (doc 74 B2)')
+        exit(-1)
+    for name in MOBILE_ONLY_ASSETS:
+        path = os.path.join(flutter_assets_dir, name)
+        if os.path.isfile(path):
+            os.remove(path)
+
+
 def build_flutter_dmg(version, features):
     if not skip_cargo:
         # LOCAL FORK: 12.3, not 10.14. The macOS capture backend is ScreenCaptureKit
@@ -937,6 +956,8 @@ def build_flutter_dmg(version, features):
     system2('cp -rf ../target/release/service ./build/macos/Build/Products/Release/QRDesk.app/Contents/MacOS/')
     # Before the re-sign below, so the seal covers them.
     copy_legal_files('..', './build/macos/Build/Products/Release/QRDesk.app/Contents/Resources')
+    drop_mobile_only_assets('./build/macos/Build/Products/Release/QRDesk.app/Contents/Frameworks/'
+                            'App.framework/Versions/A/Resources/flutter_assets')
     # LOCAL FORK: copying `service` in after Xcode signed the bundle breaks the seal.
     # codesign --verify then reports "a sealed resource is missing or invalid", and dyld
     # refuses to load the nested FlutterMacOS.framework ("different Team IDs"), so the
@@ -950,6 +971,9 @@ def build_flutter_dmg(version, features):
         system2('codesign --force --deep --sign macrdp-dev --identifier com.quickremotedesk ./build/macos/Build/Products/Release/QRDesk.app')
     else:
         system2('codesign --force --deep --sign - ./build/macos/Build/Products/Release/QRDesk.app')
+    # Doc 74 A1: `service` only launches the core library of this bundle. Make it load the
+    # signed library and compare builds; it prints one line and starts nothing.
+    system2('./build/macos/Build/Products/Release/QRDesk.app/Contents/MacOS/service --check-library')
     '''
     system2(
         "create-dmg --volname \"QRDesk Installer\" --window-pos 200 120 --window-size 800 400 --icon-size 100 --app-drop-link 600 185 --icon QRDesk.app 200 190 --hide-extension QRDesk.app QRDesk.dmg ./build/macos/Build/Products/Release/QRDesk.app")
@@ -967,11 +991,10 @@ def build_flutter_windows(version, features, skip_portable_pack):
     os.chdir('flutter')
     system2('flutter build windows --release')
     os.chdir('..')
-    shutil.copy2('target/release/deps/dylib_virtual_display.dll',
-                 flutter_build_dir_2)
     # In the Release directory: the portable zip and the installer payload are
     # both made from it.
     copy_legal_files('.', flutter_build_dir_2)
+    drop_mobile_only_assets(os.path.join(flutter_build_dir_2, 'data/flutter_assets'))
     if skip_portable_pack:
         return
     # QRD: the installer's own FileVersion comes from libs/portable/Cargo.toml.
@@ -1046,11 +1069,6 @@ def main():
     res_dir = 'resources'
     external_resources(flutter, args, res_dir)
     if windows:
-        # build virtual display dynamic library
-        os.chdir('libs/virtual_display/dylib')
-        system2('cargo build --locked --release')
-        os.chdir('../../..')
-
         if flutter:
             build_flutter_windows(version, features, args.skip_portable_pack)
             return

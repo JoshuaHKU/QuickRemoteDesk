@@ -17,14 +17,8 @@ pub const NAME: &'static str = "display";
 #[cfg(windows)]
 const DUMMY_DISPLAY_SIDE_MAX_SIZE: usize = 1024;
 
-struct ChangedResolution {
-    original: (i32, i32),
-    changed: (i32, i32),
-}
-
 lazy_static::lazy_static! {
     static ref IS_CAPTURER_MAGNIFIER_SUPPORTED: bool = is_capturer_mag_supported();
-    static ref CHANGED_RESOLUTIONS: Arc<RwLock<HashMap<String, ChangedResolution>>> = Default::default();
     static ref SYNC_DISPLAYS: Arc<Mutex<SyncDisplaysInfo>> = Default::default();
 }
 
@@ -250,45 +244,20 @@ pub(super) fn check_display_changed(
     }
 }
 
+/// Before the change: `original` is what the display shows now. The first one is kept, on disk
+/// too (doc 70 §2.3).
+///
+/// 在修改之前调用：`original` 是显示器当前的分辨率。只保留第一次的，并且写盘（文档 70 §2.3）。
 #[inline]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn set_last_changed_resolution(display_name: &str, original: (i32, i32), changed: (i32, i32)) {
-    let mut lock = CHANGED_RESOLUTIONS.write().unwrap();
-    match lock.get_mut(display_name) {
-        Some(res) => res.changed = changed,
-        None => {
-            lock.insert(
-                display_name.to_owned(),
-                ChangedResolution { original, changed },
-            );
-        }
-    }
+    super::qrd_display_restore::changing(display_name, original, changed);
 }
 
 #[inline]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn restore_resolutions() {
-    // QRDesk (doc 36 A.21): Mutter's whole layout is put back, not one size after another.
-    #[cfg(target_os = "linux")]
-    if !is_x11() && scrap::wayland::mutter::is_available() {
-        scrap::wayland::mutter::restore_modes();
-        CHANGED_RESOLUTIONS.write().unwrap().clear();
-        return;
-    }
-    for (name, res) in CHANGED_RESOLUTIONS.read().unwrap().iter() {
-        let (w, h) = res.original;
-        log::info!("Restore resolution of display '{}' to ({}, {})", name, w, h);
-        if let Err(e) = crate::platform::change_resolution(name, w as _, h as _) {
-            log::error!(
-                "Failed to restore resolution of display '{}' to ({},{}): {}",
-                name,
-                w,
-                h,
-                e
-            );
-        }
-    }
-    // Can be cleared because restore resolutions is called when there is no client connected.
-    CHANGED_RESOLUTIONS.write().unwrap().clear();
+    super::qrd_display_restore::restore();
 }
 
 #[inline]
@@ -319,16 +288,20 @@ pub fn new() -> GenericService {
 
 /// Doc 38 B.7: `Host` changed while a controller is connected. Goes with the displays as
 /// they are, because a controller takes the list from every `PeerInfo`.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(super) fn qrd_agent_msg(h: crate::qrd_mcp::host::Host) -> Option<Message> {
     let displays = get_sync_displays();
     (!displays.is_empty()).then(|| displays_to_msg(displays, Some(h)))
 }
 
 /// `agent` adds what this computer says about AI assistants.
-fn displays_to_msg(
-    displays: Vec<DisplayInfo>,
-    agent: Option<crate::qrd_mcp::host::Host>,
-) -> Message {
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+type AgentHost = crate::qrd_mcp::host::Host;
+/// A phone says nothing about AI assistants.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+type AgentHost = std::convert::Infallible;
+
+fn displays_to_msg(displays: Vec<DisplayInfo>, agent: Option<AgentHost>) -> Message {
     let mut pi = PeerInfo {
         ..Default::default()
     };
@@ -346,6 +319,11 @@ fn displays_to_msg(
         pi.platform_additions = serde_json::to_string(&m).unwrap_or_default();
     }
 
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if let Some(h) = agent {
+        match h {}
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if let Some(h) = agent {
         let mut m: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&pi.platform_additions).unwrap_or_default();
@@ -434,9 +412,6 @@ pub(super) fn get_original_resolution(
     w: usize,
     h: usize,
 ) -> MessageField<Resolution> {
-    #[cfg(windows)]
-    let is_rustdesk_virtual_display =
-        crate::virtual_display_manager::rustdesk_idd::is_virtual_display(&display_name);
     // QRDesk: our macOS virtual displays get the same "virtual" marker, so
     // the controlling side offers a custom resolution for them.
     #[cfg(target_os = "macos")]
@@ -450,7 +425,7 @@ pub(super) fn get_original_resolution(
         let _ = display_name;
         !is_x11() && scrap::wayland::mutter::is_virtual_active()
     };
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let is_rustdesk_virtual_display = false;
     Some(if is_rustdesk_virtual_display {
         Resolution {
@@ -459,24 +434,12 @@ pub(super) fn get_original_resolution(
             ..Default::default()
         }
     } else {
-        let changed_resolutions = CHANGED_RESOLUTIONS.write().unwrap();
-        let (width, height) = match changed_resolutions.get(display_name) {
-            Some(res) => {
-                res.original
-                /*
-                The resolution change may not happen immediately, `changed` has been updated,
-                but the actual resolution is old, it will be mistaken for a third-party change.
-                if res.changed.0 != w as i32 || res.changed.1 != h as i32 {
-                    // If the resolution is changed by third process, remove the record in changed_resolutions.
-                    changed_resolutions.remove(display_name);
-                    (w as _, h as _)
-                } else {
-                    res.original
-                }
-                */
-            }
-            None => (w as _, h as _),
-        };
+        // Also while the display still shows the old size: a change takes a moment.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let original = super::qrd_display_restore::original_of(display_name, (w as _, h as _));
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let original: Option<(i32, i32)> = None;
+        let (width, height) = original.unwrap_or((w as _, h as _));
         Resolution {
             width,
             height,

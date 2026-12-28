@@ -7,7 +7,7 @@ class _Account extends StatefulWidget {
   State<_Account> createState() => _AccountState();
 }
 
-class _AccountState extends State<_Account> {
+class _AccountState extends State<_Account> with _FollowsOptions {
   // 2FA, the Telegram bot and the PIN guard the settings themselves, so they
   // stay behind the same unlock as "This device" (moved here from Security).
   bool locked = !isWeb && bind.mainIsInstalled();
@@ -18,6 +18,10 @@ class _AccountState extends State<_Account> {
     return ListView(
       controller: scrollController,
       children: [
+        // Doc 72 §6.4: here one signs in to release this device's new key.
+        if (isDesktop && !bind.isOutgoingOnly())
+          const QrdKeyPendingBanner(onReleased: UserModel.bindAgain)
+              .marginOnly(left: _kCardLeftMargin, right: _kCardLeftMargin),
         // Doc 30 (b50): no account without a server.
         if (!bind.isDisableAccount() && !qrdLanMode.value)
           _Card(
@@ -284,104 +288,6 @@ class _AccountState extends State<_Account> {
       size: 44,
     );
   }
-}
-
-/// b31: change the signed-in account's password. The server signs out every
-/// session of the account on success, so this device signs out too and the
-/// sign-in dialog opens for the new password.
-void showChangePasswordDialog() {
-  final cur = TextEditingController();
-  final next = TextEditingController();
-  final confirm = TextEditingController();
-  String? err;
-  var busy = false;
-  gFFI.dialogManager.show((setState, close, context) {
-    String msg(String key) => translate(key)
-        .replaceAll('{n}', '$kQrdMinPasswordLen')
-        .replaceAll('{e}', gFFI.userModel.lastPasswordError);
-
-    submit() async {
-      if (busy) return;
-      final bad = validatePasswordChange(cur.text, next.text, confirm.text);
-      if (bad != null) {
-        setState(() => err = msg(bad));
-        return;
-      }
-      setState(() {
-        busy = true;
-        err = null;
-      });
-      final r = await gFFI.userModel.changePassword(cur.text, next.text);
-      busy = false;
-      switch (r) {
-        case QrdPasswordResult.ok:
-        case QrdPasswordResult.signedOut:
-          close();
-          // Every token of the account is gone (or this one already was).
-          await gFFI.userModel.logOut();
-          if (r == QrdPasswordResult.ok) {
-            gFFI.dialogManager.show((_, close2, __) => CustomAlertDialog(
-                  title: Text(translate('qrd_change_password')),
-                  content: Text(translate(passwordResultKey(r))),
-                  actions: [
-                    dialogButton('Close', isOutline: true, onPressed: close2),
-                    dialogButton('Login', onPressed: () {
-                      close2();
-                      loginDialog();
-                    }),
-                  ],
-                  onCancel: close2,
-                ));
-          } else {
-            showToast(translate(passwordResultKey(r)));
-          }
-          break;
-        default:
-          setState(() => err = msg(passwordResultKey(r)));
-      }
-    }
-
-    return CustomAlertDialog(
-      title: Text(translate('qrd_change_password')),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(minWidth: 380, maxWidth: 420),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            PasswordWidget(
-                controller: cur, title: 'qrd_pw_current', hintText: ''),
-            const SizedBox(height: 8),
-            PasswordWidget(
-                controller: next,
-                autoFocus: false,
-                title: 'qrd_pw_new',
-                hintText: ''),
-            const SizedBox(height: 8),
-            PasswordWidget(
-                controller: confirm,
-                autoFocus: false,
-                title: 'qrd_pw_confirm',
-                hintText: ''),
-            const SizedBox(height: 8),
-            Text(msg('qrd_pw_err_short'),
-                style: TextStyle(
-                    fontSize: 12, color: Theme.of(context).hintColor)),
-            if (err != null)
-              Text(err!, style: const TextStyle(color: Colors.red))
-                  .marginOnly(top: 8),
-            if (busy) const LinearProgressIndicator().marginOnly(top: 8),
-          ],
-        ),
-      ),
-      actions: [
-        dialogButton('Cancel', onPressed: close, isOutline: true),
-        dialogButton('OK', onPressed: busy ? null : submit),
-      ],
-      onSubmit: submit,
-      onCancel: close,
-    );
-  });
 }
 
 /// 进入密码 (app password). Turning it off or changing it needs the current

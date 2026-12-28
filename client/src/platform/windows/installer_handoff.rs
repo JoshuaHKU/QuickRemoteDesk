@@ -6,6 +6,7 @@ use super::{
     },
     validate_install_app_name, ResultType,
 };
+use crate::qrd_update_job::Commands;
 use hbb_common::{
     bail, log,
     sha2::{Digest, Sha256},
@@ -14,6 +15,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 const CERTUTIL_RELATIVE_PATH: &str = "certutil.exe";
@@ -142,11 +144,23 @@ fn verified_install_parameters(script: &InstallCommandScript) -> ResultType<Stri
 }
 
 pub(super) fn run_cmds(cmds: String, show: bool, tip: &str) -> ResultType<()> {
+    run_cmds_within(cmds, show, tip, None, &Commands::new())
+}
+
+/// The same with a time limit, after which the commands and what they started are ended. Another
+/// thread can end them through `commands`.
+pub(super) fn run_cmds_within(
+    cmds: String,
+    show: bool,
+    tip: &str,
+    limit: Option<Duration>,
+    commands: &Commands,
+) -> ResultType<()> {
     validate_install_app_name(&crate::get_app_name())?;
     let script = write_install_script(cmds)?;
     let cmd_path = get_system_executable(CMD_RELATIVE_PATH)?;
     let parameters = verified_install_parameters(&script)?;
-    let exit_code = run_elevated_and_wait(&cmd_path, &parameters, show)?;
+    let exit_code = run_elevated_and_wait(&cmd_path, &parameters, show, limit, commands)?;
     if exit_code != 0 {
         bail!(
             "{tip} failed with elevated exit code {exit_code}: {}",

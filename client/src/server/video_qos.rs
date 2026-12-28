@@ -83,6 +83,80 @@ impl UserDelay {
             DELAY_THRESHOLD_150MS
         }
     }
+
+    /// Whether answers take long because something waits on the way, not because the way is long.
+    /// Not known before there is a delay to compare with: the shortest of the last minute, so that a way
+    /// that has become longer is soon the usual one.
+    fn queueing(&self) -> bool {
+        let n = self.delay_history.len() as u32;
+        let known = self.rtt_calculator.get_rtt();
+        match known.and(self.rtt_calculator.window_min_rtt) {
+            Some(rtt) if n > 0 => {
+                let avg = self.delay_history.iter().sum::<u32>() / n;
+                // The average alone would go on for seconds after it is over.
+                let last = self.delay_history.back().map_or(0, |d| *d);
+                avg.min(last).saturating_sub(rtt) >= DELAY_THRESHOLD_150MS
+            }
+            _ => false,
+        }
+    }
+}
+
+/// What forces the picture of one connection down (doc 74, A4). `VideoQoS::link` mixes the acks of
+/// all viewers and decides for all of them; a file has to make way only for the picture of its own
+/// controller, so here every viewer is judged alone, by the same rules.
+///
+/// 单条连接的画面是否被迫降低（文档 74 的 A4）。`VideoQoS::link` 把所有观看者的确认混在一起，替所有人
+/// 做决定；而文件只该给自己那个控制端的画面让路，所以这里按同样的规则逐个判断。
+#[derive(Default, Debug, Clone)]
+struct Forced {
+    link: LinkState,
+    /// The bitrate was lowered for the delay of this one while its screen moved.
+    slow: bool,
+    slow_at: Option<Instant>,
+    /// Since when every frame came late, and when that last counted. A bitrate that is as low as it gets
+    /// says nothing more about the link (`LinkState::on_ack`), the delay still does.
+    late: Option<(Instant, u32)>,
+    late_at: Option<Instant>,
+    /// When a frame arrived last that was more than a blinking cursor.
+    moved_at: Option<Instant>,
+    /// Since when nothing more can be sent before it answers, if the screen moved until then.
+    waiting: Option<Instant>,
+    /// When its files last showed that there is room beside the picture, see [`VideoQoS::files_have_room`].
+    room_at: Option<Instant>,
+}
+
+impl Forced {
+    fn note_late(&mut self, now: Instant, latency_ms: u32) {
+        if !matches!(self.link.congestion_threshold(), Some(th) if latency_ms > th) {
+            self.late = None;
+            return;
+        }
+        let (since, n) = self.late.get_or_insert((now, 0));
+        *n += 1;
+        let long = now.duration_since(*since) + Duration::from_millis(latency_ms as u64);
+        if self.link.cap_kbps.is_some() && (*n >= CONGEST_STREAK || long >= LATE_AFTER) {
+            self.late_at = Some(now);
+        }
+    }
+}
+
+/// With few frames a second, so long instead of [`CONGEST_STREAK`].
+const LATE_AFTER: Duration = Duration::from_secs(1);
+
+/// Longer than a frame takes on a link that is full.
+const STILL_AFTER: Duration = Duration::from_secs(3);
+
+/// See [`VideoQoS::picture_of`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PictureState {
+    /// When lack of bandwidth last forced it down. Never for a still screen, however small its
+    /// bitrate.
+    ///
+    /// 上次因带宽不足被迫降低的时间。静止画面码率再低也不算。
+    pub forced: Option<Instant>,
+    /// Something moves in it.
+    pub moving: bool,
 }
 
 // User session data structure
@@ -121,6 +195,11 @@ pub struct VideoQoS {
     // LOCAL FORK (1.9 b108): physical size of each viewer's window area for
     // the display, when it shows the display smaller than native.
     view_size: HashMap<i32, (u32, u32)>,
+    /// Connections that want no pictures now (a browser tab in the background). What they asked
+    /// for, and how slowly they answer, does not hold back the others.
+    paused: std::collections::HashSet<i32>,
+    /// Per viewer, see [`Forced`].
+    forced: HashMap<i32, Forced>,
     /// Host-reported quality events: stream changes to tell the controllers about (`Misc.qrd_quality_event`),
     /// drained by the video service loop.
     quality_events: Vec<QrdQualityEvent>,
@@ -261,14 +340,29 @@ const SCALE_STEPS: [(f32, u32); 2] = [(0.667, 2500), (0.5, 900)];
 /// 1.9 b108: on a short link the frame rate goes down first, rung by rung, and
 /// only at the last rung does the capture get smaller (user's rule after the
 /// 107 test: fewer frames give each frame more bits, so text stays sharp).
-/// Rung 0 means no limit.
-const FPS_LADDER: [u32; 5] = [30, 20, 15, 10, 5];
+/// Rung 0 means no limit; rungs at or above the session's own rate are skipped, so a session of 30
+/// goes to 20 and one of 60 to 45 first (design 63, item 1).
+const FPS_LADDER: [u32; 8] = [MAX_FPS, 60, 45, 30, 20, 15, 10, 5];
 /// Minimum time between two steps down the ladder.
 const FPS_DOWN_DWELL: Duration = Duration::from_secs(4);
 /// A step up needs this long without pressure, and this long since the last
 /// change; the capture must be back at full size first.
 const FPS_UP_CALM: Duration = Duration::from_secs(15);
 const FPS_UP_DWELL: Duration = Duration::from_secs(10);
+/// The same while files beside the picture show that the link has more to give (`qrd_yield`). The long
+/// times are there because calm alone proves little; this does.
+///
+/// Files that make way try from time to time whether there is more, and on a link that is still narrow
+/// each try shows as pressure and starts the long times again: the picture came back later than without
+/// making way, on a link that had long been free.
+///
+/// 旁边的文件已证明链路还有余量时（`qrd_yield`），用这两个短的时间。平时要等那么久，是因为单凭平静说明不了什么。
+/// 让路的文件隔一阵会试探能否加快；链路还窄时，每次试探都算一次拥塞，长的计时就重新开始，结果链路早已恢复，
+/// 画面却比不让路时回升得更晚。
+const FPS_UP_CALM_ROOM: Duration = Duration::from_secs(5);
+const FPS_UP_DWELL_ROOM: Duration = Duration::from_secs(3);
+/// What the files have shown counts for this long.
+const ROOM_FRESH: Duration = Duration::from_secs(1);
 /// Congestion or starvation this recent counts as pressure.
 const PRESSURE_RECENT: Duration = Duration::from_secs(3);
 /// Time at the last rung before the capture may be made smaller.
@@ -391,6 +485,8 @@ struct LinkState {
     fps_rung: usize,
     fps_changed: Instant,
     bottom_since: Option<Instant>,
+    /// Files beside the picture show that there is far more to have.
+    room: bool,
 }
 
 impl Default for LinkState {
@@ -418,6 +514,7 @@ impl Default for LinkState {
             fps_rung: 0,
             fps_changed: Instant::now(),
             bottom_since: None,
+            room: false,
         }
     }
 }
@@ -739,23 +836,38 @@ impl LinkState {
     /// 1.9 b108: once per evaluation. Down one rung under pressure (every
     /// FPS_DOWN_DWELL); up one rung after FPS_UP_CALM without pressure, but
     /// only once the capture is back at full size (`full_scale`): resolution
-    /// is restored before the frame rate. Returns (old, new) limits on change.
-    fn ladder_tick(&mut self, now: Instant, full_scale: bool) -> Option<(u32, u32)> {
+    /// is restored before the frame rate. `target` is the rate the session asks for. Returns the
+    /// (old, new) rates when the rate changed.
+    fn ladder_tick(&mut self, now: Instant, full_scale: bool, target: u32) -> Option<(u32, u32)> {
         let since = now.saturating_duration_since(self.fps_changed);
         let old = self.fps_rung;
         let last = FPS_LADDER.len() - 1;
+        let (up_calm, up_dwell) = if self.room {
+            (FPS_UP_CALM_ROOM, FPS_UP_DWELL_ROOM)
+        } else {
+            (FPS_UP_CALM, FPS_UP_DWELL)
+        };
+        let rate = |rung: usize| FPS_LADDER[rung].min(target);
         if self.pressured(now) {
-            if since >= FPS_DOWN_DWELL && self.fps_rung < last {
-                self.fps_rung += 1;
+            if since >= FPS_DOWN_DWELL {
+                if let Some(n) = (old + 1..=last).find(|n| FPS_LADDER[*n] < rate(old)) {
+                    self.fps_rung = n;
+                } else {
+                    // Nothing lower: the session already asks for the last rung's rate or less.
+                    self.fps_rung = last;
+                }
             }
         } else if full_scale
             && self.fps_rung > 0
-            && since >= FPS_UP_DWELL
+            && since >= up_dwell
             && self
                 .last_pressure
-                .map_or(true, |t| now.saturating_duration_since(t) >= FPS_UP_CALM)
+                .map_or(true, |t| now.saturating_duration_since(t) >= up_calm)
         {
             self.fps_rung -= 1;
+            if FPS_LADDER[self.fps_rung] >= target {
+                self.fps_rung = 0;
+            }
         }
         if self.fps_rung == last {
             self.bottom_since.get_or_insert(now);
@@ -764,7 +876,8 @@ impl LinkState {
         }
         if self.fps_rung != old {
             self.fps_changed = now;
-            return Some((FPS_LADDER[old], FPS_LADDER[self.fps_rung]));
+            let change = (rate(old), rate(self.fps_rung));
+            return Some(change).filter(|(was, new)| was != new);
         }
         None
     }
@@ -807,6 +920,8 @@ impl Default for VideoQoS {
             headroom: Default::default(),
             keep_res: Default::default(),
             view_size: Default::default(),
+            paused: Default::default(),
+            forced: Default::default(),
             quality_events: Default::default(),
         }
     }
@@ -840,6 +955,20 @@ impl VideoQoS {
         } else {
             FPS
         }
+    }
+
+    /// The rate the session settles at when nothing is wrong: what the viewers ask for, under the
+    /// link's frame-rate limit. Steadier than `fps`, which moves with every delay sample.
+    pub fn target_fps(&self) -> u32 {
+        let fps = self.highest_fps();
+        self.link.fps_limit().map_or(fps, |l| l.min(fps))
+    }
+
+    /// The rate to capture at (design 63, item 1). A little above the target: capture and sending
+    /// each keep their own time, and at equal rates a simulated 60 lets only 49 through. Never
+    /// under 30, so that a slowly sent picture is still a fresh one.
+    pub fn capture_fps(&self) -> u32 {
+        (self.target_fps() * 11).div_ceil(10).max(FPS)
     }
 
     // Store bitrate for later use
@@ -891,9 +1020,42 @@ impl VideoQoS {
         self.users.remove(&id);
         self.keep_res.remove(&id);
         self.view_size.remove(&id);
+        self.paused.remove(&id);
+        self.forced.remove(&id);
         if self.users.is_empty() {
             *self = Default::default();
         }
+    }
+
+    /// Connections that get no more pictures but take a while to close must not slow down others.
+    ///
+    /// 不再得到画面、但还没关掉的连接，不能拖慢别人。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn close_where(&mut self, ended: impl Fn(i32) -> bool) {
+        let gone: Vec<i32> = self.users.keys().copied().filter(|id| ended(*id)).collect();
+        for id in gone {
+            self.on_connection_close(id);
+        }
+    }
+
+    pub fn user_watching(&mut self, id: i32, watching: bool) {
+        if watching {
+            self.paused.remove(&id);
+        } else if self.users.contains_key(&id) {
+            self.paused.insert(id);
+        }
+    }
+
+    fn nobody_watches(&self) -> bool {
+        self.users.keys().all(|id| self.paused.contains(id))
+    }
+
+    /// The users whose wishes count: those who want pictures, or all if nobody does.
+    fn watchers(&self) -> impl Iterator<Item = (&i32, &UserData)> + '_ {
+        let all = self.nobody_watches();
+        self.users
+            .iter()
+            .filter(move |(id, _)| all || !self.paused.contains(id))
     }
 
     pub fn user_custom_fps(&mut self, id: i32, fps: u32) {
@@ -966,7 +1128,7 @@ impl VideoQoS {
             return 1.0;
         }
         let mut best: f32 = 0.0;
-        for id in self.users.keys() {
+        for (id, _) in self.watchers() {
             let s = match self.view_size.get(id) {
                 Some(&(vw, vh)) => (vw as f32 / w as f32).min(vh as f32 / h as f32).min(1.0),
                 None => 1.0,
@@ -988,6 +1150,10 @@ impl VideoQoS {
     }
 
     pub fn user_network_delay(&mut self, id: i32, delay: u32) {
+        self.user_network_delay_at(Instant::now(), id, delay)
+    }
+
+    fn user_network_delay_at(&mut self, now: Instant, id: i32, delay: u32) {
         let highest_fps = self.highest_fps();
         let target_ratio = self.latest_quality().ratio();
 
@@ -1069,11 +1235,12 @@ impl VideoQoS {
             // first network delay message
             adjust_ratio = user.delay.fps.is_none();
             user.delay.fps = Some(fps);
+            self.still_slow(id, now);
         }
         self.adjust_fps();
         if adjust_ratio && !cfg!(target_os = "linux") {
             //Reduce the possibility of vaapi being created twice
-            self.adjust_ratio(false);
+            self.adjust_ratio(false, now);
         }
     }
 
@@ -1082,6 +1249,7 @@ impl VideoQoS {
             user.delay.response_delayed = elapsed > 2000;
             if user.delay.response_delayed {
                 user.delay.add_delay(elapsed as u32);
+                self.still_slow(id, Instant::now());
                 self.adjust_fps();
             }
         }
@@ -1090,10 +1258,101 @@ impl VideoQoS {
 
 // LOCAL FORK (fast.6): link estimation, bitrate cap, capture scale.
 impl VideoQoS {
-    /// One acknowledged frame. `rate_kbps` is present only for back-to-back
+    /// How the picture of connection `id` is doing, `None` if it gets none now.
+    ///
+    /// 连接 `id` 的画面状况；现在不收画面则返回 `None`。
+    pub fn picture_of(&self, id: i32) -> Option<PictureState> {
+        self.picture_at(Instant::now(), id)
+    }
+
+    fn picture_at(&self, now: Instant, id: i32) -> Option<PictureState> {
+        if !self.users.contains_key(&id) || self.paused.contains(&id) {
+            return None;
+        }
+        let f = self.forced.get(&id);
+        let waits = |f: &Forced| f.waiting.map(|t| now.saturating_duration_since(t));
+        Some(PictureState {
+            forced: f.and_then(|f| {
+                // Nothing at all gets through now. The rest is only told once an answer comes.
+                let stuck = waits(f).is_some_and(|d| d >= LATE_AFTER).then_some(now);
+                let last = f.link.last_pressure.max(f.slow_at).max(f.late_at);
+                last.max(stuck)
+            }),
+            moving: match f {
+                // Legacy controllers do not acknowledge: only the delay tells.
+                Some(f) if f.link.min_latency.is_none() => f.slow,
+                Some(f) => {
+                    let since = f.moved_at.map(|t| now.saturating_duration_since(t));
+                    since.is_some_and(|d| d < STILL_AFTER)
+                        || !f.link.blocked.is_zero()
+                        || f.waiting.is_some()
+                }
+                None => false,
+            },
+        })
+    }
+
+    /// The files of the controller that watches as `id` go at full speed again, faster than what was once
+    /// too much, and the picture does not mind.
+    ///
+    /// 作为 `id` 观看的控制端，它的文件已回到全速，比曾经“太快”的速度还快，而画面没有受影响。
+    pub(super) fn files_have_room(&mut self, id: i32, now: Instant) {
+        if let Some(f) = self.forced.get_mut(&id) {
+            f.room_at = Some(now);
+        }
+    }
+
+    /// One frame rate is for all who watch: room on the way to one says nothing about the others.
+    fn all_have_room(&self, now: Instant) -> bool {
+        let fresh = |t: Instant| now.saturating_duration_since(t) < ROOM_FRESH;
+        let room = |id| {
+            self.forced
+                .get(id)
+                .and_then(|f| f.room_at)
+                .is_some_and(fresh)
+        };
+        !self.nobody_watches() && self.watchers().all(|(id, _)| room(id))
+    }
+
+    /// The bitrate goes down for these: they answer late, and the screen moves. A still one has
+    /// nothing to lose.
+    fn note_slow(&mut self, now: Instant) {
+        let slow: Vec<i32> = self
+            .watchers()
+            .filter(|(_, u)| u.delay.queueing())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in slow {
+            let f = self.forced.entry(id).or_default();
+            (f.slow, f.slow_at) = (true, Some(now));
+        }
+    }
+
+    /// A delay of `id` was measured. The bitrate only follows every three seconds.
+    fn still_slow(&mut self, id: i32, now: Instant) {
+        let queueing = self.users.get(&id).is_some_and(|u| u.delay.queueing());
+        if let Some(f) = self.forced.get_mut(&id).filter(|f| f.slow) {
+            f.slow = queueing;
+            if queueing {
+                f.slow_at = Some(now);
+            }
+        }
+    }
+
+    /// One acknowledged frame of connection `id`. `rate_kbps` is present only for back-to-back
     /// frames (see `LinkState`); `latency_ms` is send -> ack.
-    pub fn link_ack(&mut self, rate_kbps: Option<u32>, latency_ms: u32, bytes: usize) {
-        let now = Instant::now();
+    pub fn link_ack(&mut self, id: i32, rate_kbps: Option<u32>, latency_ms: u32, bytes: usize) {
+        self.link_ack_at(Instant::now(), id, rate_kbps, latency_ms, bytes)
+    }
+
+    fn link_ack_at(
+        &mut self,
+        now: Instant,
+        id: i32,
+        rate_kbps: Option<u32>,
+        latency_ms: u32,
+        bytes: usize,
+    ) {
         if let Some(r) = rate_kbps {
             self.link.rate_samples.push_back((now, r));
         }
@@ -1104,6 +1363,16 @@ impl VideoQoS {
         }
         let br = self.bitrate();
         let fps = self.fps();
+        // Frames of this size at the full rate would be enough to say something about the link.
+        let moved = bytes as u64 * 8 * self.highest_fps() as u64 / 1000 >= CAP_MIN_KBPS as u64;
+        if self.users.contains_key(&id) {
+            let own = self.forced.entry(id).or_default();
+            own.link.on_ack(now, bytes as u32, latency_ms, br, fps);
+            own.note_late(now, latency_ms);
+            if moved {
+                own.moved_at = Some(now);
+            }
+        }
         if let Some((old, new)) = self.link.on_ack(now, bytes as u32, latency_ms, br, fps) {
             log::info!(
                 "link: congestion (latency {}ms, floor {:?}ms) goodput {:?}kbps cap {:?} -> {} bitrate={}",
@@ -1149,10 +1418,38 @@ impl VideoQoS {
         }
     }
 
+    /// For a new encoder whose bitrate is `bitrate`: the quality ratio to start with, so that the
+    /// first picture already fits under the cap this link had in the last session.
+    pub fn start_profile(&mut self, bitrate: u32) -> f32 {
+        self.store_bitrate(bitrate);
+        self.apply_link_cap();
+        self.ratio()
+    }
+
     /// True shortly after congestion: acknowledging connections should keep
     /// a single frame in flight until the queue has drained.
     pub fn link_tight(&self) -> bool {
         matches!(self.link.last_congested, Some(t) if t.elapsed() < TIGHT_INFLIGHT_FOR)
+    }
+
+    /// Whether the link takes some more than the stream needs now (design 63, item 9).
+    pub fn link_has_room(&self) -> bool {
+        !self.link_tight()
+            && !self.link.pressured(Instant::now())
+            && self
+                .link
+                .cap_kbps
+                .map_or(true, |cap| cap >= self.bitrate_store.saturating_mul(2))
+    }
+
+    /// The most the link was seen to carry lately, 0 if nothing is known. It may take more.
+    pub fn link_seen_kbps(&self) -> u32 {
+        self.link.best_evidence()
+    }
+
+    /// What a small frame takes from sending to its ack.
+    pub fn link_floor(&self) -> Duration {
+        Duration::from_millis(self.link.min_latency.map_or(0, |x| x.1) as u64)
     }
 
     /// Time the sender spent blocked on the in-flight limit.
@@ -1160,9 +1457,39 @@ impl VideoQoS {
         self.link.blocked += d;
     }
 
-    /// Connection ids with an active video subscription.
+    /// The part of it that was spent waiting for connection `id`.
+    pub fn link_blocked_by(&mut self, id: i32, d: Duration) {
+        if self.users.contains_key(&id) {
+            self.forced.entry(id).or_default().link.blocked += d;
+        }
+    }
+
+    /// The video service waits for the answers of `ids` since `since`, and for nobody else's.
+    ///
+    /// Called while it waits, not after: a screen whose frames are stuck must not pass for a still one.
+    ///
+    /// 视频服务自 `since` 起在等 `ids` 的确认。等待期间就调用，不等结束：帧卡在路上的画面不能被当成静止。
+    pub fn link_waiting(&mut self, ids: &[i32], since: Instant) {
+        self.link_waiting_at(Instant::now(), ids, since)
+    }
+
+    fn link_waiting_at(&mut self, now: Instant, ids: &[i32], since: Instant) {
+        for (id, f) in self.forced.iter_mut() {
+            if !ids.contains(id) {
+                if f.waiting.take().is_some() {
+                    // It moved when the wait began; what comes next shows whether it still does.
+                    f.moved_at = f.moved_at.max(Some(now));
+                }
+            } else if f.waiting.is_none() {
+                let moved = f.moved_at.map(|t| since.saturating_duration_since(t));
+                f.waiting = moved.is_some_and(|d| d < STILL_AFTER).then_some(since);
+            }
+        }
+    }
+
+    /// The connections that want pictures, or all if none does.
     pub fn user_ids(&self) -> Vec<i32> {
-        self.users.keys().copied().collect()
+        self.watchers().map(|(id, _)| *id).collect()
     }
 
     /// The current bitrate cap, `None` when the link is not constraining.
@@ -1173,22 +1500,30 @@ impl VideoQoS {
     /// Every `LINK_EVAL_INTERVAL`: raise or lift the cap after a calm spell
     /// (cuts happen per ack, in `link_ack`), and log the link state.
     /// `qrd-link-cap = N` disables the cap.
-    fn evaluate_link(&mut self) {
-        let elapsed = self.link.period_start.elapsed();
+    fn evaluate_link(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.link.period_start);
         if elapsed < LINK_EVAL_INTERVAL {
             return;
         }
         let blocked_frac = self.link.blocked.as_secs_f32() / elapsed.as_secs_f32();
         self.link.blocked = Duration::ZERO;
-        self.link.period_start = Instant::now();
+        self.link.period_start = now;
         if Config::get_option("qrd-link-cap") == "N" {
             self.link.prune();
             self.link.cap_kbps = None;
+            self.forced
+                .values_mut()
+                .for_each(|f| f.link = Default::default());
             return;
         }
         let old = self.link.cap_kbps;
         let br = self.bitrate();
-        let now = Instant::now();
+        for f in self.forced.values_mut() {
+            let blocked = std::mem::take(&mut f.link.blocked).as_secs_f32();
+            f.link
+                .on_starved_tick(now, blocked / elapsed.as_secs_f32(), br);
+            f.link.on_tick(now, br);
+        }
         self.link.note_evidence(now);
         if let Some((was, new)) = self.link.on_starved_tick(now, blocked_frac, br) {
             log::info!(
@@ -1215,7 +1550,9 @@ impl VideoQoS {
                 ..Default::default()
             });
         }
-        if let Some((was, new)) = self.link.ladder_tick(now, self.link.scale >= 0.999) {
+        let target = self.highest_fps();
+        self.link.room = self.all_have_room(now);
+        if let Some((was, new)) = self.link.ladder_tick(now, self.link.scale >= 0.999, target) {
             log::info!(
                 "link: frame rate limit {} -> {} fps (cap {:?}kbps, goodput {:?}kbps)",
                 was,
@@ -1270,6 +1607,16 @@ impl VideoQoS {
         }
     }
 
+    pub fn keeps_resolution(&self) -> bool {
+        // The option may come before the user is known.
+        let all = self.nobody_watches();
+        Config::get_option("qrd-downscale") == "N"
+            || self
+                .keep_res
+                .iter()
+                .any(|id| all || !self.paused.contains(id))
+    }
+
     /// Capture scale for a display of `w` x `h`, for connections that all
     /// acknowledge frames (`all_ack`). Steps down when the saturated-link cap
     /// is low, back up (with hysteresis) when it relaxes; at most one change
@@ -1284,8 +1631,7 @@ impl VideoQoS {
         }
         // 1.9 b107: a viewer's "keep resolution" (or the host's own switch)
         // pins the link part of the scale; only the frame rate goes down.
-        let keep = Config::get_option("qrd-downscale") == "N" || !self.keep_res.is_empty();
-        if keep {
+        if self.keeps_resolution() {
             if self.link.scale < 1.0 {
                 self.link.scale = 1.0;
                 self.link.scale_changed = Instant::now();
@@ -1376,13 +1722,23 @@ impl VideoQoS {
     }
 
     pub fn update_display_data(&mut self, video_service_name: &str, send_counter: usize) {
+        self.update_display_data_at(Instant::now(), video_service_name, send_counter)
+    }
+
+    fn update_display_data_at(
+        &mut self,
+        now: Instant,
+        video_service_name: &str,
+        send_counter: usize,
+    ) {
         if let Some(display) = self.displays.get_mut(video_service_name) {
             display.send_counter += send_counter;
         }
         self.adjust_fps();
         let abr_enabled = self.in_vbr_state();
         if abr_enabled {
-            if self.adjust_ratio_instant.elapsed().as_secs() >= ADJUST_RATIO_INTERVAL as u64 {
+            let since = now.saturating_duration_since(self.adjust_ratio_instant);
+            if since.as_secs() >= ADJUST_RATIO_INTERVAL as u64 {
                 let dynamic_screen = self
                     .displays
                     .iter()
@@ -1390,13 +1746,13 @@ impl VideoQoS {
                 self.displays.iter_mut().for_each(|d| {
                     d.1.send_counter = 0;
                 });
-                self.adjust_ratio(dynamic_screen);
+                self.adjust_ratio(dynamic_screen, now);
             }
         } else {
             self.ratio = self.latest_quality().ratio();
         }
-        self.evaluate_link();
-        self.update_headroom();
+        self.evaluate_link(now);
+        self.update_headroom(now);
         self.apply_link_cap();
     }
 
@@ -1413,8 +1769,7 @@ impl VideoQoS {
         };
 
         let fps = self
-            .users
-            .iter()
+            .watchers()
             .map(|(_, u)| user_fps(u))
             .filter(|u| *u >= MIN_FPS)
             .min()
@@ -1425,8 +1780,7 @@ impl VideoQoS {
 
     // Get latest quality settings from all users
     pub fn latest_quality(&self) -> Quality {
-        self.users
-            .iter()
+        self.watchers()
             .map(|(_, u)| u.quality)
             .filter(|q| *q != None)
             .max_by(|a, b| a.unwrap_or_default().0.cmp(&b.unwrap_or_default().0))
@@ -1446,7 +1800,7 @@ impl VideoQoS {
 
     /// LOCAL FORK (1.9 bitrate headroom): update the headroom state (every link tick)
     /// and, when it ends, put the ratio back under the tier at once.
-    fn update_headroom(&mut self) {
+    fn update_headroom(&mut self, now: Instant) {
         let was = self.headroom.on();
         if !self.in_vbr_state() || Config::get_option("qrd-quality-headroom") == "N" {
             self.headroom = Default::default();
@@ -1463,7 +1817,7 @@ impl VideoQoS {
             0
         };
         let tick = HeadroomTick {
-            now: Instant::now(),
+            now,
             last_cut: self.link.last_cut,
             cap_kbps: self.link.cap_kbps,
             capacity_kbps: self.link.capacity_kbps(),
@@ -1490,12 +1844,12 @@ impl VideoQoS {
     }
 
     // Adjust quality ratio based on network delay and screen changes
-    fn adjust_ratio(&mut self, dynamic_screen: bool) {
+    fn adjust_ratio(&mut self, dynamic_screen: bool, now: Instant) {
         if !self.in_vbr_state() {
             return;
         }
         // Get maximum delay from all users
-        let max_delay = self.users.iter().map(|u| u.1.delay.avg_delay()).max();
+        let max_delay = self.watchers().map(|u| u.1.delay.avg_delay()).max();
         let Some(max_delay) = max_delay else {
             return;
         };
@@ -1569,6 +1923,9 @@ impl VideoQoS {
         } else {
             v = current_ratio * 0.8;
         }
+        if dynamic_screen && v < current_ratio {
+            self.note_slow(now);
+        }
 
         // LOCAL FORK (1.9 bitrate headroom): in headroom, at or above the tier, climb
         // fast on a moving screen instead of +150 kbps per step.
@@ -1592,7 +1949,7 @@ impl VideoQoS {
         }
 
         self.ratio = v.clamp(min, max);
-        self.adjust_ratio_instant = Instant::now();
+        self.adjust_ratio_instant = now;
     }
 
     // Adjust fps based on network delay and user response time
@@ -1600,13 +1957,12 @@ impl VideoQoS {
         let highest_fps = self.highest_fps();
         // Get minimum fps from all users
         let mut fps = self
-            .users
-            .iter()
+            .watchers()
             .map(|u| u.1.delay.fps.unwrap_or(INIT_FPS))
             .min()
             .unwrap_or(INIT_FPS);
 
-        if self.users.iter().any(|u| u.1.delay.response_delayed) {
+        if self.watchers().any(|u| u.1.delay.response_delayed) {
             if fps > MIN_FPS + 1 {
                 fps = MIN_FPS + 1;
             }
@@ -1687,6 +2043,10 @@ impl RttCalculator {
 }
 
 #[cfg(test)]
+#[path = "qrd_yield_sim.rs"]
+mod yield_sim;
+
+#[cfg(test)]
 mod link_tests {
     use super::*;
 
@@ -1752,6 +2112,124 @@ mod link_tests {
         let (_, cap) = cuts[0];
         assert!(cap >= 400 && cap <= 600, "cap {}", cap);
         assert!(t.duration_since(start) <= Duration::from_millis(2300));
+    }
+
+    /// `n` frames of `bytes` to viewer `id`, one every 33 ms, each arriving after `ms`.
+    fn frames(q: &mut VideoQoS, t: &mut Instant, id: i32, n: usize, bytes: usize, ms: u32) {
+        for _ in 0..n {
+            *t += Duration::from_millis(33);
+            q.link_ack_at(*t, id, None, ms, bytes);
+        }
+    }
+
+    #[test]
+    fn qrd_only_the_picture_that_suffers_is_forced_down() {
+        let mut q = VideoQoS::default();
+        let mut t = Instant::now();
+        for id in [1, 2] {
+            q.on_connection_open(id);
+            q.store_bitrate(4000);
+            frames(&mut q, &mut t, id, 30, 16_000, 40);
+            assert_eq!(q.picture_of(id).unwrap().forced, None);
+        }
+        // The second one's way is full: its frames come late and further apart.
+        for _ in 0..30 {
+            t += Duration::from_millis(100);
+            q.link_ack_at(t, 1, None, 40, 16_000);
+            q.link_ack_at(t, 2, None, 400, 16_000);
+        }
+        let (a, b) = (q.picture_of(1).unwrap(), q.picture_of(2).unwrap());
+        assert_eq!(a.forced, None);
+        assert!(b.forced.is_some());
+        // Nobody looks at it now, or it is gone.
+        q.user_watching(2, false);
+        assert_eq!(q.picture_of(2), None);
+        q.on_connection_close(2);
+        assert_eq!((q.picture_of(2), q.picture_of(3)), (None, None));
+        assert!(q.picture_of(1).is_some());
+        // An ack that comes after the end leaves nothing behind.
+        q.link_ack_at(t, 2, None, 400, 16_000);
+        assert!(!q.forced.contains_key(&2));
+    }
+
+    #[test]
+    fn qrd_a_longer_way_is_soon_the_usual_one() {
+        let mut q = VideoQoS::default();
+        let t = Instant::now();
+        q.on_connection_open(1);
+        q.store_bitrate(4000);
+        let mut late = vec![];
+        for s in 0..150u64 {
+            q.user_network_delay_at(t, 1, if s < 30 { 20 } else { 500 });
+            if q.users[&1].delay.queueing() {
+                late.push(s);
+            }
+        }
+        assert!(late[0] >= 30 && late[late.len() - 1] < 95, "{late:?}");
+    }
+
+    #[test]
+    fn qrd_a_picture_that_is_stuck_is_not_still() {
+        let mut q = VideoQoS::default();
+        let mut t = Instant::now();
+        let after = |t: Instant, ms| t + Duration::from_millis(ms);
+        for id in [1, 2] {
+            q.on_connection_open(id);
+            q.store_bitrate(4000);
+            frames(&mut q, &mut t, id, 30, 16_000, 40);
+        }
+        // Nothing more is acknowledged.
+        q.link_waiting(&[1], t);
+        assert_eq!(q.picture_at(after(t, 900), 1).unwrap().forced, None);
+        for ms in [1100, 2900, 3100, 20_000] {
+            let p = q.picture_at(after(t, ms), 1).unwrap();
+            assert!(p.moving && p.forced == Some(after(t, ms)), "{ms}");
+        }
+        // Nobody waits for the other one: it has nothing new to show.
+        assert!(!q.picture_at(after(t, 3100), 2).unwrap().moving);
+        // It is over; it counts as moving for a little while.
+        q.link_waiting(&[], t);
+        let p = q.picture_of(1).unwrap();
+        assert!(p.moving && p.forced.is_none());
+        assert!(!q.picture_at(after(t, 10_000), 1).unwrap().moving);
+        // A still one whose cursor blinks into nowhere.
+        let later = after(t, 60_000);
+        q.link_waiting(&[2], later);
+        let p = q.picture_at(after(later, 5000), 2).unwrap();
+        assert_eq!((p.moving, p.forced), (false, None));
+    }
+
+    #[test]
+    fn qrd_a_still_picture_is_never_forced_down() {
+        let mut q = VideoQoS::default();
+        let mut t = Instant::now();
+        q.on_connection_open(1);
+        q.new_display("d".to_owned());
+        q.set_support_changing_quality("d", true);
+        q.abr_config = true;
+        q.store_bitrate(4000);
+        frames(&mut q, &mut t, 1, 10, 300, 40);
+        for i in 0..90u64 {
+            q.user_network_delay_at(t, 1, if i < 60 { 40 } else { 900 });
+            frames(&mut q, &mut t, 1, 2, 300, if i < 60 { 40 } else { 900 });
+            q.update_display_data_at(t + Duration::from_secs(i), "d", 0);
+        }
+        // The quality did go down for the delay, but there was nothing to send.
+        assert!(q.ratio < BR_BALANCED);
+        assert_eq!(q.picture_of(1).unwrap().forced, None);
+        // It moves: now it counts, until the delay is over.
+        q.adjust_ratio(true, t);
+        assert_eq!(q.picture_of(1).unwrap().forced, Some(t));
+        for s in 1..=2 {
+            q.user_network_delay_at(t + Duration::from_secs(s), 1, 900);
+        }
+        let last = Some(t + Duration::from_secs(2));
+        assert_eq!(q.picture_of(1).unwrap().forced, last);
+        for s in 3..=9 {
+            q.user_network_delay_at(t + Duration::from_secs(s), 1, 40);
+        }
+        // From the first good answer on, though the average is still high.
+        assert_eq!(q.picture_of(1).unwrap().forced, last);
     }
 
     #[test]
@@ -1899,23 +2377,125 @@ mod link_tests {
         for i in 1..=4u64 {
             let t = t0 + Duration::from_secs(5 * i);
             l.last_pressure = Some(t);
-            seen.push(l.ladder_tick(t, true).unwrap().1);
+            seen.push(l.ladder_tick(t, true, 30).unwrap().1);
         }
         assert_eq!(seen, vec![20, 15, 10, 5]);
         assert_eq!(l.fps_limit(), Some(5));
         let t = t0 + Duration::from_secs(25);
         l.last_pressure = Some(t);
-        assert!(l.ladder_tick(t, true).is_none()); // already at 5
+        assert!(l.ladder_tick(t, true, 30).is_none()); // already at 5
         assert!(!l.at_bottom(t));
         assert!(l.at_bottom(t0 + Duration::from_secs(20) + SCALE_AFTER_FPS));
         // Calm: no step up while the capture is still smaller.
         let calm = t + FPS_UP_CALM + Duration::from_secs(1);
-        assert!(l.ladder_tick(calm, false).is_none());
-        assert_eq!(l.ladder_tick(calm, true), Some((5, 10)));
+        assert!(l.ladder_tick(calm, false, 30).is_none());
+        assert_eq!(l.ladder_tick(calm, true, 30), Some((5, 10)));
         assert!(!l.at_bottom(calm));
         // Next step up only after FPS_UP_DWELL.
-        assert!(l.ladder_tick(calm + Duration::from_secs(1), true).is_none());
-        assert_eq!(l.ladder_tick(calm + FPS_UP_DWELL, true), Some((10, 15)));
+        assert!(l
+            .ladder_tick(calm + Duration::from_secs(1), true, 30)
+            .is_none());
+        assert_eq!(l.ladder_tick(calm + FPS_UP_DWELL, true, 30), Some((10, 15)));
+    }
+
+    #[test]
+    fn qrd_frame_rate_is_soon_back_when_files_show_room() {
+        let t0 = Instant::now() + Duration::from_secs(60);
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // Seconds until the full rate is back, with files that show room to these of two viewers.
+        let back = |shows: &[i32]| {
+            let mut q = VideoQoS::default();
+            for id in [1, 2] {
+                q.on_connection_open(id);
+                q.forced.entry(id).or_default();
+            }
+            q.link.fps_rung = FPS_LADDER.len() - 1;
+            (q.link.fps_changed, q.link.last_pressure) = (t0, Some(t0));
+            q.link.period_start = t0;
+            (1..100).find(|s| {
+                for id in shows {
+                    q.files_have_room(*id, at(*s));
+                }
+                q.evaluate_link(at(*s));
+                q.link.fps_rung == 0
+            })
+        };
+        assert_eq!(back(&[1, 2]), Some(5 + 3 * 3));
+        // Not for one of them only: the other one's way may still be narrow.
+        assert_eq!(back(&[1]), Some(15 + 3 * 10));
+        assert_eq!(back(&[]), Some(15 + 3 * 10));
+        // Pressure goes first, whatever the files show.
+        let mut l = LinkState::default();
+        (l.room, l.fps_rung, l.fps_changed, l.last_pressure) = (true, 4, t0, Some(at(9)));
+        assert_eq!(l.ladder_tick(at(10), true, 30), Some((20, 15)));
+        assert_eq!(l.ladder_tick(at(13), true, 30), None);
+        assert_eq!(l.ladder_tick(at(14), true, 30), Some((15, 20)));
+    }
+
+    /// Design 63, item 1: a session of 60 comes down through 45 and 30, one of 30 as before.
+    #[test]
+    fn qrd_frame_rate_ladder_starts_under_the_session_rate() {
+        let t0 = Instant::now();
+        let walk = |target: u32| {
+            let mut l = LinkState::default();
+            let mut down = vec![];
+            for i in 1..=8u64 {
+                let t = t0 + Duration::from_secs(5 * i);
+                l.last_pressure = Some(t);
+                down.extend(l.ladder_tick(t, true, target).map(|x| x.1));
+            }
+            let mut up = vec![];
+            for i in 1..=8u64 {
+                let t = t0 + Duration::from_secs(60 + 11 * i);
+                up.extend(l.ladder_tick(t, true, target).map(|x| x.1));
+            }
+            assert_eq!(l.fps_rung, 0);
+            (down, up)
+        };
+        assert_eq!(
+            walk(60),
+            (vec![45, 30, 20, 15, 10, 5], vec![10, 15, 20, 30, 45, 60])
+        );
+        assert_eq!(walk(30), (vec![20, 15, 10, 5], vec![10, 15, 20, 30]));
+        assert_eq!(walk(120).0[..3], [60, 45, 30]);
+        // Nothing to take away.
+        assert_eq!(walk(5), (vec![], vec![]));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn qrd_a_connection_that_was_ended_slows_nobody_down() {
+        let mut q = VideoQoS::default();
+        q.on_connection_open(1);
+        q.user_custom_fps(1, 5);
+        q.on_connection_open(2);
+        q.user_custom_fps(2, 30);
+        assert_eq!(q.target_fps(), 5);
+        q.close_where(|id| id <= 1);
+        assert_eq!((q.target_fps(), q.user_ids()), (30, vec![2]));
+        // It closes at last, and what it says until then counts for nothing.
+        q.user_custom_fps(1, 5);
+        q.on_connection_close(1);
+        assert_eq!((q.target_fps(), q.user_ids()), (30, vec![2]));
+    }
+
+    #[test]
+    fn qrd_capture_follows_the_session_rate() {
+        let mut q = VideoQoS::default();
+        q.on_connection_open(1);
+        assert_eq!((q.target_fps(), q.capture_fps()), (30, 33));
+        q.user_custom_fps(1, 60);
+        assert_eq!((q.target_fps(), q.capture_fps()), (60, 66));
+        // The lowest wish counts, as for sending.
+        q.on_connection_open(2);
+        q.user_custom_fps(2, 10);
+        assert_eq!((q.target_fps(), q.capture_fps()), (10, 30));
+        q.on_connection_close(2);
+        // Congestion lowers it, slow samples of the delay do not.
+        q.user_network_delay(1, 5000);
+        assert_eq!(q.capture_fps(), 66);
+        q.link.fps_rung = 2;
+        assert_eq!((q.target_fps(), q.capture_fps()), (45, 50));
     }
 
     #[test]
@@ -1967,6 +2547,33 @@ mod link_tests {
         assert_eq!(q.link.fps_limit(), Some(5));
         q.on_connection_close(7);
         assert!(q.keep_res.is_empty());
+    }
+
+    #[test]
+    fn qrd_who_wants_no_pictures_holds_nobody_back() {
+        let mut q = VideoQoS::default();
+        q.on_connection_open(1);
+        q.user_custom_fps(1, 60);
+        q.user_view_size(1, (960 << 16) | 540);
+        // A browser: slow, wants the full size and keeps the resolution.
+        q.on_connection_open(2);
+        q.user_custom_fps(2, 5);
+        q.user_keep_resolution(2, true);
+        assert_eq!(q.target_fps(), 5);
+        assert_eq!(q.capture_scale(1920, 1080, true), 1.0);
+        q.user_watching(2, false);
+        assert_eq!((q.target_fps(), q.user_ids()), (60, vec![1]));
+        assert!((q.capture_scale(1920, 1080, true) - 0.5).abs() < 0.01);
+        // Nobody watches: everybody counts, as before.
+        q.user_watching(1, false);
+        assert_eq!((q.target_fps(), q.user_ids().len()), (5, 2));
+        q.user_watching(2, true);
+        assert_eq!((q.target_fps(), q.user_ids()), (5, vec![2]));
+        // A closed connection leaves nothing behind, a later one with the same id is not paused.
+        q.on_connection_close(1);
+        assert!(q.paused.is_empty());
+        q.user_watching(9, false);
+        assert!(q.paused.is_empty());
     }
 
     #[test]
@@ -2140,8 +2747,15 @@ mod link_tests {
             .insert("192.0.2.7".into(), (Instant::now(), 700));
         q.link_peer("192.0.2.8");
         assert_eq!(q.link_cap_kbps(), None);
+        // A browser at the same address comes over another path.
+        q.link_peer("web:192.0.2.7");
+        assert_eq!(q.link_cap_kbps(), None);
         q.link_peer("192.0.2.7");
         assert_eq!(q.link_cap_kbps(), Some(700));
+        // Design 63, item 10: the first encoder starts under it, without waiting for a delay.
+        let ratio = q.ratio();
+        assert!((q.start_profile(1400) - ratio / 2.0).abs() < 0.01);
+        assert!((q.start_profile(600) - ratio / 2.0).abs() < 0.01);
         LINK_MEMORY.lock().unwrap().remove("192.0.2.7");
     }
 }

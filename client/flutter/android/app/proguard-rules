@@ -5,3 +5,5 @@
 
 # Keep rustls-platform-verifier classes for JNI
 -keep, includedescriptorclasses class org.rustls.platformverifier.** { *; }
+# QRD (doc 87): UpdateInstaller is called from Rust through JNI by name.
+-keep class com.carriez.flutter_hbb.UpdateInstaller { *; }

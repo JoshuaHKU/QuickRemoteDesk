@@ -118,12 +118,14 @@ String _duration(dynamic start, dynamic end) {
 
 // ---------------------------------------------------------------- connect intent
 
-/// Device card entries that are a normal connection plus one action once
-/// the peer info arrives ("Watch": input blocked in this window only;
-/// "Restart...": the session menu's restart dialog). Passed as a one-shot,
-/// time-stamped peer option, read and cleared by the session (model.dart):
-/// the connection may open in another window, and nothing here is persisted
-/// as a session setting (legacy 1.6.0 trap: the view-only toggle is).
+/// Entries that are a normal connection plus something else ("Watch": this
+/// side sends no input; "Restart..." of a device that is not of this account:
+/// the session menu's restart dialog once the peer info arrives). Neither is
+/// persisted as a session setting (legacy 1.6.0 trap: the view-only toggle is).
+///
+/// "Watch" goes along with the request to connect, as the session has to know
+/// it before it logs in. "Restart" is a one-shot, time-stamped peer option,
+/// read and cleared by the session (model.dart).
 const kQrdIntentWatch = 'watch';
 const kQrdIntentRestart = 'restart';
 const _kQrdIntentKey = 'qrd-connect-intent';
@@ -132,12 +134,18 @@ const _kQrdIntentKey = 'qrd-connect-intent';
 /// started a new session (e.g. a window for that peer was already open).
 const _kQrdIntentMaxAge = 30;
 
-/// Connects to [id] and leaves [intent] for the session to pick up.
+/// Connects to [id] for [intent].
 Future<void> qrdConnectWithIntent(
     BuildContext context, String id, String intent) async {
+  if (intent == kQrdIntentWatch) {
+    connect(context, id, viewOnly: true);
+    return;
+  }
+  // The session looks under the ID that `connect` makes of it.
+  final name = await bind.mainHandleRelayId(id: id.replaceAll(' ', ''));
   final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
   await bind.mainSetPeerOption(
-      id: id, key: _kQrdIntentKey, value: '$intent|$now');
+      id: name, key: _kQrdIntentKey, value: '$intent|$now');
   // ignore: use_build_context_synchronously
   connect(context, id);
 }
@@ -276,20 +284,28 @@ void qrdSecondScreenEnd(FFI ffi) {
 
 // ---------------------------------------------------------------- remote wake
 
-/// The `mainGetCommon` key for a local wake of [id], carrying its MACs and
-/// subnets from the server roster; [dry] only counts the routes.
-String _wakeReq(String id, bool dry) {
-  ServerPeer? p;
+ServerPeer? _rosterPeer(String id) {
   for (final x in gFFI.serverPeersModel.peers) {
-    if (x.id == id) p = x;
+    if (x.id == id) return x;
   }
-  return 'qrd-wake-local:${jsonEncode({
-        'id': id,
-        'macs': p?.macs ?? const [],
-        'subnets': p?.subnets ?? const [],
-        'dry': dry,
-      })}';
+  return null;
 }
+
+/// The `mainGetCommon` key for a local wake of [id], carrying its MACs and
+/// subnets from the server roster ([p]); [dry] only counts the routes.
+String _wakeReq(String id, ServerPeer? p, bool dry) =>
+    'qrd-wake-local:${jsonEncode({
+          'id': id,
+          'macs': p?.macs ?? const [],
+          'subnets': p?.subnets ?? const [],
+          'dry': dry,
+        })}';
+
+/// Sends the wake packet from this computer, or with [dry] counts the ways it
+/// could; 0 when there is none.
+Future<int> qrdWakeFromHere(String id, ServerPeer? peer,
+        {required bool dry}) async =>
+    int.tryParse(await bind.mainGetCommon(key: _wakeReq(id, peer, dry))) ?? 0;
 
 /// Per device: (local wake routes, when counted), see [qrdLocalWakeRoutes].
 final Map<String, (int, DateTime)> _localWakeCache = {};
@@ -300,42 +316,77 @@ final Map<String, (int, DateTime)> _localWakeCache = {};
 int qrdLocalWakeRoutes(String id) {
   final c = _localWakeCache[id];
   if (c != null && DateTime.now().difference(c.$2).inSeconds < 30) return c.$1;
-  final n = int.tryParse(bind.mainGetCommonSync(key: _wakeReq(id, true))) ?? 0;
+  final n = int.tryParse(
+          bind.mainGetCommonSync(key: _wakeReq(id, _rosterPeer(id), true))) ??
+      0;
   _localWakeCache[id] = (n, DateTime.now());
   return n;
 }
 
 /// Whether an offline device of the roster can be woken at all: from this
 /// machine (same subnet) or by the server through a proxy device.
-bool qrdCanWake(ServerPeer p) =>
-    !p.online &&
+bool qrdCanWake(ServerPeer p) => !p.online && qrdWakeable(p);
+
+/// The same without asking whether it is offline, for who knows that better than the roster.
+bool qrdWakeable(ServerPeer p) =>
     qrdFeatureAvailable(QrdFeature.wake) &&
     (p.wakeable || qrdLocalWakeRoutes(p.id) > 0);
 
+/// How long a device gets between its first sign of life and a connection.
+const kQrdWakeSettle = Duration(seconds: 3);
+
+/// Whether only this computer can wake the device, so the server need not be
+/// asked. [forSession]: a connection just failed. The roster is then no guide:
+/// it can still call the device online, while the server itself knows better
+/// (doc 70 §3.3).
+bool qrdWakeOnlyHere(
+        {required int sent,
+        required ServerPeer? peer,
+        required bool forSession}) =>
+    sent > 0 && (forSession ? peer == null : peer != null && !peer.wakeable);
+
+/// What to say when the server refuses to wake a device.
+String qrdWakeErrorKey(QrdResult<dynamic> r, {required bool forSession}) =>
+    forSession && r.code == 'already_online' ? 'qrd_cf_soon' : r.errorKey;
+
 /// Wakes device [id]: first from this machine on the device's own subnet,
 /// then through the server (a proxy device).
-void showRemoteWakeDialog(String id, String name) async {
+///
+/// For a session that could not connect: [peer] and [dialogManager] of its
+/// window, [onOnline] once the device is up (unless the user closed the dialog
+/// before), or [onSentHere] when nobody will tell. [wanted] is asked before
+/// anything is shown: meanwhile the window may have turned to something else,
+/// such as the box to unlock the device's disk.
+Future<void> showRemoteWakeDialog(String id, String name,
+    {ServerPeer? peer,
+    OverlayDialogManager? dialogManager,
+    VoidCallback? onOnline,
+    VoidCallback? onSentHere,
+    bool Function()? wanted}) async {
+  final forSession = onOnline != null;
+  final sp = forSession ? peer : _rosterPeer(id);
   // Local half first: only out of interfaces on the device's own subnet.
-  final local =
-      int.tryParse(await bind.mainGetCommon(key: _wakeReq(id, false))) ?? 0;
-  ServerPeer? sp;
-  for (final x in gFFI.serverPeersModel.peers) {
-    if (x.id == id) sp = x;
+  final local = await qrdWakeFromHere(id, sp, dry: false);
+  if (wanted?.call() == false) return;
+  void localOnly() {
+    showToast(translate('qrd_wake_sent')
+        .replaceAll('{by}', translate('qrd_wake_local')));
+    onSentHere?.call();
   }
-  void localOnly() => showToast(translate('qrd_wake_sent')
-      .replaceAll('{by}', translate('qrd_wake_local')));
-  if (local > 0 && sp != null && !sp.wakeable) {
+
+  if (qrdWakeOnlyHere(sent: local, peer: sp, forSession: forSession)) {
     localOnly();
     return;
   }
   final r =
       parseQrdAnswer(await qrdUserApi('POST', '/api/qrd/wake', {'id': id}));
+  if (wanted?.call() == false) return;
   if (!r.ok) {
     if (local > 0) {
       localOnly();
     } else {
       logQrdError('POST /api/qrd/wake', r);
-      showToast(translate(r.errorKey));
+      showToast(translate(qrdWakeErrorKey(r, forSession: forSession)));
     }
     return;
   }
@@ -352,7 +403,8 @@ void showRemoteWakeDialog(String id, String name) async {
   // The poll timer must stop however the dialog is closed, and a poll that
   // was in flight then must not touch the closed dialog (doc 29d [03]).
   var closed = false;
-  await gFFI.dialogManager.show((setState, close, ctx) {
+  var told = false;
+  await (dialogManager ?? gFFI.dialogManager).show((setState, close, ctx) {
     timer ??= Timer.periodic(const Duration(seconds: 3), (t) async {
       // F-06 (doc 39, fixed with doc 46): values from the server are encoded
       // before they go back into a path or query.
@@ -367,6 +419,14 @@ void showRemoteWakeDialog(String id, String name) async {
           if (d is Map && d['by'] != null) by = d['by'].toString();
         });
         if (['online', 'timeout', 'failed'].contains(status)) t.cancel();
+        if (status == 'online' && onOnline != null && !told) {
+          told = true;
+          Timer(kQrdWakeSettle, () {
+            if (closed) return;
+            close();
+            onOnline();
+          });
+        }
       }
     });
     Widget step(String key, bool done, bool active) => ListTile(
@@ -911,6 +971,82 @@ List<MenuEntryBase<String>> qrdPeerActions(
 /// Options: check for updates automatically / install them automatically.
 const kOptQrdUpdateCheck = 'qrd-update-check';
 const kOptQrdUpdateAuto = 'qrd-update-auto';
+const kOptQrdUpdateChannel = 'qrd-update-channel';
+
+/// Doc 89f U1: the channel option written by the phone's "receive test builds" switch. Always
+/// written out, never left empty: an empty one would be pinned by the server's word again.
+///
+/// 文档 89f U1：手机“接收测试版”开关写入的渠道选项。总是明确写，不留空：留空会在下一次检查时又被
+/// 服务端的话固定。
+String qrdChannelOptionFor(bool test) => test ? 'test' : 'stable';
+
+/// Doc 92 §J J1: what the phone's "Enable TCP tunneling" switch reads and
+/// writes. `enable-tunnel` is allowed unless explicitly refused -- unset
+/// counts as allowed, like every enable- option -- and the switch always
+/// writes an explicit Y / N (like the channel option, doc 89f U1: an empty
+/// value would leave the choice unrecorded, and `bool2option` writes '' for
+/// "on" on a non-custom client). b85 let the phone see a "port forwarding"
+/// connection card with no way to refuse it; this switch is that missing
+/// refusal.
+///
+/// 文档 92 §J J1：手机“允许端口转发”开关的读与写。`enable-tunnel` 未设置即视为允许
+/// （enable- 前缀语义）；开关始终写明确的 Y/N（与渠道选项同理，文档 89f U1：空值
+/// 等于没记录，且非定制客户端下 `bool2option` 对“开”写的就是空串）。b85 起手机能
+/// 看到“端口转发”连接卡片却无处拒绝，此开关补上这个缺口。
+bool qrdTunnelAllowedFromOption(String raw) =>
+    option2bool(kOptionEnableTunnel, raw);
+
+String qrdTunnelOptionFor(bool allowed) => allowed ? 'Y' : 'N';
+
+/// Doc 92 §J J2: the change-password entry needs a signed-in account
+/// (`/api/password` carries the bearer token), on the phone as on the
+/// desktop.
+///
+/// 文档 92 §J J2：改密入口需已登录（`/api/password` 要带令牌），手机与桌面同。
+bool qrdShowChangePasswordEntry(String userName) => userName.isNotEmpty;
+
+/// Doc 89f U2: the text of a failed update for the `failure` kind the core gives; the raw error
+/// never reaches the screen (it can carry the download URL). `android` picks how to change the
+/// channel. The permission kind keeps the plain text: its own hint is shown below it.
+///
+/// 文档 89f U2：按核心给的 `failure` 类别给出更新失败的说明；原始错误不上屏（可能带下载地址）。
+/// `android` 决定怎样改渠道。权限类仍用一般文字：下面另有专门的提示。
+String qrdUpdateFailureKey(Object? kind, {required bool android}) {
+  switch (kind) {
+    case 'channel':
+      return android
+          ? 'qrd_update_fail_channel_android'
+          : 'qrd_update_fail_channel_desktop';
+    case 'too_old':
+      return 'qrd_update_fail_too_old';
+    case 'expired':
+      return 'qrd_update_fail_expired';
+    case 'clock':
+      return 'qrd_update_fail_clock';
+    case 'cancelled':
+      return 'qrd_update_fail_cancelled';
+    case 'storage':
+      return 'qrd_update_fail_storage';
+    case 'network':
+      return 'qrd_update_fail_network';
+    default:
+      return 'qrd_update_failed';
+  }
+}
+
+/// The text of the failed phase: no room on the disk first (its numbers say most), then the
+/// failure kind. 失败阶段的文字：先看磁盘空间不足（带具体数字），再按失败类别。
+String qrdUpdateFailedText(Map s, {bool? android}) {
+  final room = qrdUpdateNoRoom(s);
+  if (room != null) {
+    return translate('qrd_update_no_room')
+        .replaceAll('{d}', room.disk)
+        .replaceAll('{n}', '${room.need}')
+        .replaceAll('{f}', '${room.free}');
+  }
+  return translate(
+      qrdUpdateFailureKey(s['failure'], android: android ?? isAndroid));
+}
 
 /// `<build>|<unix secs>`, set before "start service and update" restarts
 /// this window; the next window installs once the service answers (since
@@ -941,6 +1077,21 @@ Future<Map<String, dynamic>> qrdUpdateCommand(String cmd) async {
     if (v is Map<String, dynamic>) return v;
   } catch (_) {}
   return {};
+}
+
+/// Review S3: starts a check and waits for its end, at most [tries] × [step]; returns the last state.
+/// The `check` answer already says "checking" when a check started.
+/// 审查 S3：开始检查并等它结束，最多 [tries] × [step]；返回最后的状态。检查开始时 `check` 的应答就已是“检查中”。
+Future<Map<String, dynamic>> qrdCheckAndWait(
+    {Future<Map<String, dynamic>> Function(String) command = qrdUpdateCommand,
+    Duration step = const Duration(seconds: 1),
+    int tries = 30}) async {
+  var s = await command('check');
+  for (var i = 0; i < tries && s['phase'] == 'checking'; i++) {
+    await Future.delayed(step);
+    s = await command('state');
+  }
+  return s;
 }
 
 /// The release notes of offer [a] in the UI language (Chinese or English),
@@ -1006,7 +1157,7 @@ class _QrdUpdateBannerState extends State<QrdUpdateBanner> {
         return;
       }
       final phase = (s['phase'] ?? '').toString();
-      if (['checking', 'downloading', 'waiting', 'installing']
+      if (['checking', 'downloading', 'waiting', 'installing', 'confirming']
           .contains(phase)) {
         return;
       }
@@ -1049,6 +1200,11 @@ class _QrdUpdateBannerState extends State<QrdUpdateBanner> {
                 .replaceAll('{v}', '${a['version']} (${a['build']})'),
             style: const TextStyle(
                 color: Colors.white, fontWeight: FontWeight.bold)),
+        if (_rolledBackText(_s).isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Text(_rolledBackText(_s),
+              style: const TextStyle(color: Colors.white)),
+        ],
         const SizedBox(height: 10),
         ElevatedButton(
           style: ElevatedButton.styleFrom(
@@ -1130,6 +1286,16 @@ class _QrdUpdatePillState extends State<QrdUpdatePill> {
   }
 }
 
+/// "The last update to b83 did not succeed; the previous version is back", or that it is not, or
+/// empty.
+String _rolledBackText(Map s) {
+  if (qrdUpdateNotRestored(s)) return translate('qrd_update_not_restored');
+  final b = qrdUpdateRolledBack(s);
+  return b == null
+      ? ''
+      : translate('qrd_update_rolled_back').replaceAll('{b}', '$b');
+}
+
 /// Status line for the update state [s] (downloading with percentage,
 /// waiting, installing, ...).
 String _phaseText(Map s) {
@@ -1144,6 +1310,9 @@ String _phaseText(Map s) {
       return translate('qrd_update_waiting');
     case 'installing':
       return translate('qrd_update_installing');
+    case 'confirming':
+      // Android: the system waits for someone at the device (doc 87 L1).
+      return translate('qrd_android_update_confirm');
     case 'checking':
       return translate('qrd_update_checking');
     case 'uptodate':
@@ -1151,7 +1320,7 @@ String _phaseText(Map s) {
     case 'failed':
       // The raw error can carry the download URL; it goes to the log only.
       debugPrint('qrd update failed: ${s['error'] ?? ''}');
-      return translate('qrd_update_failed');
+      return qrdUpdateFailedText(s);
   }
   return '';
 }
@@ -1204,6 +1373,11 @@ Future<void> showQrdUpdateDialog({bool following = false}) async {
             children: [
               Text(translate('qrd_update_current')
                   .replaceAll('{v}', '${s['version']} (${s['build']})')),
+              if (_rolledBackText(s).isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text(_rolledBackText(s),
+                    style: const TextStyle(color: Colors.orange)),
+              ],
               if (a is Map) ...[
                 const SizedBox(height: 6),
                 Text(
@@ -1224,6 +1398,13 @@ Future<void> showQrdUpdateDialog({bool following = false}) async {
                 const SizedBox(height: 10),
                 Text(translate('qrd_update_warn'),
                     style: const TextStyle(color: Colors.orange)),
+                // Doc 87: the system ends the screen recording consent with the old app.
+                // 文档 87：系统会随旧版本一起结束录屏授权。
+                if (isAndroid) ...[
+                  const SizedBox(height: 6),
+                  Text(translate('qrd_android_update_warn'),
+                      style: const TextStyle(color: Colors.orange)),
+                ],
               ],
               if (s['installed'] == false)
                 Text(translate('qrd_update_portable'),
@@ -1238,6 +1419,18 @@ Future<void> showQrdUpdateDialog({bool following = false}) async {
                 Text(_phaseText(s),
                     style: TextStyle(
                         color: phase == 'failed' ? Colors.red : null)),
+              ],
+              if (isAndroid &&
+                  phase == 'failed' &&
+                  s['failure'] == 'permission') ...[
+                const SizedBox(height: 6),
+                Text(translate('qrd_android_update_permission'),
+                    style: const TextStyle(color: Colors.orange)),
+              ],
+              if (s['still_running'] == true) ...[
+                const SizedBox(height: 10),
+                Text(translate('qrd_update_still_running'),
+                    style: const TextStyle(color: Colors.orange)),
               ],
               if (phase == 'downloading' && ((s['total'] ?? 0) as num) > 0)
                 Padding(
@@ -1262,6 +1455,19 @@ Future<void> showQrdUpdateDialog({bool following = false}) async {
           }),
         if (a is Map && !busy && s['installed'] != false && !noService)
           dialogButton('qrd_update_now', onPressed: () async {
+            // Doc 87 (b84 review): the update ends the sessions this phone has open to others
+            // too; say so first. 文档 87（b84 审查）：更新也会断开本机向别人开着的会话，先说一声。
+            if (isAndroid) {
+              final cur = await qrdUpdateCommand('state');
+              final out = (cur['controlling'] ?? 0) as num;
+              if (out > 0 &&
+                  !await _confirm(
+                      'qrd_update_now',
+                      translate('qrd_android_update_controlling')
+                          .replaceAll('{n}', '$out'))) {
+                return;
+              }
+            }
             started = true;
             final n = await qrdUpdateCommand('install');
             setState(() => s = n);
@@ -1301,6 +1507,37 @@ class _QrdUpdateSettingsState extends State<QrdUpdateSettings> {
     qrdUpdateCommand('state').then((s) {
       if (mounted) setState(() => _s = s);
     });
+  }
+
+  /// Doc 89f U1: Android has no `--option`, so a pinned device can change its channel only here.
+  /// After a change the device checks again at once.
+  /// 文档 89f U1：安卓没有 `--option`，已固定渠道的设备只能在这里改。改后马上再检查一次。
+  List<Widget> _testChannel(BuildContext context) {
+    final on = bind.mainGetOptionSync(key: kOptQrdUpdateChannel) == 'test';
+    final hint = TextStyle(fontSize: 12, color: Theme.of(context).hintColor);
+    return [
+      CheckboxListTile(
+        dense: true,
+        contentPadding: EdgeInsets.zero,
+        controlAffinity: ListTileControlAffinity.leading,
+        value: on,
+        title: Text(translate('qrd_update_opt_test')),
+        onChanged: (b) async {
+          await bind.mainSetOption(
+              key: kOptQrdUpdateChannel,
+              value: qrdChannelOptionFor(b ?? false));
+          // The check goes out even if the page is left at once (review R6).
+          // 即使马上离开页面，检查也照样发出（审查 R6）。
+          final checked = qrdCheckAndWait();
+          if (mounted) setState(() {}); // the switch itself 开关本身
+          final st = await checked;
+          if (!mounted || st.isEmpty) return;
+          setState(() => _s = st);
+        },
+      ),
+      Text(translate('qrd_update_test_note_on'), style: hint),
+      Text(translate('qrd_update_test_note_off'), style: hint),
+    ];
   }
 
   Widget _box(String label, String key, bool defaultOn) {
@@ -1372,8 +1609,17 @@ class _QrdUpdateSettingsState extends State<QrdUpdateSettings> {
                   style: TextStyle(
                       fontSize: 12, color: Theme.of(context).hintColor))
               .marginOnly(top: 2),
+          if (_rolledBackText(_s).isNotEmpty)
+            Text(_rolledBackText(_s),
+                    style: const TextStyle(color: Colors.orange))
+                .marginOnly(top: 2),
           _box('qrd_update_opt_check', kOptQrdUpdateCheck, true),
           _box('qrd_update_opt_auto', kOptQrdUpdateAuto, false),
+          if (isAndroid)
+            Text(translate('qrd_android_update_auto_note'),
+                style: TextStyle(
+                    fontSize: 12, color: Theme.of(context).hintColor)),
+          if (isAndroid) ..._testChannel(context),
           Align(
             alignment: Alignment.centerLeft,
             child: OutlinedButton(
@@ -1454,8 +1700,16 @@ void showDeviceUpdateDialog(String id, String name,
         dialogButton('Close', isOutline: !canPush, onPressed: close),
         if (canPush)
           dialogButton('qrd_update_push', onPressed: () async {
-            if (!await _confirm('qrd_update_push',
-                translate('qrd_update_push_confirm').replaceAll('{name}', name),
+            if (!await _confirm(
+                'qrd_update_push',
+                translate('qrd_update_push_confirm')
+                        .replaceAll('{name}', name) +
+                    // Doc 87: an Android device shows no picture after the update until
+                    // someone at it allows screen recording again.
+                    // 文档 87：安卓设备更新后，要等设备前的人重新允许录屏才有画面。
+                    ('${info['platform'] ?? ''}'.startsWith('android')
+                        ? '\n\n${translate('qrd_update_push_android_note')}'
+                        : ''),
                 dm: dm)) {
               return;
             }
@@ -1536,6 +1790,7 @@ class _QrdDeviceNameFieldState extends State<QrdDeviceNameField> {
   final _focus = FocusNode();
   String _saved = '';
   String _host = '';
+  bool _saving = false;
 
   @override
   void initState() {
@@ -1545,6 +1800,22 @@ class _QrdDeviceNameFieldState extends State<QrdDeviceNameField> {
     _c = TextEditingController(text: _saved);
     _focus.addListener(() {
       if (!_focus.hasFocus) _save();
+    });
+  }
+
+  /// The name may have been changed elsewhere; what is typed here stays.
+  ///
+  /// 名称可能在别处改过；这里已输入的内容不动。
+  @override
+  void didUpdateWidget(QrdDeviceNameField old) {
+    super.didUpdateWidget(old);
+    final now = bind.mainGetOptionSync(key: kOptQrdDeviceName);
+    bool keep() => _saving || now == _saved || _c.text != _saved;
+    if (keep()) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || keep()) return;
+      _saved = now;
+      _c.text = now;
     });
   }
 
@@ -1559,7 +1830,12 @@ class _QrdDeviceNameFieldState extends State<QrdDeviceNameField> {
     final v = cleanQrdDeviceName(_c.text);
     if (v != _c.text) _c.text = v;
     if (v == _saved) return;
-    await saveQrdDeviceName(v);
+    _saving = true;
+    try {
+      await saveQrdDeviceName(v);
+    } finally {
+      _saving = false;
+    }
     _saved = v;
   }
 

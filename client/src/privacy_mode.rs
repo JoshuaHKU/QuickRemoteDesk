@@ -110,10 +110,10 @@ fn windows_impls(black_ok: bool, vd_ok: bool) -> Vec<(&'static str, &'static str
 
 /// The mode used when the controller names none (or one we do not have).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn windows_default_impl(black_ok: bool, installed: bool) -> &'static str {
+fn windows_default_impl(black_ok: bool, vd_ok: bool) -> &'static str {
     if black_ok {
         PRIVACY_MODE_IMPL_WIN_BLACK
-    } else if installed {
+    } else if vd_ok {
         PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
     } else {
         ""
@@ -207,7 +207,11 @@ lazy_static::lazy_static! {
     pub static ref DEFAULT_PRIVACY_MODE_IMPL: String = {
         #[cfg(windows)]
         {
-            windows_default_impl(win_screen::is_supported(), is_installed()).to_owned()
+            windows_default_impl(
+                win_screen::is_supported(),
+                is_installed() && crate::virtual_display_manager::is_driver_available(),
+            )
+            .to_owned()
         }
         #[cfg(not(windows))]
         {
@@ -465,7 +469,9 @@ pub fn get_supported_privacy_mode_impl() -> Vec<(&'static str, &'static str)> {
     {
         windows_impls(
             win_screen::is_supported(),
-            is_installed() && crate::platform::windows::is_self_service_running(),
+            is_installed()
+                && crate::platform::windows::is_self_service_running()
+                && crate::virtual_display_manager::is_driver_available(),
         )
     }
     #[cfg(target_os = "macos")]

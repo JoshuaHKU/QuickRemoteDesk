@@ -296,6 +296,11 @@ fn drain<R: std::io::Read + Send + 'static>(r: Option<R>) -> std::sync::mpsc::Re
 /// 仅限 root。准备一次性解锁并定在一分钟后重启，同时校验凭据。只有 fdesetup 在 `ARM_WAIT` 内成
 /// 功退出才算成功。密码经标准输入传递，不出现在命令行上。
 fn arm(username: &str, password: &str) -> Result<(), ArmError> {
+    // It restarts the computer by itself a minute later, so never from a test.
+    // 它一分钟后会自己重启电脑，测试里绝不执行。
+    if cfg!(test) {
+        return Err(ArmError::Unavailable("test".to_owned()));
+    }
     const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\
 <plist version=\"1.0\"><dict><key>Username</key><string>";
@@ -397,13 +402,12 @@ pub fn run_as_root(mut username: String, mut password: String) -> Result<(), Str
     match r {
         Ok(()) => {
             LOCKOUT.lock().unwrap().succeed();
-            log::info!("qrd_restart: one-time FileVault unlock armed for {username}, restarting");
+            log::info!("qrd_restart: one-time FileVault unlock armed, restarting");
             wipe(&mut username);
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_millis(1500));
-                match Command::new("/sbin/shutdown").args(["-r", "now"]).status() {
-                    Ok(s) if s.success() => {}
-                    other => log::error!("qrd_restart: shutdown -r failed: {other:?}"),
+                if let Err(e) = crate::qrd_power::exec::system(true) {
+                    log::error!("qrd_restart: {e}");
                 }
             });
             Ok(())
@@ -415,7 +419,7 @@ pub fn run_as_root(mut username: String, mut password: String) -> Result<(), Str
         }
         Err(ArmError::Auth(e)) => {
             let locked = LOCKOUT.lock().unwrap().fail(Instant::now());
-            log::warn!("qrd_restart: arming failed for {username}: {e}");
+            log::warn!("qrd_restart: arming failed: {e}");
             wipe(&mut username);
             if locked {
                 log::warn!(

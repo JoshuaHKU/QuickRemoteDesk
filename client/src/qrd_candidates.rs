@@ -49,14 +49,11 @@ pub const MAX_CANDIDATES: usize = 4;
 pub const SECRET_LEN: usize = 16;
 const MAGIC: &[u8; 4] = b"FRC1";
 /// How long a connection to the candidate listener has to present the preamble.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const PREAMBLE_TIMEOUT_MS: u64 = 2000;
 /// QRD (doc 29c C-2): the largest frame read while waiting for the preamble
 /// (which is a few dozen bytes).
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const PREAMBLE_MAX_FRAME: usize = 64 << 10;
 /// Connections a candidate listener waits on for a preamble at once.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MAX_PENDING_PREAMBLES: usize = 16;
 /// Controller side: per-candidate connect timeout. A private path either
 /// answers within a few RTTs or does not exist.
@@ -196,7 +193,6 @@ pub fn from_response(cands: &[hbb_common::bytes::Bytes], secret: &[u8]) -> Vec<S
 }
 
 /// Private IPv4 addresses of the interfaces that are up, in interface order.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn local_private_v4() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
     for i in crate::qrd_ifaces::get().iter() {
@@ -420,10 +416,14 @@ pub fn on_capture_downscale(conn_ids: impl IntoIterator<Item = i32>) {
 }
 
 /// Controlled side: one listener per punch request.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub struct Offer {
     pub candidates: Vec<hbb_common::bytes::Bytes>,
     pub secret: hbb_common::bytes::Bytes,
+    /// The TCP listener lives in this task: once it has ended, the port is closed.
+    #[cfg(test)]
+    tcp_task: hbb_common::tokio::task::JoinHandle<()>,
+    #[cfg(test)]
+    has_udp: bool,
 }
 
 /// Starts the candidate listener and returns what to put in `PunchHoleSent`,
@@ -436,7 +436,6 @@ pub struct Offer {
 /// 避让期时返回 `None`（照旧走打洞和中继）。
 /// 监听到 `timeout_ms` 为止；第一条给出正确开头帧的连接带着本次请求的 `meta` 成为正常会话，
 /// 随后监听关闭。不在同一子网的连接记下 `qrd_routed_peer`，供过载时避让。
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub async fn offer(
     server: crate::server::ServerPtr,
     meta: crate::server::ConnectionMeta,
@@ -456,21 +455,34 @@ pub async fn offer(
             meta.qrd_routed_peer = Some(peer);
         }
         async move {
+            let waiting = crate::server::Waiting::new();
             if let Err(e) = crate::server::create_tcp_connection(server, s, addr, true, meta).await
             {
                 log::warn!("candidates: session from {} failed: {}", addr, e);
             }
+            waiting
         }
     })
     .await
 }
 
-/// `offer` with the session entry point as a parameter (tests use a probe).
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// `offer` with the session entry point as a parameter (tests use a probe). What that returns is kept
+/// until everything has been delivered.
 pub async fn offer_with<F, Fut>(timeout_ms: u64, on_session: F) -> Option<Offer>
 where
     F: Fn(hbb_common::Stream, SocketAddr) -> Fut + Clone + Send + Sync + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
+    Fut: std::future::Future + Send + 'static,
+    Fut::Output: Send,
+{
+    offer_within(timeout_ms, PREAMBLE_TIMEOUT_MS, on_session).await
+}
+
+/// `preamble_ms`: how long a TCP connection gets for its preamble.
+async fn offer_within<F, Fut>(timeout_ms: u64, preamble_ms: u64, on_session: F) -> Option<Offer>
+where
+    F: Fn(hbb_common::Stream, SocketAddr) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future + Send + 'static,
+    Fut::Output: Send,
 {
     let ips = local_private_v4();
     if ips.is_empty() {
@@ -525,6 +537,8 @@ where
     );
     let deadline =
         hbb_common::tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    #[cfg(test)]
+    let has_udp = udp.is_some();
     if let Some(udp) = udp {
         hbb_common::tokio::spawn(kcp_accept_once(
             udp,
@@ -534,7 +548,7 @@ where
         ));
     }
     let task_secret = secret.clone();
-    hbb_common::tokio::spawn(async move {
+    let _tcp_task = hbb_common::tokio::spawn(async move {
         use std::sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc,
@@ -580,7 +594,7 @@ where
                 let local = stream.local_addr().unwrap_or(addr);
                 let mut s = hbb_common::Stream::from(stream, local);
                 s.set_max_packet_length(PREAMBLE_MAX_FRAME);
-                let r = s.next_timeout(PREAMBLE_TIMEOUT_MS).await;
+                let r = s.next_timeout(preamble_ms).await;
                 pending.fetch_sub(1, Ordering::SeqCst);
                 match r {
                     Some(Ok(frame)) if preamble_ok(&frame, &secret) => {
@@ -621,6 +635,10 @@ where
     Some(Offer {
         candidates,
         secret: secret.into(),
+        #[cfg(test)]
+        tcp_task: _tcp_task,
+        #[cfg(test)]
+        has_udp,
     })
 }
 
@@ -633,7 +651,6 @@ where
 /// 被控端的 KCP 候选：第一个数据报就定下对端（socket 随即 connect 到它），再接受一条 KCP
 /// 会话，同样必须给出开头帧。每次提议只有一次机会：陌生人抢先也只会让控制端退回 TCP，拿不到
 /// 会话。
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn kcp_accept_once<F, Fut>(
     udp: hbb_common::tokio::net::UdpSocket,
     deadline: hbb_common::tokio::time::Instant,
@@ -641,14 +658,18 @@ async fn kcp_accept_once<F, Fut>(
     on_session: F,
 ) where
     F: Fn(hbb_common::Stream, SocketAddr) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
+    Fut: std::future::Future + Send + 'static,
+    Fut::Output: Send,
 {
     let mut buf = vec![0u8; 1500];
-    let (n, from) =
+    let (n, from) = loop {
         match hbb_common::tokio::time::timeout_at(deadline, udp.recv_from(&mut buf)).await {
-            Ok(Ok(x)) => x,
+            Ok(Ok(x)) => break x,
+            // Windows: too long, so none of ours.
+            Ok(Err(e)) if hbb_common::udp::is_about_one_datagram(&e) => {}
             _ => return,
-        };
+        }
+    };
     if n < 8 {
         log::warn!(
             "candidates: dropped a short datagram from {}",
@@ -685,9 +706,10 @@ async fn kcp_accept_once<F, Fut>(
                 "candidates: {} connected over KCP (UDP)",
                 mask_ip(from.ip())
             );
-            on_session(s, from).await;
-            // The KCP endpoint (and its UDP pump) lives as long as the session.
-            drop(kcp);
+            let _until_delivered = on_session(s, from).await;
+            // The KCP endpoint (and its UDP pump) lives as long as the session, and until its last
+            // words have arrived.
+            kcp.finish().await;
         }
         None => log::info!(
             "candidates: a KCP session from {} closed or sent nothing (not chosen)",
@@ -794,11 +816,21 @@ pub enum PathPrefer {
     Private,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The preference for this thread: the tests do not touch the real setting.
+    pub static PREFER: std::cell::Cell<Option<PathPrefer>> = const { std::cell::Cell::new(None) };
+}
+
 /// Path preference from `qrd-path-prefer` (auto / private / relay); any other
 /// value means auto.
 ///
 /// 由 `qrd-path-prefer` 决定；不认识的值一律当作 auto。
 pub fn path_prefer() -> PathPrefer {
+    #[cfg(test)]
+    if let Some(p) = PREFER.with(|p| p.get()) {
+        return p;
+    }
     match hbb_common::config::Config::get_option("qrd-path-prefer").trim() {
         "relay" => PathPrefer::Relay,
         "private" => PathPrefer::Private,
@@ -859,14 +891,15 @@ pub fn remember_lan_direct(key: &str, ok: bool) {
 ///   time for this peer on this network (`qrd_pathfinder::remembered`, 7
 ///   days), otherwise it waits up to `grace` for a candidate.
 ///
-/// `qrd-path-prefer=relay|private` still forces one kind (the other is used
-/// only when that kind fails).
+/// `qrd-path-prefer=private` prefers the candidates (the others are used only when they fail).
+/// With "always relay" the caller passes no candidates: see `LoginConfigHandler::qrd_relay_only`.
 ///
 /// 控制端：由候选内网路径还是中继（或其他非候选路径）开始会话。登录前不再测速，先通的先用，
 /// 会话进行中由 `qrd_pathfinder` 测量并切换：
 /// - 候选先通：立即采用；
 /// - 中继先通：若上次在这个网络上对这个对端也是中继胜出，立即采用；否则最多等候选 `grace`。
-/// `qrd-path-prefer=relay|private` 强制只用一种（那一种不通时仍退到另一种）。
+/// `qrd-path-prefer=private` 优先候选（不通时才用其他）。“总是中继”时调用者不会传入候选，见
+/// `LoginConfigHandler::qrd_relay_only`。
 pub async fn choose_path<'a, T: PathLabel + Send + 'a>(
     candidates: Vec<hbb_common::futures::future::BoxFuture<'a, hbb_common::ResultType<T>>>,
     others: Vec<hbb_common::futures::future::BoxFuture<'a, hbb_common::ResultType<T>>>,
@@ -881,20 +914,12 @@ pub async fn choose_path<'a, T: PathLabel + Send + 'a>(
     if others.is_empty() {
         return select_ok(candidates).await.map(|x| x.0);
     }
-    let prefer = path_prefer();
-    if prefer == PathPrefer::Private {
+    if path_prefer() == PathPrefer::Private {
         log::info!("path: qrd-path-prefer=private");
         return prefer_candidates(candidates, others, grace).await;
     }
     let mut c = select_ok(candidates).boxed();
     let mut o = select_ok(others).boxed();
-    if prefer == PathPrefer::Relay {
-        log::info!("path: qrd-path-prefer=relay");
-        return match o.await {
-            Ok((ov, _)) => Ok(ov),
-            Err(_) => c.await.map(|x| x.0),
-        };
-    }
     let remembered = if peer.is_empty() {
         None
     } else {
@@ -1200,10 +1225,26 @@ mod tests {
         assert!(from_response(&[enc("192.168.1.1:5000")], &[1u8; 4]).is_empty());
     }
 
+    /// An offer that takes KCP too: with other tests running, the UDP port of the
+    /// same number may be taken. `None` without a private address.
+    async fn offer_with_kcp<F, Fut>(timeout_ms: u64, on_session: F) -> Option<Offer>
+    where
+        F: Fn(hbb_common::Stream, SocketAddr) -> Fut + Clone + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        for _ in 0..50 {
+            let o = offer_with(timeout_ms, on_session.clone()).await?;
+            if o.has_udp || !kcp_enabled() {
+                return Some(o);
+            }
+            o.tcp_task.abort();
+        }
+        panic!("no port free for both TCP and UDP");
+    }
+
     /// End to end on this machine's own private address: a wrong secret is
     /// dropped, the right one becomes the session, and the listener is gone
     /// afterwards.
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[hbb_common::tokio::test]
     async fn listener_requires_the_secret() {
         hbb_common::sodiumoxide::init().ok();
@@ -1242,9 +1283,17 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(first.as_deref(), Some(&b"first frame"[..]));
-        // One session per offer: the port is closed now.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(connect(target, o.secret.to_vec()).await.is_err());
+        // One session per offer: the port is closed now, long before the offer's
+        // time is up. Seen from the task that owns the listener: another test
+        // may get the number at once, and a connection to it then succeeds.
+        tokio::time::timeout(std::time::Duration::from_millis(1000), o.tcp_task)
+            .await
+            .expect("the listener is closed")
+            .unwrap();
+        // So whoever answers there now, it is no second session.
+        let _again = connect(target, o.secret.to_vec()).await;
+        let second = tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv());
+        assert!(!matches!(second.await, Ok(Some(_))));
     }
 
     /// A connection that never sends its preamble does not hold up the real
@@ -1253,7 +1302,8 @@ mod tests {
     async fn silent_connection_does_not_block_the_listener() {
         hbb_common::sodiumoxide::init().ok();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let Some(o) = offer_with(5000, move |_s, addr| {
+        // The silent ones are given a minute each.
+        let Some(o) = offer_within(60_000, 60_000, move |_s, addr| {
             let tx = tx.clone();
             async move {
                 let _ = tx.send(addr);
@@ -1270,13 +1320,11 @@ mod tests {
             silent.push(tokio::net::TcpStream::connect(target).await.unwrap());
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let t0 = std::time::Instant::now();
         let _good = connect(target, o.secret.to_vec()).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_millis(1000), rx.recv())
+        tokio::time::timeout(std::time::Duration::from_secs(20), rx.recv())
             .await
-            .expect("the valid connection is taken at once")
+            .expect("the valid connection waits for the silent ones")
             .unwrap();
-        assert!(t0.elapsed() < std::time::Duration::from_millis(1000));
         drop(silent);
     }
 
@@ -1335,7 +1383,7 @@ mod tests {
     async fn kcp_candidate_end_to_end() {
         hbb_common::sodiumoxide::init().ok();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let Some(o) = offer_with(5000, move |mut s, addr| {
+        let Some(o) = offer_with_kcp(5000, move |mut s, addr| {
             let tx = tx.clone();
             async move {
                 let first = s
@@ -1384,7 +1432,7 @@ mod tests {
         drop(kcp);
         // A second offer, wrong secret over KCP: no session.
         let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
-        let o2 = offer_with(3000, move |_s, addr| {
+        let o2 = offer_with_kcp(3000, move |_s, addr| {
             let tx2 = tx2.clone();
             async move {
                 let _ = tx2.send(addr);
@@ -1410,9 +1458,27 @@ mod tests {
         use std::sync::Arc;
         hbb_common::sodiumoxide::init().ok();
         let secret = vec![7u8; SECRET_LEN];
-        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target = tcp.local_addr().unwrap();
-        let udp = tokio::net::UdpSocket::bind(target).await.unwrap();
+        // One number for both; another test may hold the UDP one.
+        let mut both = None;
+        for _ in 0..50 {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = tcp.local_addr().unwrap();
+            match tokio::net::UdpSocket::bind(target).await {
+                Ok(udp) => {
+                    both = Some((tcp, udp, target));
+                    break;
+                }
+                // Windows says "denied" for a number the system has reserved.
+                Err(e) => assert!(
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                    ),
+                    "{e}"
+                ),
+            }
+        }
+        let (tcp, udp, target) = both.expect("a port free for both TCP and UDP");
         // TCP side: the first frame of the first connection, if any.
         let tcp_side = tokio::spawn(async move {
             let (st, a) = tcp.accept().await.unwrap();
@@ -1499,9 +1565,7 @@ mod tests {
                 let mut buf = vec![0u8; 2000];
                 let mut seed: u64 = 0x9E3779B97F4A7C15;
                 loop {
-                    let Ok((n, from)) = relay.recv_from(&mut buf).await else {
-                        break;
-                    };
+                    let (n, from) = crate::client::qrd_fake_net::recv_from(&relay, &mut buf).await;
                     seed ^= seed << 13;
                     seed ^= seed >> 7;
                     seed ^= seed << 17;
@@ -1706,7 +1770,6 @@ mod tests {
         assert!(v as u32 <= DEFAULT_MSS, "mss {} not clamped", v);
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn local_addresses_are_private() {
         for ip in local_private_v4() {

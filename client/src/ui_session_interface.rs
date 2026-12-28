@@ -43,12 +43,14 @@ use uuid::Uuid;
 use crate::client::io_loop::Remote;
 use crate::client::{
     check_if_retry, handle_hash, handle_login_error, handle_login_from_ui, handle_test_delay,
-    input_os_password, send_mouse, send_pointer_device_event, FileManager, Key, LoginConfigHandler,
-    QualityStatus, KEY_MAP,
+    qrd_send_os_password, send_mouse, send_pointer_device_event, FileManager, Key,
+    LoginConfigHandler, QrdOsPasswordBy, QualityStatus, KEY_MAP,
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::common::GrabState;
 use crate::keyboard;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::qrd_tunnel_state::{Again, TunnelState};
 use crate::{client::Data, client::Interface};
 
 const CHANGE_RESOLUTION_VALID_TIMEOUT_SECS: u64 = 15;
@@ -97,17 +99,44 @@ enum ConnectionState {
 pub struct ConnectionRoundState {
     round: u32,
     state: ConnectionState,
+    /// Doc 89f B6-3: when the session was last really in use: created (just asked to connect),
+    /// connected, or left from "connected". Retries do not move it.
+    /// 文档 89f B6-3：会话最后一次确实在用的时刻：创建时（刚点了连接）、连上时、从“已连接”离开时。
+    /// 重试不更新它。
+    last_in_use: std::time::Instant,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    tunnels: TunnelState,
 }
 
 impl ConnectionRoundState {
     pub fn new_round(&mut self) -> u32 {
+        self.qrd_new_round_at(std::time::Instant::now())
+    }
+
+    /// [`Self::new_round`] at `now`. A reconnect straight from "connected" (a network change, the
+    /// peer's service restarting) leaves a session in use (89f G2); a retry does not.
+    /// 在 `now` 时刻的 [`Self::new_round`]。从“已连接”直接重连（换网络、对方重启服务）时会话仍算
+    /// 在用（89f G2）；重试不算。
+    pub fn qrd_new_round_at(&mut self, now: std::time::Instant) -> u32 {
+        if self.is_connected() {
+            self.last_in_use = now;
+        }
         self.round += 1;
         self.state = ConnectionState::Connecting;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.tunnels = Default::default();
+        }
         self.round
     }
 
     pub fn set_connected(&mut self) {
+        self.qrd_set_connected_at(std::time::Instant::now());
+    }
+
+    pub fn qrd_set_connected_at(&mut self, now: std::time::Instant) {
         self.state = ConnectionState::Connected;
+        self.last_in_use = now;
     }
 
     pub fn is_round_gt(&self, round: u32) -> bool {
@@ -119,12 +148,30 @@ impl ConnectionRoundState {
     }
 
     pub fn set_disconnected(&mut self, round: u32) -> bool {
+        self.qrd_set_disconnected_at(round, std::time::Instant::now())
+    }
+
+    /// [`Self::set_disconnected`] at `now`; an old round's call changes nothing.
+    /// 在 `now` 时刻的 [`Self::set_disconnected`]；旧一轮的调用什么都不改。
+    pub fn qrd_set_disconnected_at(&mut self, round: u32, now: std::time::Instant) -> bool {
         if self.is_round_gt(round) {
             false
         } else {
+            if self.is_connected() {
+                self.last_in_use = now;
+            }
             self.state = ConnectionState::Disconnected;
             true
         }
+    }
+
+    /// Doc 89f B6-3: whether this session counts as in use at `now`, for holding back an update.
+    /// 文档 89f B6-3：在 `now` 时刻这个会话是否算在用，用于推迟更新。
+    pub fn qrd_in_use(&self, now: std::time::Instant) -> bool {
+        qrd_session_in_use(
+            self.is_connected(),
+            now.saturating_duration_since(self.last_in_use),
+        )
     }
 
     pub fn is_connected(&self) -> bool {
@@ -134,6 +181,15 @@ impl ConnectionRoundState {
     pub fn round(&self) -> u32 {
         self.round
     }
+
+    /// For the window: "connecting", "connected" or "disconnected".
+    pub fn qrd_name(&self) -> &'static str {
+        match self.state {
+            ConnectionState::Connecting => "connecting",
+            ConnectionState::Connected => "connected",
+            ConnectionState::Disconnected => "disconnected",
+        }
+    }
 }
 
 impl Default for ConnectionRoundState {
@@ -141,8 +197,24 @@ impl Default for ConnectionRoundState {
         Self {
             round: 0,
             state: ConnectionState::Connecting,
+            last_in_use: std::time::Instant::now(),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            tunnels: Default::default(),
         }
     }
+}
+
+/// How long a session that is not connected still counts as in use (89f B6-3): reconnects wait
+/// 1, 2, 4... seconds, so the first six fall within 63 seconds, and a connection normally settles
+/// within 30.
+/// 没连上的会话还算在用多久（89f B6-3）：重连间隔 1、2、4… 秒，前 6 次在 63 秒内，一次连接通常
+/// 30 秒内有结果。
+const QRD_IN_USE_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whether a session counts as in use: connected, or last in use less than two minutes ago.
+/// 一个会话是否算在用：已连接，或距最后一次确实在用不到 2 分钟。
+pub fn qrd_session_in_use(connected: bool, since_in_use: std::time::Duration) -> bool {
+    connected || since_in_use < QRD_IN_USE_GRACE
 }
 
 impl Default for ChangeDisplayRecord {
@@ -192,7 +264,12 @@ impl SessionPermissionConfig {
         let clipboard = *self.server_clipboard_enabled.read().unwrap();
         let keyboard = *self.server_keyboard_enabled.read().unwrap();
         let lc = self.lc.read().unwrap();
-        text_clipboard_allowed(clipboard, keyboard, lc.disable_clipboard.v, lc.view_only.v)
+        text_clipboard_allowed(
+            clipboard,
+            keyboard,
+            lc.disable_clipboard.v,
+            lc.qrd_view_only(),
+        )
     }
 
     #[cfg(feature = "unix-file-copy-paste")]
@@ -201,7 +278,7 @@ impl SessionPermissionConfig {
         *self.server_keyboard_enabled.read().unwrap()
             && *self.server_file_transfer_enabled.read().unwrap()
             && lc.enable_file_copy_paste.v
-            && !lc.view_only.v
+            && !lc.qrd_view_only()
     }
 }
 
@@ -431,7 +508,12 @@ impl<T: InvokeUiSession> Session<T> {
         let clipboard = *self.server_clipboard_enabled.read().unwrap();
         let keyboard = *self.server_keyboard_enabled.read().unwrap();
         let lc = self.lc.read().unwrap();
-        text_clipboard_allowed(clipboard, keyboard, lc.disable_clipboard.v, lc.view_only.v)
+        text_clipboard_allowed(
+            clipboard,
+            keyboard,
+            lc.disable_clipboard.v,
+            lc.qrd_view_only(),
+        )
     }
 
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
@@ -440,7 +522,7 @@ impl<T: InvokeUiSession> Session<T> {
         *self.server_keyboard_enabled.read().unwrap()
             && *self.server_file_transfer_enabled.read().unwrap()
             && lc.enable_file_copy_paste.v
-            && !lc.view_only.v
+            && !lc.qrd_view_only()
     }
 
     #[cfg(feature = "flutter")]
@@ -627,16 +709,6 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(msg));
     }
 
-    #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    pub fn send_plugin_request(&self, request: PluginRequest) {
-        let mut misc = Misc::new();
-        misc.set_plugin_request(request);
-        let mut msg_out = Message::new();
-        msg_out.set_misc(misc);
-        self.send(Data::Message(msg_out));
-    }
-
     #[cfg(not(feature = "flutter"))]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn is_xfce(&self) -> bool {
@@ -722,8 +794,16 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
-    pub fn input_os_password(&self, pass: String, activate: bool) {
-        input_os_password(pass, activate, self.clone());
+    /// Doc 70 item 1: the window is told if the host is too old, and later what the host answers.
+    pub fn qrd_input_os_password(&self, pass: String, by: QrdOsPasswordBy) {
+        if !qrd_send_os_password(pass, by, self) {
+            self.qrd_tell_os_password("old_host", by != QrdOsPasswordBy::Login);
+        }
+    }
+
+    /// `by_hand`: a person asked for it, and wants to know what became of it.
+    pub fn qrd_tell_os_password(&self, result: &str, by_hand: bool) {
+        self.ui_handler.qrd_os_password_result(result, by_hand);
     }
 
     #[cfg(not(feature = "flutter"))]
@@ -885,6 +965,7 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(msg_out));
     }
 
+    /// Only for `flutter::sessions::qrd_update_capture`, which knows what every window shows.
     pub fn capture_displays(&self, add: Vec<i32>, sub: Vec<i32>, set: Vec<i32>) {
         let mut misc = Misc::new();
         misc.set_capture_displays(CaptureDisplays {
@@ -898,6 +979,7 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(msg_out));
     }
 
+    /// The host starts sending this display; `qrd_update_capture` has to follow.
     pub fn switch_display(&self, display: i32) {
         let (w, h) = match self.lc.read().unwrap().get_custom_resolution(display) {
             Some((w, h)) => (w, h),
@@ -914,10 +996,6 @@ impl<T: InvokeUiSession> Session<T> {
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
         self.send(Data::Message(msg_out));
-
-        if !use_texture_render() {
-            self.capture_displays(vec![], vec![], vec![display]);
-        }
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1332,7 +1410,54 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
+    /// "connecting", "connected" or "disconnected"; the last one means that
+    /// "Connect" has to bring this session back.
+    pub fn qrd_conn_state(&self) -> &'static str {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.is_port_forward() {
+            let rdp = self.is_rdp();
+            return self
+                .connection_round_state
+                .lock()
+                .unwrap()
+                .tunnels
+                .name(rdp);
+        }
+        self.connection_round_state.lock().unwrap().qrd_name()
+    }
+
+    /// Port forward and RDP: the ports stay open, so usually there is nothing to
+    /// start again but the RDP program. A new round only when a port was lost,
+    /// and never while another connection of this session is in use.
+    ///
+    /// 端口转发与 RDP：本地端口一直在监听，通常只需重新打开远程桌面程序。只有监听丢失时才
+    /// 开新一轮，并且本会话还有连接在用时绝不这样做。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_reconnect_tunnels(&self, force_relay: bool) {
+        if force_relay {
+            self.lc.write().unwrap().qrd_relay_wish.ask();
+        }
+        let rdp = self.is_rdp();
+        let mut round_state = self.connection_round_state.lock().unwrap();
+        match round_state.tunnels.again(rdp) {
+            Again::Nothing => {}
+            Again::NewRdp => self.new_rdp(),
+            Again::Restart => {
+                self.send(Data::Close);
+                let round = round_state.new_round();
+                drop(round_state);
+                let cloned = self.clone();
+                *self.thread.lock().unwrap() =
+                    Some(std::thread::spawn(move || io_loop(cloned, round)));
+            }
+        }
+    }
+
     pub fn reconnect(&self, force_relay: bool) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.is_port_forward() {
+            return self.qrd_reconnect_tunnels(force_relay);
+        }
         // 1. If current session is connecting, do not reconnect.
         // 2. If the connection is established, send `Data::Close`.
         // 3. If the connection is disconnected, do nothing.
@@ -1351,7 +1476,7 @@ impl<T: InvokeUiSession> Session<T> {
 
         // override only if true
         if true == force_relay {
-            self.lc.write().unwrap().force_relay = true;
+            self.lc.write().unwrap().qrd_relay_wish.ask();
         }
         self.lc.write().unwrap().peer_info = None;
         self.reconnect_count.fetch_add(1, Ordering::SeqCst);
@@ -1464,28 +1589,21 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(data);
     }
 
+    /// The user's answer about a device whose key has changed (`client::qrd_identity`).
+    pub fn qrd_answer_identity(&self, answer: crate::client::qrd_identity::Answer) {
+        self.send(Data::QrdIdentityAnswer(answer));
+    }
+
+    /// The job as the window gets it after a reconnect: it goes on by itself, unless the user had
+    /// left it paused.
     fn try_auto_start_job_str(is_reconnected: bool, job_str: &str) -> Option<String> {
-        if is_reconnected {
-            let job_str = job_str.trim();
-            if let Some(stripped) = job_str.strip_suffix('}') {
-                format!(r#"{},"auto_start": true}}"#, stripped).into()
-            } else {
-                // unreachable in normal cases
-                log::warn!(
-                    "The last character is not '}}': {}, auto start is ignored on flutter",
-                    job_str
-                );
-                Some(job_str.to_owned())
-            }
-        } else {
-            None
-        }
+        is_reconnected.then(|| qrd_job_after_reconnect(job_str.trim()))
     }
 
     pub fn load_last_jobs(&self) {
         self.clear_all_jobs();
-        let pc = self.load_config();
-        if pc.transfer.write_jobs.is_empty() && pc.transfer.read_jobs.is_empty() {
+        let last = self.lc.read().unwrap().qrd_transfers();
+        if last.write_jobs.is_empty() && last.read_jobs.is_empty() {
             // no last jobs
             return;
         }
@@ -1493,7 +1611,7 @@ impl<T: InvokeUiSession> Session<T> {
         let is_reconnected = self.reconnect_count.load(Ordering::SeqCst) > reconnect_count_thr;
         // TODO: can add a confirm dialog
         let mut cnt = 1;
-        for job_str in pc.transfer.read_jobs.iter() {
+        for job_str in last.read_jobs.iter() {
             if !job_str.is_empty() {
                 self.load_last_job(
                     cnt,
@@ -1503,10 +1621,10 @@ impl<T: InvokeUiSession> Session<T> {
                     is_reconnected,
                 );
                 cnt += 1;
-                log::info!("restore read_job: {:?}", job_str);
+                log::info!("restore read job {}", cnt - 1);
             }
         }
-        for job_str in pc.transfer.write_jobs.iter() {
+        for job_str in last.write_jobs.iter() {
             if !job_str.is_empty() {
                 self.load_last_job(
                     cnt,
@@ -1516,7 +1634,7 @@ impl<T: InvokeUiSession> Session<T> {
                     is_reconnected,
                 );
                 cnt += 1;
-                log::info!("restore write_job: {:?}", job_str);
+                log::info!("restore write job {}", cnt - 1);
             }
         }
         self.update_transfer_list();
@@ -1747,6 +1865,8 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn qrd_path_changed(&self, _kind: &str, _path: &str) {}
     /// Doc 44: see [`Interface::qrd_encryption`].
     fn qrd_encryption(&self, _state: &str) {}
+    /// Doc 70 item 1: what became of the OS password; `by_hand`: a person asked for it.
+    fn qrd_os_password_result(&self, _result: &str, _by_hand: bool) {}
     fn set_fingerprint(&self, fingerprint: String);
     fn job_error(&self, id: i32, err: String, file_num: i32);
     fn job_done(&self, id: i32, file_num: i32);
@@ -1754,6 +1874,13 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn new_message(&self, msg: String);
     fn update_transfer_list(&self);
     fn load_last_job(&self, cnt: i32, job_json: &str, auto_start: bool);
+    /// Doc 89e §2.2: a folder that dropped files may go to. `downloads`: the answer to the login,
+    /// with the error if there is one; None: a folder that was asked for, or an older host.
+    fn qrd_drop_dir(&self, _path: &str, _entries: &[FileEntry], _downloads: Option<&str>) {}
+    /// Doc 89e §2.2: links, pipes and the like in a folder that is sent stay here.
+    fn qrd_files_skipped(&self, _id: i32, _skipped: &hbb_common::fs::SkippedEntries) {}
+    /// Doc 89e §2.2: the name was taken over there, so the dropped file has this one now.
+    fn qrd_file_renamed(&self, _id: i32, _name: &str) {}
     fn update_folder_files(
         &self,
         id: i32,
@@ -1851,14 +1978,18 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     fn handle_peer_info(&self, mut pi: PeerInfo) {
         // Doc 54: remember what unlocks this Mac at its FileVault screen later.
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if pi.platform == crate::common::PLATFORM_MACOS {
+        if pi.platform == crate::common::PLATFORM_MACOS
+            && self.lc.read().unwrap().qrd_may_store_unlock()
+        {
             crate::qrd_fv_unlock::remember(&self.get_id(), &pi.platform_additions, &pi.username);
         }
         log::debug!("handle_peer_info :{:?}", pi);
         {
             let mut lc = self.lc.write().unwrap();
             lc.qrd_agent.set_host(&pi.platform_additions);
+            lc.qrd_os_password.set_host(&pi.platform_additions);
             lc.peer_info = Some(pi.clone());
+            lc.qrd_note_watching();
         }
         if pi.current_display as usize >= pi.displays.len() {
             pi.current_display = 0;
@@ -1866,6 +1997,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         if get_version_number(&pi.version) < get_version_number("1.1.10") {
             self.set_permission("restart", false);
         }
+        let mut os_password = String::new();
         if self.is_file_transfer() {
             if pi.username.is_empty() && pi.windows_sessions.sessions.is_empty() {
                 self.on_error("No active console user logged on, please connect and logon first.");
@@ -1885,10 +2017,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
             }
             if !self.is_view_camera() {
                 self.try_change_init_resolution(pi.current_display);
-                let p = self.lc.read().unwrap().should_auto_login();
-                if !p.is_empty() {
-                    input_os_password(p, true, self.clone());
-                }
+                os_password = self.lc.read().unwrap().should_auto_login();
             }
             let current = &pi.displays[pi.current_display as usize];
             self.set_display(
@@ -1904,6 +2033,11 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         // Save recent peers, then push event to flutter. So flutter can refresh peer page.
         self.lc.write().unwrap().handle_peer_info(&pi);
         self.set_peer_info(&pi);
+        // The user may have turned to watching since.
+        if !os_password.is_empty() && !self.lc.read().unwrap().qrd_view_only() {
+            // Not earlier: the window may have to show something.
+            self.qrd_input_os_password(os_password, QrdOsPasswordBy::Login);
+        }
         if self.is_file_transfer() {
             self.close_success();
         } else if !self.is_port_forward() && !self.is_terminal() {
@@ -2005,6 +2139,100 @@ impl<T: InvokeUiSession> Session<T> {
     }
 }
 
+fn qrd_job_after_reconnect(job: &str) -> String {
+    let paused = serde_json::from_str::<hbb_common::fs::TransferJobMeta>(job)
+        .map(|j| j.paused)
+        .unwrap_or_default();
+    let key = if paused { "stay_paused" } else { "auto_start" };
+    match job.strip_suffix('}') {
+        Some(rest) => format!(r#"{rest},"{key}": true}}"#),
+        None => {
+            // unreachable in normal cases
+            log::warn!("Not a transfer job, it will not go on by itself: {job}");
+            job.to_owned()
+        }
+    }
+}
+
+#[cfg(test)]
+mod qrd_in_use_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// 89f T7: retries do not keep a broken session in use.
+    /// 89f T7：重试不会让断开的会话一直算在用。
+    #[test]
+    fn qrd_a_retrying_session_stops_counting_after_two_minutes() {
+        assert!(qrd_session_in_use(true, Duration::from_secs(3600)));
+        assert!(qrd_session_in_use(false, Duration::from_secs(119)));
+        assert!(!qrd_session_in_use(false, Duration::from_secs(120)));
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut r = ConnectionRoundState::default();
+        r.last_in_use = t0;
+        let round = r.qrd_new_round_at(at(0));
+        r.qrd_set_connected_at(at(1));
+        assert!(r.qrd_in_use(at(4000)), "connected");
+        assert!(r.qrd_set_disconnected_at(round, at(4000)));
+        assert!(r.qrd_in_use(at(4010)), "just broken");
+        for s in [4011, 4013, 4017, 4100, 4200] {
+            let round = r.qrd_new_round_at(at(s));
+            r.qrd_set_disconnected_at(round, at(s + 1));
+        }
+        assert!(
+            !r.qrd_in_use(at(4121)),
+            "broken for two minutes, retrying all along"
+        );
+    }
+
+    /// 89f T7′ (G2): a reconnect straight from "connected" keeps the session in use, and the old
+    /// round's "disconnected" that follows is ignored.
+    /// 89f T7′（G2）：从“已连接”直接重连，会话仍算在用；随后旧一轮的“已断开”被忽略。
+    #[test]
+    fn qrd_a_reconnect_from_connected_stays_in_use() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut r = ConnectionRoundState::default();
+        r.last_in_use = t0;
+        let old = r.qrd_new_round_at(at(0));
+        r.qrd_set_connected_at(at(0));
+        r.qrd_new_round_at(at(3600));
+        assert!(!r.qrd_set_disconnected_at(old, at(3601)), "old round");
+        assert!(
+            r.qrd_in_use(at(3610)),
+            "reconnecting 10 s after an hour connected"
+        );
+    }
+}
+
+#[cfg(test)]
+mod qrd_transfer_job_tests {
+    use super::*;
+    use hbb_common::fs::TransferJobMeta;
+
+    #[test]
+    fn qrd_a_paused_job_stays_paused_after_a_reconnect() {
+        for paused in [true, false] {
+            let job = TransferJobMeta {
+                id: 7,
+                paused,
+                ..Default::default()
+            };
+            let job = serde_json::to_string(&job).unwrap();
+            let v: serde_json::Value =
+                serde_json::from_str(&qrd_job_after_reconnect(&job)).unwrap();
+            assert_eq!(v["id"], 7);
+            assert_eq!(v["stay_paused"] == true, paused);
+            assert_eq!(v["auto_start"] == true, !paused);
+        }
+        // Saved by an older version.
+        let v = qrd_job_after_reconnect(r#"{"id":3,"remote":"/a","to":"/b"}"#);
+        let v: serde_json::Value = serde_json::from_str(&v).unwrap();
+        assert_eq!(v["auto_start"], true);
+        assert_eq!(qrd_job_after_reconnect("x"), "x");
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -2016,21 +2244,29 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     let key = crate::get_key(false).await;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {
+        let state = handler
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .tunnels
+            .clone();
         if handler.is_rdp() {
             let port = handler
                 .get_option("rdp_port".to_owned())
                 .parse::<i32>()
                 .unwrap_or(3389);
-            std::env::set_var(
-                "rdp_username",
-                handler.get_option("rdp_username".to_owned()),
-            );
-            std::env::set_var(
-                "rdp_password",
-                handler.get_option("rdp_password".to_owned()),
-            );
             log::info!("Remote rdp port: {}", port);
-            start_one_port_forward(handler, 0, "".to_owned(), port, receiver, &key, &token).await;
+            start_one_port_forward(
+                handler,
+                0,
+                "".to_owned(),
+                port,
+                receiver,
+                &key,
+                &token,
+                state,
+            )
+            .await;
         } else if handler.args.len() == 0 {
             let pfs = handler.lc.read().unwrap().port_forwards.clone();
             let mut queues = HashMap::<i32, mpsc::UnboundedSender<Data>>::new();
@@ -2045,9 +2281,11 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                         }
                         let (sender, receiver) = mpsc::unbounded_channel::<Data>();
                         queues.insert(port, sender);
+                        state.forget_port(port);
                         let handler = handler.clone();
                         let key = key.clone();
                         let token = token.clone();
+                        let state = state.clone();
                         tokio::spawn(async move {
                             start_one_port_forward(
                                 handler,
@@ -2057,6 +2295,7 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                                 receiver,
                                 &key,
                                 &token,
+                                state,
                             )
                             .await;
                         });
@@ -2065,9 +2304,16 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                         if let Some(s) = queues.remove(&port) {
                             s.send(Data::Close).ok();
                         }
+                        state.forget_port(port);
                     }
                     Some(Data::Close) => {
                         break;
+                    }
+                    Some(Data::Login(login)) => {
+                        let id = state.logins().next_id();
+                        for (_, s) in queues.iter() {
+                            s.send(Data::TunnelLogin(id, login.clone())).ok();
+                        }
                     }
                     Some(d) => {
                         for (_, s) in queues.iter() {
@@ -2095,6 +2341,7 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                 receiver,
                 &key,
                 &token,
+                state,
             )
             .await;
         }
@@ -2114,6 +2361,7 @@ async fn start_one_port_forward<T: InvokeUiSession>(
     receiver: mpsc::UnboundedReceiver<Data>,
     key: &str,
     token: &str,
+    state: TunnelState,
 ) {
     if let Err(err) = crate::port_forward::listen(
         handler.get_id(),
@@ -2126,9 +2374,11 @@ async fn start_one_port_forward<T: InvokeUiSession>(
         handler.lc.clone(),
         remote_host,
         remote_port,
+        state.clone(),
     )
     .await
     {
+        state.listener_lost(port);
         handler.on_error(&format!("Failed to listen on {}: {}", port, err));
     }
     log::info!("port forward (:{}) exit", port);

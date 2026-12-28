@@ -150,6 +150,42 @@ pub fn sig_nonce() -> bool {
     yn("QRD_SIG_NONCE", true)
 }
 
+/// Value of `QRD_REG_PROOF`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegProofMode {
+    /// Proofs are recorded and decide nothing.
+    Record,
+    /// The key of a device that proved it is replaced only with the old key's signature or after a
+    /// release.
+    Change,
+}
+
+impl RegProofMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RegProofMode::Record => "record",
+            RegProofMode::Change => "change",
+        }
+    }
+}
+
+/// `QRD_REG_PROOF` (doc 72 §1.4, §6.2): what a device's proof of its key is used for. Anything but
+/// `change` is `record`, with a warning when it is not that: a typing error refuses no device.
+///
+/// `QRD_REG_PROOF`（设计 72 §1.4、§6.2）：设备的密钥证明用来做什么。除 `change` 外都按 `record` 处理，
+/// 认不出的值会告警：打错字不会让任何设备登记不上。
+pub fn reg_proof() -> RegProofMode {
+    let v = get_arg_or("QRD_REG_PROOF", "record".to_owned());
+    match v.trim().to_ascii_lowercase().as_str() {
+        "change" => RegProofMode::Change,
+        "record" => RegProofMode::Record,
+        _ => {
+            warn_unrecognised("QRD_REG_PROOF", &v, "record");
+            RegProofMode::Record
+        }
+    }
+}
+
 /// Value of `QRD_PLAIN_API`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlainApi {
@@ -205,8 +241,35 @@ pub fn parse_nets(s: &str) -> Vec<IpNetwork> {
         .collect()
 }
 
-/// `QRD_ADMIN_WEB=Y|N` (default N): serve the read-only web console
-/// under `/admin` on the HTTPS listener. Off, every `/admin` path is 404.
+/// `QRD_PATH_STATS=Y|N` (default N): count each day how many sessions went direct and how many
+/// through a relay (doc 66 §3). Off, clients are not asked and nothing is kept.
+///
+/// 每天统计直连和中继的会话数，默认关：不向客户端要，也不保存。
+pub fn path_stats() -> bool {
+    yn("QRD_PATH_STATS", false)
+}
+
+/// `QRD_BACKUP_MAX_AGE_HOURS` (default 50, 0 turns it off): a backup this old raises alarm 2027.
+/// Two days, and two hours for the third day's run, which is still at work when the last one is
+/// just two days old (one failed day in between).
+///
+/// 最新备份超过这么多小时就告警，0 为关闭。默认是两天再加两小时，留给第三天正在进行的那次备份。
+pub fn backup_max_age() -> Option<u64> {
+    let v = get_arg_or("QRD_BACKUP_MAX_AGE_HOURS", "50".to_owned());
+    let hours = v.trim().parse::<u32>().unwrap_or_else(|_| {
+        warn_unrecognised("QRD_BACKUP_MAX_AGE_HOURS", &v, "50");
+        50
+    });
+    (hours > 0).then_some(hours as u64 * 3600)
+}
+
+/// `QRD_ADMIN_WEB=Y|N` (default N): serve the web console under `/admin`, on the HTTPS
+/// listener only. Administrators can also make changes there, once they entered their password
+/// again (good for some minutes, see `admin/`), so it is off unless asked for: every `/admin`
+/// path is then 404.
+///
+/// 是否在 HTTPS 端口的 `/admin` 下提供网页管理台，默认关闭。管理员在上面也能做改动（要再输一次
+/// 密码，几分钟内有效，见 `admin/`），所以要明确打开才提供；关闭时 `/admin` 下的路径一律 404。
 pub fn admin_web() -> bool {
     yn("QRD_ADMIN_WEB", false)
 }
@@ -227,6 +290,158 @@ pub fn admin_web_allow() -> Vec<IpNetwork> {
         parse_nets(ADMIN_WEB_DEFAULT_ALLOW)
     } else {
         parse_nets(&v)
+    }
+}
+
+/// `QRD_WEB=Y|N` (default N): the browser controller's entrance (doc 63 §3.5).
+/// Off, every `/web` path is 404.
+///
+/// `QRD_WEB=Y|N`（默认 N）：网页控制端的入口。关闭时 `/web` 下所有路径都是 404。
+pub fn web() -> bool {
+    yn("QRD_WEB", false)
+}
+
+/// `QRD_WEB_FILES=Y|N` (default N): whether browser sessions may transfer files at all (doc 71
+/// §6). The device has a switch of its own, which this server cannot change; both must be on.
+///
+/// `QRD_WEB_FILES=Y|N`（默认 N）：是否提供网页传文件（设计 71 §6）。被控端另有自己的开关，本服务器
+/// 改不了；两边都打开才能用。
+pub fn web_files() -> bool {
+    yn("QRD_WEB_FILES", false)
+}
+
+/// `QRD_CAPS_PRIVATE`: `/api/qrd/caps` names the relays and the backup ID
+/// servers only to a registered device or a signed-in user.
+///
+/// `QRD_CAPS_PRIVATE`：`/api/qrd/caps` 只对已登记的设备或已登录的用户列出中继和备用 ID 服务器。
+pub fn caps_private() -> bool {
+    yn("QRD_CAPS_PRIVATE", false)
+}
+
+/// Default of `QRD_WEB_PORT`.
+pub const WEB_DEFAULT_PORT: u16 = 41121;
+
+/// The one origin the browser entrance accepts writes from, built from
+/// `QRD_WEB_HOST` (the host name, with `:port` when the public port differs)
+/// and `QRD_WEB_PORT`. `None` when unset or malformed: the entrance then
+/// answers nothing (fail closed on a typo).
+///
+/// 网页入口唯一接受的来源，由 `QRD_WEB_HOST`（对外端口不同时可带 `:端口`）和
+/// `QRD_WEB_PORT` 拼成。没设或写错时为 `None`，入口一律不应答，写错不会放宽。
+pub fn web_origin() -> Option<String> {
+    parse_web_origin(
+        &get_arg_or("QRD_WEB_HOST", String::new()),
+        &get_arg_or("QRD_WEB_PORT", WEB_DEFAULT_PORT.to_string()),
+    )
+}
+
+/// The parsing behind [`web_origin`].
+///
+/// [`web_origin`] 的解析部分。
+pub fn parse_web_origin(host: &str, port: &str) -> Option<String> {
+    let (name, port) = parse_web_host(host, port)?;
+    // Browsers leave the default port out of `Origin`.
+    Some(if port == 443 {
+        format!("https://{name}")
+    } else {
+        format!("https://{name}:{port}")
+    })
+}
+
+/// The host name of `QRD_WEB_HOST` and the public port.
+fn parse_web_host(host: &str, port: &str) -> Option<(String, u16)> {
+    let host = host.trim().to_ascii_lowercase();
+    let (name, port) = match host.split_once(':') {
+        Some((n, p)) => (n, p.to_owned()),
+        None => (host.as_str(), port.trim().to_owned()),
+    };
+    let port: u16 = port.parse().ok().filter(|p| *p != 0)?;
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if name.len() > 253 || !name.split('.').all(label_ok) {
+        return None;
+    }
+    Some((name.to_owned(), port))
+}
+
+/// The host name in `QRD_WEB_HOST`, without a port: what the entrance's
+/// certificate must cover.
+///
+/// `QRD_WEB_HOST` 里的主机名，不含端口；网页入口的证书必须覆盖它。
+pub fn web_host() -> Option<String> {
+    parse_web_host(
+        &get_arg_or("QRD_WEB_HOST", String::new()),
+        &get_arg_or("QRD_WEB_PORT", WEB_DEFAULT_PORT.to_string()),
+    )
+    .map(|(name, _)| name)
+}
+
+/// The port the entrance listens on: `QRD_WEB_PORT`, `None` when malformed.
+pub fn web_port() -> Option<u16> {
+    get_arg_or("QRD_WEB_PORT", WEB_DEFAULT_PORT.to_string())
+        .trim()
+        .parse()
+        .ok()
+        .filter(|p| *p != 0)
+}
+
+/// A positive number from the environment; anything else is `default`.
+fn count(name: &str, default: usize) -> usize {
+    let v = get_arg_or(name, String::new());
+    match v.trim().parse::<usize>() {
+        Ok(n) if n > 0 => n.min(1_000_000),
+        _ => {
+            if !v.trim().is_empty() {
+                warn_unrecognised(name, &v, &default.to_string());
+            }
+            default
+        }
+    }
+}
+
+/// How much the browser entrance may use (doc 63 §3.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebLimits {
+    /// `QRD_WEB_MAX_CONN` (256): HTTPS connections of the entrance.
+    pub conns: usize,
+    /// `QRD_WEB_MAX_SESSIONS` (16): remote sessions at the same time.
+    pub sessions: usize,
+    /// `QRD_WEB_MAX_PER_ACCOUNT` (4): of one account.
+    pub per_account: usize,
+    /// `QRD_WEB_MAX_PER_IP` (4): of one address (an IPv6 /64 counts as one).
+    pub per_ip: usize,
+    /// `QRD_WEB_CONNECT_PER_MIN` (10): connects of one account. File connections are counted
+    /// apart, against the same number.
+    pub connect_per_min: usize,
+    /// `QRD_WEB_FILES_MAX_SESSIONS` (4): file connections at the same time; 0 while
+    /// `QRD_WEB_FILES` is off.
+    pub files: usize,
+    /// `QRD_WEB_FILES_MB_PER_DAY` (10240), in bytes: what one account's file connections may move
+    /// in a day.
+    pub files_per_day: u64,
+}
+
+/// The entrance's limits; every one has a default and none can be switched off.
+///
+/// 网页入口的各项上限：都有默认值，不能关闭。
+pub fn web_limits() -> WebLimits {
+    WebLimits {
+        conns: count("QRD_WEB_MAX_CONN", 256),
+        sessions: count("QRD_WEB_MAX_SESSIONS", 16),
+        per_account: count("QRD_WEB_MAX_PER_ACCOUNT", 4),
+        per_ip: count("QRD_WEB_MAX_PER_IP", 4),
+        connect_per_min: count("QRD_WEB_CONNECT_PER_MIN", 10),
+        files: if web_files() {
+            count("QRD_WEB_FILES_MAX_SESSIONS", 4)
+        } else {
+            0
+        },
+        files_per_day: count("QRD_WEB_FILES_MB_PER_DAY", 10 * 1024) as u64 * 1024 * 1024,
     }
 }
 

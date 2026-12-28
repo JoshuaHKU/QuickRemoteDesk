@@ -29,6 +29,7 @@ import android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTER
 import android.view.inputmethod.EditorInfo
 import androidx.annotation.RequiresApi
 import java.util.*
+import ffi.FFI
 import java.lang.Character
 import kotlin.math.abs
 import kotlin.math.max
@@ -416,7 +417,11 @@ class InputService : AccessibilityService() {
         } else {
         }
 
-        Log.d(logTag, "onKeyEvent $keyEvent textToCommit:$textToCommit")
+        // QRD (doc 86 M4): never log what is typed or what a field holds (it may be a password),
+        // only sizes. logcat reaches adb, bug reports and vendors' log collectors.
+        // QRD（文档 86 M4）：不记录输入的文字和输入框里的内容（可能是密码），只记长度。
+        // logcat 会进 adb、错误报告和厂商的日志收集。
+        Log.d(logTag, "onKeyEvent down:${keyEvent.down} press:${keyEvent.press} text:${textToCommit?.length}")
 
         var ke: KeyEventAndroid? = null
         if (Build.VERSION.SDK_INT < 33 || textToCommit == null) {
@@ -453,7 +458,7 @@ class InputService : AccessibilityService() {
             handler.post {
                 ke?.let { event ->
                     val possibleNodes = possibleAccessibiltyNodes()
-                    Log.d(logTag, "possibleNodes:$possibleNodes")
+                    Log.d(logTag, "possibleNodes: ${possibleNodes.size}")
                     for (item in possibleNodes) {
                         val success = trySendKeyEvent(event, item, textToCommit)
                         if (success) {
@@ -561,7 +566,9 @@ class InputService : AccessibilityService() {
 
         val rootInActiveWindow = getRootInActiveWindow()
 
-        Log.d(logTag, "focusInput:$focusInput focusAccessibilityInput:$focusAccessibilityInput rootInActiveWindow:$rootInActiveWindow")
+        // QRD (doc 86 R1): a node prints the text of its field; log only whether there is one.
+        // QRD（文档 86 R1）：节点对象会打印出输入框里的文字，只记有没有。
+        Log.d(logTag, "focusInput:${focusInput != null} focusAccessibilityInput:${focusAccessibilityInput != null} rootInActiveWindow:${rootInActiveWindow != null}")
 
         if (focusInput != null) {
             if (focusInput.isFocusable() && focusInput.isEditable()) {
@@ -580,7 +587,7 @@ class InputService : AccessibilityService() {
         }
 
         val childFromFocusInput = findChildNode(focusInput)
-        Log.d(logTag, "childFromFocusInput:$childFromFocusInput")
+        Log.d(logTag, "childFromFocusInput:${childFromFocusInput != null}")
 
         if (childFromFocusInput != null) {
             insertAccessibilityNode(linkedList, childFromFocusInput)
@@ -590,7 +597,7 @@ class InputService : AccessibilityService() {
         if (childFromFocusAccessibilityInput != null) {
             insertAccessibilityNode(linkedList, childFromFocusAccessibilityInput)
         }
-        Log.d(logTag, "childFromFocusAccessibilityInput:$childFromFocusAccessibilityInput")
+        Log.d(logTag, "childFromFocusAccessibilityInput:${childFromFocusAccessibilityInput != null}")
 
         if (rootInActiveWindow != null) {
             insertAccessibilityNode(linkedList, rootInActiveWindow)
@@ -631,7 +638,7 @@ class InputService : AccessibilityService() {
 
         var success = false
 
-        Log.d(logTag, "existing text:$text textToCommit:$textToCommit textSelectionStart:$textSelectionStart textSelectionEnd:$textSelectionEnd")
+        Log.d(logTag, "existing text:${text?.length} textToCommit:${textToCommit?.length} textSelectionStart:$textSelectionStart textSelectionEnd:$textSelectionEnd")
 
         if (textToCommit != null) {
             if ((textSelectionStart == -1) || (textSelectionEnd == -1)) {
@@ -726,6 +733,12 @@ class InputService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        // The system binds this service as long as its switch is on: stay idle. The switch is left
+        // alone, so it need not be turned on again after the reinstall.
+        // 只要开关开着，系统就会绑定本服务：保持空闲。不关开关，重新安装后不用再打开一次。
+        if (!FFI.available) {
+            return
+        }
         ctx = this
         notifyInputState()
         val info = AccessibilityServiceInfo()

@@ -81,6 +81,9 @@ protobuf {
     }
 }
 
+// Doc 89f §4.3: set by build-android.sh --test-package only. 只由 build-android.sh --test-package 设置。
+def qrdTestPackage = System.getenv("QRD_TEST_PACKAGE") == "1"
+
 android {
     compileSdkVersion 34
     sourceSets {
@@ -96,10 +99,27 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId "com.carriez.flutter_hbb"
+        // QRD: our own application id (same as the desktop bundle id). The Kotlin package and the
+        // manifest namespace stay com.carriez.flutter_hbb, so the JNI and class names do not move.
+        // QRD：使用自己的应用 ID（与桌面端 bundle id 相同）。Kotlin 包名和清单命名空间仍是
+        // com.carriez.flutter_hbb，JNI 符号和类名都不用动。
+        applicationId "com.quickremotedesk"
+        // Doc 89f §4.3: the side-by-side test package (build-android.sh --test-package only):
+        // its own package, data and device id next to the installed QRDesk. Never published:
+        // gate.py takes only com.quickremotedesk.
+        // 文档 89f §4.3：与现装 QRDesk 并存的测试包（只由 build-android.sh --test-package 编）：
+        // 自己的包名、数据和设备 ID。绝不发布：gate.py 只认 com.quickremotedesk。
+        if (qrdTestPackage) {
+            applicationIdSuffix ".test"
+        }
+        manifestPlaceholders = [
+            qrdAppLabel: qrdTestPackage ? "QRDesk Test" : "QRDesk",
+            qrdInputLabel: qrdTestPackage ? "QRDesk Test Input" : "QRDesk Input",
+        ]
         minSdkVersion 22
-        targetSdkVersion 33
+        // QRD: 34 (Android 14). 35 would force edge-to-edge drawing on the Flutter pages.
+        // QRD：34（Android 14）。升到 35 会强制 Flutter 页面全屏绘制（edge-to-edge）。
+        targetSdkVersion 34
         versionCode flutterVersionCode.toInteger()
         versionName flutterVersionName
     }
@@ -117,7 +137,16 @@ android {
         release {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig signingConfigs.release
+            // QRD: without key.properties the release APK comes out unsigned and is signed on the
+            // release Mac by release/android/sign-apk.sh; the key never goes to the build machine.
+            // QRD：没有 key.properties 时编出未签名的 release 包，再在发布用的 Mac 上用
+            // release/android/sign-apk.sh 签名；签名密钥不放到编译机上。
+            // The test package is a debug build (build-android.sh --test-package); should one be
+            // asked for in release mode anyway, it never gets the release key.
+            // 测试包按 debug 编（build-android.sh --test-package）；万一按 release 编，也绝不用发布密钥。
+            // One pair of brackets around the whole choice: `signingConfig (a) ? b : c` would pass
+            // only (a). 整个选择放在一对括号里：写成 `signingConfig (a) ? b : c` 只会把 (a) 传进去。
+            signingConfig((!qrdTestPackage && keystorePropertiesFile.exists()) ? signingConfigs.release : null)
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules'
         }
     }

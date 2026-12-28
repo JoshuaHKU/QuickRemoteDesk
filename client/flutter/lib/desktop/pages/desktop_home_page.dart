@@ -6,12 +6,14 @@ import 'package:auto_size_text/auto_size_text.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/qrd_window_seen.dart';
 import 'package:flutter_hbb/common/widgets/animated_rotation_widget.dart';
 import 'package:flutter_hbb/common/widgets/custom_password.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common/widgets/qrd_features.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/settings/settings_page.dart';
+import 'package:flutter_hbb/common/widgets/qrd_key_pending.dart';
 import 'package:flutter_hbb/common/widgets/qrd_mac_permissions.dart';
 import 'package:flutter_hbb/common/widgets/qrd_linux_setup.dart';
 import 'package:flutter_hbb/common/widgets/qrd_server_setup.dart';
@@ -20,10 +22,11 @@ import 'package:flutter_hbb/desktop/pages/home/home_view.dart';
 import 'package:flutter_hbb/desktop/pages/home/my_devices_view.dart';
 import 'package:flutter_hbb/desktop/pages/home/nav_rail.dart';
 import 'package:flutter_hbb/common/widgets/peer_tab_page.dart';
+import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
-import 'package:flutter_hbb/plugin/ui_manager.dart';
+import 'package:flutter_hbb/models/user_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:get/get.dart';
@@ -51,11 +54,14 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   var systemError = '';
   StreamSubscription? _uniLinksSubscription;
   var svcStopped = false.obs;
-  var watchIsCanScreenRecording = false;
-  var watchIsProcessTrust = false;
-  var watchIsInputMonitoring = false;
   var watchIsCanRecordAudio = false;
   Timer? _updateTimer;
+
+  /// Tells that the home page may have come into view or gone out of it.
+  final _homeShown = ValueNotifier(0);
+  final _homeWorkers = <Worker>[];
+  final _windowSeen = QrdWindowSeen();
+  late final _homeWake = Listenable.merge([_homeShown, _windowSeen]);
   bool _polling = false;
   bool isCardClosed = false;
 
@@ -104,9 +110,11 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (!isOutgoingOnly) buildPresetPasswordWarning(),
+          if (!isOutgoingOnly)
+            const QrdKeyPendingBanner(onReleased: UserModel.bindAgain),
+          if (isMacOS) _permissionCard(),
           const QrdUpdateBanner(),
           Obx(() => buildHelpCards(stateGlobal.updateUrl.value)),
-          buildPluginEntry(),
           const SizedBox(height: 14),
         ],
       ),
@@ -128,7 +136,10 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                         _ => 2,
                       },
                       children: [
-                        HomeView(banners: banners, localCard: localCard),
+                        HomeView(
+                            banners: banners,
+                            localCard: localCard,
+                            seen: _windowSeen),
                         const MyDevicesView(),
                         const PeerTabPage(hideSwitchBar: true)
                             .paddingOnly(left: 12, top: 12),
@@ -199,6 +210,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       // its settings button.
       if (!isOutgoingOnly) buildIDBoard(context, settingsButton: true),
       if (!isOutgoingOnly) buildPasswordBoard(context),
+      if (!isOutgoingOnly)
+        const QrdKeyPendingBanner(onReleased: UserModel.bindAgain),
+      if (isMacOS) _permissionCard(),
       // legacy 1.7.0: newer build offered by the self-hosted server.
       CompositedTransformTarget(
         link: _updateLink,
@@ -224,7 +238,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           }
         },
       ),
-      buildPluginEntry(),
     ];
     if (isIncomingOnly) {
       children.addAll([
@@ -516,6 +529,24 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
+  /// One card for every missing macOS permission.
+  Widget _permissionCard() {
+    void changed() {
+      if (mounted) setState(() {});
+    }
+
+    return QrdMacPermissionCard(
+      shown: () =>
+          _windowSeen.value && qrdNav.value == QrdNav.home && isInHomePage(),
+      wake: _homeWake,
+      onComplete: changed,
+      card: (_) => buildInstallCard(
+          "qrd_perm_title", "qrd_perm_banner", "qrd_perm_check", () async {
+        showQrdMacPermissionDialog(onChanged: changed);
+      }),
+    );
+  }
+
   // LOCAL FORK: [updateUrl] is always empty -- see the note on
   // `do_check_software_update` in src/common.rs -- and the upstream update
   // banner that used to be built here has been removed outright. It offered a
@@ -545,15 +576,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       }
     } else if (isMacOS) {
       final isOutgoingOnly = bind.isOutgoingOnly();
-      // One banner for every missing permission.
-      if (qrdMacMissingPermissions() > 0) {
-        return buildInstallCard(
-            "qrd_perm_title", "qrd_perm_banner", "qrd_perm_check", () async {
-          showQrdMacPermissionDialog(onChanged: () {
-            if (mounted) setState(() {});
-          });
-        });
-      } else if (!isOutgoingOnly &&
+      // Missing permissions have a card of their own, and go first.
+      if (qrdMacMissingPermissions() == 0 &&
+          !isOutgoingOnly &&
           !svcStopped.value &&
           bind.mainIsInstalled() &&
           !bind.mainIsInstalledDaemon(prompt: false)) {
@@ -774,28 +799,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       svcStopped.value = v;
       setState(() {});
     }
-    if (watchIsCanScreenRecording) {
-      if (bind.mainIsCanScreenRecording(prompt: false)) {
-        watchIsCanScreenRecording = false;
-        setState(() {});
-      }
-    }
-    if (watchIsProcessTrust) {
-      if (bind.mainIsProcessTrusted(prompt: false)) {
-        watchIsProcessTrust = false;
-        setState(() {});
-      }
-    }
-    if (watchIsInputMonitoring) {
-      if (bind.mainIsCanInputMonitoring(prompt: false)) {
-        watchIsInputMonitoring = false;
-        // Do not notify for now.
-        // Monitoring may not take effect until the process is restarted.
-        // rustDeskWinManager.call(
-        //     WindowType.RemoteDesktop, kWindowDisableGrabKeyboard, '');
-        setState(() {});
-      }
-    }
     if (watchIsCanRecordAudio) {
       if (isMacOS) {
         Future.microtask(() async {
@@ -816,6 +819,11 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   void initState() {
     super.initState();
     if (!bind.isIncomingOnly()) qrdSelectDefaultNav();
+    _homeWorkers.addAll([
+      ever(qrdNav, (_) => _homeShown.value++),
+      // Settings is another tab of this window.
+      ever(Get.find<DesktopTabController>().state, (_) => _homeShown.value++),
+    ]);
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
       // 29d [08]: the callback is async and can outlast the 1 s period, so
       // skip a tick while the previous one is still running; and stop
@@ -895,6 +903,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           password: call.arguments['password'],
           forceRelay: call.arguments['forceRelay'],
           connToken: call.arguments['connToken'],
+          viewOnly: call.arguments['viewOnly'] == true,
         );
       } else if (call.method == kWindowBumpMouse) {
         return RdPlatformChannel.instance
@@ -964,6 +973,11 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     _uniLinksSubscription?.cancel();
     Get.delete<RxBool>(tag: 'stop-service');
     _updateTimer?.cancel();
+    for (final w in _homeWorkers) {
+      w.dispose();
+    }
+    _homeShown.dispose();
+    _windowSeen.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -974,21 +988,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     if (state == AppLifecycleState.resumed) {
       shouldBeBlocked(_block, canBeBlocked);
     }
-  }
-
-  Widget buildPluginEntry() {
-    final entries = PluginUiManager.instance.entries.entries;
-    return Offstage(
-      offstage: entries.isEmpty,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          ...entries.map((entry) {
-            return entry.value;
-          })
-        ],
-      ),
-    );
   }
 }
 

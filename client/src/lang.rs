@@ -158,6 +158,12 @@ pub fn translate(name: String) -> String {
     translate_locale(name, &locale)
 }
 
+/// Mobile has no sys-locale here: the `lang` option decides, else the default.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn translate(name: String) -> String {
+    translate_locale(name, "")
+}
+
 pub fn translate_locale(name: String, locale: &str) -> String {
     let lang = resolve_lang(
         &hbb_common::config::LocalConfig::get_option("lang"),
@@ -408,6 +414,58 @@ mod fork_translation_tests {
         }
     }
 
+    /// Sentences a host sends as they are: a controller without the translation (an older one)
+    /// shows the English, so the key itself must be readable.
+    const HOST_SENTENCES: &[&str] = &[
+        "Too many wrong attempts. Please try again in {} min.",
+        crate::qrd_paste::SKIPPED,
+        crate::qrd_paste::FAILED,
+        crate::server::audio_service::NO_SOUND,
+        crate::server::NO_SCREEN_PERMISSION,
+        crate::server::SCREEN_PAUSED,
+        // From the server, see `qrd_server_sentences_are_the_servers`.
+        crate::client::QRD_NO_ANSWER[0],
+        crate::client::QRD_NO_ANSWER[1],
+    ];
+
+    /// The server's words are the keys. One letter of difference, and the window shows English and
+    /// does not know the error either.
+    ///
+    /// 服务端的原文就是词条的键。差一个字，窗口就会显示英文，也认不出这个错误。
+    #[test]
+    fn qrd_server_sentences_are_the_servers() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).expect(p);
+        let server = read("../server/src/noanswer.rs");
+        let window = read("flutter/lib/common/widgets/qrd_connect_failed.dart");
+        let [silent, busy] = crate::client::QRD_NO_ANSWER;
+        for (name, text) in [("SILENT", silent), ("BUSY", busy)] {
+            assert!(server.contains(&format!("pub const {name}: &str = \"{text}\";")));
+            assert!(window.contains(&format!("'{text}';")), "{text}");
+        }
+    }
+
+    #[test]
+    fn qrd_host_sentences_in_every_language() {
+        for key in HOST_SENTENCES {
+            for (lang, table) in all_languages() {
+                if lang == "en" {
+                    continue;
+                }
+                let text = table.get(key).copied().unwrap_or_default();
+                assert!(!text.is_empty(), "{lang} lacks {key}");
+                assert_eq!(text.contains("{}"), key.contains("{}"), "{lang}: {text}");
+            }
+        }
+        // What `check_failure_with_scope` sends.
+        let sent = "Too many wrong attempts. Please try again in {11} min.";
+        let shown = translate_locale(sent.to_owned(), "zh-CN");
+        assert!(shown.contains("11") && !shown.contains('{'), "{shown}");
+        // An older controller: the same call with a key it does not have.
+        let shown = translate_locale("No such key, wait {11} min.".to_owned(), "zh-CN");
+        assert_eq!(shown, "No such key, wait 11 min.");
+    }
+
     #[test]
     fn no_upstream_name_reaches_the_user() {
         let mut leaks = Vec::new();
@@ -502,6 +560,29 @@ mod fork_translation_tests {
             ("qrd_path_", &["direct", "ipv6", "private", "relay"]),
             // network_tab.dart
             ("qrd_path_prefer_", &["auto", "private", "relay"]),
+            // qrd_power.dart (doc 72 §7), the codes of qrd_power::error and of its controller
+            (
+                "qrd_power_err_",
+                &[
+                    "off",
+                    "two_factor",
+                    "click_only",
+                    "not_same_account",
+                    "busy_session",
+                    "busy_user",
+                    "stale_boot",
+                    "updating",
+                    "in_progress",
+                    "unsupported",
+                    "system",
+                    "too_late",
+                    "too_old",
+                    "key_changed",
+                    "key_unverified",
+                    "bad_answer",
+                    "not_connected",
+                ],
+            ),
             // qrd_linux_setup.dart (doc 36 §5.3)
             ("qrd_lnx_capture_", &["mutter", "portal", "x11"]),
             // qrd_api.dart kQrdErrorCodes

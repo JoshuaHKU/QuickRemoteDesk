@@ -44,6 +44,7 @@ import '../../models/qrd_cm_activity.dart';
 import '../../models/qrd_cm_close.dart';
 import '../../models/server_model.dart';
 import '../../utils/platform_channel.dart';
+import 'qrd_power_notice.dart';
 
 /// Whether the window is collapsed into the bar.
 ///
@@ -171,6 +172,9 @@ Future<void> qrdApplyCmStart() async {
     case 'bar':
       await qrdAutoHideCm();
       break;
+    case 'power':
+      await model.qrdShowClient(0);
+      break;
     case 'notice':
       model.qrdAutoCollapseSoon();
       break;
@@ -269,7 +273,12 @@ Future<void> qrdCheckCmTray() async {
       qrdCmClosable.value = closable;
       await qrdSyncMacWindowButtons();
     }
-    if (_away && closable && qrdHasActiveConnections()) await qrdQuitCmWindow();
+    if (_away &&
+        closable &&
+        !qrdPowerNoticeShown &&
+        qrdHasActiveConnections()) {
+      await qrdQuitCmWindow();
+    }
     return;
   }
   if (!qrdHasActiveConnections()) return;
@@ -323,6 +332,7 @@ bool qrdTakeInTray() {
 Future<void> qrdCollapseCm() async {
   if (!_isCm() || qrdCmCollapsed.value || _inTray) return;
   if (gFFI.serverModel.clients.isEmpty) return;
+  if (qrdPowerNoticeShown) return;
   _away = true;
   if (!_needsAnswer() && _trayStatus() == 'visible') return _hideInTray();
   await _collapseToBar();
@@ -362,7 +372,7 @@ Future<void> _collapseToBar() async {
 /// 其他平台收成小条。手动“收起”按钮和关闭事件不走这里，不最小化。
 Future<void> qrdAutoHideCm() async {
   if (!_isCm() || gFFI.serverModel.clients.isEmpty || _inTray) return;
-  if (_needsAnswer()) return;
+  if (_needsAnswer() || qrdPowerNoticeShown) return;
   if (!isMacOS || _trayStatus() == 'visible') return qrdCollapseCm();
   if (await windowManager.isMinimized()) return;
   _away = true;

@@ -27,3 +27,11 @@ rustflags = [
 #]
 [net]
 git-fetch-with-cli = true
+# Doc 89c C3: a plain `cargo test` must not touch the config of an installed QRDesk either. A value from
+# outside (the release scripts) wins. Read by debug builds only. A debug QRDesk started with `cargo run`
+# also gets it: it then has settings of its own and cannot start its connection window. Set the variable
+# to nothing for that: QRD_TEST_CONFIG_ROOT= cargo run
+# 直接敲 `cargo test` 也不会碰已安装的 QRDesk 的配置；外面设的值（发布脚本）优先，只有调试构建会读。
+# 用 `cargo run` 起的调试版同样受影响：配置是单独一份，连接窗口起不来；需要时把变量设为空。
+[env]
+QRD_TEST_CONFIG_ROOT = { value = "target/qrd-test-root", relative = true }

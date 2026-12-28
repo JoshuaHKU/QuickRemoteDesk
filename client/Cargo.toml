@@ -36,11 +36,9 @@ drm = ["scrap/drm"]
 # kind of operation and deserves a switch that can remove it from the binary entirely, without
 # giving up DRM capture: `--features drm` builds the capture path with no wake code compiled in.
 drm-wake = ["drm"]
-plugin_framework = []
 linux-pkg-config = ["magnum-opus/linux-pkg-config", "scrap/linux-pkg-config"]
 unix-file-copy-paste = [
     "dep:x11-clipboard",
-    "dep:x11rb",
     "dep:percent-encoding",
     "dep:once_cell",
     "clipboard/unix-file-copy-paste",
@@ -62,6 +60,8 @@ serde_repr = "0.1"
 cfg-if = "1.0"
 lazy_static = "1.4"
 sha2 = "0.10"
+# Doc 71 §6.6: names of files from a browser that look the same are the same.
+unicode-normalization = "0.1"
 repng = "0.2"
 parity-tokio-ipc = { git = "https://github.com/rustdesk-org/parity-tokio-ipc", rev = "d0ae39bffe5d5a3e8d82a1b6bcb1ca5a9b2f1c01" }
 magnum-opus = { git = "https://github.com/rustdesk-org/magnum-opus", rev = "588c6e1f9ed50c3a01fa64f3bd3e7cdb0378a114" }
@@ -83,6 +83,8 @@ chrono = "0.4"
 cidr-utils = "0.5"
 fon = "0.6"
 zip = "0.6"
+# Doc 72 §4: names in one form before they are compared (macOS file names are NFD).
+aho-corasick = "1.1"
 shutdown_hooks = "0.1"
 totp-rs = { version = "5.4", default-features = false, features = ["gen_secret", "otpauth"] }
 kcp-sys= { git = "https://github.com/rustdesk-org/kcp-sys", rev = "32a6c09fc6223f54aea83981a6aa8995931d29be"}
@@ -101,12 +103,12 @@ enigo = { path = "libs/enigo", features = [ "with_serde" ] }
 clipboard = { path = "libs/clipboard" }
 ctrlc = "3.2"
 # arboard = { version = "3.4", features = ["wayland-data-control"] }
-arboard = { git = "https://github.com/rustdesk-org/arboard", rev = "c7d5781f563176df9efd8df6287e823fb1b9bed5", features = ["wayland-data-control"] }
+# rustdesk-org/arboard at c7d5781f, with changes on Linux (libs/arboard/QRDESK.md).
+arboard = { path = "libs/arboard", features = ["wayland-data-control"] }
 clipboard-master = { git = "https://github.com/rustdesk-org/clipboard-master", rev = "7762d74e38db37cfeb6ded88c964b9cdbddfb6db" }
 portable-pty = { git = "https://github.com/rustdesk-org/wezterm", branch = "rustdesk/pty_based_0.8.1", package = "portable-pty" }
 
 system_shutdown = "4.0"
-qrcode-generator = "4.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winapi = { version = "0.3", features = [
@@ -123,6 +125,9 @@ winapi = { version = "0.3", features = [
     "cfgmgr32",
     "ioapiset",
     "winspool",
+    "fileapi",      # doc 72: qrd_diag_pack.rs, qrd_status.rs
+    "processenv",
+    "wincon",
     "processthreadsapi", # D4: ProcessIdToSessionId (qrd_logout.rs)
 ] }
 windows = { version = "0.61", features = [
@@ -147,7 +152,6 @@ windows = { version = "0.61", features = [
 ] }
 winreg = "0.11"
 windows-service = "0.6"
-virtual_display = { path = "libs/virtual_display" }
 remote_printer = { path = "libs/remote_printer" }
 impersonate_system = { git = "https://github.com/rustdesk-org/impersonate-system", rev = "2f429010a5a10b1fe5eceb553c6672fd53d20167" }
 shared_memory = "0.12"
@@ -157,14 +161,14 @@ tauri-winrt-notification = "0.1"
 # For examples/vtenc_bitstream_probe.rs (the encoder itself lives in libs/scrap).
 videotoolbox = "0.18"
 apple-cf = "0.9"
-objc = "0.2"
+# `exception`: an Objective-C exception ends the program at the call instead of unwinding through
+# Rust with locks held. It used to come in with a dependency that is gone.
+objc = { version = "0.2", features = ["exception"] }
 cocoa = "0.24"
 dispatch = "0.2"
 core-foundation = "0.9"
 core-graphics = "0.22"
 include_dir = "0.7"
-fruitbasket = "0.10"
-objc_id = "0.1"
 # If we use piet "0.7" here, we must also update core-graphics to "0.24".
 piet = "0.6"
 piet-coregraphics = "0.6"
@@ -193,16 +197,18 @@ libxdo-sys = "0.11"
 psimple = { package = "libpulse-simple-binding", version = "2.27" }
 pulse = { package = "libpulse-binding", version = "2.27" }
 rust-pulsectl = { git = "https://github.com/rustdesk-org/pulsectl", rev = "aa34dde499aa912a3abc5289cc0b547bd07dd6e2" }
-async-process = "1.7"
 evdev = { git="https://github.com/rustdesk-org/evdev", rev = "cec616e37790293d2cd2aa54a96601ed6b1b35a9" }
 dbus = "0.9"
 dbus-crossroads = "0.5"
 pam = { git="https://github.com/rustdesk-org/pam", rev = "7bfd25510202cd269292cbdd7c71f3977a6fd762" }
 x11-clipboard = {git="https://github.com/clslaid/x11-clipboard", branch = "feat/store-batch", optional = true}
-x11rb =  {version = "0.12", features = ["all-extensions"], optional = true}
+# As arboard uses it (libs/arboard).
+x11rb = { version = "0.13", features = ["xfixes"] }
+# As clipboard-master uses it: whether it would watch the clipboard over Wayland.
+wl-clipboard-rs = "0.9"
 percent-encoding = {version = "2.3", optional = true}
 once_cell = {version = "1.18", optional = true}
-nix = { version = "0.29", features = ["term", "process"]}
+nix = { version = "0.29", features = ["term", "process", "poll"]}
 gtk = "0.18"
 termios = "0.3"
 terminfo = "0.8"
@@ -217,13 +223,15 @@ jni = "0.21"
 android-wakelock = { git = "https://github.com/rustdesk-org/android-wakelock", rev = "d0292e5a367e627c4fa6f1ca6bdfad005dca7d90" }
 
 [workspace]
-members = ["libs/scrap", "libs/hbb_common", "libs/enigo", "libs/clipboard", "libs/virtual_display", "libs/virtual_display/dylib", "libs/portable", "libs/remote_printer"]
-exclude = ["vdi/host", "examples/custom_plugin"]
+members = ["libs/scrap", "libs/hbb_common", "libs/enigo", "libs/clipboard", "libs/portable", "libs/remote_printer"]
+exclude = ["vdi/host"]
 
 # Patch libxdo-sys to use a stub implementation that doesn't require libxdo
 # This allows building and running on systems without libxdo installed (e.g., Wayland-only)
 [patch.crates-io]
 libxdo-sys = { path = "libs/libxdo-sys-stub" }
+# mio 1.0.3, except that programs started on Windows do not inherit our sockets (libs/mio/QRDESK.md).
+mio = { path = "libs/mio" }
 
 [package.metadata.winres]
 LegalCopyright = "Copyright © 2026 QuickRemoteDesk Ltd. Based on RustDesk, Copyright © Purslane Tech Pte. Ltd. Licensed under AGPL-3.0."
@@ -243,6 +251,8 @@ os-version = "0.2"
 [dev-dependencies]
 hound = "3.5"
 docopt = "1.1"
+# Paused time in tests (doc 89c); the same tokio as hbb_common.
+tokio = { version = "1", features = ["test-util"] }
 
 [package.metadata.bundle]
 name = "QRDesk"

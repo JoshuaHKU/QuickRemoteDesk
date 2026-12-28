@@ -9,12 +9,18 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
-import 'package:flutter_hbb/common/qrd/qrd_account.dart';
+import 'package:flutter_hbb/common/qrd/qrd_diagpack.dart';
 import 'package:flutter_hbb/common/qrd/qrd_app_lock.dart';
+import 'package:flutter_hbb/common/qrd/qrd_option_watch.dart';
+import 'package:flutter_hbb/common/qrd/qrd_power.dart';
+import 'package:flutter_hbb/common/qrd/qrd_stay_awake.dart';
+import 'package:flutter_hbb/common/widgets/qrd_websocket_notice.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/common/widgets/qrd_features.dart';
 import 'package:flutter_hbb/common/widgets/qrd_agent.dart';
+import 'package:flutter_hbb/common/widgets/qrd_change_password.dart';
+import 'package:flutter_hbb/common/widgets/qrd_key_pending.dart';
 import 'package:flutter_hbb/common/widgets/qrd_lan.dart';
 import 'package:flutter_hbb/common/widgets/qrd_server_setup.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -26,8 +32,7 @@ import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
-import 'package:flutter_hbb/plugin/manager.dart';
-import 'package:flutter_hbb/plugin/widgets/desktop_settings.dart';
+import 'package:flutter_hbb/models/user_model.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -43,9 +48,10 @@ part 'control_tab.dart';
 part 'network_tab.dart';
 part 'account_tab.dart';
 part 'update_tab.dart';
-part 'plugin_tab.dart';
 part 'about_tab.dart';
 part 'lan_settings.dart';
+part 'qrd_power_tile.dart';
+part 'qrd_stay_awake_tile.dart';
 
 const double _kTabWidth = 200;
 const double _kTabHeight = 42;
@@ -62,6 +68,31 @@ const Color _accentColor = MyTheme.accent;
 const String _kSettingPageControllerTag = 'settingPageController';
 const String _kSettingPageTabKeyTag = 'settingPageTabKey';
 
+final _optionWatch = QrdOptionWatch(() => bind.mainGetOptionsSync());
+
+/// Shows a tab anew when an option was changed elsewhere. Text fields on it
+/// must keep their text in a state (`QrdOptionText`).
+///
+/// 别处改了选项时重新显示本页签。其中的输入框必须把文字存放在 State 里
+/// （`QrdOptionText`）。
+mixin _FollowsOptions<T extends StatefulWidget> on State<T> {
+  void _optionsChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (!isWeb) _optionWatch.addListener(_optionsChanged);
+  }
+
+  @override
+  void dispose() {
+    if (!isWeb) _optionWatch.removeListener(_optionsChanged);
+    super.dispose();
+  }
+}
+
 class _TabInfo {
   late final SettingsTabKey key;
   late final String label;
@@ -71,8 +102,8 @@ class _TabInfo {
 }
 
 /// The settings tabs, in display order: General, This device (incoming),
-/// Remote control (outgoing), Network, Account & security, Updates, Plugin,
-/// About. Option keys did not change, only where they are shown.
+/// Remote control (outgoing), Network, Account & security, Updates, About.
+/// Option keys did not change, only where they are shown.
 enum SettingsTabKey {
   general,
   host,
@@ -80,7 +111,6 @@ enum SettingsTabKey {
   network,
   account,
   update,
-  plugin,
   about,
 }
 
@@ -101,8 +131,6 @@ class DesktopSettingPage extends StatefulWidget {
       SettingsTabKey.network,
     if (!bind.isDisableAccount() || !isWeb) SettingsTabKey.account,
     if (isDesktop) SettingsTabKey.update,
-    if (!isWeb && !bind.isIncomingOnly() && bind.pluginFeatureIsEnabled())
-      SettingsTabKey.plugin,
     SettingsTabKey.about,
   ];
 
@@ -219,9 +247,6 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
         case SettingsTabKey.update:
           return _TabInfo(tab, 'qrd_settings_update',
               Icons.system_update_alt_outlined, Icons.system_update_alt);
-        case SettingsTabKey.plugin:
-          return _TabInfo(
-              tab, 'Plugin', Icons.extension_outlined, Icons.extension);
         case SettingsTabKey.about:
           return _TabInfo(tab, 'About', Icons.info_outline, Icons.info);
       }
@@ -245,8 +270,6 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           return const _Account();
         case SettingsTabKey.update:
           return const _Update();
-        case SettingsTabKey.plugin:
-          return const _Plugin();
         case SettingsTabKey.about:
           return const _About();
       }

@@ -4,7 +4,9 @@ use crate::clipboard::{update_clipboard, ClipboardSide};
 use crate::{audio_service, clipboard::CLIPBOARD_INTERVAL, ConnInner, CLIENT_SERVER};
 use crate::{
     client::{
-        self, new_voice_call_request, Client, Data, Interface, MediaData, MediaSender,
+        self,
+        file_receive::{cancel_message, Done, Ended, FileReceiver, PeerError},
+        new_voice_call_request, qrd_drop, Client, Data, Interface, MediaData, MediaSender,
         QualityStatus, MILLI1, SEC30,
     },
     common::get_default_sound_input,
@@ -66,7 +68,7 @@ use crossbeam_queue::ArrayQueue;
 use hbb_common::tokio::sync::mpsc::error::TryRecvError;
 use hbb_common::{
     allow_err,
-    config::{self, LocalConfig, PeerConfig, TransferSerde},
+    config::{self, LocalConfig, TransferSerde},
     fs::{
         self, can_enable_overwrite_detection, get_job, get_string, new_send_confirm,
         DigestCheckResult, RemoveJobMeta,
@@ -90,12 +92,33 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     num::NonZeroI64,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, RwLock,
     },
 };
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::qrd_copy_first::InputHold;
+
+/// Mobile sends the clipboard in another way; nothing waits for it.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[derive(Default)]
+struct InputHold;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+impl InputHold {
+    fn is_waiting(&self) -> bool {
+        false
+    }
+
+    async fn ready(&mut self) {}
+
+    fn release(&mut self, _synced: impl Fn() -> bool) -> Vec<Message> {
+        vec![]
+    }
+}
 
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
@@ -107,6 +130,9 @@ pub struct Remote<T: InvokeUiSession> {
     voice_call_request_timestamp: Option<NonZeroI64>,
     read_jobs: Vec<fs::TransferJob>,
     write_jobs: Vec<fs::TransferJob>,
+    qrd_receive: FileReceiver,
+    /// Doc 89e §2.2: the host never replaces a file by a dropped one (b85 and later).
+    qrd_drop_keeps: bool,
     remove_jobs: HashMap<i32, RemoveJob>,
     timer: crate::RustDeskInterval,
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
@@ -131,6 +157,10 @@ pub struct Remote<T: InvokeUiSession> {
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
     sent_close_reason: bool,
+    /// Input that waits for the local clipboard (doc 63 item 3).
+    qrd_hold: InputHold,
+    /// What we hold down on the other side (doc 63 item 2).
+    qrd_held: crate::qrd_held::HeldReporter,
     /// `ClipboardRelaySkip` bits already logged for this session.
     #[cfg(all(
         feature = "flutter",
@@ -270,6 +300,8 @@ impl<T: InvokeUiSession> Remote<T> {
             sender,
             read_jobs: Vec::new(),
             write_jobs: Vec::new(),
+            qrd_receive: Default::default(),
+            qrd_drop_keeps: false,
             remove_jobs: Default::default(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             last_update_jobs_status: (Instant::now(), Default::default()),
@@ -291,6 +323,8 @@ impl<T: InvokeUiSession> Remote<T> {
             chroma: Default::default(),
             last_record_state: false,
             sent_close_reason: false,
+            qrd_hold: Default::default(),
+            qrd_held: Default::default(),
             #[cfg(all(
                 feature = "flutter",
                 not(any(target_os = "android", target_os = "ios"))
@@ -387,6 +421,20 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => "new",
                 });
 
+                // Doc 72 §2: before anything goes to a device whose key has changed.
+                let identity = client::qrd_identity::check(
+                    &self.handler,
+                    &mut self.receiver,
+                    key,
+                    pk.as_deref(),
+                    is_secured,
+                )
+                .await;
+                let known = identity.is_some();
+                // After a "no", the next round may have put its own there.
+                if let Some(identity) = identity {
+                    self.handler.lc.write().unwrap().qrd_identity = identity;
+                }
                 // QRD (doc 29c C-1): a direct IP connection is plaintext too;
                 // upstream skipped the prompt for it.
                 let insecure = client::QrdInsecure::of(
@@ -394,6 +442,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     crate::common::is_direct_ip_access(&self.handler.get_id()),
                 );
                 let go_on = match insecure {
+                    _ if !known => false,
                     None => true,
                     Some(kind) => {
                         client::confirm_insecure_connection(&self.handler, &mut self.receiver, kind)
@@ -450,13 +499,14 @@ impl<T: InvokeUiSession> Remote<T> {
 
                 let _keep_it = client::hc_connection(feedback, rendezvous_server, token).await;
                 let mut last_recv_time = Instant::now();
+                let mut heard = crate::qrd_heard::Heard::default();
                 let mut net_print = qrd_net_fingerprint();
                 let mut net_print_at = Instant::now();
                 let mut net_changed_at: Option<Instant> = None;
 
                 loop {
                     tokio::select! {
-                        res = peer.next() => {
+                        res = heard.next(&mut peer) => {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
@@ -494,12 +544,17 @@ impl<T: InvokeUiSession> Remote<T> {
                                 }
                             }
                         }
+                        _ = self.qrd_hold.ready(), if self.qrd_hold.is_waiting() => {
+                            if !self.qrd_send_held_back(&mut peer).await {
+                                break;
+                            }
+                        }
                         _msg = rx_clip_client.recv() => {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                             self.handle_local_clipboard_msg(&mut peer, _msg).await;
                         }
                         _ = self.timer.tick() => {
-                            if last_recv_time.elapsed() >= SEC30 {
+                            if heard.is_silent(SEC30, &mut peer).await {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
                             }
@@ -514,6 +569,11 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = status_timer.tick() => {
+                            if self.handler.is_default() {
+                                if let Some(msg) = self.qrd_held.report() {
+                                    allow_err!(peer.send(&msg).await);
+                                }
+                            }
                             // Doc 36 A.17: the deferred password box.
                             let due = {
                                 let lc = self.handler.lc.read().unwrap();
@@ -560,7 +620,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             if received
                                 && (self.handler.is_default() || self.handler.is_view_camera())
                                 && !self.handler.is_restarting_remote_device()
-                                && last_recv_time.elapsed() >= QRD_DEAD_PEER_TIMEOUT
+                                && heard.is_silent(QRD_DEAD_PEER_TIMEOUT, &mut peer).await
                             {
                                 log::info!(
                                     "nothing from the peer for {:?}, treating the connection as lost",
@@ -701,7 +761,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         *self.handler.server_file_transfer_enabled.read().unwrap();
                     let file_transfer_enabled =
                         self.handler.lc.read().unwrap().enable_file_copy_paste.v;
-                    let view_only = self.handler.lc.read().unwrap().view_only.v;
+                    let view_only = self.handler.lc.read().unwrap().qrd_view_only();
                     let stop = is_stopping_allowed
                         && (view_only
                             || !self.is_connected
@@ -859,6 +919,76 @@ impl<T: InvokeUiSession> Remote<T> {
         self.sent_close_reason = true;
     }
 
+    /// The message if it may go now; input may have to wait for the local clipboard.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_hold_input(&mut self, msg: Message) -> Option<Message> {
+        let handler = &self.handler;
+        self.qrd_hold.pass(
+            msg,
+            || handler.peer_platform(),
+            || Self::qrd_copy_synced(handler),
+        )
+    }
+
+    /// This session gets the local clipboard. An AI sets the other side's clipboard itself.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_copy_synced(handler: &Session<T>) -> bool {
+        handler.is_default()
+            && handler.is_text_clipboard_required()
+            && !handler.lc.read().unwrap().qrd_agent.is_on()
+            && InputHold::enabled()
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn qrd_copy_synced(_handler: &Session<T>) -> bool {
+        false
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn qrd_hold_input(&mut self, msg: Message) -> Option<Message> {
+        Some(msg)
+    }
+
+    /// The clipboard that input waited for is in our queue by now, or it took too long.
+    async fn qrd_send_held_back(&mut self, peer: &mut Stream) -> bool {
+        // The clipboard goes first; input behind it still joins what is kept.
+        while let Ok(d) = self.receiver.try_recv() {
+            if !self.handle_msg_from_ui(d, peer).await {
+                return false;
+            }
+        }
+        let handler = &self.handler;
+        for msg in self.qrd_hold.release(|| Self::qrd_copy_synced(handler)) {
+            self.qrd_send_from_ui(msg, peer).await;
+        }
+        true
+    }
+
+    async fn qrd_send_from_ui(&mut self, mut msg: Message, peer: &mut Stream) {
+        match &mut msg.union {
+            Some(message::Union::MouseEvent(me)) => self.qrd_diag.tag_mouse(me),
+            Some(message::Union::Misc(misc)) => match misc.union {
+                Some(misc::Union::RefreshVideo(_)) => {
+                    self.video_threads.iter().for_each(|(_, v)| {
+                        *v.discard_queue.write().unwrap() = true;
+                    });
+                }
+                Some(misc::Union::RefreshVideoDisplay(display)) => {
+                    if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
+                        *v.discard_queue.write().unwrap() = true;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        for up in self.qrd_held.before(&msg) {
+            allow_err!(peer.send(&up).await);
+        }
+        self.qrd_held.on_sent(&msg);
+        allow_err!(peer.send(&msg).await);
+    }
+
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
         match data {
             Data::Close => {
@@ -874,30 +1004,22 @@ impl<T: InvokeUiSession> Remote<T> {
             Data::ToggleClipboardFile => {
                 self.check_clipboard_file_context();
             }
-            Data::Message(mut msg) => {
-                match &mut msg.union {
-                    Some(message::Union::MouseEvent(me)) => self.qrd_diag.tag_mouse(me),
-                    Some(message::Union::Misc(misc)) => match misc.union {
-                        Some(misc::Union::RefreshVideo(_)) => {
-                            self.video_threads.iter().for_each(|(_, v)| {
-                                *v.discard_queue.write().unwrap() = true;
-                            });
-                        }
-                        Some(misc::Union::RefreshVideoDisplay(display)) => {
-                            if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
-                                *v.discard_queue.write().unwrap() = true;
-                            }
-                        }
-                        _ => {}
-                    },
-                    _ => {}
+            Data::Message(msg) => {
+                if let Some(msg) = self.qrd_hold_input(msg) {
+                    self.qrd_send_from_ui(msg, peer).await;
                 }
-                allow_err!(peer.send(&msg).await);
             }
             Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
                 log::info!("send files, is remote {}", is_remote);
+                self.qrd_receive.started(id);
                 let od = can_enable_overwrite_detection(self.handler.lc.read().unwrap().version);
-                if is_remote {
+                let refused = (is_remote && r#type == fs::JobType::Generic)
+                    .then(|| fs::check_new_target(Path::new(&to)))
+                    .flatten();
+                if let Some(failure) = refused {
+                    let error = fs::write_refused_text(&failure);
+                    self.handle_job_status(id, -1, Some(error));
+                } else if is_remote {
                     log::debug!("New job {}, write to {} from remote {}", id, to, path);
                     let to = match r#type {
                         fs::JobType::Generic => fs::DataSource::FilePath(PathBuf::from(&to)),
@@ -933,12 +1055,18 @@ impl<T: InvokeUiSession> Remote<T> {
                         Err(err) => {
                             self.handle_job_status(id, -1, Some(err.to_string()));
                         }
-                        Ok(job) => {
+                        Ok(job) if self.qrd_drop_mixes(&job).is_some() => {
+                            let name = self.qrd_drop_mixes(&job).unwrap_or_default();
+                            let err = format!("qrd_drop_bad_name:{name}");
+                            self.handle_job_status(id, -1, Some(err));
+                        }
+                        Ok(mut job) => {
+                            job.qrd_goes_on = self.qrd_drop_keeps;
                             log::debug!(
                                 "New job {}, read {} to remote {}, {} files",
                                 id,
-                                path,
-                                to,
+                                fs::qrd_name_for_log(&path),
+                                fs::qrd_name_for_log(&to),
                                 job.files().len()
                             );
                             self.handler.update_folder_files(
@@ -948,6 +1076,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 !is_remote,
                                 true,
                             );
+                            self.handler.qrd_files_skipped(job.id(), &job.skipped);
                             #[cfg(not(windows))]
                             let files = job.files().clone();
                             #[cfg(windows)]
@@ -969,13 +1098,14 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::AddJob((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
+                self.qrd_receive.started(id);
                 let od = can_enable_overwrite_detection(self.handler.lc.read().unwrap().version);
                 if is_remote {
                     log::debug!(
                         "new write waiting job {}, write to {} from remote {}",
                         id,
-                        to,
-                        path
+                        fs::qrd_name_for_log(&to),
+                        fs::qrd_name_for_log(&path)
                     );
                     let mut job = fs::TransferJob::new_write(
                         id,
@@ -988,6 +1118,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         od,
                     );
                     job.is_last_job = true;
+                    if let Some(meta) = self.qrd_saved_download(&job) {
+                        job.restore_failures(&meta);
+                    }
                     self.write_jobs.push(job);
                 } else {
                     match fs::TransferJob::new_read(
@@ -1007,8 +1140,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             log::debug!(
                                 "new read waiting job {}, read {} to remote {}, {} files",
                                 id,
-                                path,
-                                to,
+                                fs::qrd_name_for_log(&path),
+                                fs::qrd_name_for_log(&to),
                                 job.files().len()
                             );
                             self.handler.update_folder_files(
@@ -1018,7 +1151,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                 !is_remote,
                                 true,
                             );
+                            self.handler.qrd_files_skipped(job.id(), &job.skipped);
                             job.is_last_job = true;
+                            job.qrd_goes_on = self.qrd_drop_keeps;
                             self.read_jobs.push(job);
                             self.timer = crate::rustdesk_interval(time::interval(MILLI1));
                         }
@@ -1026,8 +1161,20 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::ResumeJob((id, is_remote)) => {
+                self.qrd_receive.started(id);
                 if is_remote {
-                    if let Some(job) = get_job(id, &mut self.write_jobs) {
+                    let refused = match fs::get_job_immutable(id, &self.write_jobs) {
+                        Some(fs::TransferJob {
+                            data_source: fs::DataSource::FilePath(to),
+                            ..
+                        }) => fs::check_new_target(to),
+                        _ => None,
+                    };
+                    if let Some(failure) = refused {
+                        let ended = self.qrd_receive.refuse(&mut self.write_jobs, id, &failure);
+                        // The peer has not been asked for it yet.
+                        self.handle_job_status(id, ended.file_num, Some(ended.error));
+                    } else if let Some(job) = get_job(id, &mut self.write_jobs) {
                         job.is_last_job = false;
                         job.is_resume = true;
                         allow_err!(
@@ -1221,7 +1368,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 } else {
                     match fs::create_dir(&path) {
                         Err(err) => {
-                            self.handle_job_status(id, -1, Some(err.to_string()));
+                            let err = fs::folder_failed_text(&path, &err);
+                            self.handle_job_status(id, -1, Some(err));
                         }
                         Ok(()) => {
                             self.handle_job_status(id, -1, None);
@@ -1339,7 +1487,12 @@ impl<T: InvokeUiSession> Remote<T> {
         };
         last_update_jobs_status.1.insert(job.id(), transferred);
         let speed = (transferred - last_transferred) as f64 / (elapsed as f64 / 1000.);
-        let file_num = job.file_num() - 1;
+        let file_num = if job.failed_files() > 0 {
+            // The window adds one.
+            job.written_files() - 1
+        } else {
+            job.file_num() - 1
+        };
         handler.job_progress(job.id(), file_num, speed, job.finished_size() as f64);
     }
 
@@ -1366,16 +1519,75 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    async fn cancel_transfer_job(&mut self, id: i32, peer: &mut Stream) {
-        let mut msg_out = Message::new();
-        let mut file_action = FileAction::new();
-        file_action.set_cancel(FileTransferCancel {
+    /// What was saved of a download that goes on in this connection.
+    fn qrd_saved_download(&self, job: &fs::TransferJob) -> Option<fs::TransferJobMeta> {
+        let new = job.gen_meta();
+        let saved = self.handler.lc.read().unwrap().qrd_transfers().write_jobs;
+        saved
+            .iter()
+            .filter_map(|j| serde_json::from_str::<fs::TransferJobMeta>(j).ok())
+            .find(|m| m.remote == new.remote && m.to == new.to && m.file_num == new.file_num)
+    }
+
+    /// A transfer that ended with an error; the peer may still be at it.
+    async fn qrd_download_ended(&mut self, ended: Ended, peer: &mut Stream) {
+        allow_err!(peer.send(&ended.message()).await);
+        match ended.job_type {
+            fs::JobType::Generic => {
+                self.handle_job_status(ended.id, ended.file_num, Some(ended.error));
+            }
+            fs::JobType::Printer => {
+                log::error!("Receive print job failed, error {}", ended.error);
+            }
+        }
+    }
+
+    /// A dropped file that an older host would write over another one of the same folder.
+    fn qrd_drop_mixes<'a>(&self, job: &'a fs::TransferJob) -> Option<&'a str> {
+        let platform = self.handler.peer_platform();
+        let ignores_case = platform == "Windows" || platform == "Mac OS";
+        let is_drop = self.handler.lc.read().unwrap().qrd_is_drop();
+        (is_drop && !self.qrd_drop_keeps && ignores_case)
+            .then(|| qrd_drop::same_but_for_case(job.files()))
+            .flatten()
+    }
+
+    /// Doc 89e §2.2: a dropped file never replaces one, and nobody is asked about it.
+    async fn qrd_drop_file_exists(&mut self, digest: FileTransferDigest, peer: &mut Stream) {
+        use file_transfer_send_confirm_request::Union;
+        let (id, file_num) = (digest.id, digest.file_num);
+        let Some(job) = fs::get_job(id, &mut self.read_jobs) else {
+            return;
+        };
+        let is_resume = job.is_resume;
+        let answer = qrd_drop::answer(is_resume, digest.is_identical, digest.transferred_size);
+        log::info!("file {file_num} of job {id} exists over there: {answer:?}");
+        let union = match answer {
+            qrd_drop::Answer::GoOnAt(offset) => Union::OffsetBlk(offset),
+            qrd_drop::Answer::Skip => Union::Skip(true),
+            qrd_drop::Answer::Stop => {
+                self.cancel_transfer_job(id, peer).await;
+                self.handle_job_status(
+                    id,
+                    file_num,
+                    Some(qrd_drop::why_stopped(is_resume).to_owned()),
+                );
+                return;
+            }
+        };
+        let req = FileTransferSendConfirmRequest {
             id,
+            file_num,
+            union: Some(union),
             ..Default::default()
-        });
-        msg_out.set_file_action(file_action);
-        allow_err!(peer.send(&msg_out).await);
-        if let Some(job) = fs::remove_job(id, &mut self.write_jobs) {
+        };
+        job.confirm(&req).await;
+        allow_err!(peer.send(&new_send_confirm(req)).await);
+    }
+
+    async fn cancel_transfer_job(&mut self, id: i32, peer: &mut Stream) {
+        allow_err!(peer.send(&cancel_message(id)).await);
+        if let Some(mut job) = fs::remove_job(id, &mut self.write_jobs) {
             job.remove_download_file();
         }
         let _ = fs::remove_job(id, &mut self.read_jobs);
@@ -1386,7 +1598,6 @@ impl<T: InvokeUiSession> Remote<T> {
         if !self.is_connected {
             return false;
         }
-        let mut config: PeerConfig = self.handler.load_config();
         let mut transfer_metas = TransferSerde::default();
         for job in self.read_jobs.iter() {
             let json_str = serde_json::to_string(&job.gen_meta()).unwrap_or_default();
@@ -1396,11 +1607,14 @@ impl<T: InvokeUiSession> Remote<T> {
             let json_str = serde_json::to_string(&job.gen_meta()).unwrap_or_default();
             transfer_metas.write_jobs.push(json_str);
         }
-        log::info!("meta: {:?}", transfer_metas);
-        if config.transfer != transfer_metas {
-            config.transfer = transfer_metas;
-            self.handler.save_config(config);
-        }
+        // Only how many: they hold the paths of both sides.
+        log::info!(
+            "unfinished transfers: {} read, {} write",
+            transfer_metas.read_jobs.len(),
+            transfer_metas.write_jobs.len()
+        );
+        let mut lc = self.handler.lc.write().unwrap();
+        lc.qrd_save_transfers(transfer_metas);
         true
     }
 
@@ -1692,9 +1906,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     // peer answered version 2.
                                     ctl.set_version(hbb_common::qrd_mig::negotiate(pi.qrd_path_v));
                                     // A session pinned to the relay stays on it.
-                                    let pin_relay = self.handler.is_force_relay()
-                                        || crate::qrd_candidates::path_prefer()
-                                            == crate::qrd_candidates::PathPrefer::Relay;
+                                    let pin_relay = self.handler.is_force_relay();
                                     // 13 P1: the quality bar and padlock follow
                                     // the path the session moved to.
                                     let ui = self.handler.ui_handler.clone();
@@ -1708,6 +1920,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                             ui.qrd_path_changed(kind, path)
                                         })),
                                         self.qrd_diag.clone(),
+                                        self.handler.lc.read().unwrap().other_server.is_none(),
                                     );
                                 }
                             }
@@ -1779,14 +1992,6 @@ impl<T: InvokeUiSession> Remote<T> {
 
                                 #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
                                 crate::flutter::update_file_clipboard_required();
-
-                                // on connection established client
-                                #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                                crate::plugin::handle_listen_event(
-                                    crate::plugin::EVENT_ON_CONN_CLIENT.to_owned(),
-                                    self.handler.get_id(),
-                                );
                             }
 
                             if self.handler.is_file_transfer() {
@@ -1810,7 +2015,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::Clipboard(cb)) => {
                     let clipboard_allowed = {
                         let lc = self.handler.lc.read().unwrap();
-                        !lc.disable_clipboard.v && !lc.view_only.v
+                        !lc.disable_clipboard.v && !lc.qrd_view_only()
                     };
                     if clipboard_allowed {
                         #[cfg(all(
@@ -1843,7 +2048,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::MultiClipboards(_mcb)) => {
                     let clipboard_allowed = {
                         let lc = self.handler.lc.read().unwrap();
-                        !lc.disable_clipboard.v && !lc.view_only.v
+                        !lc.disable_clipboard.v && !lc.qrd_view_only()
                     };
                     if clipboard_allowed {
                         #[cfg(all(
@@ -1900,11 +2105,25 @@ impl<T: InvokeUiSession> Remote<T> {
                             // a mutable borrow from fs::get_job(&mut self.write_jobs), so defer
                             // the error handling until after the borrow scope ends.
                             let mut set_files_err = None;
-                            if let Some(job) = fs::get_job(fd.id, &mut self.write_jobs) {
-                                log::info!("job set_files: {:?}", entries);
+                            let mut refused = None;
+                            let (again, ended) =
+                                self.qrd_receive
+                                    .list_again(&mut self.write_jobs, fd.id, &entries);
+                            if let Some(ended) = ended {
+                                self.qrd_download_ended(ended, peer).await;
+                            } else if again {
+                                log::info!("Job {} goes on after a file it cannot get", fd.id);
+                            } else if let Some(job) = fs::get_job(fd.id, &mut self.write_jobs) {
+                                let size: u64 = entries.iter().map(|e| e.size).sum();
+                                log::info!(
+                                    "job {} set_files: {} files, {size} bytes",
+                                    fd.id,
+                                    entries.len()
+                                );
                                 if let Err(err) = job.set_files(entries) {
                                     set_files_err = Some(err.to_string());
                                 } else {
+                                    refused = job.check_targets();
                                     job.set_finished_size_on_resume();
                                     self.handler.update_folder_files(
                                         fd.id,
@@ -1931,8 +2150,16 @@ impl<T: InvokeUiSession> Remote<T> {
                                         dropped
                                     );
                                 }
-                                self.handler
-                                    .update_folder_files(fd.id, &entries, fd.path, false, false);
+                                if self.handler.lc.read().unwrap().qrd_is_drop() {
+                                    let downloads = fd.qrd_downloads.then_some(&*fd.qrd_error);
+                                    // Only the first list says so, the answer to the login.
+                                    self.qrd_drop_keeps |= downloads.is_some();
+                                    self.handler.qrd_drop_dir(&fd.path, &entries, downloads);
+                                } else {
+                                    self.handler.update_folder_files(
+                                        fd.id, &entries, fd.path, false, false,
+                                    );
+                                }
                             }
                             if let Some(err) = set_files_err {
                                 log::warn!(
@@ -1941,11 +2168,34 @@ impl<T: InvokeUiSession> Remote<T> {
                                     err
                                 );
                                 self.cancel_transfer_job(fd.id, peer).await;
+                                self.qrd_receive.ended(fd.id);
                                 self.handle_job_status(fd.id, -1, Some(err));
+                            } else if let Some(failure) = refused {
+                                let ended =
+                                    self.qrd_receive
+                                        .refuse(&mut self.write_jobs, fd.id, &failure);
+                                self.qrd_download_ended(ended, peer).await;
+                            }
+                        }
+                        Some(file_response::Union::QrdRenamed(r)) => {
+                            if fs::is_relative_name(&r.name) {
+                                self.handler.qrd_file_renamed(r.id, &r.name);
+                                // Doc 92 B4: the file got another name where it arrived.
+                                // What the job says it sends to must follow, or a resume
+                                // asks for the old name again and the file lands there a
+                                // second time under it.
+                                //
+                                // 文档 92 B4：文件在对方那里改了名。任务发送的目标必须跟着改，否则
+                                // 续传又按旧名字要一次，文件以旧名再落一份。
+                                if let Some(job) = fs::get_job(r.id, &mut self.read_jobs) {
+                                    job.qrd_remote_renamed(&r.name);
+                                }
                             }
                         }
                         Some(file_response::Union::Digest(digest)) => {
-                            if digest.is_upload {
+                            if digest.is_upload && self.handler.lc.read().unwrap().qrd_is_drop() {
+                                self.qrd_drop_file_exists(digest, peer).await;
+                            } else if digest.is_upload {
                                 if let Some(job) = fs::get_job(digest.id, &mut self.read_jobs) {
                                     if let Some(file) = job.files().get(digest.file_num as usize) {
                                         if let fs::DataSource::FilePath(p) = &job.data_source {
@@ -1989,7 +2239,13 @@ impl<T: InvokeUiSession> Remote<T> {
                                     }
                                 }
                             } else {
-                                if let Some(job) = fs::get_job(digest.id, &mut self.write_jobs) {
+                                let (id, file_num) = (digest.id, digest.file_num);
+                                let mut digest_err = None;
+                                let current =
+                                    self.qrd_receive.asked(&mut self.write_jobs, id, file_num);
+                                if let Some(job) =
+                                    fs::get_job(digest.id, &mut self.write_jobs).filter(|_| current)
+                                {
                                     if let Some(file) = job.files().get(digest.file_num as usize) {
                                         if let fs::DataSource::FilePath(p) = &job.data_source {
                                             let write_path =
@@ -2066,33 +2322,44 @@ impl<T: InvokeUiSession> Remote<T> {
                                                         allow_err!(peer.send(&msg).await);
                                                     }
                                                 },
-                                                Err(err) => {
-                                                    println!("error receiving digest: {}", err);
-                                                }
+                                                Err(err) => digest_err = Some(err),
                                             }
                                         }
+                                    }
+                                }
+                                if let Some(err) = digest_err {
+                                    let res = self
+                                        .qrd_receive
+                                        .fail_file(&mut self.write_jobs, id, file_num, &err)
+                                        .await;
+                                    match res {
+                                        Ok(answer) => allow_err!(peer.send(&answer).await),
+                                        Err(ended) => self.qrd_download_ended(ended, peer).await,
                                     }
                                 }
                             }
                         }
                         Some(file_response::Union::Block(block)) => {
-                            if let Some(job) = fs::get_job(block.id, &mut self.write_jobs) {
-                                if let Err(_err) = job.write(block).await {
-                                    // to-do: add "skip" for writing job
-                                }
-                                if job.r#type == fs::JobType::Generic {
-                                    self.update_jobs_status();
-                                }
+                            let id = block.id;
+                            let ended = self.qrd_receive.block(&mut self.write_jobs, block).await;
+                            if let Some(ended) = ended {
+                                self.qrd_download_ended(ended, peer).await;
+                            } else if fs::get_job_immutable(id, &self.write_jobs)
+                                .map_or(false, |job| job.r#type == fs::JobType::Generic)
+                            {
+                                self.update_jobs_status();
                             }
                         }
                         Some(file_response::Union::Done(d)) => {
                             let mut err: Option<String> = None;
-                            let mut job_type = fs::JobType::Generic;
+                            let mut job_type = Some(fs::JobType::Generic);
                             let mut printer_data = None;
-                            if let Some(job) = fs::remove_job(d.id, &mut self.write_jobs) {
-                                job.modify_time();
-                                err = job.job_error();
-                                job_type = job.r#type;
+                            let done = self.qrd_receive.done(&mut self.write_jobs, d.id).await;
+                            if let Done::Stale = done {
+                                job_type = None;
+                            } else if let Done::Job(job, job_err) = done {
+                                err = job_err;
+                                job_type = Some(job.r#type);
                                 printer_data = match job.get_buf_data().await {
                                     Ok(d) => d,
                                     Err(e) => {
@@ -2102,10 +2369,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                 };
                             }
                             match job_type {
-                                fs::JobType::Generic => {
+                                None => {}
+                                Some(fs::JobType::Generic) => {
                                     self.handle_job_status(d.id, d.file_num, err);
                                 }
-                                fs::JobType::Printer => {
+                                Some(fs::JobType::Printer) => {
                                     if let Some(err) = err {
                                         log::error!("Receive print job failed, error {err}");
                                     } else {
@@ -2139,16 +2407,31 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(file_response::Union::Error(e)) => {
-                            let job_type = fs::remove_job(e.id, &mut self.write_jobs)
-                                .or_else(|| fs::remove_job(e.id, &mut self.read_jobs))
-                                .map(|j| j.r#type)
-                                .unwrap_or(fs::JobType::Generic);
-                            match job_type {
-                                fs::JobType::Generic => {
-                                    self.handle_job_status(e.id, e.file_num, Some(e.error));
+                            // Windows ends the job at every error.
+                            let goes_on = self.handler.peer_platform() != "Windows";
+                            let res = self
+                                .qrd_receive
+                                .peer_error(
+                                    &mut self.write_jobs,
+                                    &mut self.read_jobs,
+                                    e.id,
+                                    e.file_num,
+                                    e.error,
+                                    goes_on,
+                                )
+                                .await;
+                            match res {
+                                PeerError::Nothing => {}
+                                PeerError::Ended(ended) => {
+                                    self.qrd_download_ended(ended, peer).await;
                                 }
-                                fs::JobType::Printer => {
-                                    log::error!("Printer job error: {}", e.error);
+                                PeerError::AskAgain(messages) => {
+                                    for msg in messages {
+                                        allow_err!(peer.send(&msg).await);
+                                    }
+                                }
+                                PeerError::Other(error) => {
+                                    self.handle_job_status(e.id, e.file_num, Some(error));
                                 }
                             }
                         }
@@ -2179,7 +2462,11 @@ impl<T: InvokeUiSession> Remote<T> {
                             .insert(e.display as usize, e.avg_us);
                         self.qrd_diag.host_report(e);
                     }
-                    Some(misc::Union::QrdInputEcho(e)) => self.qrd_diag.input_echo(e),
+                    Some(misc::Union::QrdInputEcho(e)) => {
+                        let lc = self.handler.lc.read().unwrap();
+                        lc.qrd_agent.input_done(e.seq);
+                        self.qrd_diag.input_echo(e);
+                    }
                     Some(misc::Union::AudioFormat(f)) => {
                         self.audio_sender.send(MediaData::AudioFormat(f)).ok();
                     }
@@ -2316,10 +2603,13 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(misc::Union::CloseReason(c)) => {
-                        self.sent_close_reason = true; // The controlled end will close, no need to send close reason
-                                                       // The host process is being restarted by its service
-                                                       // (Windows login / logoff / user switch, upgrade): keep
-                                                       // the last frame and reconnect instead of an error box.
+                        // No reason goes back: the controlled end ended the session. It keeps the
+                        // connection open until this end closes, or for a few seconds (doc 70
+                        // item 10), and drops whatever it still receives.
+                        self.sent_close_reason = true;
+                        // The host process is being restarted by its service
+                        // (Windows login / logoff / user switch, upgrade): keep
+                        // the last frame and reconnect instead of an error box.
                         if c == crate::common::QRD_CLOSE_HOST_RESTARTING {
                             log::info!("host is restarting, reconnecting");
                             self.handler
@@ -2418,6 +2708,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                 .msgbox("elevation-error", "Elevation Error", &err, "");
                         }
                     }
+                    Some(misc::Union::QrdOsPasswordResult(r)) => {
+                        let result = client::qrd_os_password_result_name(&r);
+                        log::info!("OS password: {result}");
+                        self.handler.qrd_tell_os_password(result, r.by_hand);
+                    }
                     // legacy 1.6.0: answer to a secure restart. On success the
                     // peer restarts in a moment; marking the session as restarting
                     // routes the coming disconnect into the auto-reconnect flow.
@@ -2459,26 +2754,6 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.get_id()
                             );
                         }
-                    }
-                    #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    Some(misc::Union::PluginRequest(p)) => {
-                        allow_err!(crate::plugin::handle_server_event(
-                            &p.id,
-                            &self.handler.get_id(),
-                            &p.content
-                        ));
-                        // to-do: show message box on UI when error occurs?
-                    }
-                    #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    Some(misc::Union::PluginFailure(p)) => {
-                        let name = if p.name.is_empty() {
-                            "plugin".to_string()
-                        } else {
-                            p.name
-                        };
-                        self.handler.msgbox("custom-nocancel", &name, &p.msg, "");
                     }
                     Some(misc::Union::SupportedEncoding(e)) => {
                         log::info!("update supported encoding:{:?}", e);
@@ -2543,6 +2818,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::MessageBox(msgbox)) => {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    if [crate::qrd_paste::SKIPPED, crate::qrd_paste::FAILED]
+                        .contains(&msgbox.text.as_str())
+                    {
+                        self.handler.lc.read().unwrap().qrd_agent.paste_skipped();
+                    }
                     let mut link = msgbox.link;
                     if let Some(v) = config::HELPER_URL.get(&link as &str) {
                         link = v.to_string();
@@ -2607,8 +2888,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     if let Some(Union::Opened(opened)) = &response.union {
                         if opened.success && !opened.service_id.is_empty() {
                             let mut lc = self.handler.lc.write().unwrap();
-                            let key = lc.get_key_terminal_service_id().to_owned();
-                            lc.set_option(key, opened.service_id.clone());
+                            lc.qrd_terminal_told(opened.service_id.clone());
                         }
                     }
                     self.handler.handle_terminal_response(response);
@@ -2723,20 +3003,15 @@ impl<T: InvokeUiSession> Remote<T> {
 
     #[inline(always)]
     fn update_privacy_mode(&mut self, impl_key: String, on: bool) {
-        let mut config = self.handler.load_config();
-        config.privacy_mode.v = on;
-        if on {
-            // For compatibility, version < 1.2.4, the default value is 'privacy_mode_impl_mag'.
-            let impl_key = if impl_key.is_empty() {
-                "privacy_mode_impl_mag".to_string()
-            } else {
-                impl_key
-            };
-            config
-                .options
-                .insert("privacy-mode-impl-key".to_string(), impl_key);
-        }
-        self.handler.save_config(config);
+        // For compatibility, version < 1.2.4, the default value is 'privacy_mode_impl_mag'.
+        let impl_key = if impl_key.is_empty() {
+            "privacy_mode_impl_mag".to_string()
+        } else {
+            impl_key
+        };
+        let mut lc = self.handler.lc.write().unwrap();
+        lc.qrd_privacy_told(on, on.then_some(impl_key));
+        drop(lc);
 
         self.handler.update_privacy_mode();
     }
@@ -3035,3 +3310,11 @@ impl Drop for VideoThread {
         *self.discard_queue.write().unwrap() = true;
     }
 }
+
+#[cfg(all(
+    test,
+    feature = "flutter",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+#[path = "qrd_drop_tests.rs"]
+mod qrd_drop_tests;

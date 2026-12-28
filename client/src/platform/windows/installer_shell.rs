@@ -1,4 +1,5 @@
 use super::{wide_string, ResultType};
+use crate::qrd_update_job::Commands;
 use hbb_common::{
     anyhow::anyhow,
     bail,
@@ -10,6 +11,7 @@ use std::{
     io, mem,
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use windows::{
     core::{Interface, PCWSTR},
@@ -221,7 +223,12 @@ pub(super) fn run_elevated_and_wait(
     executable: &Path,
     parameters: &str,
     show: bool,
+    limit: Option<Duration>,
+    commands: &Commands,
 ) -> ResultType<u32> {
+    if commands.stopped() {
+        bail!("No more commands are run: the update goes back");
+    }
     let parameter_chars = parameters.encode_utf16().count();
     if parameter_chars >= WIN7_SHELL_EXECUTE_MAX_PARAMETER_CHARS {
         bail!("Elevated command is too long: {parameter_chars} UTF-16 characters");
@@ -250,7 +257,20 @@ pub(super) fn run_elevated_and_wait(
         bail!("Windows did not return an elevated process handle");
     }
     let process = ProcessHandle(info.hProcess);
-    let wait_result = unsafe { Threading::WaitForSingleObject(process.0, Threading::INFINITE) };
+    // SAFETY: `process` holds the handle open until this function returns.
+    let pid = unsafe { Threading::GetProcessId(process.0) };
+    if !commands.started(pid) {
+        end_process_tree(pid);
+        bail!("The commands were ended: the update goes back");
+    }
+    let millis = limit.map_or(Threading::INFINITE, |l| l.as_millis() as u32);
+    let wait_result = unsafe { Threading::WaitForSingleObject(process.0, millis) };
+    // Before the handle is closed: the number may belong to another process after that.
+    commands.ended();
+    if wait_result == Foundation::WAIT_TIMEOUT {
+        end_process_tree(pid);
+        bail!("The commands were not finished within {limit:?} and were ended");
+    }
     if wait_result == Foundation::WAIT_FAILED {
         return Err(io::Error::last_os_error().into());
     }
@@ -262,6 +282,24 @@ pub(super) fn run_elevated_and_wait(
     Ok(exit_code)
 }
 
+/// Ends a process this module started, with everything it started.
+pub(super) fn end_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    // With a limit: whoever asks for this is on the way back and must not be held up.
+    let result = get_system_executable("taskkill.exe").and_then(|exe| {
+        crate::qrd_update_job::run_within(
+            std::process::Command::new(exe)
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .creation_flags(Threading::CREATE_NO_WINDOW.0),
+            Duration::from_secs(10),
+        )
+    });
+    match result {
+        Ok(0) => {}
+        r => log::error!("Failed to end the commands ({pid}): {r:?}"),
+    }
+}
+
 // Escape `^` before using it to escape `&` so both survive nested cmd.exe parsing.
 // https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/cc754250(v=ws.11)
 pub(super) fn escape_nested_cmd_ampersands(value: &str) -> String {
@@ -271,6 +309,18 @@ pub(super) fn escape_nested_cmd_ampersands(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qrd_update_commands_out_of_time_are_ended() {
+        let mut child = std::process::Command::new(get_system_executable("cmd.exe").unwrap())
+            .args(["/C", "ping -n 120 127.0.0.1 > nul"])
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        end_process_tree(child.id());
+        assert!(!child.wait().unwrap().success());
+        assert!(start.elapsed() < Duration::from_secs(60));
+    }
 
     #[test]
     fn install_values_enforce_command_safety() {

@@ -20,6 +20,23 @@ static mut LAYOUT: HKL = std::ptr::null_mut();
 /// The dwExtraInfo value in keyboard and mouse structure that used in SendInput()
 pub const ENIGO_INPUT_EXTRA_VALUE: ULONG_PTR = 100;
 
+thread_local! {
+    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether SendInput took less than it was given on this thread since the last call. It does so
+/// while the desktop changes, to the UAC or the lock screen.
+pub fn take_refused() -> bool {
+    REFUSED.with(|r| r.replace(false))
+}
+
+fn sent(count: DWORD) -> DWORD {
+    if count == 0 {
+        REFUSED.with(|r| r.set(true));
+    }
+    count
+}
+
 fn mouse_event(flags: u32, data: u32, dx: i32, dy: i32) -> DWORD {
     let mut u = INPUT_u::default();
     unsafe {
@@ -36,7 +53,8 @@ fn mouse_event(flags: u32, data: u32, dx: i32, dy: i32) -> DWORD {
         type_: INPUT_MOUSE,
         u,
     };
-    unsafe { SendInput(1, &mut input as LPINPUT, size_of::<INPUT>() as c_int) }
+    // SAFETY: `input` is one valid INPUT, and the size given is that of an INPUT.
+    sent(unsafe { SendInput(1, &mut input as LPINPUT, size_of::<INPUT>() as c_int) })
 }
 
 fn keybd_event(mut flags: u32, vk: u16, scan: u16) -> DWORD {
@@ -72,13 +90,14 @@ fn keybd_event(mut flags: u32, vk: u16, scan: u16) -> DWORD {
         type_: INPUT_KEYBOARD,
         u: union,
     }; 1];
-    unsafe {
+    // SAFETY: `inputs` holds as many valid INPUTs as are named, and the size given is that of one.
+    sent(unsafe {
         SendInput(
             inputs.len() as UINT,
             inputs.as_mut_ptr(),
             size_of::<INPUT>() as c_int,
         )
-    }
+    })
 }
 
 fn get_error() -> String {

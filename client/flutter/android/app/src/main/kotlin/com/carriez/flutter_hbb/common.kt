@@ -153,5 +153,9 @@ fun getScreenSize(windowManager: WindowManager) : Pair<Int, Int>{
 
  fun translate(input: String): String {
     Log.d("common", "translate:$LOCAL_NAME")
+    // Also asked for by the update notification. 更新通知也会用到。
+    if (!FFI.available) {
+        return input
+    }
     return FFI.translateLocale(LOCAL_NAME, input)
 }

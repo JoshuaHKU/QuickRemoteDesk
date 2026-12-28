@@ -29,7 +29,13 @@ pub use futures_util;
 pub mod config;
 pub mod fs;
 pub mod mem;
+pub mod qrd_config_keep;
+pub mod qrd_hurry;
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+pub mod qrd_linux_procs;
 pub mod qrd_mig;
+#[cfg(test)]
+mod qrd_proto_tests;
 pub mod sealed;
 pub use lazy_static;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -74,6 +80,8 @@ pub mod verifier;
 pub mod qrd_tlspin;
 // QRDesk doc 29 P0-1: the same-account grant signed by the ID server.
 pub mod qrd_grant;
+pub mod qrd_reg_proof;
+pub mod qrd_web_ticket;
 pub use async_recursion;
 pub use libloading;
 #[cfg(target_os = "linux")]
@@ -459,9 +467,14 @@ pub fn init_log(_is_async: bool, _name: &str) -> Option<flexi_logger::LoggerHand
             use flexi_logger::*;
             // Release default is info (field logs stay readable and carry no
             // per-packet detail or peer addresses); RUST_LOG still overrides.
-            if let Ok(x) = Logger::try_with_env_or_str(
-                "info,reqwest=warn,rustls=warn,webrtc-sctp=warn,webrtc=warn",
-            ) {
+            let mut level = "info,reqwest=warn,rustls=warn,webrtc-sctp=warn,webrtc=warn".to_owned();
+            // The check process writes a line before and after each item: a driver that crashes or
+            // hangs shows in the last one (doc 89h §6).
+            // 检测进程在每一项前后各写一行：驱动崩溃或卡住时，看最后一行就知道是哪一项。
+            if _name == "check-hwcodec-config" {
+                level += ",hwcodec=debug";
+            }
+            if let Ok(x) = Logger::try_with_env_or_str(level) {
                 logger_holder = x
                     .log_to_file(FileSpec::default().directory(path))
                     .write_mode(if _is_async {

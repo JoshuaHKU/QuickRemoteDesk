@@ -42,6 +42,95 @@ pub(super) fn decrement_active_display_count() -> usize {
     *count
 }
 
+/// How often a session that nobody captures is looked at, as often as the video service does.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Mutter's session, for `qrd_paused_session`.
+struct MutterDesktop;
+
+impl qrd_paused_session::Desktop for MutterDesktop {
+    fn session(&self) -> Option<String> {
+        scrap::wayland::pipewire::mutter_session().map(|s| s.0)
+    }
+
+    fn state(&self) -> qrd_paused_session::State {
+        use qrd_paused_session::State;
+        use scrap::wayland::mutter::SessionState;
+        match scrap::wayland::pipewire::mutter_session_state() {
+            SessionState::Alive => State::Alive,
+            SessionState::Locked => State::Locked,
+            SessionState::Ended => State::Ended,
+            SessionState::StoppedByUser => State::Stopped,
+        }
+    }
+
+    fn watched(&self) -> bool {
+        *ACTIVE_DISPLAY_COUNT.read().unwrap() > 0
+    }
+
+    fn end_connections(&self) {
+        if scrap::wayland::mutter::take_user_stop() {
+            let n = super::qrd_close_stopped_locally();
+            log::info!(
+                "the desktop's stop button was pressed during a pause, closing {n} connection(s)"
+            );
+        }
+    }
+
+    fn close(&self) {
+        log::info!("mutter: the session ended during a pause; a new one is made");
+        if let Some((_, displays)) = scrap::wayland::pipewire::mutter_session() {
+            scrap::wayland::mutter::announce_sizes(displays);
+        }
+        // Its capturers go in `check_init`.
+        scrap::wayland::pipewire::close_session();
+    }
+}
+
+/// Held for one whole look and what follows from it, so that nobody acts on the state of a session
+/// that somebody else has just replaced.
+///
+/// 查一次状态并据此处理，全程持有；免得按旧状态去处理别人刚换上的新会话。
+static LOOKING: Mutex<()> = Mutex::new(());
+
+/// See `qrd_paused_session::ready_to_capture`.
+fn ready_to_capture() -> bool {
+    let _looking = LOOKING.lock().unwrap_or_else(|e| e.into_inner());
+    qrd_paused_session::ready_to_capture(&MutterDesktop)
+}
+
+/// For the video service of a monitor, before it starts: waits while the screen is locked. False if
+/// nobody wants pictures any more.
+///
+/// 显示器的视频服务启动前调用：锁屏期间一直等。已经没有人要画面时返回 false。
+pub(super) fn wait_for_session(sp: &GenericService) -> bool {
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        std::thread::spawn(|| {
+            let mut watch = qrd_paused_session::Watch::default();
+            loop {
+                std::thread::sleep(LOOK_EVERY);
+                let _looking = LOOKING.lock().unwrap_or_else(|e| e.into_inner());
+                watch.look(&MutterDesktop);
+            }
+        });
+    });
+    let mut told = false;
+    while !ready_to_capture() {
+        if !sp.ok() {
+            return false;
+        }
+        if !told {
+            told = true;
+            log::info!("mutter: the screen is locked, capture starts once it is not");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    // Those that "stop sharing" ended get no more pictures.
+    super::qrd_drop_ended(sp);
+    sp.ok()
+}
+
 /// The session was ended for a resize; the capturers of it are still there.
 static RESTARTING: AtomicBool = AtomicBool::new(false);
 
@@ -67,7 +156,10 @@ fn map_err_scrap(err: String) -> io::Error {
     // to-do: Handle error better, do not restart server
     if err.starts_with("Did not receive a reply") {
         log::error!("Fatal pipewire error, {}", &err);
-        std::process::exit(-1);
+        // A desktop that was unlocked for a remote session must not stay open.
+        // 为远程会话解锁的桌面不能就这样开着。
+        crate::platform::linux::end_remote_sessions_before_exit();
+        std::process::exit(crate::qrd_host_exits::EXIT_GAVE_UP);
     }
 
     if DISTRO.name.to_uppercase() == "Ubuntu".to_uppercase() {
@@ -252,6 +344,9 @@ pub(super) fn is_inited() -> Option<Message> {
 
 pub(super) async fn check_init() -> ResultType<()> {
     if !is_x11() {
+        // QRDesk: the displays must not come from a session that ended while nobody captured. If the
+        // screen is still locked, the video service waits.
+        ready_to_capture();
         // QRDesk: a login that was given up before its video started leaves capturers of a
         // session that has been closed since; nobody else would clear them.
         if *ACTIVE_DISPLAY_COUNT.read().unwrap() == 0

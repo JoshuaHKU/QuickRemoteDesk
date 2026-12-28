@@ -16,10 +16,17 @@ const APP_METADATA: &[u8] = include_bytes!("../app_metadata.toml");
 #[cfg(not(windows))]
 const APP_METADATA: &[u8] = &[];
 const APP_METADATA_CONFIG: &str = "meta.toml";
+const WRITE_TRIES: u32 = 10;
 const META_LINE_PREFIX_TIMESTAMP: &str = "timestamp = ";
 // QRDesk (doc 29, 29a): unpacked to %LOCALAPPDATA%\qrdesk, no longer the
 // upstream name (which a real RustDesk installer also uses).
 const APP_PREFIX: &str = "qrdesk";
+/// Where an update is unpacked when the files in `APP_PREFIX` are in use: by an installer of an
+/// earlier update that hangs, say. The new program then sees to that one itself.
+///
+/// 升级时 `APP_PREFIX` 里的文件被占用（例如上一次升级的安装程序卡住了），就解包到这里，由新程序
+/// 自己去处理卡住的那个。
+const UPDATE_PREFIX: &str = "qrdesk-update";
 /// Where builds up to 47 unpacked to; removed when it is ours.
 const LEGACY_APP_PREFIX: &str = "rustdesk";
 const APPNAME_RUNTIME_ENV_KEY: &str = "RUSTDESK_APPNAME";
@@ -86,7 +93,7 @@ fn setup(
     _args: &Vec<String>,
     _ui: &mut bool,
 ) -> Option<PathBuf> {
-    let dir = if let Some(dir) = dir {
+    let mut dir = if let Some(dir) = dir {
         dir
     } else {
         // home dir
@@ -108,8 +115,24 @@ fn setup(
         }
         std::fs::remove_dir_all(&dir).ok();
     }
-    for file in reader.files.iter() {
-        file.write_to_file(&dir);
+    let other = dir.with_file_name(UPDATE_PREFIX);
+    let mut unpacked = write_files(&reader, &dir);
+    if unpacked.is_err() {
+        // Without `meta.toml` the next start unpacks everything anew.
+        let _ = std::fs::remove_file(dir.join(APP_METADATA_CONFIG));
+    }
+    remove_unless_running(&other, &reader.exe);
+    if unpacked.is_err() && _args.first().is_some_and(|a| a == "--update") {
+        unpacked = write_files(&reader, &other);
+        dir = other;
+    }
+    if let Err(e) = unpacked {
+        eprintln!("{e}");
+        #[cfg(windows)]
+        if _args.is_empty() {
+            win::tell_unpack_failed(&e);
+        }
+        return None;
     }
     write_meta(&dir, ts);
     #[cfg(windows)]
@@ -117,6 +140,48 @@ fn setup(
     #[cfg(linux)]
     reader.configure_permission(&dir);
     Some(dir.join(&reader.exe))
+}
+
+/// What the user is told when the package cannot be opened: why, whether the installed QRDesk is
+/// affected, and what to do. No translations here, so both languages.
+#[cfg(any(windows, test))]
+fn unpack_failed_text(e: &str) -> String {
+    format!(
+        "这个安装包没能打开，因为它的文件没有全部写到这台电脑上。\n原因：{e}\n\n\
+         已经安装的 QRDesk 没有任何改动，可以照常使用。\n\n\
+         接下来：确认系统盘至少有 500 MB 可用空间，然后重新打开安装包。如果仍然打不开，\
+         请重启电脑，或重新下载安装包后再试。\n\n\
+         ----------\n\n\
+         This package did not open, because not all of its files could be written to this \
+         computer.\nReason: {e}\n\n\
+         A QRDesk that is already installed has not been changed and works as before.\n\n\
+         What to do: make sure the system drive has at least 500 MB free, then open the package \
+         again. If it still does not open, restart the computer, or download the package again."
+    )
+}
+
+/// The program file cannot be removed while it runs; the rest is then left, too.
+fn remove_unless_running(dir: &Path, exe: &str) {
+    let exe = dir.join(exe);
+    if !exe.exists() || std::fs::remove_file(&exe).is_ok() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Unpacks every file. One that is in use for a moment (by a program that is ending, or a virus
+/// scanner) is tried again for a few seconds.
+fn write_files(reader: &BinaryReader, dir: &Path) -> Result<(), String> {
+    for file in reader.files.iter() {
+        let mut tries = 0;
+        while let Err(e) = file.write_to_file(dir) {
+            tries += 1;
+            if tries >= WRITE_TRIES {
+                return Err(format!("{}: {e}", file.path));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    Ok(())
 }
 
 fn use_null_stdio() -> bool {
@@ -228,6 +293,8 @@ fn main() {
             args = vec!["--quick_support".to_owned()];
         }
         execute(exe, args, ui);
+    } else {
+        std::process::exit(1);
     }
 }
 
@@ -264,6 +331,23 @@ mod win {
         let _allow_err = std::fs::copy(src, &format!("{}\\{}", dir.to_string_lossy(), tgt));
     }
 
+    /// Started by a double click: there is nobody else to say why nothing opens.
+    pub(super) fn tell_unpack_failed(e: &str) {
+        use winapi::um::winuser::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let text = wide(&super::unpack_failed_text(e));
+        let title = wide("QRDesk");
+        // SAFETY: both texts end with a zero and live until the call returns.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+
     /// Check if the executable is a Quick Support version.
     /// Note: This function must be kept in sync with `src/core_main.rs`.
     #[inline]
@@ -276,6 +360,46 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qrd_unpack_failed_text_has_the_reason_in_both_languages() {
+        let s = unpack_failed_text("disk full");
+        assert_eq!(s.matches("disk full").count(), 2);
+        assert!(!s.contains("  ") && !s.contains("， "));
+    }
+
+    #[test]
+    fn qrd_unpack_an_update_goes_elsewhere_when_files_are_in_use() {
+        let d = std::env::temp_dir().join(format!("qrd-unpack-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (usual, other) = (d.join(APP_PREFIX), d.join(UPDATE_PREFIX));
+        let unpack = |args: &[&str]| {
+            let reader = BinaryReader {
+                files: vec![bin_reader::tests::file("QRDesk.exe", b"83")],
+                exe: "QRDesk.exe".into(),
+            };
+            let args = args.iter().map(|a| a.to_string()).collect();
+            setup(reader, Some(usual.clone()), false, &args, &mut false)
+        };
+        // Something that cannot be written over, as a file in use.
+        let block = || std::fs::create_dir_all(usual.join("QRDesk.exe/x")).unwrap();
+        // (Windows builds clear the directory first when its time stamp is another one.)
+        write_meta(&usual, 1);
+        block();
+        if cfg!(not(windows)) {
+            assert_eq!(unpack(&["--update"]), Some(other.join("QRDesk.exe")));
+            assert_eq!(std::fs::read(other.join("QRDesk.exe")).unwrap(), b"83");
+            // Not for anything else: it would go on beside the old one.
+            assert_eq!(unpack(&["--version"]), None);
+            std::fs::remove_dir_all(&usual).unwrap();
+        }
+        // The usual place again, and nothing is left of the other.
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("QRDesk.exe"), b"82").unwrap();
+        assert_eq!(unpack(&["--update"]), Some(usual.join("QRDesk.exe")));
+        assert!(!other.exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn only_our_legacy_dir_is_removed() {

@@ -161,12 +161,12 @@ void showServerSettingsWithValue(
                   if (!isIOS && !isWeb) ...[
                     buildField(translate('Relay Server'), relayCtrl,
                         relayServerMsg.value),
-                    // b50 (doc 17 §2.7): the server's relays, read-only.
-                    if (isDesktop)
-                      Padding(
-                        padding: const EdgeInsets.only(left: 128),
-                        child: const QrdRelayListView(),
-                      ),
+                    // b50 (doc 17 §2.7): the server's relays, read-only; on Android too (89f 9a),
+                    // where the fields have no label column to line up with.
+                    Padding(
+                      padding: EdgeInsets.only(left: isDesktop ? 128 : 0),
+                      child: const QrdRelayListView(),
+                    ),
                     SizedBox(height: 8),
                   ],
                   buildField(

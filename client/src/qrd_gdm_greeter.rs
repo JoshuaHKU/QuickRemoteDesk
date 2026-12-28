@@ -26,15 +26,17 @@
 //! 由 root 服务运行。只处理远程 ID 带本程序前缀的显示，绝不结束 GNOME 远程登录的会话，也绝不结
 //! 束用户会话。GDM 拒绝或没有回应时不提供登录界面，按逐步拉长的间隔（30 秒到 10 分钟）重试。
 
+use crate::platform::qrd_linux_pace::{Hold, Kept, Marks, LOGIND};
 use hbb_common::{
     log,
     platform::linux::{
-        get_display_server_of_session, get_values_of_seat0_with_gdm_wayland,
-        get_values_of_seatless_user_session, is_gdm_user,
+        asking_logind, get_display_server_of_session, get_values_of_seat0_with_gdm_wayland,
+        get_values_of_seatless_user_session, is_gdm_user, run_loginctl,
     },
 };
 use std::{
     collections::HashSet,
+    path::Path,
     sync::{
         atomic::{AtomicU32, Ordering},
         Mutex,
@@ -182,6 +184,34 @@ pub struct Manager {
     backoff: Duration,
     /// When the last request to GDM succeeded, while its greeter is not up yet.
     asked_at: Option<Instant>,
+    sessions: Sessions,
+    hold: Hold,
+}
+
+/// What a check found.
+enum Seen {
+    World(World),
+    /// GDM could not be asked. There is none, or it is starting again and its greeters are gone.
+    NoGdm,
+    /// logind could not be asked.
+    NoLogind,
+}
+
+/// What `loginctl` said, while it holds (doc 89b §1). A session is asked for again whenever GDM names
+/// another one.
+///
+/// `loginctl` 的回答，在有效期内沿用（文档 89b §1）。GDM 给出另一个会话编号时会重新询问。
+#[derive(Default)]
+struct Sessions {
+    seats: Kept<(), Seats>,
+    live: Kept<String, Option<Session>>,
+}
+
+#[derive(Clone, Copy)]
+struct Seats {
+    seat0_greeter: bool,
+    seat0_user: bool,
+    seatless_user: bool,
 }
 
 impl Manager {
@@ -199,6 +229,8 @@ impl Manager {
             next_create: now,
             backoff: Self::FIRST_BACKOFF,
             asked_at: None,
+            sessions: Sessions::default(),
+            hold: Hold::new("headless greeter"),
         }
     }
 
@@ -211,12 +243,28 @@ impl Manager {
             return;
         }
         self.next_check = now + Self::CHECK_EVERY;
-        let Some(world) = observe() else {
-            *SERVE.lock().unwrap() = None;
-            self.asked_at = None;
-            WAITING.store(false, Ordering::Relaxed);
-            return;
+        // Before anything is asked: a change in between is then seen the next time.
+        let marks = Marks::read(Path::new(LOGIND));
+        let seen = observe(&mut self.sessions, marks.clone(), now);
+        self.act(seen, marks, now);
+    }
+
+    fn act(&mut self, seen: Seen, marks: Option<Marks>, now: Instant) {
+        let world = match seen {
+            Seen::World(world) => world,
+            Seen::NoLogind if self.goes_on(&marks, now) => {
+                let waiting = waiting() && self.is_coming(now);
+                WAITING.store(waiting, Ordering::Relaxed);
+                return;
+            }
+            Seen::NoGdm | Seen::NoLogind => {
+                *SERVE.lock().unwrap() = None;
+                self.asked_at = None;
+                WAITING.store(false, Ordering::Relaxed);
+                return;
+            }
         };
+        self.hold.answered(Instant::now(), &marks);
         let p = plan(&world, &run_tag());
         for (sid, why) in &p.end {
             end_session(sid, why);
@@ -243,17 +291,27 @@ impl Manager {
             self.next_create = now + self.backoff;
             self.backoff = (self.backoff * 2).min(Self::MAX_BACKOFF);
         }
-        let waiting = p.want_new
-            && self
-                .asked_at
-                .map_or(false, |t| now.duration_since(t) < Self::WAIT_FOR_GREETER);
+        let waiting = p.want_new && self.is_coming(now);
         WAITING.store(waiting, Ordering::Relaxed);
+    }
+
+    fn is_coming(&self, now: Instant) -> bool {
+        self.asked_at
+            .map_or(false, |t| now.duration_since(t) < Self::WAIT_FOR_GREETER)
+    }
+
+    /// logind could not be asked: whether what was decided last stands for now.
+    ///
+    /// 问不到 logind：上次的决定现在是否仍然有效。
+    fn goes_on(&mut self, marks: &Option<Marks>, seen: Instant) -> bool {
+        let sid = greeter_values().swap_remove(0);
+        self.hold.goes_on(seen, Instant::now(), marks, &sid)
     }
 
     /// On service exit: end the greeters this process opened.
     pub fn shutdown(&self) {
         let tag = run_tag();
-        for (d, s) in remote_displays().unwrap_or_default() {
+        for (d, s) in remote_displays(live_session).unwrap_or_default() {
             if let Some(s) = s.filter(|s| s.is_greeter()) {
                 if is_ours_from_run(&d.remote_id, &tag) {
                     end_session(&s.sid, "the service is stopping");
@@ -265,23 +323,47 @@ impl Manager {
     }
 }
 
-/// None when GDM could not be asked; nothing is decided then.
-///
-/// 问不到 GDM 时返回 `None`，这时不做任何决定。
-fn observe() -> Option<World> {
-    let displays = remote_displays()?;
-    let seat0 = get_values_of_seat0_with_gdm_wayland(&[0, 2]);
-    let seat0_greeter = !seat0[0].is_empty()
-        && is_gdm_user(&seat0[1])
-        && get_display_server_of_session(&seat0[0]) == "wayland";
-    let seat0_user = !seat0[0].is_empty() && !is_gdm_user(&seat0[1]);
-    let seatless_user = !get_values_of_seatless_user_session(&[0])[0].is_empty();
-    Some(World {
+fn observe(sessions: &mut Sessions, marks: Option<Marks>, now: Instant) -> Seen {
+    sessions.live.begin(marks.clone(), now);
+    sessions.seats.begin(marks, now);
+    let live = &mut sessions.live;
+    let mut unknown = false;
+    let displays = remote_displays(|sid| {
+        if unknown {
+            return None;
+        }
+        let ask = || asking_logind(|| live_session(sid));
+        let session = live.get(sid.to_owned(), now, ask);
+        unknown = session.is_none();
+        session.flatten()
+    });
+    let Some(displays) = displays else {
+        return Seen::NoGdm;
+    };
+    if unknown {
+        return Seen::NoLogind;
+    }
+    let Some(seats) = sessions.seats.get((), now, || asking_logind(seats)) else {
+        return Seen::NoLogind;
+    };
+    Seen::World(World {
         displays,
-        seat0_greeter,
-        seat0_user,
-        seatless_user,
+        seat0_greeter: seats.seat0_greeter,
+        seat0_user: seats.seat0_user,
+        seatless_user: seats.seatless_user,
     })
+}
+
+fn seats() -> Seats {
+    let seat0 = get_values_of_seat0_with_gdm_wayland(&[0, 2]);
+    let is_greeter = is_gdm_user(&seat0[1]);
+    Seats {
+        seat0_greeter: !seat0[0].is_empty()
+            && is_greeter
+            && get_display_server_of_session(&seat0[0]) == "wayland",
+        seat0_user: !seat0[0].is_empty() && !is_greeter,
+        seatless_user: !get_values_of_seatless_user_session(&[0])[0].is_empty(),
+    }
 }
 
 /// Asks GDM for a headless greeter. Returns the remote id given to it.
@@ -325,7 +407,9 @@ fn is_signature_mismatch(e: &dbus::Error) -> bool {
 }
 
 /// Our remote displays with their live sessions. None when GDM cannot be asked.
-fn remote_displays() -> Option<Vec<(RemoteDisplay, Option<Session>)>> {
+fn remote_displays(
+    mut live: impl FnMut(&str) -> Option<Session>,
+) -> Option<Vec<(RemoteDisplay, Option<Session>)>> {
     use dbus::blocking::stdintf::org_freedesktop_dbus::ObjectManager;
     let conn = dbus::blocking::Connection::new_system().ok()?;
     let proxy = conn.with_proxy(GDM, DISPLAYS_PATH, DBUS_TIMEOUT);
@@ -352,7 +436,7 @@ fn remote_displays() -> Option<Vec<(RemoteDisplay, Option<Session>)>> {
         let s = if d.session.is_empty() {
             None
         } else {
-            live_session(&d.session)
+            live(&d.session)
         };
         out.push((d, s));
     }
@@ -361,21 +445,9 @@ fn remote_displays() -> Option<Vec<(RemoteDisplay, Option<Session>)>> {
 
 /// A live seatless session, from `loginctl show-session`.
 fn live_session(sid: &str) -> Option<Session> {
-    let out = std::process::Command::new("loginctl")
-        .args([
-            "show-session",
-            "-p",
-            "User",
-            "-p",
-            "Name",
-            "-p",
-            "State",
-            "-p",
-            "Seat",
-            sid,
-        ])
-        .output()
-        .ok()?;
+    let props = ["-p", "User", "-p", "Name", "-p", "State", "-p", "Seat"];
+    let args = [&["show-session"][..], &props, &[sid]].concat();
+    let out = run_loginctl(Some(args)).ok()?;
     parse_session(sid, &String::from_utf8_lossy(&out.stdout))
 }
 
@@ -605,5 +677,34 @@ mod tests {
             None
         );
         assert_eq!(parse_session("c4", ""), None);
+    }
+
+    /// Someone logs in through the greeter that is served, and `loginctl` fails when asked about the
+    /// new session.
+    #[test]
+    fn qrd_gdm_greeter_is_not_withdrawn_when_loginctl_fails() {
+        let mut m = Manager::new();
+        let now = Instant::now();
+        let serves = || greeter_values().swap_remove(0);
+        let world = World {
+            displays: vec![disp(&format!("{}0", run_tag()), Some(greeter("c4", 1)))],
+            ..Default::default()
+        };
+        m.act(Seen::World(world), None, now);
+        assert_eq!(serves(), "c4");
+        m.act(Seen::NoLogind, None, now);
+        assert_eq!(serves(), "c4", "nothing is decided");
+        // The files say that something has changed: not for long.
+        let folder = std::env::temp_dir().join(format!("qrd-greeter-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("sessions")).unwrap();
+        std::fs::write(folder.join("sessions/c4"), "").unwrap();
+        let marks = Marks::read(&folder);
+        std::fs::remove_dir_all(&folder).ok();
+        assert!(marks.is_some());
+        m.act(Seen::NoLogind, marks.clone(), now);
+        assert_eq!(serves(), "c4");
+        m.hold.long_ago();
+        m.act(Seen::NoLogind, marks, now);
+        assert_eq!(serves(), "");
     }
 }

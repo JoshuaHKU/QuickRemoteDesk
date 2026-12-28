@@ -1411,7 +1411,7 @@ pub mod client {
                                                                         .lock()
                                                                         .unwrap()
                                                                         .iter()
-                                                                        .filter(|c| c.conn_type == crate::server::AuthConnType::Remote)
+                                                                        .filter(|c| c.conn_type.controls_screen())
                                                                         .count();
                                                                     stream.send(&Data::DataPortableService(ConnCount(Some(remote_count)))).await.ok();
                                                                 }
@@ -1549,7 +1549,9 @@ pub mod client {
     ) {
         if RUNNING.lock().unwrap().clone() {
             crate::input_service::update_latest_input_cursor_time(conn);
-            handle_mouse_(evt, conn, username, argb, simulate, show_cursor).ok();
+            if handle_mouse_(evt, conn, username, argb, simulate, show_cursor).is_err() {
+                crate::input_service::note_refused();
+            }
         } else {
             crate::input_service::handle_mouse_(evt, conn, username, argb, simulate, show_cursor);
         }
@@ -1566,7 +1568,9 @@ pub mod client {
 
     pub fn handle_key(evt: &KeyEvent) {
         if RUNNING.lock().unwrap().clone() {
-            handle_key_(evt).ok();
+            if handle_key_(evt).is_err() {
+                crate::input_service::note_refused();
+            }
         } else {
             crate::input_service::handle_key_(evt);
         }

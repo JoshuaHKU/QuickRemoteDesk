@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/qrd_port_forward_tab.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/desktop/pages/port_forward_page.dart';
@@ -21,36 +22,43 @@ class PortForwardTabPage extends StatefulWidget {
 
 class _PortForwardTabPageState extends State<PortForwardTabPage> {
   late final DesktopTabController tabController;
-  late final bool isRDP;
 
   static const IconData selectedIcon = Icons.forward_sharp;
   static const IconData unselectedIcon = Icons.forward_outlined;
 
   _PortForwardTabPageState(Map<String, dynamic> params) {
-    isRDP = params['isRDP'];
     tabController =
         Get.put(DesktopTabController(tabType: DesktopTabType.portForward));
-    tabController.onSelected = (id) {
+    tabController.onSelected = (key) {
       WindowController.fromWindowId(windowId())
-          .setTitle(getWindowNameWithId(id));
+          .setTitle('${_tabLabel(key).value} - ${getWindowName()}');
     };
     tabController.onRemoved = (_, id) => onRemoveId(id);
-    tabController.add(TabInfo(
-        key: params['id'],
-        label: params['id'],
+    tabController.add(_newTab(params));
+  }
+
+  TabInfo _newTab(Map<String, dynamic> args) {
+    final key = qrdPortForwardTabKey(args['id'], args['isRDP']);
+    return TabInfo(
+        key: key,
+        label: key,
         selectedIcon: selectedIcon,
         unselectedIcon: unselectedIcon,
         page: PortForwardPage(
-          key: ValueKey(params['id']),
-          id: params['id'],
-          password: params['password'],
-          isSharedPassword: params['isSharedPassword'],
+          key: ValueKey(key),
+          tabKey: key,
+          id: args['id'],
+          password: args['password'],
+          isSharedPassword: args['isSharedPassword'],
           tabController: tabController,
-          isRDP: isRDP,
-          forceRelay: params['forceRelay'],
-          connToken: params['connToken'],
-        )));
+          isRDP: args['isRDP'],
+          forceRelay: args['forceRelay'],
+          connToken: args['connToken'],
+        ));
   }
+
+  static RxString _tabLabel(String key) => RxString(
+      qrdPortForwardTabLabel(key, (id) => DesktopTab.tablabelGetter(id).value));
 
   @override
   void initState() {
@@ -62,29 +70,18 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
       // for simplify, just replace connectionId
       if (call.method == kWindowEventNewPortForward) {
         final args = jsonDecode(call.arguments);
-        final id = args['id'];
-        final isRDP = args['isRDP'];
+        final key = qrdPortForwardTabKey(args['id'], args['isRDP']);
         windowOnTop(windowId());
-        if (tabController.state.value.tabs.indexWhere((e) => e.key == id) >=
-            0) {
-          debugPrint("port forward $id exists");
+        if (tabController.jumpToByKey(key)) {
+          final page = tabController.state.value.tabs
+              .firstWhereOrNull((tab) => tab.key == key)
+              ?.page;
+          if (page is PortForwardPage) {
+            page.ffiOrNull?.ffiModel.qrdConnectAgainHere(args);
+          }
           return;
         }
-        tabController.add(TabInfo(
-            key: id,
-            label: id,
-            selectedIcon: selectedIcon,
-            unselectedIcon: unselectedIcon,
-            page: PortForwardPage(
-              key: ValueKey(args['id']),
-              id: id,
-              password: args['password'],
-              isSharedPassword: args['isSharedPassword'],
-              isRDP: isRDP,
-              tabController: tabController,
-              forceRelay: args['forceRelay'],
-              connToken: args['connToken'],
-            )));
+        tabController.add(_newTab(args));
       } else if (call.method == "onDestroy") {
         tabController.clear();
       } else if (call.method == kWindowActionRebuild) {
@@ -108,7 +105,7 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
         },
         tail: AddButton(),
         selectedBorderColor: MyTheme.accent,
-        labelGetter: DesktopTab.tablabelGetter,
+        labelGetter: _tabLabel,
       ),
     );
     final tabWidget = isLinux

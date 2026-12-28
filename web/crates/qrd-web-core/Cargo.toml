@@ -1,0 +1,22 @@
+[package]
+name = "qrd-web-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+qrd-proto = { path = "../qrd-proto" }
+qrd-e2e = { path = "../qrd-e2e" }
+qrd-keymap = { path = "../qrd-keymap" }
+rand_core.workspace = true
+zeroize.workspace = true
+# What a device can do comes as JSON in its answer to the login.
+serde_json.workspace = true
+# zstd in Rust: cursors and long clipboard texts are compressed.
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+qrd-e2e = { path = "../qrd-e2e", features = ["host"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+crypto_box = "0.9"

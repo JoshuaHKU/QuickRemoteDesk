@@ -1,5 +1,3 @@
-use std::mem;
-
 use super::ffi::*;
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
@@ -13,8 +11,7 @@ impl Display {
 
     pub fn online() -> Result<Vec<Display>, CGError> {
         unsafe {
-            #[allow(invalid_value)]
-            let mut arr: [u32; 16] = mem::MaybeUninit::uninit().assume_init();
+            let mut arr = [0u32; 16];
             let mut len: u32 = 0;
 
             match CGGetOnlineDisplayList(16, arr.as_mut_ptr(), &mut len) {
@@ -68,6 +65,11 @@ impl Display {
 
     pub fn is_online(self) -> bool {
         unsafe { CGDisplayIsOnline(self.0) != 0 }
+    }
+
+    pub fn is_asleep(self) -> bool {
+        // SAFETY: takes any number; an unknown display is not asleep.
+        unsafe { CGDisplayIsAsleep(self.0) != 0 }
     }
 
     pub fn scale(self) -> f64 {

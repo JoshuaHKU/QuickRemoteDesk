@@ -278,6 +278,19 @@ pub fn remember(id: &str, platform_additions: &str, username: &str) {
     save(&s);
 }
 
+/// The device has another key now, which the user accepted: what the old one said about its unlock
+/// screen no longer counts.
+///
+/// 设备换了公钥，用户也已接受：原来那台设备说的解锁方式不再算数。
+pub fn forget(id: &str) {
+    let _g = STORE_LOCK.lock().unwrap();
+    let mut s = load();
+    if s.peers.remove(id).is_some() {
+        save(&s);
+    }
+    clear(id);
+}
+
 /// The record of `id`, if it is recent enough.
 pub fn record(id: &str) -> Option<Rec> {
     let _g = STORE_LOCK.lock().unwrap();
@@ -657,9 +670,9 @@ pub fn start_unlock(id: &str, user: &str, password: Zeroizing<String>) {
         bye(handle).await;
         let outcome = judge(answer, &b);
         log::info!(
-            "qrd_fv_unlock: {id}: answer {answer:?} after {:?}, banner {:?} -> {outcome:?}",
+            "qrd_fv_unlock: {id}: answer {answer:?} after {:?}, banner of {} characters -> {outcome:?}",
             sent.elapsed(),
-            b.chars().take(200).collect::<String>()
+            b.chars().count()
         );
         match outcome {
             Outcome::Accepted => {
@@ -709,7 +722,7 @@ pub fn start_unlock(id: &str, user: &str, password: Zeroizing<String>) {
 /// 服务端是否显示 `id` 在线；无法判断时返回 `false`，因此只能用作参考。
 async fn is_online(id: &str) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
-    crate::client::peer_online::query_online_states(vec![id.to_owned()], move |on, _| {
+    crate::client::peer_online::query_online_states(vec![id.to_owned()], move |on, _, _| {
         let _ = tx.send(on);
     })
     .await;
@@ -782,6 +795,11 @@ mod tests {
         set_user(&id, "admin");
         remember(&id, &pa, "alice");
         assert_eq!(record(&id).unwrap().user, "admin");
+        // Another key accepted: nothing is left, not even the name.
+        forget(&id);
+        assert!(record(&id).is_none());
+        remember(&id, &pa, "alice");
+        assert_eq!(record(&id).unwrap().user, "alice");
         // Pre-boot SSH turned off: keys and addresses go.
         remember(
             &id,

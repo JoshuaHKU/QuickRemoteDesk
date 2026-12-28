@@ -8,7 +8,7 @@ class _Control extends StatefulWidget {
   State<_Control> createState() => _ControlState();
 }
 
-class _ControlState extends State<_Control> {
+class _ControlState extends State<_Control> with _FollowsOptions {
   final GlobalKey _minToolbarOptionKey = GlobalKey();
 
   @override
@@ -132,9 +132,18 @@ class _ControlState extends State<_Control> {
                                   .exists()) {
                                 initialDirectory = user_dir;
                               }
-                              String? selectedDirectory =
-                                  await FilePicker.platform.getDirectoryPath(
-                                      initialDirectory: initialDirectory);
+                              final String? selectedDirectory;
+                              try {
+                                selectedDirectory = await FilePicker.platform
+                                    .getDirectoryPath(
+                                        initialDirectory: initialDirectory);
+                              } catch (e) {
+                                // Linux without zenity, kdialog and qarma.
+                                debugPrint('no folder dialog: $e');
+                                showToast(translate('qrd_no_folder_dialog'),
+                                    timeout: const Duration(seconds: 8));
+                                return;
+                              }
                               if (selectedDirectory != null) {
                                 await bind.mainSetLocalOption(
                                     key: kOptionVideoSaveDirectory,
@@ -179,6 +188,13 @@ class _ControlState extends State<_Control> {
         kOptionKeepAwakeDuringOutgoingSessions,
         isServer: false,
       ),
+      if (!isWeb)
+        _OptionCheckBox(
+          context,
+          'qrd_pause_hidden',
+          kOptionQrdPauseHidden,
+          isServer: false,
+        ),
       // Relayed only within the account's roster: not in LAN mode.
       if (!isWeb && qrdShowServerUi(lanMode: qrdLanMode.value))
         _OptionCheckBox(

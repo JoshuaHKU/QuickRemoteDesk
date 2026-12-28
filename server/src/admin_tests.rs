@@ -24,7 +24,8 @@ use std::{
 };
 use tower::ServiceExt;
 
-static ENV: Mutex<()> = Mutex::new(());
+/// Held by every test that changes the process environment (web_tests too).
+pub(crate) static ENV: Mutex<()> = Mutex::new(());
 
 struct Env {
     _g: MutexGuard<'static, ()>,
@@ -482,6 +483,38 @@ async fn session_expiry_and_revocation() {
     drop(cn);
     assert!((28..=30).contains(&left), "idle deadline {left} minutes");
 
+    // What the page asks by itself does not.
+    let (_, c2, _) = login(&t, "boss", PW, LAN).await;
+    let c2 = c2.unwrap();
+    let left = |path: &'static str, auto: bool| {
+        let (t, c2) = (&t, &c2);
+        async move {
+            exec(
+                &t.db,
+                "update user_token set expires_at = datetime('now', '+5 minutes') where kind = 'web'",
+            )
+            .await;
+            let mut r = request("GET", path, None, LAN, Some(c2));
+            if auto {
+                r.headers_mut()
+                    .insert(admin::AUTO_HEADER, "1".parse().unwrap());
+            }
+            assert_eq!(send(&t.tls, r).await.0, StatusCode::OK, "{path}");
+            let mut c = t.db.conn().await.unwrap();
+            sqlx::query_scalar::<_, i64>(
+                "select cast((julianday(expires_at) - julianday('now')) * 1440 as integer) from user_token where token = ?",
+            )
+            .bind(crate::database::token_hash(c2))
+            .fetch_one(c.deref_mut())
+            .await
+            .unwrap()
+        }
+    };
+    for path in ["/admin/api/live", "/admin/api/load", "/admin/api/badges"] {
+        assert!((4..=5).contains(&left(path, true).await), "{path}");
+        assert!((28..=30).contains(&left(path, false).await), "{path}");
+    }
+
     // Absolute: 8 hours after sign-in, whatever the idle deadline says.
     exec(
         &t.db,
@@ -512,8 +545,14 @@ async fn session_expiry_and_revocation() {
         get(&t, "/admin/api/me", Some(&c)).await.0,
         StatusCode::UNAUTHORIZED
     );
+    // An admin again, but that session is gone for good.
     t.db.set_user_admin(&boss.guid, true).await.unwrap();
-    assert_eq!(get(&t, "/admin/api/me", Some(&c)).await.0, StatusCode::OK);
+    assert_eq!(
+        get(&t, "/admin/api/me", Some(&c)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (_, c, _) = login(&t, "boss", PW, LAN).await;
+    let c = c.unwrap();
     t.db.set_user_status("boss", 0).await.unwrap();
     assert_eq!(
         get(&t, "/admin/api/me", Some(&c)).await.0,
@@ -607,6 +646,29 @@ async fn data_endpoints_are_read_only_and_redacted() {
     assert_eq!(d["channel"], "stable");
     assert_eq!(d["last_ip"], "192.0.2.7");
     assert_eq!(d["online"], false);
+    // Registration proof (doc 72 §1): none so far, then one of the device's key; a proof of
+    // another key does not count.
+    assert!(d["proven_at"].is_null());
+    assert_eq!(
+        (&v["proof"]["proven"], &v["proof"]["ok"]),
+        (&json!(0), &json!(0))
+    );
+    let pk = vec![5u8; 32];
+    exec(
+        &t.db,
+        &format!(
+            "update peer set pk = x'{}' where id = '123456789'",
+            "05".repeat(32)
+        ),
+    )
+    .await;
+    let unproven = "/admin/api/devices?q=ALICE&flag=unproven";
+    for (key, left) in [(vec![9u8; 32], 1), (pk, 0)] {
+        t.pm.proofs.registered("123456789", &key, true);
+        let (_, _, b) = get(&t, unproven, Some(&c)).await;
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["total"], left);
+    }
     let (_, _, b) = get(&t, "/admin/api/devices?q=nomatch", Some(&c)).await;
     assert_eq!(
         serde_json::from_slice::<Value>(&b).unwrap()["items"]
@@ -739,6 +801,580 @@ async fn act(t: &T, cookie: Option<&str>, csrf: Option<&str>, body: Value) -> (S
     }
     let (s, _, b) = send(&t.tls, req).await;
     (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+/// Doc 66 §4: a limit from the console, from being set to being lifted.
+#[tokio::test]
+async fn temporary_limits_from_the_console() {
+    use crate::templimit as limit;
+    let _e = Env::on();
+    let _l = limit::TEST.lock().await;
+    let t = setup().await;
+    let (c, csrf) = session(&t).await;
+    let a = |b: Value| act(&t, Some(&c), Some(&csrf), b);
+    let set = |kind: &str, value: &str, more: Value| {
+        let mut b = json!({"action": "limit_set", "password": PW, "kind": kind, "value": value,
+            "reason": "guessing", "hours": "1"});
+        for (k, v) in more.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    let none = || json!({});
+    // The password is asked for.
+    let (s, _) = a(set("source", "192.0.2.238", json!({"password": "wrong"}))).await;
+    assert_ne!(s, StatusCode::OK);
+    for (value, more, want) in [
+        ("nonsense", none(), "limit_bad_source"),
+        ("192.0.0.0/8", none(), "limit_too_wide"),
+        ("127.0.0.1", none(), "limit_is_local"),
+        (LAN, none(), "limit_is_you"),
+        ("192.0.2.238", json!({"reason": " "}), "limit_bad_reason"),
+        (
+            "192.0.2.238",
+            json!({"custom_hours": 2161}),
+            "limit_bad_hours",
+        ),
+    ] {
+        let (_, v) = a(set("source", value, more)).await;
+        assert_eq!(v["error"], want, "{value}");
+    }
+    let (s, _) = a(set("device", "999999999", none())).await;
+    assert_ne!(s, StatusCode::OK, "no such device");
+
+    let (s, v) = a(set("source", "192.0.2.238", none())).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(limit::source("192.0.2.238".parse().unwrap()).is_some());
+    // Again: the one there is gets the new end and reason.
+    let more = json!({"custom_hours": 48, "reason": "still"});
+    assert_eq!(
+        a(set("source", "192.0.2.238", more)).await.0,
+        StatusCode::OK
+    );
+    let list = || async {
+        let (s, _, b) = get(&t, "/admin/api/limits", Some(&c)).await;
+        assert_eq!(s, StatusCode::OK);
+        serde_json::from_slice::<Value>(&b).unwrap()
+    };
+    let v = list().await;
+    assert_eq!(v["active"].as_array().unwrap().len(), 1);
+    assert_eq!(v["active"][0]["reason"], "still");
+    let end = v["active"][0]["expires"].as_str().unwrap();
+    let end = chrono::DateTime::parse_from_rfc3339(end).unwrap();
+    let left = end.timestamp() - crate::qrd::now_secs();
+    assert!((47 * 3600..=48 * 3600).contains(&left), "{left}");
+
+    // The console is open to a limited administrator all the same.
+    let id = v["active"][0]["id"].clone();
+    std::env::set_var("QRD_ADMIN_WEB_ALLOW", "192.168.0.0/16,192.0.2.0/24");
+    let mut r = request("GET", "/admin/api/limits", None, "192.0.2.238", Some(&c));
+    assert_eq!(send(&t.tls, r).await.0, StatusCode::OK);
+    r = request("GET", "/admin/api/limits", None, LAN, None);
+    assert_eq!(send(&t.tls, r).await.0, StatusCode::UNAUTHORIZED);
+
+    let end = json!({"action": "limit_end", "password": PW, "id": id});
+    assert_eq!(a(end.clone()).await.0, StatusCode::OK);
+    assert!(limit::source("192.0.2.238".parse().unwrap()).is_none());
+    let (s, v) = a(end).await;
+    assert_eq!(
+        (s, &v["error"]),
+        (StatusCode::NOT_FOUND, &json!("limit_gone"))
+    );
+    let v = list().await;
+    assert!(v["active"].as_array().unwrap().is_empty());
+    assert_eq!(v["ended"][0]["ended_by"], "boss");
+
+    // An address with several devices, and a private one: how many first, then once more.
+    for n in 1..=3u8 {
+        let id = format!("33000009{n}");
+        let at = format!("192.0.2.241:{n}").parse().unwrap();
+        t.qrd.pm.get_or(&id).await.write().await.socket_addr = at;
+    }
+    let logged = || async {
+        let mut c = t.db.conn().await.unwrap();
+        let q = "select count(*) from qrd_admin_oplog";
+        let n: i64 = sqlx::query_scalar(q)
+            .fetch_one(c.deref_mut())
+            .await
+            .unwrap();
+        n
+    };
+    // The password is not typed again within the window.
+    let sure = |v: &str| json!({ "sure": v, "password": "" });
+    for (value, devices, own) in [
+        ("192.0.2.241", 3, "192.0.2.241/32"),
+        ("10.99.99.9", 0, "10.99.99.9/32"),
+    ] {
+        let before = logged().await;
+        for more in [sure(""), sure("192.0.2.1/32")] {
+            let (s, v) = a(set("source", value, more)).await;
+            assert_eq!(
+                (s, &v["error"]),
+                (StatusCode::CONFLICT, &json!("limit_many"))
+            );
+            assert_eq!((&v["devices"], &v["value"]), (&json!(devices), &json!(own)));
+            assert!(limit::source(value.parse().unwrap()).is_none());
+        }
+        assert_eq!(logged().await, before, "a question is not an operation");
+        let (s, v) = a(set("source", value, sure(own))).await;
+        assert!(s == StatusCode::OK && v["notes"].is_null(), "{v}");
+        assert_eq!(logged().await, before + 1);
+        // A new end is not asked about.
+        let (s, _) = a(set("source", value, json!({"hours": "24", "password": ""}))).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    // The limit stands although its sessions cannot be ended, and that is what is said.
+    let sql = |q: &'static str| {
+        let db = t.db.clone();
+        async move {
+            let mut c = db.conn().await.unwrap();
+            sqlx::query(q).execute(c.deref_mut()).await.unwrap();
+        }
+    };
+    sql(
+        "insert into peer(guid, id, uuid, pk, info) values(x'91', '330000091', x'01', x'01', '{}')",
+    )
+    .await;
+    sql("alter table audit_conn rename to gone").await;
+    let more = json!({"disconnect": true, "password": ""});
+    let (s, v) = a(set("device", "330000091", more)).await;
+    assert_eq!(
+        (s, &v["notes"]),
+        (StatusCode::OK, &json!(["limit_note_sessions"])),
+        "{v}"
+    );
+    assert!(limit::device("330000091").is_some());
+    sql("alter table gone rename to audit_conn").await;
+    limit::clear_for_test();
+}
+
+/// A device that signs its requests, as the live connections see it.
+struct Host {
+    id: &'static str,
+    sk: sign::SecretKey,
+}
+
+impl Host {
+    async fn new(t: &T, id: &'static str) -> Self {
+        let (pk, sk) = sign::gen_keypair();
+        t.db.insert_peer(id, id.as_bytes(), pk.as_ref(), "{}")
+            .await
+            .unwrap();
+        Host { id, sk }
+    }
+
+    async fn post(&self, t: &T, path: &str, body: Value) -> Value {
+        use crate::qrd::{request_message, request_message_v2};
+        let body = body.to_string();
+        let ts = crate::qrd::now_secs().to_string();
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let sign = |m: Vec<u8>| base64::encode(sign::sign_detached(&m, &self.sk).to_bytes());
+        let mut r = request("POST", path, None, "192.0.2.60", None);
+        for (k, v) in [
+            ("x-qrd-id", self.id.to_owned()),
+            ("x-qrd-ts", ts.clone()),
+            ("x-qrd-nonce", nonce.clone()),
+            (
+                "x-qrd-sig",
+                sign(request_message("POST", path, &ts, body.as_bytes())),
+            ),
+            (
+                "x-qrd-sig2",
+                sign(request_message_v2(
+                    "POST",
+                    path,
+                    &ts,
+                    &nonce,
+                    body.as_bytes(),
+                )),
+            ),
+            ("content-length", body.len().to_string()),
+        ] {
+            r.headers_mut().insert(k, v.parse().unwrap());
+        }
+        *r.body_mut() = Body::from(body);
+        let (s, _, b) = send(&t.tls, r).await;
+        assert_eq!(s, StatusCode::OK, "{path}");
+        serde_json::from_slice(&b).unwrap_or(Value::Null)
+    }
+
+    /// One heartbeat; what it is told to end.
+    async fn beat(&self, t: &T, conns: Value) -> Value {
+        let v = self
+            .post(t, "/api/heartbeat", json!({ "conns": conns }))
+            .await;
+        v["disconnect"].clone()
+    }
+
+    /// An access record, made `secs` ago. Returns its number.
+    async fn record(&self, t: &T, conn: i64, action: &str, secs: i64) -> i64 {
+        let mut c = t.db.conn().await.unwrap();
+        sqlx::query(
+            "insert into audit_conn(device_id, conn_id, action, peer_id, peer_name, ip, conn_type, nonce, created_at)
+             values(?, ?, ?, '330000190', 'desk', '192.0.2.61', 0, ?, datetime('now', ?))",
+        )
+        .bind(self.id)
+        .bind(conn)
+        .bind(action)
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(format!("-{secs} seconds"))
+        .execute(c.deref_mut())
+        .await
+        .unwrap()
+        .last_insert_rowid()
+    }
+}
+
+/// The live list: (record, running) of `id`, and the count of others.
+async fn live_of(t: &T, cookie: &str, id: &str) -> (Vec<(i64, bool)>, i64) {
+    t.qrd.live.forget_all();
+    let (s, _, b) = get(t, "/admin/api/live", Some(cookie)).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    let of = v["items"].as_array().unwrap().iter();
+    let of = of.filter(|x| x["device"] == id);
+    (
+        of.map(|x| {
+            (
+                x["auth_id"].as_i64().unwrap(),
+                x["running"].as_bool().unwrap(),
+            )
+        })
+        .collect(),
+        v["others"].as_i64().unwrap(),
+    )
+}
+
+/// Doc 70 §8: what the list shows follows the device's heartbeats, not the records alone.
+#[tokio::test]
+async fn live_connections_follow_the_heartbeats() {
+    let _e = Env::on();
+    let t = setup().await;
+    assert_eq!(
+        get(&t, "/admin/api/live", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (c, _) = session(&t).await;
+    let d = Host::new(&t, "330000101").await;
+    let e = Host::new(&t, "330000102").await;
+    d.record(&t, 7, "new", 61).await;
+    let a7 = d.record(&t, 7, "auth", 60).await;
+    let a8 = d.record(&t, 8, "auth", 50).await;
+    let a9 = d.record(&t, 9, "auth", 1).await;
+    // Nothing heard since the start of the server.
+    let all = |r| vec![(a9, r), (a8, r), (a7, r)];
+    assert_eq!(live_of(&t, &c, d.id).await, (all(false), 0));
+    // Another device cannot speak for it, and counts for itself.
+    e.beat(&t, json!([7, 8, 9])).await;
+    assert_eq!(live_of(&t, &c, d.id).await, (all(false), 3));
+    e.beat(&t, Value::Null).await;
+    // 8 is over; 9 is too new for that; 11 has no record.
+    d.beat(&t, json!([7, 11])).await;
+    let want = vec![(a9, false), (a7, true)];
+    assert_eq!(live_of(&t, &c, d.id).await, (want.clone(), 1));
+    // Something that is no list changes nothing.
+    d.beat(&t, json!("7")).await;
+    d.beat(&t, json!({"a": 7})).await;
+    assert_eq!(live_of(&t, &c, d.id).await.0, want);
+    // A list with something unreadable in it ends nothing.
+    d.beat(&t, json!([9, "x"])).await;
+    let want = vec![(a9, true), (a8, false), (a7, false)];
+    assert_eq!(live_of(&t, &c, d.id).await.0, want);
+    // The end is recorded, though the device still lists it for a moment.
+    d.record(&t, 9, "close", 0).await;
+    d.beat(&t, json!([7, 9])).await;
+    assert_eq!(live_of(&t, &c, d.id).await, (vec![(a7, true)], 1));
+    // The device restarted and gave 7 to a new connection: the end of the old one is not this one's.
+    d.record(&t, 7, "close", 0).await;
+    let b7 = d.record(&t, 7, "auth", 0).await;
+    assert_eq!(live_of(&t, &c, d.id).await.0, vec![(b7, true)]);
+    // One that has not signed in yet takes the number from the old record.
+    d.record(&t, 7, "new", 0).await;
+    assert!(live_of(&t, &c, d.id).await.0.is_empty());
+    // Unknown for more than a day.
+    d.record(&t, 20, "auth", 86_500).await;
+    let f = Host::new(&t, "330000103").await;
+    f.record(&t, 20, "auth", 86_500).await;
+    assert!(live_of(&t, &c, f.id).await.0.is_empty());
+    f.beat(&t, json!([20])).await;
+    assert_eq!(live_of(&t, &c, f.id).await.0.len(), 1, "but it is there");
+}
+
+/// Doc 70 §8: ending a connection takes the password, reaches the device in every heartbeat
+/// until it is gone, and never another connection with the same number.
+#[tokio::test]
+async fn ending_a_live_connection() {
+    let _e = Env::on();
+    let t = setup().await;
+    let (c, csrf) = session(&t).await;
+    let d = Host::new(&t, "330000111").await;
+    let a = d.record(&t, 7, "auth", 60).await;
+    let end = |auth_id: i64, pw: &str| {
+        let b = json!({"action": "conn_disconnect", "password": pw, "device": d.id,
+            "conn_id": 7, "auth_id": auth_id});
+        act(&t, Some(&c), Some(&csrf), b)
+    };
+    let code = |r: (StatusCode, Value)| (r.0, r.1["error"].as_str().unwrap_or("").to_owned());
+    let conflict = |e: &str| (StatusCode::CONFLICT, e.to_owned());
+    admin::clear_windows();
+    let (s, v) = end(a, "").await;
+    assert_eq!((s, &v["level"]), (StatusCode::UNAUTHORIZED, &json!(2)));
+    let b = json!({"action": "conn_disconnect", "password": PW, "device": d.id, "conn_id": 7, "auth_id": a});
+    assert_eq!(
+        act(&t, Some(&c), None, b).await.0,
+        StatusCode::FORBIDDEN,
+        "csrf"
+    );
+    assert_eq!(
+        code(end(a, PW).await),
+        conflict("conn_unknown"),
+        "not heard of"
+    );
+    d.beat(&t, json!([7])).await;
+    assert_eq!(code(end(a + 1000, PW).await), conflict("conn_gone"));
+    assert_eq!(d.beat(&t, json!([7])).await, Value::Null, "nothing ordered");
+    let (s, v) = end(a, PW).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["target"], "330000111 #7 desk 330000190");
+    // An answer may be lost: again each time, until the number is gone.
+    assert_eq!(d.beat(&t, json!([7, 8])).await, json!([7]));
+    assert_eq!(d.beat(&t, json!([7])).await, json!([7]));
+    assert_eq!(d.beat(&t, json!([8])).await, Value::Null);
+    assert_eq!(d.beat(&t, json!([7])).await, Value::Null, "done");
+    // Ordered, and the number is given to somebody else before the next heartbeat.
+    assert_eq!(end(a, PW).await.0, StatusCode::OK);
+    d.record(&t, 7, "new", 0).await;
+    let b = d.record(&t, 7, "auth", 0).await;
+    assert_eq!(d.beat(&t, json!([7])).await, Value::Null);
+    assert_eq!(code(end(a, PW).await), conflict("conn_gone"), "an old page");
+    assert_eq!(end(b, PW).await.0, StatusCode::OK);
+    assert_eq!(d.beat(&t, json!([7])).await, json!([7]));
+}
+
+/// Doc 70 §8: a temporary limit ends the sessions the device has, also one it has not mentioned
+/// lately; the command waits for it and is for that connection only.
+#[tokio::test]
+async fn a_limit_ends_sessions_that_are_not_known_to_run() {
+    use crate::templimit as limit;
+    let _e = Env::on();
+    let _l = limit::TEST.lock().await;
+    let t = setup().await;
+    let (c, csrf) = session(&t).await;
+    let d = Host::new(&t, "330000121").await;
+    let set = || {
+        let b = json!({"action": "limit_set", "password": PW, "kind": "device", "value": d.id,
+            "reason": "r", "hours": "1", "disconnect": true});
+        act(&t, Some(&c), Some(&csrf), b)
+    };
+    // The end of an earlier 7, which hid the running one before.
+    d.record(&t, 7, "auth", 90).await;
+    d.record(&t, 7, "close", 80).await;
+    d.record(&t, 7, "auth", 60).await;
+    d.record(&t, 8, "auth", 60).await;
+    let (s, v) = set().await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["target"].as_str().unwrap().contains("2 session"), "{v}");
+    // 100 seconds later the device is back. 8 is somebody else by then.
+    exec(&t.db, "update qrd_pending set expires_at=expires_at-100").await;
+    d.record(&t, 8, "auth", 0).await;
+    assert_eq!(d.beat(&t, json!([7, 8])).await, json!([7]));
+    assert_eq!(d.beat(&t, json!([7, 8])).await, json!([7]), "answer lost");
+    assert_eq!(d.beat(&t, json!([8])).await, Value::Null);
+    // 130 seconds later it is too late.
+    assert_eq!(set().await.0, StatusCode::OK);
+    exec(&t.db, "update qrd_pending set expires_at=expires_at-130").await;
+    t.qrd.live.forget_orders();
+    assert_eq!(d.beat(&t, json!([8])).await, Value::Null);
+    // The older form, a number only, still goes through.
+    let cmd = crate::qrd::CMD_DISCONNECT;
+    crate::qrd::queue_cmd(&t.qrd, d.id, cmd, &json!(8), false)
+        .await
+        .unwrap();
+    assert_eq!(d.beat(&t, json!([8])).await, json!([8]));
+    limit::clear_for_test();
+}
+
+/// One limit gives a device at most 100 commands, for what is known to run first, and says that
+/// there were more.
+#[tokio::test]
+async fn a_limit_ends_a_bounded_number_of_sessions() {
+    use crate::templimit as limit;
+    let _e = Env::on();
+    let _l = limit::TEST.lock().await;
+    let t = setup().await;
+    let (c, csrf) = session(&t).await;
+    let d = Host::new(&t, "330000131").await;
+    for n in 0..103 {
+        d.record(&t, n, "auth", 1000 - n).await;
+    }
+    // The oldest is the only one known to run; what else there is cannot be told.
+    d.beat(&t, json!([0, "x"])).await;
+    let b = json!({"action": "limit_set", "password": PW, "kind": "device", "value": d.id,
+        "reason": "r", "hours": "1", "disconnect": true});
+    let (s, v) = act(&t, Some(&c), Some(&csrf), b).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let target = v["target"].as_str().unwrap();
+    assert!(
+        target.contains("100 session(s) to end, 3 more NOT ended"),
+        "{v}"
+    );
+    assert_eq!(v["notes"], json!(["limit_note_more"]));
+    let mut cn = t.db.conn().await.unwrap();
+    let n: i64 = sqlx::query_scalar("select count(*) from qrd_pending")
+        .fetch_one(cn.deref_mut())
+        .await
+        .unwrap();
+    drop(cn);
+    assert_eq!(n, 100);
+    let told = d.beat(&t, json!([0, "x"])).await;
+    let told = told.as_array().unwrap();
+    assert_eq!(told.len(), 100);
+    assert!(told.contains(&json!(0)) && !told.contains(&json!(1)));
+    limit::clear_for_test();
+}
+
+/// A connection that runs is found behind any number of newer records that never got an end: by a
+/// limit, by the list, and by the button there.
+#[tokio::test]
+async fn a_running_connection_behind_many_records() {
+    use crate::templimit as limit;
+    let _e = Env::on();
+    let _l = limit::TEST.lock().await;
+    let t = setup().await;
+    let (c, csrf) = session(&t).await;
+    let d = Host::new(&t, "330000141").await;
+    let old = d.record(&t, 1, "auth", 5000).await;
+    for n in 2..203 {
+        d.record(&t, n, "auth", 1000 - n).await;
+    }
+    let set = || {
+        let b = json!({"action": "limit_set", "password": PW, "kind": "device", "value": d.id,
+            "reason": "r", "hours": "1", "disconnect": true});
+        act(&t, Some(&c), Some(&csrf), b)
+    };
+    d.beat(&t, json!([1])).await;
+    assert_eq!(live_of(&t, &c, d.id).await, (vec![(old, true)], 0));
+    let (s, v) = set().await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v["target"]
+            .as_str()
+            .unwrap()
+            .ends_with("1 session(s) to end"),
+        "{v}"
+    );
+    assert_eq!(v["notes"], Value::Null, "{v}");
+    assert_eq!(d.beat(&t, json!([1])).await, json!([1]));
+    // By hand.
+    t.qrd.live.forget_orders();
+    let b = json!({"action": "conn_disconnect", "password": PW, "device": d.id, "conn_id": 1,
+        "auth_id": old});
+    let (s, v) = act(&t, Some(&c), Some(&csrf), b).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(d.beat(&t, json!([1])).await, json!([1]));
+    // A list that cannot be read in full: there may be more, and that is said.
+    d.beat(&t, json!([1, "x"])).await;
+    assert_eq!(set().await.1["notes"], json!(["limit_note_more"]));
+    limit::clear_for_test();
+}
+
+/// A limit also ends what the device lists and the database knows nothing of (doc 70 §8): not
+/// signed in yet, or refused by the daily cap. If that cannot be done, it says so.
+#[tokio::test]
+async fn a_limit_ends_connections_without_a_record() {
+    use crate::templimit as limit;
+    let _e = Env::on();
+    let _l = limit::TEST.lock().await;
+    let t = setup().await;
+    let (c, csrf) = session(&t).await;
+    let d = Host::new(&t, "330000151").await;
+    let set = || {
+        let b = json!({"action": "limit_set", "password": PW, "kind": "device", "value": d.id,
+            "reason": "r", "hours": "1", "disconnect": true});
+        act(&t, Some(&c), Some(&csrf), b)
+    };
+    let target = |v: &Value| v["target"].as_str().unwrap().to_owned();
+    // 5 has no record; the last of 6 is the end of an earlier one; 7 is signed in.
+    d.record(&t, 6, "close", 60).await;
+    d.record(&t, 7, "auth", 60).await;
+    d.beat(&t, json!([5, 6, 7])).await;
+    let (s, v) = set().await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(target(&v).ends_with("3 session(s) to end"), "{v}");
+    assert_eq!(v["notes"], Value::Null, "{v}");
+    let told = |v: Value| {
+        let mut n: Vec<i64> = serde_json::from_value(v).unwrap();
+        n.sort_unstable();
+        n
+    };
+    assert_eq!(told(d.beat(&t, json!([5, 6, 7, 8])).await), [5, 6, 7]);
+    // Signed in meanwhile: still the one that was meant.
+    d.record(&t, 5, "auth", 0).await;
+    assert_eq!(told(d.beat(&t, json!([5, 8])).await), [5]);
+    assert_eq!(d.beat(&t, json!([8])).await, Value::Null);
+    assert_eq!(
+        d.beat(&t, json!([5, 6, 8])).await,
+        Value::Null,
+        "others now"
+    );
+    // More than one limit ends.
+    let many: Vec<i32> = (1000..1120).collect();
+    d.beat(&t, json!(many)).await;
+    let (_, v) = set().await;
+    assert!(
+        target(&v).ends_with("100 session(s) to end, 21 more NOT ended"),
+        "{v}"
+    );
+    assert_eq!(v["notes"], json!(["limit_note_more"]));
+    limit::clear_for_test();
+}
+
+/// Nothing heard from the device: a limit says that sessions may be left while the server has just
+/// started or the device is online, and not of one that is offline.
+#[tokio::test]
+async fn a_limit_on_a_device_not_heard_from() {
+    use crate::templimit as limit;
+    let _e = Env::on();
+    let _l = limit::TEST.lock().await;
+    let t = setup().await;
+    let (c, csrf) = session(&t).await;
+    let d = Host::new(&t, "330000161").await;
+    let notes = || async {
+        let b = json!({"action": "limit_set", "password": PW, "kind": "device", "value": d.id,
+            "reason": "r", "hours": "1", "disconnect": true});
+        let (s, v) = act(&t, Some(&c), Some(&csrf), b).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v["notes"].clone()
+    };
+    let more = json!(["limit_note_more"]);
+    let peer = t.pm.get(d.id).await.unwrap();
+    let now = std::time::Instant::now();
+    peer.write().await.last_reg_time = now - std::time::Duration::from_secs(40);
+    assert_eq!(notes().await, more, "just started");
+    t.qrd.live.started_long_ago();
+    assert_eq!(notes().await, Value::Null, "offline");
+    peer.write().await.last_reg_time = std::time::Instant::now();
+    assert_eq!(notes().await, more, "online");
+    d.beat(&t, Value::Null).await;
+    assert_eq!(notes().await, Value::Null, "it has none");
+    limit::clear_for_test();
+}
+
+/// Doc 66 §2: the load card's numbers, and what cannot be read is null instead of 0.
+#[tokio::test]
+async fn load_for_the_console() {
+    let _e = Env::on();
+    let t = setup().await;
+    let r = get(&t, "/admin/api/load", None).await;
+    assert_eq!(r.0, StatusCode::UNAUTHORIZED);
+    let (c, _) = session(&t).await;
+    let (s, _, b) = get(&t, "/admin/api/load", Some(&c)).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["devices_online"], 0);
+    assert!(v["web_sessions"].is_null(), "the entrance is off: {v}");
+    assert!(v["relays"].is_array());
 }
 
 #[tokio::test]
@@ -918,6 +1554,20 @@ async fn each_write_works() {
     .await);
     let p = t.db.get_peer("123456789").await.unwrap().unwrap();
     assert_eq!(p.user.as_deref(), Some(d.guid.as_slice()));
+    // Doc 63 item 23: reported like a device that joined by itself.
+    let sql = "select count(*) from audit_alarm where typ = 2008 and device_id = '123456789' and info like '%\"by\"%'";
+    let mut n = 0i64;
+    for _ in 0..100 {
+        n = sqlx::query_scalar(sql)
+            .fetch_one(t.db.conn().await.unwrap().deref_mut())
+            .await
+            .unwrap();
+        if n > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(n, 1);
     ok(act(
         &t,
         Some(&c),
@@ -1227,6 +1877,15 @@ async fn overview_recent_connections_and_uptime() {
     assert_eq!(pa[0]["ok"], true);
     assert_eq!(pa[0]["detail"], "off");
     assert_eq!(v["ports"]["plain_api_mode"], "off");
+    // The self-check's three lines, named in both languages.
+    let words: Value = serde_json::from_str(include_str!("admin_web/i18n.json")).unwrap();
+    for item in ["self_db_read", "self_db_write", "self_signal"] {
+        let n = v["checks"].as_array().unwrap().iter();
+        assert_eq!(n.filter(|x| x["item"] == item).count(), 1, "{item}");
+        for l in ["zh", "en"] {
+            assert!(words[l][format!("item_{item}")].is_string());
+        }
+    }
 }
 
 #[tokio::test]
@@ -2936,6 +3595,10 @@ struct MockAcme {
     nonces: u64,
     bad_nonce_once: bool,
     refuse_challenges: bool,
+    /// Orders placed.
+    orders: usize,
+    /// Certificate downloads still to fail.
+    lose_certs: usize,
 }
 
 fn b64u_dec(s: &str) -> Vec<u8> {
@@ -3016,7 +3679,7 @@ impl MockAcme {
         let mut h = vec![("replay-nonce", format!("n{}", self.nonces))];
         let url = format!("{}{path}", self.base);
         let js = |v: Value| v.to_string().into_bytes();
-        if method == "GET" && path == "/dir" {
+        if method == "GET" && matches!(path, "/dir" | "/staging/dir") {
             let b = &self.base;
             return (
                 200,
@@ -3055,6 +3718,7 @@ impl MockAcme {
                 (201, h, js(json!({"status": "valid"})))
             }
             ["order"] => {
+                self.orders += 1;
                 self.names = payload["identifiers"]
                     .as_array()
                     .unwrap()
@@ -3128,6 +3792,10 @@ impl MockAcme {
                     js(json!({"status": st, "certificate": format!("{}/cert", self.base)})),
                 )
             }
+            ["cert"] if self.lose_certs > 0 => {
+                self.lose_certs -= 1;
+                (503, h, Vec::new())
+            }
             ["cert"] => (200, h, self.cert_pem.clone().unwrap().into_bytes()),
             _ => (404, h, Vec::new()),
         }
@@ -3155,6 +3823,8 @@ fn mock_acme(dns: Arc<FakeDns>) -> (String, Arc<std::sync::Mutex<MockAcme>>) {
         nonces: 0,
         bad_nonce_once: true,
         refuse_challenges: false,
+        orders: 0,
+        lose_certs: 0,
     }));
     let m2 = m.clone();
     let app = Router::new().route(
@@ -3322,4 +3992,1019 @@ async fn acme_renewal() {
     crate::certrenew::TEST_PUBLIC_ROOTS.lock().unwrap().clear();
     crate::certrenew::set_public_trust(false);
     std::env::remove_var("QRD_SECRET_KEY");
+}
+
+/// Doc 63 §3.6, §3.12: the browser entrance's certificate, for one host under the API's own
+/// domain, is ordered, published, loaded and renewed on its own; nothing of the API's
+/// certificate moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acme_renewal_of_the_browser_entrance() {
+    use crate::certmgr::Slot;
+    const WEB: &str = "control.example.com";
+    let _e = Env::on();
+    let _r = crate::relays::test_guard().await;
+    let t = setup().await;
+    let dir = t._dir.path();
+    let (tls, web) = (dir.join("tls"), dir.join("tls-web"));
+    let vars = [
+        ("QRD_SECRET_KEY", dir.join("secret.key")),
+        ("QRD_TLS_DIR", tls.clone()),
+        ("QRD_WEB_TLS_DIR", web.clone()),
+        ("QRD_WEB", "Y".into()),
+        ("QRD_WEB_HOST", WEB.into()),
+    ];
+    for (k, v) in &vars {
+        std::env::set_var(k, v);
+    }
+    std::env::remove_var("QRD_TLS_CERT");
+    std::env::remove_var("QRD_TLS_KEY");
+    let live = tls.join("live");
+    std::fs::create_dir_all(&live).unwrap();
+    let api_cert = |name: &str| {
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let c = rcgen::CertificateParams::new(vec![name.to_owned()])
+            .unwrap()
+            .self_signed(&kp)
+            .unwrap();
+        std::fs::write(live.join("fullchain.pem"), c.pem()).unwrap();
+        std::fs::write(live.join("key.pem"), kp.serialize_pem()).unwrap();
+    };
+    let dns = Arc::new(FakeDns::default());
+    let (base, mock) = mock_acme(dns.clone());
+    *crate::certrenew::TEST_PUBLIC_ROOTS.lock().unwrap() =
+        vec![mock.lock().unwrap().ca.der().to_vec()];
+    *crate::acme::TEST_PROVIDER.lock().unwrap() = Some(dns.clone());
+    let ddns_id = crate::ddns::save(
+        &t.db,
+        &crate::ddns::Config::from_json(&json!({
+        "name": "dns", "provider": "cloudflare", "access_id": "", "v4": {}, "v6": {}})),
+    )
+    .await
+    .unwrap();
+    let (c, csrf) = session(&t).await;
+    let a = |b: Value| act(&t, Some(&c), Some(&csrf), b);
+    let set = || {
+        json!({"action": "acme_set", "cert": "web", "enabled": true, "directory": format!("{base}/dir"),
+               "names_text": "", "ddns_id": ddns_id, "dns_wait_secs": 0, "password": PW})
+    };
+
+    // A public certificate shows its names for ever: the entrance's host, and no other.
+    api_cert("rd.example.com");
+    for (names, why) in [
+        ("control.example.com, rd.example.com", "web_host_related"),
+        ("*.example.com, rd.example.com", "web_host_related"),
+        ("control.example.com, www.example.org", "web_host_related"),
+        ("rd.example.com", "web_host_not_covered"),
+        ("*.x.example.com", "web_host_not_covered"),
+        ("*.example.org", "web_host_not_covered"),
+    ] {
+        let mut b = set();
+        b["names_text"] = json!(names);
+        let (s, v) = a(b).await;
+        assert_eq!(
+            (s, v["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some(why)),
+            "{names}"
+        );
+    }
+    // The entrance's host is the API's.
+    api_cert(WEB);
+    let (_, v) = a(set()).await;
+    assert_eq!(v["error"], "web_host_taken", "{v}");
+    let start = || crate::acme::web_may_start(&t.db);
+    assert_eq!(start().await.unwrap_err().0, "web_host_taken");
+    api_cert("rd.example.com");
+    let api_before = std::fs::read(live.join("fullchain.pem")).unwrap();
+    let (s, v) = a(set()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(!crate::certrenew::public_trust(), "only the API's setting");
+    assert!(!crate::acme::config(&t.db).await.enabled);
+    let cfg = crate::acme::config_for(Slot::Web, &t.db).await;
+    assert_eq!(cfg.names, vec![WEB], "unless told otherwise");
+    // A wildcard over it is the admin's choice.
+    let mut b = set();
+    b["names_text"] = json!("*.example.com");
+    assert_eq!(a(b).await.0, StatusCode::OK);
+    assert!(start().await.is_ok());
+    // The host changed since; a wildcard stands for one level only.
+    for host in ["y.x.example.com", "example.com"] {
+        std::env::set_var("QRD_WEB_HOST", host);
+        assert_eq!(start().await.unwrap_err().0, "web_host_not_covered");
+        let r = crate::acme::renew_for(Slot::Web, &t.qrd, "boss").await;
+        assert!(r.unwrap_err().starts_with("web_host_not_covered"));
+    }
+    std::env::set_var("QRD_WEB_HOST", WEB);
+    let mut b = set();
+    b["names_text"] = json!(WEB);
+    assert_eq!(a(b).await.0, StatusCode::OK);
+    assert!(start().await.is_ok());
+    assert_eq!(mock.lock().unwrap().orders, 0);
+    assert!(crate::acme::due_for(Slot::Web, &cfg), "there is none yet");
+
+    // The listener waits for its first certificate with the port closed.
+    let ports = crate::test_ports::take();
+    let port = ports.base;
+    crate::listener::WEB_TLS_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
+    let served = tokio::spawn(crate::listener::run_web(
+        ([127, 0, 0, 1], port).into(),
+        Router::new(),
+        WEB.into(),
+        crate::switches::web_limits(),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+
+    let api_gen = crate::listener::load_of(Slot::Api).gen;
+    let fp = || {
+        let chain = crate::certmgr::load_chain(&web.join("live/fullchain.pem")).unwrap();
+        crate::certmgr::parse(&chain[0]).unwrap().fp
+    };
+    // The first, then one in its place without closing the port. Publishing
+    // asks the listener itself which certificate it now serves.
+    let r = crate::acme::renew_for(Slot::Web, &t.qrd, "boss").await;
+    assert!(r.is_ok(), "{r:?}");
+    let first = fp();
+    let (s, v) = a(json!({"action": "acme_renew_now", "cert": "web", "password": PW})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for _ in 0..100 {
+        if fp() != first && !web.join("pending").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_ne!(fp(), first);
+    assert!(web.join("prev/fullchain.pem").exists());
+    let chain = crate::certmgr::load_chain(&web.join("live/fullchain.pem")).unwrap();
+    let c = crate::certmgr::parse(&chain[0]).unwrap();
+    assert_eq!((c.names, c.subject), (vec![WEB.to_owned()], WEB.into()));
+    // Wait for the renewal to be written down.
+    for _ in 0..100 {
+        let v = crate::acme::view(&t.db).await;
+        if v["running"] == false && v["web"]["state"]["last_ok"].as_i64() > Some(0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    // Nothing of the API's moved, and it was not loaded again.
+    assert_eq!(
+        std::fs::read(live.join("fullchain.pem")).unwrap(),
+        api_before
+    );
+    assert!(!tls.join("prev").exists() && !tls.join("pending").exists());
+    assert_eq!(crate::listener::load_of(Slot::Api).gen, api_gen);
+    let v = crate::acme::view(&t.db).await;
+    assert_eq!(
+        (
+            v["state"]["last_run"].as_i64(),
+            &v["web"]["config"]["names"]
+        ),
+        (Some(0), &json!([WEB])),
+        "{v}"
+    );
+
+    // Not due yet; then with less than a third of its life left it is renewed by itself.
+    let cfg = crate::acme::config_for(Slot::Web, &t.db).await;
+    assert!(!crate::acme::due_for(Slot::Web, &cfg));
+    {
+        use chrono::Datelike;
+        let day = |d: i64| {
+            let t = chrono::Utc::now() + chrono::Duration::days(d);
+            rcgen::date_time_ymd(t.year(), t.month() as u8, t.day() as u8)
+        };
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::new(vec![WEB.to_owned()]).unwrap();
+        (p.not_before, p.not_after) = (day(-60), day(20));
+        let m = mock.lock().unwrap();
+        let old = p.signed_by(&kp, &m.ca, &m.ca_kp).unwrap();
+        std::fs::write(web.join("live/fullchain.pem"), old.pem()).unwrap();
+        std::fs::write(web.join("live/key.pem"), kp.serialize_pem()).unwrap();
+    }
+    let (old, orders) = (fp(), mock.lock().unwrap().orders);
+    assert!(crate::acme::due_for(Slot::Web, &cfg));
+    crate::acme::web_round(&t.qrd).await;
+    assert_ne!(fp(), old);
+    assert_eq!(mock.lock().unwrap().orders, orders + 1);
+    assert!(!crate::acme::due_for(Slot::Web, &cfg));
+    assert_eq!(
+        std::fs::read(live.join("fullchain.pem")).unwrap(),
+        api_before
+    );
+
+    // Off, the console does not know the entrance.
+    std::env::remove_var("QRD_WEB");
+    assert!(crate::acme::view(&t.db).await["web"].is_null());
+    assert_eq!(a(set()).await.0, StatusCode::BAD_REQUEST);
+
+    served.abort();
+    crate::listener::WEB_TLS_PORT.store(0, std::sync::atomic::Ordering::Relaxed);
+    *crate::acme::TEST_PROVIDER.lock().unwrap() = None;
+    crate::certrenew::TEST_PUBLIC_ROOTS.lock().unwrap().clear();
+    for (k, _) in &vars {
+        std::env::remove_var(k);
+    }
+}
+
+/// Backups that stop raise one alarm a day, over restarts too; none where none are set up, and a
+/// first backup has its time.
+#[tokio::test]
+async fn stopped_backups_raise_an_alarm() {
+    let _e = Env::on();
+    let t = setup().await;
+    // The channel is refused before anything is sent (loopback).
+    sqlx::query("update user set notify = '{\"channels\":[{\"kind\":\"webhook\",\"url\":\"http://127.0.0.1:1/x\"}]}'")
+        .execute(t.db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
+    let root = std::env::temp_dir().join(format!("qrd-bw-{}", uuid::Uuid::new_v4()));
+    let dir = root.join("backup");
+    std::fs::create_dir_all(&dir).unwrap();
+    let recipients = root.join("backup-recipients.txt");
+    const HOUR: i64 = 3600;
+    let now = chrono::Utc::now().timestamp();
+    let file = dir.join("qrdesk-backup-1.tar.gz.age");
+    let made = |at: i64| {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(at as u64);
+        let f = std::fs::File::create(&file).unwrap();
+        f.set_modified(at).unwrap();
+    };
+    // One look `h` hours from now; how many alarms there are then.
+    let mut watch = None;
+    macro_rules! after {
+        ($h:expr) => {{
+            let at = now + $h * HOUR;
+            crate::backupwatch::look_at(&t.qrd, &mut watch, &recipients, &dir, at).await;
+            sqlx::query_scalar::<_, i64>("select count(*) from audit_alarm where typ = 2027")
+                .fetch_one(t.db.conn().await.unwrap().deref_mut())
+                .await
+                .unwrap()
+        }};
+    }
+    // Not set up: nothing, however old the file is.
+    made(now - 999 * HOUR);
+    assert_eq!(after!(0), 0);
+    assert!(t.qrd.notified.lock().await.is_empty());
+
+    // Set up, and the backups stopped: told once, and once a day.
+    std::fs::write(&recipients, "age1example\n").unwrap();
+    made(now - 49 * HOUR);
+    assert_eq!(after!(0), 0);
+    assert_eq!(after!(1), 1);
+    let told: Vec<String> = t.qrd.notified.lock().await.keys().cloned().collect();
+    assert_eq!(told, ["server|alarm2027||boss"]);
+    assert_eq!(after!(2), 1);
+    watch = None; // a restart
+    assert_eq!(after!(3), 1, "told already");
+    assert_eq!(after!(24), 1);
+    assert_eq!(after!(25), 2);
+    // The directory cannot be read any more: no fresh start.
+    let away = root.join("away");
+    std::fs::rename(&dir, &away).unwrap();
+    watch = None;
+    assert_eq!(after!(49), 3);
+    let last = "select info from audit_alarm where typ = 2027 order by id desc limit 1";
+    let last = || async {
+        let info: String = sqlx::query_scalar(last)
+            .fetch_one(t.db.conn().await.unwrap().deref_mut())
+            .await
+            .unwrap();
+        serde_json::from_str::<Value>(&info).unwrap()
+    };
+    let v = last().await;
+    assert!(
+        v["unreadable"].is_string() && v["found"] == false && v["hours"] == 98,
+        "{v}"
+    );
+    std::fs::rename(&away, &dir).unwrap();
+
+    // A new backup clears it; the next stop is told at once.
+    made(now + 50 * HOUR);
+    assert_eq!(after!(51), 3);
+    made(now);
+    // A clock that is plainly wrong says nothing.
+    assert_eq!(after!(-now / HOUR), 3);
+    assert_eq!(after!(100 * 366 * 24), 3);
+    assert_eq!(after!(-30), 3, "set back");
+    // One dated in the future is no backup: the newest of the others counts.
+    let odd = dir.join("qrdesk-backup-2.tar.gz.age");
+    let ahead = std::time::UNIX_EPOCH + std::time::Duration::from_secs((now + 9999 * HOUR) as u64);
+    let f = std::fs::File::create(&odd).unwrap();
+    f.set_modified(ahead).unwrap();
+    let (name, _, _) = crate::admin::latest_backup(&dir).unwrap();
+    assert_eq!(name, "qrdesk-backup-1.tar.gz.age");
+    // Switched off, and with another age.
+    std::env::set_var("QRD_BACKUP_MAX_AGE_HOURS", "0");
+    assert_eq!(after!(52), 3);
+    std::env::set_var("QRD_BACKUP_MAX_AGE_HOURS", "53");
+    assert_eq!(after!(52), 3);
+    std::env::remove_var("QRD_BACKUP_MAX_AGE_HOURS");
+    assert_eq!(after!(52), 4);
+    let v = last().await;
+    assert!(
+        v["unreadable"].is_null() && v["found"] == true && v["hours"] == 52,
+        "{v}"
+    );
+
+    // Set up anew without any backup: 50 hours for the first one, restarts or not.
+    std::fs::remove_file(&recipients).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(after!(100), 4);
+    std::fs::write(&recipients, "age1example\n").unwrap();
+    assert_eq!(after!(101), 4);
+    watch = None;
+    assert_eq!(after!(150), 4);
+    assert_eq!(after!(151), 5);
+
+    // What is kept is no setting: neither shown as one nor put back after failed starts.
+    let kept: i64 = sqlx::query_scalar("select count(*) from qrd_config where key = ?")
+        .bind(crate::backupwatch::ROW)
+        .fetch_one(t.db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
+    assert_eq!(kept, 1);
+    sqlx::query("insert into qrd_config(key, value, by_user) values('QRD_HEARTBEAT', 'N', 'boss')")
+        .execute(t.db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
+    let back = crate::svcconfig::changed_since(&t.db, 0).await.unwrap();
+    assert_eq!(back, [("QRD_HEARTBEAT".to_owned(), None)]);
+    let shown = crate::svcconfig::view(&t.db).await.to_string();
+    assert!(shown.contains("QRD_HEARTBEAT") && !shown.contains("backup_watch"));
+
+    // The console's check and its list of things to do go by the same age.
+    std::env::set_var("QRD_BACKUP_DIR", &dir);
+    let (c, _) = session(&t).await;
+    for (hours, ok) in [(49, true), (51, false)] {
+        made(now - hours * HOUR);
+        let (_, _, b) = get(&t, "/admin/api/health", Some(&c)).await;
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        let l = v["checks"].as_array().unwrap();
+        let check = l.iter().find(|x| x["item"] == "backup").unwrap();
+        assert_eq!(check["ok"], ok, "{hours}: {check}");
+        let (_, _, b) = get(&t, "/admin/api/overview", Some(&c)).await;
+        let listed = String::from_utf8(b.to_vec())
+            .unwrap()
+            .contains("backup_old");
+        assert_eq!(listed, !ok, "{hours}");
+    }
+    std::env::remove_var("QRD_BACKUP_DIR");
+    std::fs::remove_file(&file).unwrap();
+
+    // Nothing can be recorded: told all the same, and not every hour.
+    t.qrd.notified.lock().await.clear();
+    for sql in [
+        "alter table audit_alarm rename to gone",
+        "alter table qrd_config rename to gone_too",
+    ] {
+        sqlx::query(sql)
+            .execute(t.db.conn().await.unwrap().deref_mut())
+            .await
+            .unwrap();
+    }
+    for (h, pushed) in [(175, 1), (176, 0)] {
+        let at = now + h * HOUR;
+        crate::backupwatch::look_at(&t.qrd, &mut watch, &recipients, &dir, at).await;
+        assert_eq!(t.qrd.notified.lock().await.len(), pushed, "{h}");
+        t.qrd.notified.lock().await.clear();
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Doc 63 item 26: low disk space is a yellow check and one alarm a day; the
+/// browser entrance is in the self-check only while it is served.
+#[tokio::test]
+async fn self_check_of_disk_and_browser_entrance() {
+    use crate::diskspace::{Space, TEST_SPACE};
+    let _e = Env::on();
+    let t = setup().await;
+    let (c, _) = session(&t).await;
+    let health = || async {
+        let (_, _, b) = get(&t, "/admin/api/health", Some(&c)).await;
+        serde_json::from_slice::<Value>(&b).unwrap()
+    };
+    let item = |v: &Value, name: &str| {
+        let l = v["checks"].as_array().unwrap();
+        l.iter()
+            .find(|x| x["item"] == name)
+            .map(|x| x["ok"] == true)
+    };
+    let gib = 1u64 << 30;
+    let say = |free: u64| {
+        *TEST_SPACE.lock().unwrap() = Some(Space {
+            free: free * gib,
+            total: 100 * gib,
+        })
+    };
+    let alarms = || async {
+        sqlx::query_scalar::<_, i64>("select count(*) from audit_alarm where typ = 2026")
+            .fetch_one(t.db.conn().await.unwrap().deref_mut())
+            .await
+            .unwrap()
+    };
+    let mut last = None;
+    say(50);
+    let v = health().await;
+    assert_eq!(item(&v, "disk"), Some(true), "{v}");
+    assert_eq!(item(&v, "web_sessions"), None);
+    assert!(v["web"].is_null());
+    crate::diskspace::look(&t.qrd, &mut last).await;
+    assert_eq!(alarms().await, 0);
+    say(5);
+    assert_eq!(item(&health().await, "disk"), Some(false));
+    for _ in 0..3 {
+        crate::diskspace::look(&t.qrd, &mut last).await;
+    }
+    assert_eq!(alarms().await, 1);
+    // Just above the limit and back: the same shortage still.
+    for free in [11, 5] {
+        say(free);
+        crate::diskspace::look(&t.qrd, &mut last).await;
+    }
+    assert_eq!(alarms().await, 1);
+    // Room again, then low again: that is news.
+    say(50);
+    crate::diskspace::look(&t.qrd, &mut last).await;
+    say(5);
+    crate::diskspace::look(&t.qrd, &mut last).await;
+    assert_eq!(alarms().await, 2);
+    // Nothing can be written any more: the admin is told all the same, once. The channel is
+    // refused before anything is sent (loopback).
+    for sql in [
+        "update user set notify = '{\"channels\":[{\"kind\":\"webhook\",\"url\":\"http://127.0.0.1:1/x\"}]}'",
+        "alter table audit_alarm rename to gone",
+    ] {
+        sqlx::query(sql)
+            .execute(t.db.conn().await.unwrap().deref_mut())
+            .await
+            .unwrap();
+    }
+    let mut last = None;
+    crate::diskspace::look(&t.qrd, &mut last).await;
+    assert!(last.is_some());
+    let told: Vec<String> = t.qrd.notified.lock().await.keys().cloned().collect();
+    assert_eq!(told, ["server|alarm2026||boss"]);
+    sqlx::query("alter table gone rename to audit_alarm")
+        .execute(t.db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
+    *TEST_SPACE.lock().unwrap() = None;
+
+    let hub = crate::web::relay::Hub::new(
+        crate::rendezvous_server::WebMatch::for_test(t.db.clone()),
+        crate::switches::web_limits(),
+    );
+    crate::web::relay::set_hub(Some(hub));
+    let v = health().await;
+    crate::web::relay::set_hub(None);
+    assert_eq!(item(&v, "web_sessions"), Some(true), "{v}");
+    assert_eq!(item(&v, "web_files"), Some(true), "{v}");
+    assert_eq!(v["web"]["files_max"], 0, "off unless asked for");
+    assert_eq!(
+        (
+            v["web"]["sessions"].as_i64(),
+            v["web"]["conns_max"].as_i64()
+        ),
+        (Some(0), Some(256))
+    );
+}
+
+/// Puts a self-signed pair for `name` where the API's certificate is looked for.
+fn put_api_cert(live: &std::path::Path, name: &str) {
+    let kp = rcgen::KeyPair::generate().unwrap();
+    let c = rcgen::CertificateParams::new(vec![name.to_owned()])
+        .unwrap()
+        .self_signed(&kp)
+        .unwrap();
+    std::fs::create_dir_all(live).unwrap();
+    std::fs::write(live.join("fullchain.pem"), c.pem()).unwrap();
+    std::fs::write(live.join("key.pem"), kp.serialize_pem()).unwrap();
+}
+
+/// A public CA grants few orders, and publishes every one for ever:
+/// none is placed that cannot end in service, and none is repeated for a certificate that is
+/// there already.
+#[tokio::test]
+async fn the_entrance_orders_no_certificate_in_vain() {
+    use crate::certmgr::Slot;
+    use crate::listener::{web_open, web_problem, WEB_TLS_PORT};
+    use std::sync::atomic::Ordering;
+    const WEB: &str = "control.example.com";
+    let _e = Env::on();
+    let _r = crate::relays::test_guard().await;
+    let t = setup().await;
+    let dir = t._dir.path();
+    let (tls, web) = (dir.join("tls"), dir.join("tls-web"));
+    let vars = [
+        ("QRD_SECRET_KEY", dir.join("secret.key")),
+        ("QRD_TLS_DIR", tls.clone()),
+        ("QRD_WEB_TLS_DIR", web.clone()),
+        ("QRD_WEB", "Y".into()),
+        ("QRD_WEB_HOST", WEB.into()),
+    ];
+    for (k, v) in &vars {
+        std::env::set_var(k, v);
+    }
+    std::env::remove_var("QRD_TLS_CERT");
+    std::env::remove_var("QRD_TLS_KEY");
+    let live = tls.join("live");
+    put_api_cert(&live, "rd.example.net");
+    let dns = Arc::new(FakeDns::default());
+    let (base, mock) = mock_acme(dns.clone());
+    *crate::acme::TEST_PROVIDER.lock().unwrap() = Some(dns.clone());
+    let trust = |on: bool| {
+        let ca = mock.lock().unwrap().ca.der().to_vec();
+        *crate::certrenew::TEST_PUBLIC_ROOTS.lock().unwrap() =
+            if on { vec![ca] } else { Vec::new() };
+    };
+    let orders = || mock.lock().unwrap().orders;
+    let ddns_id = crate::ddns::save(
+        &t.db,
+        &crate::ddns::Config::from_json(&json!({
+        "name": "dns", "provider": "cloudflare", "access_id": "", "v4": {}, "v6": {}})),
+    )
+    .await
+    .unwrap();
+    let cfg = |directory: String| crate::acme::Config {
+        enabled: true,
+        directory,
+        ddns_id,
+        names: vec!["*.example.com".into()],
+        email: String::new(),
+        confirmed: true,
+        dns_wait_secs: 0,
+    };
+    let set = |c: crate::acme::Config| {
+        let db = t.db.clone();
+        async move { crate::acme::save_for(Slot::Web, &db, &c, "boss").await }
+    };
+    let renew = || crate::acme::renew_for(Slot::Web, &t.qrd, "boss");
+    let state = || async { crate::acme::view(&t.db).await["web"].clone() };
+    let starts = |r: Result<String, String>, code: &str| {
+        let e = r.expect_err(code);
+        assert!(e.starts_with(code), "{e}");
+    };
+    set(cfg(format!("{base}/dir"))).await.unwrap();
+
+    // Refused at the start, or the port taken: nothing is ordered.
+    crate::listener::set_web_problem(None);
+    starts(renew().await, "web_not_started");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap();
+    WEB_TLS_PORT.store(addr.port(), Ordering::Relaxed);
+    *crate::listener::API_BIND_IP.write().unwrap() = Some(addr.ip());
+    starts(renew().await, "web_port_busy");
+    drop(taken);
+
+    // An API certificate that cannot be read: neither saved nor ordered. Nor is a second name
+    // that a relay or a backup ID server is reached by.
+    std::fs::write(live.join("fullchain.pem"), "not a certificate").unwrap();
+    starts(renew().await, "web_api_cert_unreadable");
+    let e = set(cfg(format!("{base}/dir"))).await.unwrap_err();
+    assert_eq!(e.0, "web_api_cert_unreadable");
+    put_api_cert(&live, "rd.example.net");
+    let more = |host: &'static str| {
+        let mut c = cfg(format!("{base}/dir"));
+        c.names.push(host.into());
+        let saved = set(c);
+        async move {
+            let (code, what) = saved.await.unwrap_err();
+            assert_eq!(code, "web_host_related");
+            assert_eq!(what, format!("{host} ~ {host}"));
+        }
+    };
+    let relay = crate::relays::add(&t.db, "r", "relay.example.com:41117")
+        .await
+        .unwrap();
+    more("relay.example.com").await;
+    crate::relays::remove(&t.db, relay).await.unwrap();
+    crate::relays::set_cli(vec!["cli.example.com".into()]);
+    more("cli.example.com").await;
+    crate::relays::set_cli(Vec::new());
+    let ids = crate::cluster::idsrv::add(&t.db, "b", "203.0.113.9:41116", "https://b.example.com")
+        .await
+        .unwrap();
+    more("b.example.com").await;
+    crate::cluster::idsrv::remove(&t.db, ids).await.unwrap();
+    // The entrance's own host must not be one of them.
+    crate::relays::set_cli(vec!["cli.example.com".into(), WEB.into()]);
+    starts(renew().await, "web_host_taken control.example.com");
+    crate::relays::set_cli(vec!["cli.example.com".into()]);
+
+    // The directory became the API's after the start.
+    let api_before = std::fs::read(live.join("fullchain.pem")).unwrap();
+    std::os::unix::fs::symlink(&tls, &web).unwrap();
+    starts(renew().await, "web_dir_conflict");
+    std::fs::remove_file(&web).unwrap();
+    std::env::set_var("QRD_WEB_TLS_DIR", tls.join("live"));
+    assert!(crate::certmgr::web_dir_conflict().is_some());
+    std::env::set_var("QRD_WEB_TLS_DIR", dir);
+    assert!(crate::certmgr::web_dir_conflict().is_some());
+    std::env::set_var("QRD_WEB_TLS_DIR", &web);
+    assert_eq!(crate::certmgr::web_dir_conflict(), None);
+    assert_eq!(orders(), 0);
+    assert!(state().await["state"]["fails"].as_i64() > Some(0), "shown");
+
+    // The other certificate is being renewed: a few minutes later, not a day.
+    let mut c = cfg(format!("{base}/dir"));
+    set(c.clone()).await.unwrap();
+    c.names = vec!["new.example.net".into()];
+    crate::acme::save(&t.db, &c, "boss").await.unwrap();
+    {
+        let _busy = crate::acme::RUNNING.lock().await;
+        assert_eq!(crate::acme::api_round(&t.qrd).await.as_secs(), 300);
+        assert_eq!(crate::acme::web_round(&t.qrd).await.as_secs(), 300);
+    }
+    c.enabled = false;
+    crate::acme::save(&t.db, &c, "boss").await.unwrap();
+    crate::certrenew::set_public_trust(false);
+
+    // The test environment: once through, no certificate, no failure.
+    set(cfg(format!("{base}/staging/dir"))).await.unwrap();
+    crate::acme::web_round(&t.qrd).await;
+    let v = state().await;
+    assert_eq!(v["state"]["fails"], 0, "{v}");
+    assert_eq!(v["state"]["last_error"], "");
+    assert!(v["state"]["test_ok"].as_i64() > Some(0) && v["state"]["last_ok"] == 0);
+    assert!(!web.join("live").exists() && !web.join("pending").exists());
+    crate::acme::web_round(&t.qrd).await;
+    assert_eq!(orders(), 1, "once is enough");
+
+    // An order that fails is repeated later and later.
+    set(cfg(format!("{base}/dir"))).await.unwrap();
+    mock.lock().unwrap().refuse_challenges = true;
+    let half_day = 12 * 3600;
+    assert_eq!(crate::acme::web_round(&t.qrd).await.as_secs(), half_day);
+    assert!(crate::acme::web_round(&t.qrd).await.as_secs() <= half_day);
+    assert_eq!(orders(), 2, "not before its time");
+    mock.lock().unwrap().refuse_challenges = false;
+
+    // Issued, but it does not pass the check; the download itself needs a second try. Neither
+    // the next look nor a run by hand orders another.
+    set(cfg(format!("{base}/dir"))).await.unwrap();
+    mock.lock().unwrap().lose_certs = 2;
+    starts(renew().await, "check: ca");
+    assert_eq!(orders(), 3);
+    assert_eq!(state().await["issued_waiting"], true);
+    assert!(crate::acme::web_round(&t.qrd).await.as_secs() <= 3 * 3600);
+    starts(renew().await, "check: ca");
+    // Given up on the console: with the CSRF token only, not during a run, and only this one.
+    let (c, csrf) = session(&t).await;
+    let give_up = || json!({"action": "cert_csr_discard", "cert": "web", "password": PW});
+    let kept = web.join("pending");
+    let (s, _) = act(&t, Some(&c), None, give_up()).await;
+    assert!(s == StatusCode::FORBIDDEN && kept.exists());
+    let no_password = json!({"action": "cert_csr_discard", "cert": "web"});
+    let (s, v) = act(&t, Some(&c), Some(&csrf), no_password).await;
+    assert!(s == StatusCode::UNAUTHORIZED && v["error"] == "elevate" && kept.exists());
+    {
+        let _busy = crate::acme::RUNNING.lock().await;
+        let (s, v) = act(&t, Some(&c), Some(&csrf), give_up()).await;
+        assert_eq!(
+            (s, v["error"].as_str()),
+            (StatusCode::CONFLICT, Some("acme_busy"))
+        );
+        assert!(kept.exists());
+    }
+    crate::certrenew::csr_create(&["rd.example.net".to_owned()]).unwrap();
+    let (s, v) = act(&t, Some(&c), Some(&csrf), give_up()).await;
+    assert!(s == StatusCode::OK && !kept.exists(), "{v}");
+    assert!(tls.join("pending").exists(), "the API's request stays");
+    let (s, _) = act(&t, Some(&c), Some(&csrf), give_up()).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // Were it the API's directory, the API's request would go.
+    std::env::set_var("QRD_WEB_TLS_DIR", &tls);
+    let (_, v) = act(&t, Some(&c), Some(&csrf), give_up()).await;
+    assert!(v["error"] == "web_dir_conflict" && tls.join("pending").exists());
+    std::env::set_var("QRD_WEB_TLS_DIR", &web);
+    assert!(crate::certrenew::discard_pending());
+    assert_eq!(state().await["issued_waiting"], false);
+    crate::acme::web_round(&t.qrd).await;
+    assert_eq!(orders(), 3, "another only when its time has come");
+    // By hand it may be ordered at once.
+    starts(renew().await, "check: ca");
+    assert_eq!(orders(), 4);
+    // It passes, but the listener does not take it: still the same one.
+    trust(true);
+    let run = |host: &str| {
+        tokio::spawn(crate::listener::run_web(
+            addr,
+            Router::new(),
+            host.into(),
+            crate::switches::web_limits(),
+        ))
+    };
+    let served = run("other.example.com");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    starts(renew().await, "publish_failed");
+    served.abort();
+    let _ = served.await;
+    assert_eq!(state().await["issued_waiting"], true);
+    assert!(!web.join("live").exists());
+    let served = run(WEB);
+    let r = renew().await;
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(orders(), 4, "the one that was there");
+    let v = state().await;
+    assert_eq!(
+        (&v["issued_waiting"], &v["state"]["fails"]),
+        (&json!(false), &json!(0))
+    );
+    assert_eq!(
+        std::fs::read(live.join("fullchain.pem")).unwrap(),
+        api_before
+    );
+
+    // The port in use when the listener starts: the console does not show it as open, and it
+    // opens once the port is free.
+    let ports = |v: Value| (v["ports"]["web"].clone(), v["checks"].clone());
+    let (c, _) = session(&t).await;
+    let health = || async {
+        let (_, _, b) = get(&t, "/admin/api/health", Some(&c)).await;
+        ports(serde_json::from_slice(&b).unwrap())
+    };
+    let entrance = |checks: &Value| {
+        let l = checks.as_array().unwrap();
+        l.iter().find(|x| x["item"] == "web_entrance").unwrap()["ok"] == true
+    };
+    let (port, checks) = health().await;
+    assert!(port == addr.port() && entrance(&checks), "{checks}");
+    served.abort();
+    let _ = served.await;
+    assert!(!web_open());
+    let taken = std::net::TcpListener::bind(addr).unwrap();
+    let served = run(WEB);
+    let wait = |open: bool| async move {
+        for _ in 0..100 {
+            if web_open() == open && web_problem().is_none() == open {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("open: {open} expected, {:?}", web_problem());
+    };
+    wait(false).await;
+    let (port, checks) = health().await;
+    assert!(port == 0 && !entrance(&checks), "{checks}");
+    assert!(checks.to_string().contains("web_port_busy"));
+    drop(taken);
+    wait(true).await;
+
+    // Not hiding the names in /api/qrd/caps is no fault.
+    let caps = checks.as_array().unwrap();
+    let caps = caps.iter().find(|x| x["item"] == "web_caps").unwrap();
+    assert_eq!(
+        (&caps["ok"], &caps["detail"]),
+        (&json!(true), &json!("QRD_CAPS_PRIVATE=N"))
+    );
+    crate::relays::set_cli(Vec::new());
+
+    served.abort();
+    let _ = served.await;
+    WEB_TLS_PORT.store(0, Ordering::Relaxed);
+    *crate::listener::API_BIND_IP.write().unwrap() = None;
+    *crate::acme::TEST_PROVIDER.lock().unwrap() = None;
+    crate::certrenew::TEST_PUBLIC_ROOTS.lock().unwrap().clear();
+    for (k, _) in &vars {
+        std::env::remove_var(k);
+    }
+}
+
+// ------------------------------------------------------------------ new device keys (doc 72 §6)
+
+#[tokio::test]
+async fn new_device_keys_on_the_console() {
+    let _e = Env::on();
+    let t = setup().await;
+    let (c, csrf) = session(&t).await;
+    let a = |b: Value| act(&t, Some(&c), Some(&csrf), b);
+    let view = || async {
+        let (s, _, b) = get(&t, "/admin/api/rekey", Some(&c)).await;
+        assert_eq!(s, StatusCode::OK);
+        serde_json::from_slice::<Value>(&b).unwrap()
+    };
+    assert_eq!(
+        get(&t, "/admin/api/rekey", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let id = "310000711";
+    t.db.insert_peer(id, b"uuid-secret", &[1; 32], r#"{"hostname":"desk"}"#)
+        .await
+        .unwrap();
+    exec(&t.db, "insert into qrd_update_status(device_id, platform, build, version, seen_at) values('310000711', 'windows-x86_64', 80, '1.0.0', datetime('now', '-2 hours'))").await;
+    let v = view().await;
+    assert_eq!(
+        (&v["mode"], &v["blocked"]),
+        (&json!("record"), &json!("none_proven"))
+    );
+    assert_eq!(v["old_clients"][0]["id"], id);
+
+    let proofs = &t.pm.proofs;
+    proofs.set_change(true);
+    proofs.registered(id, &[1; 32], true);
+    let ask = |pk: u8| {
+        proofs.rekey.ask(crate::rekey::Ask {
+            id: id.to_owned(),
+            pk: [pk; 32],
+            uuid: b"uuid-hidden".to_vec().into(),
+            ip: "192.0.2.120".to_owned(),
+            name: "<b>new</b>".to_owned(),
+            platform: "Windows".to_owned(),
+            at: crate::qrd::now_secs(),
+            n: 1,
+            vouched: false,
+        });
+    };
+    ask(2);
+    ask(3);
+    proofs.rekey.flush(&t.db).await.unwrap();
+    let v = view().await;
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{v}");
+    let x = items
+        .iter()
+        .find(|x| x["new_key"].as_str().unwrap().starts_with("02"))
+        .unwrap();
+    assert_eq!(x["ip"], "192.0.2.120");
+    assert_eq!(x["online"], false);
+    assert!(x["seen_secs"].as_i64().unwrap() >= 7200);
+    // As the device shows its own key.
+    assert_eq!(x["new_key"], vec!["0202"; 16].join(" "));
+    assert_eq!(x["old_key"], vec!["0101"; 16].join(" "));
+    assert!(!v.to_string().contains("uuid"), "never the uuid: {v}");
+
+    let release = |pk: [u8; 32], pw: &str| json!({"action": "rekey_release", "id": id, "pk": base64::encode(pk), "password": pw});
+    // L2: asks for the password; then exactly that request.
+    assert_ne!(a(release([2; 32], "")).await.0, StatusCode::OK);
+    let (s, v) = a(release([9; 32], PW)).await;
+    assert_eq!(
+        (s, &v["error"]),
+        (StatusCode::NOT_FOUND, &json!("no_rekey"))
+    );
+    let (s, _) =
+        a(json!({"action": "rekey_drop", "id": id, "pk": base64::encode([3u8; 32])})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(view().await["items"].as_array().unwrap().len(), 1);
+    // Not on the backup server.
+    crate::cluster::set_test_role(Some(crate::cluster::Role::Backup));
+    let mut answers = Vec::new();
+    for act in [
+        "rekey_release",
+        "rekey_drop",
+        "device_rekey_once",
+        "device_rekey_all",
+    ] {
+        answers.push(
+            a(json!({"action": act, "id": id, "pk": base64::encode([2u8; 32]), "password": PW}))
+                .await,
+        );
+    }
+    crate::cluster::set_test_role(None);
+    for (s, v) in answers {
+        assert_eq!(
+            (s, &v["error"]),
+            (StatusCode::CONFLICT, &json!("backup_readonly"))
+        );
+    }
+    assert_eq!(a(release([2; 32], "")).await.0, StatusCode::OK);
+    assert_eq!(t.db.get_peer(id).await.unwrap().unwrap().pk, [2; 32]);
+    assert!(view().await["items"].as_array().unwrap().is_empty());
+
+    // One key waits: allowed by its fingerprint only. With several it has to be a release.
+    ask(4);
+    let once_for = |pk: Option<[u8; 32]>| json!({"action": "device_rekey_once", "id": id, "pk": pk.map(base64::encode)});
+    for pk in [None, Some([5; 32])] {
+        let (s, v) = a(once_for(pk)).await;
+        assert_eq!(
+            (s, &v["error"]),
+            (StatusCode::CONFLICT, &json!("rekey_waits"))
+        );
+        assert!(!proofs.may_once(id));
+    }
+    assert_eq!(a(once_for(Some([4; 32]))).await.0, StatusCode::OK);
+    assert!(proofs.may_once_with(id, &[4; 32]) && !proofs.may_once_with(id, &[5; 32]));
+    ask(5);
+    let (s, v) = a(once_for(Some([4; 32]))).await;
+    assert_eq!(
+        (s, &v["error"]),
+        (StatusCode::CONFLICT, &json!("several_rekeys"))
+    );
+    assert_eq!(view().await["items"][0]["vouched"], false);
+    for pk in [4u8, 5] {
+        let b = json!({"action": "rekey_drop", "id": id, "pk": base64::encode([pk; 32])});
+        assert_eq!(a(b).await.0, StatusCode::OK);
+        // Deleting the request that was allowed takes the permission back.
+        assert!(!proofs.may_once_with(id, &[4; 32]));
+    }
+
+    // Once more, for one and for all.
+    let once = |id: &str| json!({"action": "device_rekey_once", "id": id});
+    assert_eq!(a(once("310000999")).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a(once(id)).await.0, StatusCode::OK);
+    assert!(proofs.may_once(id));
+    proofs.registered(id, &[2; 32], true);
+    let all =
+        |confirm: &str| json!({"action": "device_rekey_all", "confirm": confirm, "password": PW});
+    assert_ne!(a(all("yes")).await.0, StatusCode::OK);
+    assert!(proofs.is_proven(id, &[2; 32]));
+    assert_eq!(a(all("allow-all")).await.0, StatusCode::OK);
+    assert!(!proofs.is_proven(id, &[2; 32]));
+    let (_, _, b) = get(&t, "/admin/api/oplog", Some(&c)).await;
+    let log = String::from_utf8(b).unwrap();
+    for act in [
+        "rekey_release",
+        "rekey_drop",
+        "device_rekey_once",
+        "device_rekey_all",
+    ] {
+        assert!(log.contains(act), "{act}");
+    }
+}
+
+/// Doc 72 §6.2: the server itself refuses to switch when the conditions are not met.
+#[tokio::test]
+async fn reg_proof_is_switched_only_when_it_may_be() {
+    let _e = Env::on();
+    std::env::remove_var("QRD_REG_PROOF");
+    let t = setup().await;
+    let (c, csrf) = session(&t).await;
+    let set = |v: Value| {
+        act(
+            &t,
+            Some(&c),
+            Some(&csrf),
+            json!({"action": "config_set", "changes": {"QRD_REG_PROOF": v}, "password": PW}),
+        )
+    };
+    let (s, v) = set(json!("change")).await;
+    assert_eq!(
+        (s, &v["error"]),
+        (StatusCode::BAD_REQUEST, &json!("none_proven"))
+    );
+    assert_eq!(set(json!("on")).await.1["error"], "bad_value");
+    assert_eq!(set(json!("record")).await.0, StatusCode::OK);
+    t.db.insert_peer("310000712", b"u", &[1; 32], "{}")
+        .await
+        .unwrap();
+    // A proof of a key that is not the device's any more does not count.
+    exec(&t.db, "insert into qrd_device_proof(device_id, pk, proven_at, last_at) values('310000712', x'02', 1, 1)").await;
+    assert_eq!(set(json!("change")).await.1["error"], "none_proven");
+    exec(
+        &t.db,
+        "update qrd_device_proof set pk = (select pk from peer)",
+    )
+    .await;
+    let (s, v) = set(json!("Change")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, _, b) = get(&t, "/admin/api/config", Some(&c)).await;
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    let x = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "QRD_REG_PROOF")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&x["type"], &x["choices"]),
+        (&json!("choice"), &json!(["record", "change"]))
+    );
+    // Only from the next start on.
+    assert_eq!(
+        (&x["saved"], &x["current"]),
+        (&json!("change"), &json!("record"))
+    );
+    // Every reason has words in both languages.
+    let w: Value = serde_json::from_str(include_str!("admin_web/i18n.json")).unwrap();
+    for k in [
+        "none_proven",
+        "peer_unknown",
+        "peer_too_old",
+        "peer_mode_differs",
+        "db",
+        "no_rekey",
+        "bad_value",
+    ] {
+        for l in ["zh", "en"] {
+            assert!(w[l][format!("err_{k}")].is_string(), "{l} err_{k}");
+        }
+    }
+}
+
+#[test]
+fn reg_proof_modes() {
+    use crate::switches::{reg_proof, RegProofMode::*};
+    let _e = Env::on();
+    for (v, want) in [
+        ("change", Change),
+        (" CHANGE ", Change),
+        ("record", Record),
+        ("", Record),
+        ("y", Record),
+        ("off", Record),
+    ] {
+        std::env::set_var("QRD_REG_PROOF", v);
+        assert_eq!(reg_proof(), want, "{v}");
+    }
+    std::env::remove_var("QRD_REG_PROOF");
+    assert_eq!(reg_proof(), Record);
 }

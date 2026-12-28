@@ -1,6 +1,6 @@
 //! Hand out new QRDesk builds.
 //!
-//! Since legacy server 1.7.0 (before 1.0); current as of 1.0 b71.
+//! Since legacy server 1.7.0 (before 1.0); current as of 1.0 b77.
 //!
 //! As far as trust goes the server is only a **store** (it also tells devices
 //! when to update: `push`, `check`, `report`): every release carries a manifest signed with an

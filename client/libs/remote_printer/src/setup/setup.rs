@@ -1,7 +1,7 @@
 use super::{
     driver::{get_installed_driver_version, install_driver, uninstall_driver},
     port::{check_add_local_port, check_delete_local_port},
-    printer::{add_printer, delete_printer},
+    printer::{add_printer, delete_printer, is_printer_added},
 };
 use hbb_common::{allow_err, bail, lazy_static, log, ResultType};
 use std::{path::PathBuf, sync::Mutex};
@@ -75,6 +75,34 @@ pub fn install_update_printer(app_name: &str) -> ResultType<()> {
 
     add_printer(&rd_printer_name, &rd_printer_driver_name, &rd_printer_port)?;
 
+    Ok(())
+}
+
+/// Installs the driver that comes with the application over the one there is, and adds the printer
+/// only when it is missing. Nothing is removed first, so whatever fails, or takes too long, the
+/// printer that was there stays.
+///
+/// 用随程序带来的驱动覆盖现有驱动，打印机不存在时才添加。不先卸载任何东西，因此无论失败还是超
+/// 时，原有的打印机都还在。
+pub fn update_printer_driver(app_name: &str) -> ResultType<()> {
+    let printer_name = crate::get_printer_name(app_name);
+    let driver_name = crate::get_driver_name();
+    let port = crate::get_port_name(app_name);
+    let rd_printer_name = PCWSTR::from_raw(printer_name.as_ptr());
+    let rd_printer_driver_name = PCWSTR::from_raw(driver_name.as_ptr());
+    let rd_printer_port = PCWSTR::from_raw(port.as_ptr());
+
+    let inf_file: Vec<u16> = get_driver_inf_abs_path()?
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(Some(0).into_iter())
+        .collect();
+    let _lock = SETUP_MTX.lock().unwrap();
+    install_driver(&rd_printer_driver_name, inf_file.as_ptr())?;
+    if !is_printer_added(&rd_printer_name)? {
+        check_add_local_port(&rd_printer_port)?;
+        add_printer(&rd_printer_name, &rd_printer_driver_name, &rd_printer_port)?;
+    }
     Ok(())
 }
 

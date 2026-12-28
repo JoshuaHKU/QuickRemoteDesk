@@ -17,6 +17,9 @@ vcpkg_from_github(
     0040-ffmpeg-add-av_stream_get_first_dts-for-chromium.patch # Do not remove this patch. It is required by chromium
     0041-add-const-for-opengl-definition.patch
     0043-fix-miss-head.patch
+    # K8 doc 89h: HEVC WPP slice-thread progress deadlock on software decoding.
+    # Report and await of entries[field] must use the same progress lock.
+    0044-fix-hevc-slice-thread-progress-deadlock.patch
     patch/0001-avcodec-amfenc-add-query_timeout-option-for-h264-hev.patch
     patch/0002-libavcodec-amfenc-reconfig-when-bitrate-change.patch
     patch/0004-videotoolbox-changing-bitrate.patch

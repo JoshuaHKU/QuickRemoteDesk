@@ -452,6 +452,8 @@ void wire_session_input_os_password(int64_t port_,
                                     struct wire_uint_8_list *session_id,
                                     struct wire_uint_8_list *value);
 
+void wire_session_qrd_os_password_anyway(int64_t port_, struct wire_uint_8_list *session_id);
+
 void wire_session_read_remote_dir(int64_t port_,
                                   struct wire_uint_8_list *session_id,
                                   struct wire_uint_8_list *path,
@@ -1317,6 +1319,7 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) wire_session_peer_option);
     dummy_var ^= ((int64_t) (void*) wire_session_get_peer_option);
     dummy_var ^= ((int64_t) (void*) wire_session_input_os_password);
+    dummy_var ^= ((int64_t) (void*) wire_session_qrd_os_password_anyway);
     dummy_var ^= ((int64_t) (void*) wire_session_read_remote_dir);
     dummy_var ^= ((int64_t) (void*) wire_session_send_files);
     dummy_var ^= ((int64_t) (void*) wire_session_set_confirm_override_file);

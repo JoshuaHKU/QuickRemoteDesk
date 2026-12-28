@@ -21,7 +21,7 @@
 //! 启用前核对证书链、密钥、域名、日期和用途；启用后服务器连自己一次，确认
 //! 实际提供的证书，任何一步失败都换回旧证书。
 
-use crate::certmgr::{self, CertInfo};
+use crate::certmgr::{self, CertInfo, Slot};
 use crate::listener;
 use hbb_common::{log, tokio};
 use serde_json::{json, Value};
@@ -50,7 +50,11 @@ const CSR: &str = "server.csr";
 const META: &str = "names.json";
 
 fn sub(name: &str) -> PathBuf {
-    certmgr::managed_dir().join(name)
+    sub_of(Slot::Api, name)
+}
+
+fn sub_of(slot: Slot, name: &str) -> PathBuf {
+    slot.dir().join(name)
 }
 
 fn mkdir_private(p: &Path) -> std::io::Result<()> {
@@ -118,6 +122,13 @@ pub fn valid_name(n: &str) -> bool {
 /// Makes a new key and CSR for `names` under `pending/` (replacing any
 /// earlier one); returns the CSR's PEM text.
 pub fn csr_create(names: &[String]) -> Result<String, String> {
+    csr_create_for(Slot::Api, names)
+}
+
+/// [`csr_create`] for the certificate of `slot`.
+///
+/// 为 `slot` 的证书执行 [`csr_create`]。
+pub fn csr_create_for(slot: Slot, names: &[String]) -> Result<String, String> {
     let mut list: Vec<String> = Vec::new();
     for n in names {
         let n = n.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -142,10 +153,10 @@ pub fn csr_create(names: &[String]) -> Result<String, String> {
         .serialize_request(&kp)
         .and_then(|c| c.pem())
         .map_err(|e| format!("CSR: {e}"))?;
-    let io = |e: std::io::Error| format!("{}: {e}", certmgr::managed_dir().display());
-    mkdir_private(&certmgr::managed_dir()).map_err(io)?;
+    let io = |e: std::io::Error| format!("{}: {e}", slot.dir().display());
+    mkdir_private(&slot.dir()).map_err(io)?;
     // Written whole into a side directory, then renamed: never half a pending.
-    let tmp = sub("pending.new");
+    let tmp = sub_of(slot, "pending.new");
     remove_dir_wiped(&tmp);
     mkdir_private(&tmp).map_err(io)?;
     let meta = json!({"names": list, "created": chrono::Utc::now().timestamp()});
@@ -156,8 +167,8 @@ pub fn csr_create(names: &[String]) -> Result<String, String> {
         remove_dir_wiped(&tmp);
         return Err(io(e));
     }
-    discard_pending();
-    std::fs::rename(&tmp, sub("pending")).map_err(io)?;
+    discard_pending_for(slot);
+    std::fs::rename(&tmp, sub_of(slot, "pending")).map_err(io)?;
     Ok(csr)
 }
 
@@ -172,6 +183,44 @@ fn pending_meta(dir: &Path) -> Option<(Vec<String>, i64)> {
     Some((names, v["created"].as_i64().unwrap_or(0)))
 }
 
+/// What the CA issued for the pending request, and from where.
+const ISSUED: &str = "issued.pem";
+const ISSUED_FROM: &str = "issued.json";
+
+/// Keeps a chain just issued beside its key, before anything is checked. If a
+/// check or the publishing fails, the next attempt starts from here and not with
+/// another order ([`issued`]).
+///
+/// 证书刚签发、还没核对就先和私钥放在一起。之后核对或发布失败，下次从这里接着做，不再重新下单。
+pub(crate) fn keep_issued(slot: Slot, chain: &[u8], directory: &str) -> Result<(), String> {
+    let p = sub_of(slot, "pending");
+    let from = json!({ "directory": directory }).to_string();
+    std::fs::write(p.join(ISSUED), chain)
+        .and_then(|_| std::fs::write(p.join(ISSUED_FROM), from))
+        .map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// A chain kept by [`keep_issued`] that is still worth publishing: from
+/// `directory`, for exactly `names`, with its key, and not due for renewal itself.
+///
+/// [`keep_issued`] 留下的、仍值得发布的证书链：来自 `directory`，名字恰好是 `names`，密钥相配，且自
+/// 身还没到续签时间。
+pub(crate) fn issued(slot: Slot, names: &[String], directory: &str) -> Option<Vec<u8>> {
+    let p = sub_of(slot, "pending");
+    let from: Value = serde_json::from_slice(&std::fs::read(p.join(ISSUED_FROM)).ok()?).ok()?;
+    if from["directory"] != directory || pending_meta(&p)?.0 != names {
+        return None;
+    }
+    let leaf = leaf_of(&p.join(ISSUED))?;
+    let key = listener::load_key(&p.join(KEY)).ok()?;
+    let pem = std::fs::read(p.join(ISSUED)).ok()?;
+    let mut rd = pem.as_slice();
+    let der = rustls_pemfile::certs(&mut rd).ok()?.into_iter().next()?;
+    listener::key_matches(&der, &key).ok()?;
+    let now = chrono::Utc::now().timestamp();
+    (!certmgr::third_left(leaf.not_before, leaf.not_after, now)).then_some(pem)
+}
+
 /// The first name of the pending request (what `cert_publish` confirms).
 pub fn pending_name() -> Option<String> {
     pending_meta(&sub("pending")).and_then(|(n, _)| n.into_iter().next())
@@ -179,10 +228,24 @@ pub fn pending_name() -> Option<String> {
 
 /// Deletes the pending key (overwritten first) and CSR. `true` if there was one.
 pub fn discard_pending() -> bool {
-    let p = sub("pending");
+    discard_pending_for(Slot::Api)
+}
+
+/// [`discard_pending`] for the certificate of `slot`.
+///
+/// 对 `slot` 的证书执行 [`discard_pending`]。
+pub fn discard_pending_for(slot: Slot) -> bool {
+    let p = sub_of(slot, "pending");
     let had = p.is_dir();
     remove_dir_wiped(&p);
     had
+}
+
+/// Whether there is a key waiting for `slot`, with or without a certificate.
+///
+/// `slot` 是否有等待中的密钥，不论证书到了没有。
+pub(crate) fn has_pending(slot: Slot) -> bool {
+    sub_of(slot, "pending").is_dir()
 }
 
 /// Discards a CSR left without a chain for [`PENDING_MAX_AGE_SECS`].
@@ -308,6 +371,31 @@ pub fn public_trust() -> bool {
 /// 按 rustls 客户端的方式校验（含私有 CA 的域名约束），免得启用一张
 /// 客户端不接受的证书。
 pub fn verify_chain(chain: &[Vec<u8>], roots: &[Vec<u8>], names: &[String]) -> Result<(), String> {
+    verify_chain_with(chain, roots, names, public_trust())
+}
+
+/// The CAs `slot` accepts besides the public ones, and whether it accepts
+/// those. Browsers know no private CA, so the entrance takes public ones only,
+/// whatever was confirmed for the API.
+///
+/// `slot` 除公共 CA 外还接受哪些 CA，以及是否接受公共 CA。浏览器不认识私有 CA，所以不论账号接口确认
+/// 过什么，网页入口只接受公共 CA。
+fn trust_of(slot: Slot) -> (Vec<Vec<u8>>, bool) {
+    match slot {
+        Slot::Api => (known_roots(), public_trust()),
+        Slot::Web => (Vec::new(), true),
+    }
+}
+
+/// [`verify_chain`], with the public roots counted only when `public`.
+///
+/// [`verify_chain`]，但只有 `public` 为真时才算上公共根证书。
+pub fn verify_chain_with(
+    chain: &[Vec<u8>],
+    roots: &[Vec<u8>],
+    names: &[String],
+    public: bool,
+) -> Result<(), String> {
     use rustls_webpki as rw;
     let mut anchors: Vec<rw::TrustAnchor> = roots
         .iter()
@@ -315,7 +403,7 @@ pub fn verify_chain(chain: &[Vec<u8>], roots: &[Vec<u8>], names: &[String]) -> R
         .collect();
     #[cfg(test)]
     let test_roots = TEST_PUBLIC_ROOTS.lock().unwrap().clone();
-    if public_trust() {
+    if public {
         anchors.extend(
             webpki_roots::TLS_SERVER_ROOTS
                 .iter()
@@ -377,7 +465,14 @@ pub fn verify_chain(chain: &[Vec<u8>], roots: &[Vec<u8>], names: &[String]) -> R
 ///
 /// 对照待用私钥和请求检查上传的证书链；全部通过才保留，否则什么都不留。
 pub fn upload(pem: &[u8]) -> Result<Value, Value> {
-    let p = sub("pending");
+    upload_for(Slot::Api, pem)
+}
+
+/// [`upload`] for the certificate of `slot`.
+///
+/// 对 `slot` 的证书执行 [`upload`]。
+pub fn upload_for(slot: Slot, pem: &[u8]) -> Result<Value, Value> {
+    let p = sub_of(slot, "pending");
     let Some((names, _)) = pending_meta(&p) else {
         return Err(json!([{"id": "pending", "ok": false, "detail": "no_pending"}]));
     };
@@ -413,41 +508,58 @@ pub fn upload(pem: &[u8]) -> Result<Value, Value> {
             .map(|_| "matches the pending key".to_owned()),
     );
     // b. + e. (EKU) a known CA, valid now, for TLS servers
-    let roots = known_roots();
+    let (roots, public) = trust_of(slot);
     all &= push(
         "ca",
-        verify_chain(&chain, &roots, &[])
+        verify_chain_with(&chain, &roots, &[], public)
             .map(|_| format!("chains to a known CA ({})", roots.len())),
     );
     // c. every requested name
+    let listed = || {
+        let missing: Vec<&String> = names.iter().filter(|n| !info.names.contains(n)).collect();
+        if missing.is_empty() {
+            Ok(names.join(", "))
+        } else {
+            Err(format!("does not cover {missing:?}"))
+        }
+    };
     all &= push(
         "names",
-        verify_chain(&chain, &roots, &names)
-            .map(|_| names.join(", "))
-            .or_else(|e| {
-                if e.starts_with("does not cover") {
-                    Err(e)
-                } else {
-                    // A CA failure is reported once, under "ca".
-                    let missing: Vec<&String> =
-                        names.iter().filter(|n| !info.names.contains(n)).collect();
-                    if missing.is_empty() {
-                        Ok(names.join(", "))
+        match slot {
+            Slot::Api => verify_chain_with(&chain, &roots, &names, public)
+                .map(|_| names.join(", "))
+                .or_else(|e| {
+                    if e.starts_with("does not cover") {
+                        Err(e)
                     } else {
-                        Err(format!("does not cover {missing:?}"))
+                        // A CA failure is reported once, under "ca".
+                        listed()
                     }
+                }),
+            // A name may be a wildcard; what browsers ask for is the host.
+            Slot::Web => listed().and_then(|all| {
+                let host = crate::switches::web_host().unwrap_or_default();
+                match info.names.iter().any(|n| certmgr::covers(n, &host)) {
+                    true => Ok(all),
+                    false => Err("does not cover QRD_WEB_HOST".to_owned()),
                 }
             }),
+        },
     );
     // d. dates
     let now = chrono::Utc::now().timestamp();
     let days = (info.not_after - now) / 86400;
+    let min_days = match slot {
+        Slot::Api => MIN_DAYS_LEFT,
+        // Public certificates get shorter: anything not itself due yet.
+        Slot::Web => (info.not_after - info.not_before) / 3 / 86400 + 1,
+    };
     all &= push(
         "dates",
         if info.not_before > now + 300 {
             Err("not valid yet (notBefore in the future)".to_owned())
-        } else if days < MIN_DAYS_LEFT {
-            Err(format!("{days} days left; at least {MIN_DAYS_LEFT} needed"))
+        } else if days < min_days {
+            Err(format!("{days} days left; at least {min_days} needed"))
         } else {
             Ok(format!("{days} days left"))
         },
@@ -521,29 +633,53 @@ fn iso(t: i64) -> String {
 ///
 /// 启用待用证书。失败时旧证书已恢复服务，再返回错误码。
 pub async fn publish() -> Result<Change, (String, String)> {
-    let (cur_cert, cur_key) = listener::tls_paths();
-    if certmgr::api_source(&cur_cert) == "env" {
+    publish_for(Slot::Api).await
+}
+
+/// [`publish`] for the certificate of `slot`: moves the pair in place, reloads, and connects to
+/// itself; when that fails, the pair used before is put back. The entrance's first certificate has
+/// none before it, so there the new pair only goes back to `pending`.
+///
+/// 对 `slot` 的证书执行 [`publish`]：换上新证书、重新加载、再连自己一次；不成功就换回之前的。网页入
+/// 口的第一张证书没有“之前的”，失败时新证书只退回 `pending`。
+pub async fn publish_for(slot: Slot) -> Result<Change, (String, String)> {
+    let (cur_cert, cur_key) = slot.paths();
+    if slot.locked() {
         return Err(("env_locked".into(), String::new()));
     }
-    let pend = sub("pending");
+    let pend = sub_of(slot, "pending");
     let Some((names, _)) = pending_meta(&pend) else {
         return Err(("no_pending".into(), String::new()));
     };
     let Some(new) = leaf_of(&pend.join(CHAIN)) else {
         return Err(("no_chain".into(), String::new()));
     };
-    let roots = known_roots();
+    let name = names.first().cloned().unwrap_or_default();
+    // What the self-check asks for. The entrance answers to its own host only, and its
+    // certificate may name a wildcard, which no client can ask for.
+    // 自检时请求的主机名。网页入口只应答自己的主机名，而证书里可能写的是通配符，不能拿来请求。
+    let asked = match slot {
+        Slot::Api => name.clone(),
+        Slot::Web => crate::switches::web_host()
+            .ok_or_else(|| ("web_bad_settings".to_owned(), String::new()))?,
+    };
+    // Read before anything moves: the CA of the chain in use now.
+    let (roots, _) = trust_of(slot);
     let from_fp = leaf_of(&cur_cert).map(|c| c.fp).unwrap_or_default();
-    let (live, prev) = (sub("live"), sub("prev"));
+    let (live, prev) = (sub_of(slot, "live"), sub_of(slot, "prev"));
     let io = |e: std::io::Error| ("io".to_owned(), e.to_string());
     // live -> prev (or a copy of the install pair), pending -> live.
-    let old_prev = sub("prev.old");
+    let old_prev = sub_of(slot, "prev.old");
     remove_dir_wiped(&old_prev);
     if prev.is_dir() {
         std::fs::rename(&prev, &old_prev).map_err(io)?;
     }
     let from_install = !live.is_dir();
-    let moved = if from_install {
+    // The entrance's very first certificate: there is nothing to go back to.
+    let first = slot == Slot::Web && from_install;
+    let moved = if first {
+        Ok(())
+    } else if from_install {
         mkdir_private(&prev)
             .and_then(|_| std::fs::copy(&cur_cert, prev.join(CHAIN)).map(|_| ()))
             .and_then(|_| std::fs::read(&cur_key))
@@ -571,8 +707,7 @@ pub async fn publish() -> Result<Change, (String, String)> {
         return Err(io(e));
     }
     remove_dir_wiped(&old_prev);
-    let name = names.first().cloned().unwrap_or_default();
-    match reload_and_check(&new.fp, &name, &roots).await {
+    match reload_and_check(slot, &new.fp, &asked, &roots).await {
         Ok(note) => Ok(Change {
             from_fp,
             to_fp: new.fp,
@@ -589,10 +724,11 @@ pub async fn publish() -> Result<Change, (String, String)> {
             } else {
                 let _ = std::fs::rename(&prev, &live);
             }
-            let back = leaf_of(&listener::tls_paths().0)
-                .map(|c| c.fp)
-                .unwrap_or_default();
-            if let Err(e) = reload_and_check(&back, &name, &roots).await {
+            if first {
+                return Err(("publish_failed".into(), why));
+            }
+            let back = leaf_of(&slot.paths().0).map(|c| c.fp).unwrap_or_default();
+            if let Err(e) = reload_and_check(slot, &back, &asked, &roots).await {
                 log::error!("TLS certificate after rollback: {e}");
             }
             Err(("publish_failed".into(), why))
@@ -635,7 +771,7 @@ pub async fn rollback() -> Result<Change, (String, String)> {
     if had_live {
         let _ = std::fs::rename(&swap, &prev);
     }
-    match reload_and_check(&target.fp, &name, &roots).await {
+    match reload_and_check(Slot::Api, &target.fp, &name, &roots).await {
         Ok(note) => Ok(Change {
             from_fp,
             to_fp: target.fp,
@@ -653,7 +789,7 @@ pub async fn rollback() -> Result<Change, (String, String)> {
             let back = leaf_of(&listener::tls_paths().0)
                 .map(|c| c.fp)
                 .unwrap_or_default();
-            if let Err(e) = reload_and_check(&back, &name, &roots).await {
+            if let Err(e) = reload_and_check(Slot::Api, &back, &name, &roots).await {
                 log::error!("TLS certificate after failed rollback: {e}");
             }
             Err(("publish_failed".into(), why))
@@ -671,17 +807,25 @@ pub fn has_prev() -> Option<CertInfo> {
 /// connects to itself with SNI `name` and checks the certificate it gets.
 /// `Ok(note)`: note is "" or why the self-check could not run (no TLS
 /// listener in this process).
-async fn reload_and_check(fp: &str, name: &str, roots: &[Vec<u8>]) -> Result<String, String> {
-    let port = listener::TLS_PORT.load(std::sync::atomic::Ordering::Relaxed);
+///
+/// 让监听重新加载（与 SIGHUP 相同），等到它用上 `fp`，再以 SNI `name` 连接自己，检查拿到的证书。
+/// `Ok(note)`：note 为空，或说明为什么没能自检（本进程没有 TLS 监听）。
+async fn reload_and_check(
+    slot: Slot,
+    fp: &str,
+    name: &str,
+    roots: &[Vec<u8>],
+) -> Result<String, String> {
+    let port = listener::port_of(slot).load(std::sync::atomic::Ordering::Relaxed);
     if port == 0 {
         return Ok("no TLS listener in this process".to_owned());
     }
-    let g0 = listener::ca_load().gen;
-    listener::RELOAD.notify_one();
+    let g0 = listener::load_of(slot).gen;
+    listener::reload_of(slot).notify_one();
     let t0 = std::time::Instant::now();
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let c = listener::ca_load();
+        let c = listener::load_of(slot);
         if c.gen > g0 {
             if c.fp.as_deref() == Some(fp) && c.err.is_none() {
                 break;
@@ -697,17 +841,31 @@ async fn reload_and_check(fp: &str, name: &str, roots: &[Vec<u8>]) -> Result<Str
     let name = name.to_owned();
     let fp = fp.to_owned();
     let roots = roots.to_vec();
-    tokio::task::spawn_blocking(move || self_check(port, &name, &fp, &roots))
-        .await
-        .map_err(|e| format!("self-check: {e}"))?
-        .map(|_| String::new())
+    tokio::task::spawn_blocking(move || {
+        // The entrance opens its port only once its first certificate has loaded.
+        let mut tries = if slot == Slot::Web { 20 } else { 1 };
+        loop {
+            tries -= 1;
+            match self_check(slot, port, &name, &fp, &roots) {
+                Err(e) if tries > 0 && e.starts_with(SELF_CHECK_CONNECT) => {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                r => return r,
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("self-check: {e}"))?
+    .map(|_| String::new())
 }
 
-/// Accepts any chain during the self-check handshake only; `self_check` then validates it itself.
+/// Accepts any chain during a check of this very host only: `self_check` then validates it
+/// itself, and `upgrade::probe` goes by the server's signature on the answer.
 /// Never use it for a real connection.
 ///
-/// 仅供自检握手使用：先接受任何证书链，再由 `self_check` 自行校验。绝不能用于真实连接。
-struct Capture;
+/// 仅供检查本机时握手使用：先接受任何证书链，再由 `self_check` 自行校验，或由 `upgrade::probe` 核对
+/// 应答上的服务器签名。绝不能用于真实连接。
+pub(crate) struct Capture;
 
 impl rustls::client::ServerCertVerifier for Capture {
     fn verify_server_cert(
@@ -724,10 +882,21 @@ impl rustls::client::ServerCertVerifier for Capture {
     }
 }
 
+const SELF_CHECK_CONNECT: &str = "self-check: connect";
+
 /// Connects to the local TLS port as a client naming `name` would, and
 /// checks the chain it is served: the expected leaf, chaining to `roots`,
 /// covering `name`.
-fn self_check(port: u16, name: &str, fp: &str, roots: &[Vec<u8>]) -> Result<(), String> {
+///
+/// 像请求 `name` 的客户端那样连接本机 TLS 端口，检查收到的证书链：叶证书是预期的那张，能验证到
+/// `roots`，并覆盖 `name`。
+fn self_check(
+    slot: Slot,
+    port: u16,
+    name: &str,
+    fp: &str,
+    roots: &[Vec<u8>],
+) -> Result<(), String> {
     let cfg = rustls::ClientConfig::builder()
         .with_safe_defaults()
         .with_custom_certificate_verifier(std::sync::Arc::new(Capture))
@@ -741,7 +910,7 @@ fn self_check(port: u16, name: &str, fp: &str, roots: &[Vec<u8>]) -> Result<(), 
     };
     let addr = std::net::SocketAddr::new(ip, port);
     let mut sock = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| format!("self-check: connect {addr}: {e}"))?;
+        .map_err(|e| format!("{SELF_CHECK_CONNECT} {addr}: {e}"))?;
     let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(5)));
     while conn.is_handshaking() {
@@ -761,7 +930,9 @@ fn self_check(port: u16, name: &str, fp: &str, roots: &[Vec<u8>]) -> Result<(), 
     if got != fp {
         return Err(format!("self-check: served {got}, expected {fp}"));
     }
-    verify_chain(&chain, roots, &[name.to_owned()]).map_err(|e| format!("self-check: {e}"))
+    let public = trust_of(slot).1;
+    verify_chain_with(&chain, roots, &[name.to_owned()], public)
+        .map_err(|e| format!("self-check: {e}"))
 }
 
 // ------------------------------------------------------------------ events

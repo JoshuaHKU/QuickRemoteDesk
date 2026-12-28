@@ -212,6 +212,37 @@ pub fn is_service_ipc_postfix(postfix: &str) -> bool {
 #[inline]
 fn ipc_parent_dir_for_uid(uid: u32, postfix: &str) -> String {
     let app_name = APP_NAME.read().unwrap().clone();
+    qrd_ipc_parent_dir(&app_name, test_root().as_deref(), uid, postfix)
+}
+
+/// The name the local channels go by: that of the program, and in a test run (doc 89c C3) one for each
+/// test folder. So tests neither meet the installed program nor each other. Short, as the path of a
+/// socket has a limit.
+///
+/// 本地通道所用的名字：平时就是程序名；测试时（文档 89c C3）每个测试目录各有一个，测试既碰不到已安装的程序，
+/// 也不会互相影响。名字要短，因为套接字路径有长度限制。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn ipc_name(app_name: &str, test_root: Option<&Path>) -> String {
+    use sha2::{Digest, Sha256};
+    match test_root {
+        None => app_name.to_owned(),
+        Some(root) => {
+            let hash = Sha256::digest(root.to_string_lossy().as_bytes());
+            let short: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+            format!("{app_name}-t{short}")
+        }
+    }
+}
+
+/// The folder of the channels of the program `app_name`, for a test run in `test_root`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn qrd_ipc_parent_dir(
+    app_name: &str,
+    test_root: Option<&Path>,
+    uid: u32,
+    postfix: &str,
+) -> String {
+    let app_name = ipc_name(app_name, test_root);
     if is_service_ipc_postfix(postfix) {
         format!("/tmp/{app_name}-service")
     } else {
@@ -462,6 +493,9 @@ pub struct PeerConfig {
     pub info: PeerInfoSerde,
     #[serde(default)]
     pub transfer: TransferSerde,
+    /// There was a file, but it could not be read: these are defaults, see [`PeerConfig::load`].
+    #[serde(skip)]
+    pub qrd_unread: bool,
 }
 
 impl Default for PeerConfig {
@@ -503,6 +537,7 @@ impl Default for PeerConfig {
             info: Default::default(),
             transfer: Default::default(),
             sync_init_clipboard: Default::default(),
+            qrd_unread: false,
         }
     }
 }
@@ -537,12 +572,16 @@ pub fn get_online_state() -> i64 {
 /// the known-folder API, which ignores the environment, so on the build PC
 /// (QRDesk installed) a test run would write the installed app's live config.
 /// `QRD_TEST_CONFIG_ROOT` moves config, logs and home under one throwaway
-/// folder. It is read only when debug assertions are on (`cargo test`, debug
-/// builds): release builds never read it, so a service running as SYSTEM
-/// cannot be pointed elsewhere through its environment.
+/// folder, and gives the local channels a name of their own. It is read only when
+/// debug assertions are on (`cargo test`, debug builds), or with the feature
+/// `qrd_test_root` for tests of a release profile: release builds never read it, so
+/// a service running as SYSTEM cannot be pointed elsewhere through its environment.
+///
+/// 只有带调试断言的构建，或为 release 配置的测试打开 `qrd_test_root` 功能时，才读这个变量；正式构建从不读，
+/// 所以以 SYSTEM 运行的服务不会被环境变量带到别处。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn test_root() -> Option<PathBuf> {
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "qrd_test_root"))]
     {
         if let Some(d) = std::env::var_os("QRD_TEST_CONFIG_ROOT") {
             if !d.is_empty() {
@@ -551,6 +590,12 @@ fn test_root() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Whether this is a test run that keeps away from the installed program.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn qrd_is_test_run() -> bool {
+    test_root().is_some()
 }
 
 fn patch(path: PathBuf) -> PathBuf {
@@ -655,23 +700,23 @@ fn keep_encrypted_storage_if_plaintext_unchanged(plain: &str, stored: &str) -> S
 pub fn load_path<T: serde::Serialize + serde::de::DeserializeOwned + Default + std::fmt::Debug>(
     file: PathBuf,
 ) -> T {
-    let cfg = match confy::load_path(&file) {
-        Ok(config) => config,
+    match crate::qrd_config_keep::load(&file) {
+        Ok(config) => config.unwrap_or_default(),
         Err(err) => {
-            if let confy::ConfyError::GeneralLoadError(err) = &err {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    return T::default();
-                }
-            }
-            log::error!("Failed to load config '{}': {}", file.display(), err);
+            log::error!(
+                "Config '{}' is there but cannot be read, going on without it: {err}",
+                file.display()
+            );
             T::default()
         }
-    };
-    cfg
+    }
 }
 
 #[inline]
 pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultType<()> {
+    if crate::qrd_config_keep::store(&path, &cfg)? {
+        return Ok(());
+    }
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -924,6 +969,9 @@ impl Config {
     pub fn log_path() -> PathBuf {
         #[cfg(target_os = "macos")]
         {
+            if let Some(root) = test_root() {
+                return root.join("log");
+            }
             if let Some(path) = dirs_next::home_dir().as_mut() {
                 path.push(format!("Library/Logs/{}", *APP_NAME.read().unwrap()));
                 return path.clone();
@@ -959,7 +1007,7 @@ impl Config {
             // https://docs.microsoft.com/en-us/windows/win32/ipc/pipe-names
             format!(
                 "\\\\.\\pipe\\{}\\query{}",
-                *APP_NAME.read().unwrap(),
+                ipc_name(&APP_NAME.read().unwrap(), test_root().as_deref()),
                 postfix
             )
         }
@@ -1079,6 +1127,12 @@ impl Config {
 
     pub fn reset_online() {
         *ONLINE.lock().unwrap() = Default::default();
+    }
+
+    /// QRDesk (doc 72 §5): the latency of one ID server (`host:port`) in microseconds, 0 or less
+    /// when it does not answer, None when this process has not heard from it at all.
+    pub fn qrd_online_of(host: &str) -> Option<i64> {
+        ONLINE.lock().unwrap().get(host).copied()
     }
 
     pub fn update_latency(host: &str, latency: i64) {
@@ -1257,7 +1311,14 @@ impl Config {
     }
 
     pub fn get_cached_pk() -> Option<Vec<u8>> {
-        KEY_PAIR.lock().unwrap().clone().map(|k| k.1)
+        Self::qrd_cached_key_pair().map(|k| k.1)
+    }
+
+    /// The key pair in use, if it has been needed yet. Secret: only to sign with.
+    ///
+    /// 正在使用的密钥对；还没用到过则没有。内容保密，只用于签名。
+    pub fn qrd_cached_key_pair() -> Option<KeyPair> {
+        KEY_PAIR.lock().unwrap().clone()
     }
 
     /// Get existing key pair without generating a new one.
@@ -1838,10 +1899,24 @@ impl Config {
 
 const PEERS: &str = "peers";
 
+/// Options of a peer that hold its key as seen last time, one per server.
+const QRD_KNOWN_KEY: &str = "qrd-known-key-";
+
+lazy_static::lazy_static! {
+    /// Held while a peer's file is read and written back.
+    static ref PEER_FILES: Mutex<()> = Default::default();
+}
+
 impl PeerConfig {
+    /// What is saved for a device; defaults if there is no file, or a broken one. Also if the file
+    /// cannot be read now. Such defaults are not stored over it: its password and options, "always
+    /// relay" among them, would be gone after one failed read.
+    ///
+    /// 设备的已存设置；没有文件或文件已损坏时为默认值。文件此刻读不出来时也给默认值，但这样的默认值不会再存回去，
+    /// 否则一次读取失败就会丢掉密码和各个选项，包括“始终走中继”。
     pub fn load(id: &str) -> PeerConfig {
         let _lock = CONFIG.read().unwrap();
-        match confy::load_path(Self::path(id)) {
+        match Self::read(&Self::path(id)) {
             Ok(config) => {
                 let mut config: PeerConfig = config;
                 let mut store = false;
@@ -1869,8 +1944,50 @@ impl PeerConfig {
                     }
                 }
                 log::error!("Failed to load peer config '{}': {}", id, err);
-                Default::default()
+                PeerConfig {
+                    qrd_unread: !Self::is_broken(&err),
+                    ..Default::default()
+                }
             }
+        }
+    }
+
+    /// Tries again for a moment where the failure may pass: too many files open, or on Windows
+    /// another program that holds the file.
+    fn read(path: &Path) -> Result<PeerConfig, confy::ConfyError> {
+        let mut tries = 3;
+        loop {
+            let err = match confy::load_path(path) {
+                Ok(c) => return Ok(c),
+                Err(err) => err,
+            };
+            use std::io::ErrorKind::*;
+            let passing = match &err {
+                confy::ConfyError::GeneralLoadError(e)
+                | confy::ConfyError::ReadConfigurationFileError(e) => match e.kind() {
+                    NotFound | InvalidData => false,
+                    PermissionDenied => cfg!(windows),
+                    _ => true,
+                },
+                _ => false,
+            };
+            tries -= 1;
+            if !passing || tries == 0 {
+                return Err(err);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+
+    /// The file was read and holds no config: broken for good.
+    fn is_broken(err: &confy::ConfyError) -> bool {
+        match err {
+            confy::ConfyError::BadTomlData(_) => true,
+            confy::ConfyError::GeneralLoadError(e)
+            | confy::ConfyError::ReadConfigurationFileError(e) => {
+                e.kind() == std::io::ErrorKind::InvalidData
+            }
+            _ => false,
         }
     }
 
@@ -1879,8 +1996,120 @@ impl PeerConfig {
         self.store_(id);
     }
 
+    /// The device's key seen last time at the server `server`, as given to
+    /// [`Self::qrd_set_known_key`]; read from the file each time. An error means that there is a
+    /// file but it cannot be read now: that is not the same as a device never seen.
+    ///
+    /// 上次在服务器 `server` 上见到的设备公钥，每次都从文件读。返回错误表示文件存在但现在读不出来，这与从未
+    /// 连过的设备不是一回事。
+    pub fn qrd_known_key(id: &str, server: &str) -> std::io::Result<Option<String>> {
+        let _peers = PEER_FILES.lock().unwrap();
+        Ok(Self::known_keys(id)?.remove(&format!("{QRD_KNOWN_KEY}{server}")))
+    }
+
+    /// Notes the device's key (doc 72 §2.2). The only way to change such a record: storing a
+    /// config leaves the records in the file alone, because a session that has been open for a
+    /// while still holds the old ones. They are kept among the options, as versions before b81
+    /// carry options they do not know along and would drop a field of its own.
+    ///
+    /// 记下设备的公钥（文档 72 §2.2）。这是改动这类记录的唯一途径：保存配置时文件里的记录保持不变，因为
+    /// 开了一段时间的会话手里还是旧记录。记录放在选项里：b81 之前的版本会原样保留不认识的选项，单独的
+    /// 字段则会被它们丢掉。
+    pub fn qrd_set_known_key(id: &str, server: &str, fingerprint: &str) {
+        let _lock = CONFIG.read().unwrap();
+        let _peers = PEER_FILES.lock().unwrap();
+        // As it is in the file, passwords encrypted.
+        let mut config: PeerConfig = match confy::load_path(Self::path(id)) {
+            Ok(c) => c,
+            Err(err) => {
+                log::error!("Failed to load peer config '{}': {}", id, err);
+                return;
+            }
+        };
+        let key = format!("{QRD_KNOWN_KEY}{server}");
+        if config.options.get(&key).map(String::as_str) == Some(fingerprint) {
+            return;
+        }
+        config.options.insert(key, fingerprint.to_owned());
+        if let Err(err) = store_path(Self::path(id), config) {
+            log::error!("Failed to store config: {}", err);
+        }
+    }
+
+    /// Empty if there is no file, or one that holds no config.
+    fn known_keys(id: &str) -> std::io::Result<HashMap<String, String>> {
+        let mut options = match confy::load_path::<PeerConfig>(Self::path(id)) {
+            Ok(c) => c.options,
+            Err(
+                confy::ConfyError::GeneralLoadError(e)
+                | confy::ConfyError::ReadConfigurationFileError(e),
+            ) if !matches!(
+                e.kind(),
+                // Not text at all: broken for good, and as good as no config.
+                // 根本不是文本：文件已经坏了，等于没有配置。
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+            {
+                return Err(e)
+            }
+            Err(_) => Default::default(),
+        };
+        options.retain(|k, _| k.starts_with(QRD_KNOWN_KEY));
+        Ok(options)
+    }
+
+    /// Deletes the file of a device that was never logged in to, unless it holds something from the
+    /// user or a record of its key. The menu of any device in a list sets options ("always relay",
+    /// its name), and the window for port forwarding saves its rules at once, but logs in only when
+    /// a program uses one. Up to b81 only the records were kept. The other fields are set after a
+    /// login, or by the program itself (`ui_flutter`: where the window was). Looks again first,
+    /// under the lock: a session may have stored it since, or it could not be read a moment ago.
+    ///
+    /// 删除从未登录过的设备的文件，除非里面有用户设的内容或公钥记录。列表里任何一台设备的菜单都能设选项（如
+    /// “始终走中继”、名称）；端口转发窗口一添加规则就保存，却要等有程序用到它才登录。b81 及以前只保留公钥记录。
+    /// 其他字段在登录之后才会设，或由程序自己写（`ui_flutter`：窗口位置）。先在锁内重新看一遍：此后可能有会话刚存过，也可能刚才只是
+    /// 没读出来。
+    fn remove_unused(id: &str, path: &Path) {
+        let _peers = PEER_FILES.lock().unwrap();
+        let unused = match confy::load_path::<PeerConfig>(path) {
+            Ok(c) => {
+                // These options are in every config, set or not.
+                let usual = Self::default_options();
+                c.info.platform.is_empty()
+                    && c.options.keys().all(|k| usual.contains_key(k))
+                    && c.password.is_empty()
+                    && c.port_forwards.is_empty()
+            }
+            Err(err) if Self::is_broken(&err) => true,
+            Err(err) => {
+                log::error!("Failed to load peer config '{}': {}", id, err);
+                false
+            }
+        };
+        if unused {
+            fs::remove_file(path).ok();
+        }
+    }
+
     fn store_(&self, id: &str) {
+        let _peers = PEER_FILES.lock().unwrap();
+        if self.qrd_unread && Self::path(id).exists() {
+            // The file may be readable again by now, and holds what this config lacks.
+            // 文件现在可能又能读了，里面有这份配置缺少的内容。
+            log::error!("Not storing config of '{id}', it could not be read before");
+            return;
+        }
         let mut config = self.clone();
+        config.options.retain(|k, _| !k.starts_with(QRD_KNOWN_KEY));
+        match Self::known_keys(id) {
+            Ok(known) => config.options.extend(known),
+            Err(err) => {
+                // What is there would be lost, the keys with it.
+                // 照写会丢掉文件里原有的内容，包括公钥记录。
+                log::error!("Not storing config of '{}', cannot read it: {}", id, err);
+                return;
+            }
+        }
         config.password =
             encrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
         for opt in ["rdp_password", "os-username", "os-password"] {
@@ -2055,7 +2284,7 @@ impl PeerConfig {
             .map(|(id, t, p)| {
                 let c = PeerConfig::load(&id);
                 if c.info.platform.is_empty() {
-                    fs::remove_file(p).ok();
+                    Self::remove_unused(id, p);
                 }
                 (id.clone(), t.clone(), c)
             })
@@ -3072,6 +3301,8 @@ pub mod keys {
     pub const OPTION_ENABLE_OPEN_NEW_CONNECTIONS_IN_TABS: &str =
         "enable-open-new-connections-in-tabs";
     pub const OPTION_TEXTURE_RENDER: &str = "use-texture-render";
+    /// Doc 70 §5: the picture stops while its window is not visible. On unless "N".
+    pub const OPTION_QRD_PAUSE_HIDDEN: &str = "qrd-pause-hidden";
     pub const OPTION_ALLOW_D3D_RENDER: &str = "allow-d3d-render";
     pub const OPTION_ENABLE_CHECK_UPDATE: &str = "enable-check-update";
     pub const OPTION_ALLOW_AUTO_UPDATE: &str = "allow-auto-update";
@@ -3224,6 +3455,10 @@ pub mod keys {
     pub const OPTION_KEEP_AWAKE_DURING_INCOMING_SESSIONS: &str =
         "keep-awake-during-incoming-sessions";
 
+    // Doc 70 §4: stay awake with nobody connected: "" off, "ac", "always". Read by the root /
+    // SYSTEM service; only set at this computer (not in ALLOWED_REMOTE_OPTIONS).
+    pub const OPTION_QRD_STAY_AWAKE: &str = "qrd-stay-awake";
+
     // Client-side: keep client system awake during outgoing sessions (General setting)
     pub const OPTION_KEEP_AWAKE_DURING_OUTGOING_SESSIONS: &str =
         "keep-awake-during-outgoing-sessions";
@@ -3278,6 +3513,7 @@ pub mod keys {
         OPTION_ENABLE_CONFIRM_CLOSING_TABS,
         OPTION_ENABLE_OPEN_NEW_CONNECTIONS_IN_TABS,
         OPTION_TEXTURE_RENDER,
+        OPTION_QRD_PAUSE_HIDDEN,
         OPTION_ALLOW_D3D_RENDER,
         OPTION_SYNC_AB_WITH_RECENT_SESSIONS,
         OPTION_SYNC_AB_TAGS,
@@ -3481,6 +3717,171 @@ mod path_tests {
                 "/Users/someone/Library/Preferences/com.quickremotedesk.QRDesk"
             ),
         );
+    }
+}
+
+#[cfg(test)]
+mod qrd_known_key_tests {
+    use super::*;
+
+    /// A file of its own per test; removed at the end.
+    struct Peer(&'static str);
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            PeerConfig::remove(self.0);
+        }
+    }
+
+    fn key(id: &str, server: &str) -> Option<String> {
+        PeerConfig::qrd_known_key(id, server).unwrap()
+    }
+
+    #[test]
+    fn records_are_per_server_and_survive_a_stale_session() {
+        let id = Peer("qrd-test-known-key-1").0;
+        let _del = Peer(id);
+        let mut session = PeerConfig::default();
+        session.password = b"secret".to_vec();
+        session.store(id);
+        assert_eq!(key(id, "a"), None);
+        PeerConfig::qrd_set_known_key(id, "a", "k1");
+        PeerConfig::qrd_set_known_key(id, "b", "k2");
+        let old = PeerConfig::load(id);
+        assert_eq!(old.password, b"secret");
+        PeerConfig::qrd_set_known_key(id, "a", "k3");
+        // Sessions opened before that store what they have.
+        session.store(id);
+        assert_eq!(key(id, "a").as_deref(), Some("k3"));
+        let mut old = old;
+        old.options.insert("alias".into(), "x".into());
+        old.store(id);
+        assert_eq!(key(id, "a").as_deref(), Some("k3"));
+        assert_eq!(key(id, "b").as_deref(), Some("k2"));
+        assert_eq!(PeerConfig::load(id).options["alias"], "x");
+        // Removing the device removes the record, also with the session still open.
+        PeerConfig::remove(id);
+        old.store(id);
+        assert_eq!(key(id, "a"), None);
+    }
+
+    /// Versions before b81 know nothing of the records and write back what they loaded.
+    #[test]
+    fn records_are_ordinary_options_to_older_versions() {
+        let id = Peer("qrd-test-known-key-2").0;
+        let _del = Peer(id);
+        PeerConfig::default().store(id);
+        PeerConfig::qrd_set_known_key(id, "a", "k1");
+        let text = fs::read_to_string(PeerConfig::path(id)).unwrap();
+        let v: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(v["options"]["qrd-known-key-a"].as_str(), Some("k1"));
+        // A file of an older version has none, and loads.
+        let id2 = Peer("qrd-test-known-key-3");
+        fs::write(PeerConfig::path(id2.0), "[options]\nalias = \"y\"\n").unwrap();
+        assert_eq!(key(id2.0, "a"), None);
+        assert_eq!(PeerConfig::load(id2.0).options["alias"], "y");
+    }
+
+    /// Loading the list of devices removes files of devices never logged in to, but no record.
+    #[test]
+    fn the_list_of_devices_leaves_records_alone() {
+        let (known, unused) = (Peer("qrd-test-known-key-4"), Peer("qrd-test-known-key-5"));
+        PeerConfig::default().store(known.0);
+        PeerConfig::qrd_set_known_key(known.0, "a", "k1");
+        PeerConfig::default().store(unused.0);
+        PeerConfig::peers(Some(vec![known.0.into(), unused.0.into()]));
+        assert_eq!(key(known.0, "a").as_deref(), Some("k1"));
+        assert!(!PeerConfig::exists(unused.0));
+    }
+
+    /// Nor what the user set for a device before the first login; that goes when it is taken back.
+    #[test]
+    fn the_list_of_devices_leaves_the_users_options_alone() {
+        let id = Peer("qrd-test-known-key-8");
+        let list = || PeerConfig::peers(Some(vec![id.0.into()]));
+        let mut c = PeerConfig::default();
+        c.options.insert("force-always-relay".into(), "Y".into());
+        c.store(id.0);
+        assert!(list().is_empty());
+        let mut c = PeerConfig::load(id.0);
+        assert_eq!(c.options["force-always-relay"], "Y");
+        c.options.remove("force-always-relay");
+        c.port_forwards.push((8080, "localhost".into(), 80));
+        c.store(id.0);
+        list();
+        let mut c = PeerConfig::load(id.0);
+        assert_eq!(c.port_forwards, [(8080, "localhost".to_owned(), 80)]);
+        c.port_forwards.clear();
+        c.store(id.0);
+        list();
+        assert!(!PeerConfig::exists(id.0));
+    }
+
+    /// One failed read, and the file is readable again when the config is stored.
+    #[cfg(unix)]
+    #[test]
+    fn defaults_after_a_failed_read_are_not_stored() {
+        use std::os::unix::fs::PermissionsExt;
+        let id = Peer("qrd-test-known-key-9");
+        let mut c = PeerConfig::default();
+        c.password = b"secret".to_vec();
+        c.options.insert("alias".into(), "x".into());
+        c.store(id.0);
+        let path = PeerConfig::path(id.0);
+        let mode = |m| fs::set_permissions(&path, fs::Permissions::from_mode(m)).unwrap();
+        mode(0);
+        if fs::File::open(&path).is_ok() {
+            return; // root reads everything
+        }
+        let mut c = PeerConfig::load(id.0);
+        mode(0o600);
+        c.info.platform = "Linux".into();
+        c.store(id.0);
+        let mut c = PeerConfig::load(id.0);
+        assert_eq!(
+            (&c.password[..], &c.options["alias"][..]),
+            (&b"secret"[..], "x")
+        );
+        // Read well this time, so it is stored as ever.
+        c.info.platform = "Linux".into();
+        c.store(id.0);
+        assert_eq!(PeerConfig::load(id.0).info.platform, "Linux");
+    }
+
+    /// A broken file, text or not, holds no record: it is replaced or removed.
+    #[test]
+    fn a_broken_file_does_not_stay() {
+        let id = Peer("qrd-test-known-key-7");
+        for broken in [&b"\xff\xfe\x00\x80"[..], &b"[options"[..]] {
+            PeerConfig::default().store(id.0);
+            fs::write(PeerConfig::path(id.0), broken).unwrap();
+            assert_eq!(key(id.0, "a"), None);
+            PeerConfig::load(id.0).store(id.0);
+            PeerConfig::qrd_set_known_key(id.0, "a", "k1");
+            assert_eq!(key(id.0, "a").as_deref(), Some("k1"));
+            fs::write(PeerConfig::path(id.0), broken).unwrap();
+            PeerConfig::peers(Some(vec![id.0.into()]));
+            assert!(!PeerConfig::exists(id.0));
+        }
+    }
+
+    /// A file that cannot be read now is neither taken for a new device nor written over.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_is_not_an_unknown_device() {
+        use std::os::unix::fs::PermissionsExt;
+        let id = Peer("qrd-test-known-key-6");
+        PeerConfig::default().store(id.0);
+        PeerConfig::qrd_set_known_key(id.0, "a", "k1");
+        let path = PeerConfig::path(id.0);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        if fs::File::open(&path).is_ok() {
+            return; // root reads everything
+        }
+        assert!(PeerConfig::qrd_known_key(id.0, "a").is_err());
+        PeerConfig::load(id.0).store(id.0);
+        PeerConfig::peers(Some(vec![id.0.into()]));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(key(id.0, "a").as_deref(), Some("k1"));
     }
 }
 
@@ -4246,6 +4647,47 @@ mod tests {
         }
     }
 
+    /// Doc 89c C3-1. Each test folder has channels of its own, never those of the installed program;
+    /// without one everything is as before.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn qrd_test_root_has_channels_of_its_own() {
+        let dir = |root: Option<&str>, postfix| {
+            qrd_ipc_parent_dir("QRDesk", root.map(Path::new), 501, postfix)
+        };
+        assert_eq!(dir(None, ""), "/tmp/QRDesk-501");
+        assert_eq!(dir(None, "_service"), "/tmp/QRDesk-service");
+        // release/run_groups.py removes them by this name.
+        assert_eq!(dir(Some("/a"), ""), "/tmp/QRDesk-t6a50dc85-501");
+        for postfix in ["", "_cm", "_service"] {
+            let (a, b) = (dir(Some("/a"), postfix), dir(Some("/b"), postfix));
+            assert_ne!(a, b);
+            assert_eq!(a, dir(Some("/a"), postfix));
+            for d in [a, b] {
+                assert!(d.starts_with("/tmp/QRDesk-t"), "{d}");
+                assert_ne!(d, dir(None, postfix));
+            }
+        }
+        // The longest there is, for the longest name (`run_alone`): 104 bytes on a Mac.
+        let long = qrd_ipc_parent_dir("QRDeskAlone4194304", Some(Path::new("/x")), u32::MAX, "");
+        let path = format!("{long}/ipc_uinput_keyboard.pid");
+        assert!(path.len() < 104, "{path}");
+    }
+
+    /// Doc 89c C3-3. Also in a release profile, where only the feature `qrd_test_root` does it.
+    #[test]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn qrd_test_root_holds_config_and_log() {
+        let root = std::env::var_os("QRD_TEST_CONFIG_ROOT").expect("set by .cargo/config.toml");
+        for path in [Config::file(), Config::path("peers")] {
+            assert!(path.starts_with(&root), "{path:?}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(Config::log_path().starts_with(&root));
+        #[cfg(windows)]
+        assert!(Config::ipc_path("").contains("QRDesk-t"));
+    }
+
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_uinput_ipc_path_is_shared_across_uids() {
@@ -4258,7 +4700,7 @@ mod tests {
 
         let app_name = APP_NAME.read().unwrap().clone();
         assert!(
-            path_root.starts_with(&format!("/tmp/{app_name}-service/")),
+            path_root.starts_with(&format!("/tmp/{app_name}-")) && path_root.contains("-service/"),
             "unexpected uinput ipc path: {}",
             path_root
         );

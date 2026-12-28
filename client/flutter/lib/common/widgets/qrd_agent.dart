@@ -5,14 +5,18 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/qrd/qrd_app_lock.dart';
 import 'package:flutter_hbb/common/qrd_quality.dart';
+import 'package:flutter_hbb/common/qrd_window_lifecycle.dart';
 import 'package:flutter_hbb/common/widgets/qrd_diag_panel.dart';
+import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
 
 /// LocalConfig, off by default (hub.rs).
@@ -81,34 +85,126 @@ String qrdAgentCommand(SessionID sessionId, String cmd) =>
     '';
 
 /// Not ready for a moment: the question comes by itself, and a click that was
-/// meant for something else must not answer it.
+/// meant for something else must not answer it. The moment starts again when the
+/// window comes back into view or to the front, which may be that very click.
+/// It only counts while the window is in front: the engine says `resumed` also
+/// for a session window that lies behind our main window.
 class QrdAgentDelay extends StatefulWidget {
   final Widget Function(bool ready) builder;
-  const QrdAgentDelay({Key? key, required this.builder}) : super(key: key);
+
+  /// The question has been in front of the user for that moment.
+  final VoidCallback? onSeen;
+
+  /// Whether the tab it is in is the one that shows. Tabs behind it stay alive.
+  final ValueListenable<bool>? current;
+  const QrdAgentDelay(
+      {Key? key, required this.builder, this.onSeen, this.current})
+      : super(key: key);
 
   @override
   State<QrdAgentDelay> createState() => _QrdAgentDelayState();
 }
 
-class _QrdAgentDelayState extends State<QrdAgentDelay> {
-  late final Timer _timer;
+class _QrdAgentDelayState extends State<QrdAgentDelay>
+    with WidgetsBindingObserver {
+  Timer? _timer;
   bool _ready = false;
+  AppLifecycleState? _state = WidgetsBinding.instance.lifecycleState;
+  QrdWindowFacts? _facts = QrdWindowLifecycle.facts.value;
+
+  static bool _shown(AppLifecycleState? s) =>
+      s == null ||
+      s == AppLifecycleState.resumed ||
+      s == AppLifecycleState.inactive;
 
   @override
   void initState() {
     super.initState();
-    _timer =
-        Timer(const Duration(seconds: 1), () => setState(() => _ready = true));
+    WidgetsBinding.instance.addObserver(this);
+    QrdWindowLifecycle.facts.addListener(_windowChanged);
+    widget.current?.addListener(_tabChanged);
+    _start();
+  }
+
+  @override
+  void didUpdateWidget(QrdAgentDelay old) {
+    super.didUpdateWidget(old);
+    if (old.current == widget.current) return;
+    old.current?.removeListener(_tabChanged);
+    widget.current?.addListener(_tabChanged);
+    _start();
+  }
+
+  void _tabChanged() => setState(_start);
+
+  void _start() {
+    _timer?.cancel();
+    _ready = false;
+    if (!_shown(_state) || widget.current?.value == false) return;
+    final before = QrdWindowLifecycle.inFront();
+    late final Timer timer;
+    timer = _timer = Timer(const Duration(seconds: 1), () async {
+      final front = await before && await QrdWindowLifecycle.inFront();
+      // Started again, or gone, in the meantime.
+      if (!mounted || _timer != timer) return;
+      if (!front) return _start();
+      setState(() => _ready = true);
+      widget.onSeen?.call();
+    });
+  }
+
+  /// Came into view, or was brought to the front.
+  void _windowChanged() {
+    final was = _facts;
+    final now = _facts = QrdWindowLifecycle.facts.value;
+    if (now == null) return;
+    if (was == null ||
+        now.visible && !was.visible ||
+        now.active && !was.active ||
+        now.key && !was.key) {
+      setState(_start);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final was = _state;
+    _state = state;
+    // Another window taking over leaves the question as it was.
+    if (state == AppLifecycleState.inactive && _shown(was)) return;
+    if (state != was) setState(_start);
   }
 
   @override
   void dispose() {
-    _timer.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    QrdWindowLifecycle.facts.removeListener(_windowChanged);
+    widget.current?.removeListener(_tabChanged);
+    _timer?.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) => widget.builder(_ready);
+}
+
+/// Whether the tab `id` of a window is the one that shows.
+class QrdCurrentTab extends ValueNotifier<bool> {
+  late final StreamSubscription<DesktopTabState> _changes;
+
+  QrdCurrentTab(Rx<DesktopTabState> tabs, String id)
+      : super(_is(tabs.value, id)) {
+    _changes = tabs.listen((v) => value = _is(v, id));
+  }
+
+  static bool _is(DesktopTabState s, String id) =>
+      s.selected < s.tabs.length && s.selectedTabInfo.key == id;
+
+  @override
+  void dispose() {
+    _changes.cancel();
+    super.dispose();
+  }
 }
 
 /// Fills the session's area; only the question and the bar take pointer events.
@@ -117,7 +213,10 @@ class QrdAgentLayer extends StatefulWidget {
 
   /// Brings the session's tab to the front.
   final VoidCallback? onAsking;
-  const QrdAgentLayer({Key? key, required this.ffi, this.onAsking})
+
+  /// The tab of this session among those of its window.
+  final QrdCurrentTab Function()? tab;
+  const QrdAgentLayer({Key? key, required this.ffi, this.onAsking, this.tab})
       : super(key: key);
 
   @override
@@ -128,6 +227,7 @@ class _QrdAgentLayerState extends State<QrdAgentLayer> {
   bool _log = false;
 
   late final Worker _asking;
+  late final QrdCurrentTab? _current;
   final _barKey = GlobalKey();
 
   QualityMonitorModel get _m => widget.ffi.qualityMonitorModel;
@@ -146,6 +246,7 @@ class _QrdAgentLayerState extends State<QrdAgentLayer> {
   @override
   void initState() {
     super.initState();
+    _current = widget.tab?.call();
     var asking = false;
     _asking = ever(_v, (_) {
       final was = asking;
@@ -161,6 +262,7 @@ class _QrdAgentLayerState extends State<QrdAgentLayer> {
   @override
   void dispose() {
     _asking.dispose();
+    _current?.dispose();
     super.dispose();
   }
 
@@ -240,6 +342,8 @@ class _QrdAgentLayerState extends State<QrdAgentLayer> {
                   onPressed: () => _do('deny'), isOutline: true),
               const SizedBox(width: 8),
               QrdAgentDelay(
+                  current: _current,
+                  onSeen: () => _do('looked:${s.client}'),
                   builder: (ready) => dialogButton('qrd_agent_allow',
                       // Doc 46 FL-06: the allow names this client, so a
                       // click cannot grant a session to another one.
@@ -347,12 +451,27 @@ class QrdAgentClient {
         remembered = v['remembered'] == true;
 }
 
+/// A question in a session window that the user has not had in front of them
+/// (hub.rs `Entry::unseen`).
+class QrdAgentUnseen {
+  final String session, peer;
+  final int client;
+
+  QrdAgentUnseen.fromJson(Map<String, dynamic> v)
+      : session = v['session'] ?? '',
+        peer = v['peer'] ?? '',
+        client = v['client'] ?? 0;
+
+  String get key => '$session-$client';
+}
+
 /// AI programs connected to this computer's QRDesk, for the settings page and the questions.
 class QrdAgentClients {
   /// Sessions that an AI operates or asks for.
   final int active;
   final List<QrdAgentClient> clients;
-  const QrdAgentClients(this.active, this.clients);
+  final List<QrdAgentUnseen> unseen;
+  const QrdAgentClients(this.active, this.clients, [this.unseen = const []]);
 
   factory QrdAgentClients.parse(String? s) {
     try {
@@ -360,6 +479,9 @@ class QrdAgentClients {
       return QrdAgentClients(v['active'] ?? 0, [
         for (final c in (v['clients'] as List? ?? const []))
           QrdAgentClient.fromJson(c)
+      ], [
+        for (final c in (v['unseen'] as List? ?? const []))
+          QrdAgentUnseen.fromJson(c)
       ]);
     } catch (_) {
       return const QrdAgentClients(0, []);
@@ -372,6 +494,9 @@ final qrdAgentClients = const QrdAgentClients(0, []).obs;
 /// Clients that already have a question on screen.
 final _asked = <int>{};
 
+/// Unseen questions ([QrdAgentUnseen.key]) that this window already points to.
+final _pointed = <String>{};
+
 Future<void> qrdAgentMainCommand(String cmd) async {
   qrdAgentClients.value =
       QrdAgentClients.parse(await bind.mainGetCommon(key: 'qrd-agent:$cmd'));
@@ -383,9 +508,13 @@ void qrdAgentInitMain() {
     final v = QrdAgentClients.parse(evt['v']);
     qrdAgentClients.value = v;
     await _askPending(v);
+    await _pointToUnseen(v);
   });
   // Asked while the entry password was still to be entered: ask now.
-  QrdAppLock.onUnlocked(() => _askPending(qrdAgentClients.value));
+  QrdAppLock.onUnlocked(() async {
+    await _askPending(qrdAgentClients.value);
+    await _pointToUnseen(qrdAgentClients.value);
+  });
 }
 
 /// What [_askPending] does with [v]: questions to take away, and clients to
@@ -423,6 +552,57 @@ Future<void> _askPending(QrdAgentClients v) async {
     _askClient(c);
   }
   if (fresh.isNotEmpty) await windowOnTop(null);
+}
+
+/// What [_pointToUnseen] does with [v]: notices to take away, and questions to
+/// point to now. Updates [pointed]. Behind the entry password nothing changes.
+@visibleForTesting
+(Set<String>, List<QrdAgentUnseen>) qrdAgentToPoint(
+    Set<String> pointed, QrdAgentClients v,
+    {required bool locked}) {
+  if (locked) return (const {}, const []);
+  final now = {for (final q in v.unseen) q.key: q};
+  final gone = pointed.difference(now.keys.toSet());
+  final fresh = [
+    for (final id in now.keys.toSet().difference(pointed)) now[id]!
+  ];
+  pointed
+    ..clear()
+    ..addAll(now.keys);
+  return (gone, fresh);
+}
+
+/// The session window could not get in front of the user, so this window says
+/// where the question is. It is answered there only: here no click can allow
+/// anything.
+Future<void> _pointToUnseen(QrdAgentClients v) async {
+  final (gone, fresh) =
+      qrdAgentToPoint(_pointed, v, locked: QrdAppLock.needsUnlock());
+  for (final key in gone) {
+    gFFI.dialogManager.dismissByTag('qrd-agent-unseen-$key');
+  }
+  for (final q in fresh) {
+    gFFI.dialogManager.show(tag: 'qrd-agent-unseen-${q.key}',
+        (setState, close, context) {
+      return CustomAlertDialog(
+        title: Text(translate('qrd_agent_ask_title').replaceAll('{d}', q.peer),
+            maxLines: 2, overflow: TextOverflow.ellipsis),
+        content: Text(translate('qrd_agent_ask_elsewhere')),
+        actions: [
+          dialogButton('Close', onPressed: close, isOutline: true),
+          dialogButton('qrd_agent_show_question', onPressed: () {
+            close();
+            rustDeskWinManager.showRemoteDesktop(q.peer);
+          }),
+        ],
+        onCancel: close,
+      );
+    }).catchError((e) => debugPrint('qrd agent notice: $e'));
+  }
+  if (fresh.isNotEmpty) {
+    await windowOnTop(null);
+    await QrdWindowLifecycle.attention();
+  }
 }
 
 void _askClient(QrdAgentClient c) {

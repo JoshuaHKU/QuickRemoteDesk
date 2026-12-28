@@ -137,7 +137,7 @@ impl Encoder<Bytes> for BytesCodec {
         } else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Overflow"));
         }
-        buf.extend(data);
+        buf.extend_from_slice(&data);
         Ok(())
     }
 }
@@ -145,6 +145,46 @@ impl Encoder<Bytes> for BytesCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Every frame sent passes here. Taken byte by byte it was slower than the encryption.
+    /// The bytes are the same as before.
+    #[test]
+    fn qrd_codec_takes_a_frame_in_one_piece() {
+        for len in [
+            0, 1, 0x3F, 0x40, 0x3FFF, 0x4000, 100_000, 0x3F_FFFF, 0x40_0000,
+        ] {
+            let data: Vec<u8> = (0..len as u32).map(|i| (i % 251) as u8).collect();
+            let mut buf = BytesMut::from(&b"before"[..]);
+            let mut codec = BytesCodec::new();
+            codec.encode(data.clone().into(), &mut buf).unwrap();
+            let (n, head) = match len {
+                0..=0x3F => (1, 0),
+                0x40..=0x3FFF => (2, 1),
+                0x4000..=0x3F_FFFF => (3, 2),
+                _ => (4, 3),
+            };
+            let head = &((len as u32) << 2 | head).to_le_bytes()[..n];
+            assert!(buf[..] == [b"before", head, &data].concat()[..], "{}", len);
+        }
+        let data = Bytes::from(vec![7u8; 8 << 20]);
+        let best = |work: &mut dyn FnMut()| {
+            let once = |_| {
+                let start = std::time::Instant::now();
+                work();
+                start.elapsed()
+            };
+            (0..7).map(once).min().unwrap()
+        };
+        let copy = best(&mut || {
+            std::hint::black_box(data.to_vec());
+        });
+        let encode = best(&mut || {
+            let mut buf = BytesMut::new();
+            BytesCodec::new().encode(data.clone(), &mut buf).unwrap();
+            std::hint::black_box(buf);
+        });
+        assert!(encode < copy * 8, "{:?}, a copy takes {:?}", encode, copy);
+    }
+
     #[test]
     fn test_codec1() {
         let mut codec = BytesCodec::new();

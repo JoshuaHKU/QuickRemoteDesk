@@ -114,22 +114,27 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                 borderRadius: BorderRadius.circular(4),
                 color: _svcStopped.value ||
                         _svcIsUsingPublicServer.value ||
-                        stateGlobal.svcStatus.value == SvcStatus.connecting
+                        stateGlobal.svcStatus.value == SvcStatus.connecting ||
+                        stateGlobal.svcStatus.value == SvcStatus.otherSession
                     ? kColorWarn
                     : (stateGlobal.svcStatus.value == SvcStatus.ready
                         ? Color.fromARGB(255, 50, 190, 166)
                         : Color.fromARGB(255, 224, 79, 95)),
               ),
             ).marginSymmetric(horizontal: em),
-            Container(
-              width: isIncomingOnly ? 226 : null,
-              child: _buildConnStatusMsg(),
+            // The long text of `otherSession` has to share the line.
+            Flexible(
+              flex: _tellsOtherSession ? 1 : 0,
+              child: Container(
+                width: isIncomingOnly ? 226 : null,
+                child: _buildConnStatusMsg(),
+              ),
             ),
             // stop
             if (!isIncomingOnly) startServiceWidget(),
             // ready && public
             // No need to show the guide if is custom client.
-            if (!isIncomingOnly) setupServerWidget(),
+            if (!isIncomingOnly && !_tellsOtherSession) setupServerWidget(),
           ],
         );
 
@@ -149,8 +154,25 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
     ).paddingOnly(right: isIncomingOnly ? 8 : 0);
   }
 
+  /// The background program is there, but for another login session (doc 89a A6).
+  bool get _tellsOtherSession =>
+      !_svcStopped.value &&
+      !_svcIsUsingPublicServer.value &&
+      stateGlobal.svcStatus.value == SvcStatus.otherSession;
+
   _buildConnStatusMsg() {
     widget.onSvcStatusChanged?.call();
+    if (_tellsOtherSession) {
+      final text = translate('qrd_other_session_status');
+      return Tooltip(
+        message: text,
+        child: Text(text,
+            // As many as the bar has room for.
+            maxLines: bind.isIncomingOnly() ? null : 2,
+            overflow: bind.isIncomingOnly() ? null : TextOverflow.ellipsis,
+            style: TextStyle(fontSize: em)),
+      );
+    }
     return Text(
       _svcStopped.value
           ? translate("Service is not running")
@@ -171,6 +193,8 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
     final statusNum = status['status_num'] as int;
     if (statusNum == 0) {
       stateGlobal.svcStatus.value = SvcStatus.connecting;
+    } else if (statusNum == -1 && status['why'] == 'other_session') {
+      stateGlobal.svcStatus.value = SvcStatus.otherSession;
     } else if (statusNum == -1) {
       stateGlobal.svcStatus.value = SvcStatus.notReady;
     } else if (statusNum == 1) {
@@ -527,9 +551,8 @@ class _ConnectionPageState extends State<ConnectionPage>
                   ),
                 ),
                 const SizedBox(width: 8),
-                // 11 #9 (mockup 02): "Watch" next to Connect, the same
-                // one-shot intent as the device card's entry: input is
-                // blocked in this window only.
+                // 11 #9 (mockup 02): "Watch" next to Connect, the same as
+                // the device card's entry.
                 SizedBox(
                   height: 28.0,
                   child: OutlinedButton(

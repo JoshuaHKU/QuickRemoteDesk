@@ -27,6 +27,7 @@ class _PortForward {
 class PortForwardPage extends StatefulWidget {
   PortForwardPage({
     Key? key,
+    required this.tabKey,
     required this.id,
     required this.password,
     required this.tabController,
@@ -35,6 +36,9 @@ class PortForwardPage extends StatefulWidget {
     this.forceRelay,
     this.connToken,
   }) : super(key: key);
+
+  /// Differs from [id] for RDP, see `qrdPortForwardTabKey`.
+  final String tabKey;
   final String id;
   final String? password;
   final DesktopTabController tabController;
@@ -45,6 +49,9 @@ class PortForwardPage extends StatefulWidget {
   final SimpleWrapper<State<PortForwardPage>?> _lastState = SimpleWrapper(null);
 
   FFI get ffi => (_lastState.value! as _PortForwardPageState)._ffi;
+
+  /// Null until the page has been built for the first time.
+  FFI? get ffiOrNull => (_lastState.value as _PortForwardPageState?)?._ffi;
 
   @override
   State<PortForwardPage> createState() {
@@ -61,11 +68,21 @@ class _PortForwardPageState extends State<PortForwardPage>
   final TextEditingController remotePortController = TextEditingController();
   RxList<_PortForward> pfs = RxList.empty(growable: true);
   late FFI _ffi;
+  final _overlayKeyState = OverlayKeyState();
 
   @override
   void initState() {
     super.initState();
     _ffi = FFI(null);
+    // Dialogs stay in their own tab: "Cancel" in them closes the selected tab,
+    // which has to be this one. As nobody may be looking at it, select it first.
+    //
+    // 对话框只显示在自己的标签页里：其中的“取消”关闭的是当前选中的标签页，必须就是这一个。
+    // 用户可能正看着别的标签页，所以弹框前先切过来。
+    _ffi.dialogManager.setOverlayState(_overlayKeyState);
+    _ffi.ffiModel.qrdBeforeMsgBox = () {
+      if (mounted) widget.tabController.jumpToByKey(widget.tabKey);
+    };
     _ffi.start(widget.id,
         isPortForward: true,
         password: widget.password,
@@ -73,11 +90,11 @@ class _PortForwardPageState extends State<PortForwardPage>
         forceRelay: widget.forceRelay,
         connToken: widget.connToken,
         isRdp: widget.isRDP);
-    Get.put<FFI>(_ffi, tag: 'pf_${widget.id}');
+    Get.put<FFI>(_ffi, tag: 'pf_${widget.tabKey}');
     debugPrint("Port forward page init success with id ${widget.id}");
     // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      widget.tabController.onSelected?.call(widget.id);
+      widget.tabController.onSelected?.call(widget.tabKey);
     });
   }
 
@@ -85,13 +102,19 @@ class _PortForwardPageState extends State<PortForwardPage>
   void dispose() {
     _ffi.close();
     _ffi.dialogManager.dismissAll();
-    Get.delete<FFI>(tag: 'pf_${widget.id}');
+    Get.delete<FFI>(tag: 'pf_${widget.tabKey}');
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    return Overlay(key: _overlayKeyState.key, initialEntries: [
+      OverlayEntry(builder: (context) => _buildPage(context)),
+    ]);
+  }
+
+  Widget _buildPage(BuildContext context) {
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       body: FutureBuilder(future: () async {

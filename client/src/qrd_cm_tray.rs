@@ -63,6 +63,9 @@ pub struct Item {
     pub authorized: bool,
     pub secs: u64,
     pub auth_kind: String,
+    /// 0: a native controller, 1: a browser.
+    #[serde(default)]
+    pub source: u8,
     /// `qrd_cm::ACT_*`
     pub activity: u8,
 }
@@ -337,10 +340,17 @@ fn t(s: &str) -> String {
 
 /// Second line of a connection: how long, how it was let in, what it uses right now.
 pub fn status(i: &Item) -> String {
+    let browser = (i.source == 1).then(|| t("qrd_cm_from_browser"));
     if !i.authorized {
-        return t("qrd_cm_waiting_accept");
+        let waiting = Some(t("qrd_cm_waiting_accept"));
+        return [browser, waiting]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
     }
     let mut parts = vec![format!("{} {}", t("Connected"), duration(i.secs))];
+    parts.extend(browser);
     match i.kind.as_str() {
         "camera" => parts.push(t("View camera")),
         "file" => parts.push(t("Transfer file")),

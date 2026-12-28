@@ -1,6 +1,6 @@
 //! The device API.
 //!
-//! Since legacy server 1.6.0 (before 1.0); current as of 1.0 b71.
+//! Since legacy server 1.6.0 (before 1.0); current as of 1.0 b77.
 //!
 //! Everything here rides the account API: plain HTTP on `<port>-2` and, from
 //! legacy 1.8.0, HTTPS on `QRD_TLS_PORT` (see listener.rs):
@@ -18,7 +18,7 @@
 //! Device API: accounts, signed device requests, audit, notifications, wake.
 //!
 //! New tables are created with runtime queries rather than `sqlx::query!`, so the
-//! compile-time database (repo-root `db_v2.sqlite3`) does not need them.
+//! compile-time database (`db_v2.sqlite3`, beside `Cargo.toml`) does not need them.
 //!
 //! legacy 1.8.0: device binding moves onto the signed heartbeat and `/api/qrd/bind`
 //! instead of the token in the registration message; signed answers bind to the
@@ -31,7 +31,7 @@
 //! 无法伪造。用户接口用 Bearer 令牌，只能操作绑定在自己账号下的设备。
 
 use crate::api::{bearer, DEVICE_LIMIT, JSON_LIMIT};
-use crate::database::{Database, TokenKind, TokenLookup, User};
+use crate::database::{Binding, Database, TokenKind, TokenLookup, User};
 use crate::listener::ClientIp;
 use crate::peer::PeerMap;
 use crate::ratelimit::Limits;
@@ -57,7 +57,7 @@ use std::{
 };
 
 /// Same freshness window the rendezvous server uses for "online".
-const REG_TIMEOUT_MS: i64 = 30_000;
+pub(crate) const REG_TIMEOUT_MS: i64 = 30_000;
 /// Accepted clock skew for signed device requests.
 pub(crate) const MAX_SKEW_SECS: i64 = 300;
 /// Pending commands not picked up within this time are dropped.
@@ -74,7 +74,8 @@ pub const API_LEVEL: i64 = 4;
 
 // ------------------------------------------------------------------ state
 
-/// Queued command: close one connection on the device.
+/// Queued command: close one connection on the device. The payload is its number, or
+/// `{conn, auth_id}` to close it only while that sign-in record is the number's latest.
 pub const CMD_DISCONNECT: &str = "disconnect";
 /// Queued command: send Wake-on-LAN packets for another device.
 pub const CMD_WAKE: &str = "wake";
@@ -92,8 +93,23 @@ pub(crate) async fn queue_cmd(
     payload: &Value,
     replace: bool,
 ) -> hbb_common::ResultType<()> {
+    queue_cmds(state, id, kind, std::slice::from_ref(payload), replace).await
+}
+
+/// [`queue_cmd`] for several of a kind, in one transaction: all of them or none.
+pub(crate) async fn queue_cmds(
+    state: &QrdState,
+    id: &str,
+    kind: &str,
+    payloads: &[Value],
+    replace: bool,
+) -> hbb_common::ResultType<()> {
+    if payloads.is_empty() {
+        return Ok(());
+    }
     let exp = now_secs() + PENDING_TTL.as_secs() as i64;
-    let (id2, kind2, body) = (id.to_owned(), kind.to_owned(), payload.to_string());
+    let (id2, kind2) = (id.to_owned(), kind.to_owned());
+    let bodies: Vec<String> = payloads.iter().map(Value::to_string).collect();
     state
         .db
         .with_conn_detached(move |mut c| async move {
@@ -108,15 +124,17 @@ pub(crate) async fn queue_cmd(
                         .execute(c.deref_mut())
                         .await?;
                 }
-                sqlx::query(
-                    "insert into qrd_pending(device_id, kind, payload, expires_at) values(?,?,?,?)",
-                )
-                .bind(&id2)
-                .bind(&kind2)
-                .bind(&body)
-                .bind(exp)
-                .execute(c.deref_mut())
-                .await?;
+                for body in &bodies {
+                    sqlx::query(
+                        "insert into qrd_pending(device_id, kind, payload, expires_at) values(?,?,?,?)",
+                    )
+                    .bind(&id2)
+                    .bind(&kind2)
+                    .bind(body)
+                    .bind(exp)
+                    .execute(c.deref_mut())
+                    .await?;
+                }
                 Ok::<_, sqlx::Error>(())
             }
             .await;
@@ -208,15 +226,19 @@ pub(crate) async fn queue_update(
 #[derive(Clone)]
 pub struct QrdState {
     pub db: Database,
-    pm: PeerMap,
+    pub(crate) pm: PeerMap,
     sk: Option<sign::SecretKey>,
     pub(crate) limits: Arc<Limits>,
     /// "http" or "https": which listener this copy serves (API inventory).
     pub(crate) scheme: &'static str,
     /// Devices that may have rows in `qrd_pending`.
     has_pending: Arc<tokio::sync::Mutex<HashSet<String>>>,
-    notified: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
+    pub(crate) notified: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
     sysinfo_asked: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    /// Which connections devices say they have (doc 70 §8).
+    pub(crate) live: Arc<crate::live::Live>,
+    /// Whether this server is stuck (doc 72 §3).
+    pub(crate) selfcheck: Arc<crate::selfcheck::SelfCheck>,
 }
 
 impl QrdState {
@@ -255,6 +277,8 @@ impl QrdState {
             has_pending: Arc::new(tokio::sync::Mutex::new(pending)),
             notified: Default::default(),
             sysinfo_asked: Default::default(),
+            live: Default::default(),
+            selfcheck: Default::default(),
         };
         let _ = PUSH_STATE.set(s.clone());
         s
@@ -314,11 +338,54 @@ fn heartbeat_enabled() -> bool {
     crate::common::get_arg_or("QRD_HEARTBEAT", "Y".to_owned()).to_uppercase() != "N"
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
+    #[cfg(test)]
+    if let Some(t) = test_clock::held() {
+        return t;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or_default()
+}
+
+/// A clock that stands still for one test, so that a code and the check of it never fall on two
+/// sides of a 30-second step by chance. Only for the thread of the test, where a handler runs that
+/// the test awaits; the other tests and their time are not touched. SQLite's own `'now'` goes on:
+/// a test that lets something expire sets a time long past. Not in the program itself.
+///
+/// 让一个测试里的时钟停住，这样动态码和对它的核对不会碰巧落在 30 秒边界的两侧。只影响该测试所在的线程，
+/// 测试等待的处理函数也在这个线程上运行；其他测试的时间不受影响。SQLite
+/// 自己的 `'now'` 照常走，所以测试要让某样东西过期时，写一个很早的时刻。正式程序里没有这一段。
+#[cfg(test)]
+pub(crate) mod test_clock {
+    use std::{cell::Cell, marker::PhantomData};
+
+    thread_local!(static HELD: Cell<Option<i64>> = const { Cell::new(None) });
+
+    pub(super) fn held() -> Option<i64> {
+        HELD.with(Cell::get)
+    }
+
+    /// The clock goes on when this is dropped, on the thread that stopped it.
+    pub(crate) struct Held(PhantomData<*const ()>);
+
+    /// Stops the clock at this second.
+    pub(crate) fn hold() -> Held {
+        set(super::now_secs());
+        Held(PhantomData)
+    }
+
+    /// Puts the stopped clock at `t`.
+    pub(crate) fn set(t: i64) {
+        HELD.with(|h| h.set(Some(t)));
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            HELD.with(|h| h.set(None));
+        }
+    }
 }
 
 /// Wall-clock time in milliseconds since the Unix epoch (0 if the clock is
@@ -407,6 +474,13 @@ pub fn spawn_maintenance(state: QrdState) {
                 Ok(_) => {}
                 Err(e) => log::error!("qrd: token purge failed: {e}"),
             }
+            if let Err(e) = crate::totp::purge(&state.db, now_secs()).await {
+                log::error!("qrd: two-step purge failed: {e}");
+            }
+            if let Err(e) = crate::rekey::purge(&state.db, now_secs()).await {
+                log::error!("qrd: purge of requests for new device keys failed: {e}");
+            }
+            crate::pathstat::purge(&state.db).await;
             refresh_device_users(&state.db).await;
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
@@ -417,12 +491,15 @@ pub fn spawn_maintenance(state: QrdState) {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             refresh_device_users(&db2).await;
+            crate::templimit::upkeep(&db2, now_secs()).await;
         }
     });
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(600)).await;
             limits.prune();
+            crate::templimit::prune();
+            crate::pathstat::prune();
         }
     });
 }
@@ -430,22 +507,27 @@ pub fn spawn_maintenance(state: QrdState) {
 /// SIGUSR1 from the CLI: account, binding or release changes take effect now.
 pub(crate) async fn refresh_now(state: &QrdState) {
     refresh_device_users(&state.db).await;
+    crate::templimit::refresh(&state.db).await;
     crate::qrd_update::clear_caches();
     crate::admin::reload_allow(&state.db).await;
     crate::relays::reload(&state.db).await;
     crate::ddns::wake();
+    crate::web::relay::recheck();
 }
 
 /// Set a device's account and refresh the in-memory map the punch-hole
-/// blacklist reads, so a new binding applies immediately.
+/// blacklist reads, so a new binding applies immediately. Says what changed.
 pub(crate) async fn apply_binding(
     db: &Database,
     id: &str,
     owner: Option<&[u8]>,
-) -> hbb_common::ResultType<()> {
-    db.set_peer_user(id, owner).await?;
-    refresh_device_users(db).await;
-    Ok(())
+) -> hbb_common::ResultType<Binding> {
+    let changed = db.set_peer_user(id, owner).await?;
+    if changed != Binding::Same {
+        refresh_device_users(db).await;
+        crate::web::relay::recheck();
+    }
+    Ok(changed)
 }
 
 /// Days the TLS certificate has left as of the last daily check, -1 when
@@ -485,6 +567,17 @@ pub(crate) fn spawn_cert_check(state: QrdState, cert: std::path::PathBuf) {
     });
 }
 
+/// [`spawn_cert_check`] for the browser entrance's certificate alone.
+pub(crate) fn spawn_web_cert_check(state: QrdState) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            crate::certmgr::daily_check_web(&state).await;
+            tokio::time::sleep(Duration::from_secs(86400)).await;
+        }
+    });
+}
+
 /// Server alarm: the TLS certificate expires soon.
 pub const ALARM_TLS_EXPIRING: i64 = 2001;
 /// Alarm types from this value up are recorded by the server only; the
@@ -497,6 +590,43 @@ pub const ALARM_ADMIN_LOGIN_OK: i64 = 2002;
 pub const ALARM_ADMIN_LOGIN_FAIL: i64 = 2003;
 /// Web console: a change made from the console (who, what, target).
 pub const ALARM_ADMIN_ACTION: i64 = 2004;
+/// Browser controller (doc 63 §3.12): an account signed in.
+pub const ALARM_WEB_LOGIN_OK: i64 = 2006;
+/// Browser controller: a sign-in or binding attempt failed.
+pub const ALARM_WEB_LOGIN_FAIL: i64 = 2007;
+/// Doc 63 item 23: a device was added to an account. Recorded under the device
+/// and pushed to that account.
+pub const ALARM_DEVICE_BOUND: i64 = 2008;
+/// An account turned two-step verification on.
+pub const ALARM_TOTP_ON: i64 = 2009;
+/// An admin issued a bind code for an account.
+pub const ALARM_TOTP_BIND_CODE: i64 = 2024;
+/// A browser session was started, refused or ended (doc 63 §3.11). A record:
+/// the pushes come from the device's own report, marked as from a browser.
+pub const ALARM_WEB_SESSION: i64 = 2025;
+/// The data disk is nearly full (doc 63 item 26).
+pub const ALARM_DISK_LOW: i64 = 2026;
+/// Backups are set up, but there has been no new one for 50 hours, or as long as
+/// `QRD_BACKUP_MAX_AGE_HOURS` says (`backupwatch`).
+pub const ALARM_BACKUP_STOPPED: i64 = 2027;
+/// The database does not answer, or does again (`selfcheck`).
+pub const ALARM_SELF_STUCK: i64 = 2028;
+/// Memory or open files over the line for five minutes (`selfcheck`, `load`).
+pub const ALARM_RESOURCE_HIGH: i64 = 2029;
+/// Doc 72 §6.4: a device that proved its key is asked for by another key, which waits for a release.
+pub const ALARM_REKEY_ASKED: i64 = 2030;
+/// Doc 72 §6.3: a device's key was replaced, signed for by the old one; the binding stays.
+pub const ALARM_KEY_ROTATED: i64 = 2031;
+/// Doc 72 §6.5: the backup server changed or deleted a proven device; the primary kept its own.
+pub const ALARM_BACKUP_KEY: i64 = 2032;
+/// Doc 83: an account's two-step verification was changed: turned off, the phone replaced or
+/// reported lost, new recovery codes, unlocked, a setup link withdrawn.
+pub const ALARM_TOTP_CHANGED: i64 = 2033;
+
+/// Alarm types that are records, not something to act on (sign-ins that
+/// succeeded, console changes): left out of the open-alarm counts and not
+/// markable as handled. As an SQL list; mirrored by `UNHANDLEABLE` in app.js.
+pub(crate) const RECORD_ONLY_SQL: &str = "2002, 2004, 2006, 2009, 2024, 2025, 2033";
 
 /// A server alarm (device ""), recorded and pushed to every enabled
 /// admin whose channels take alarms. `merge` keys the notification merge window.
@@ -507,16 +637,45 @@ pub(crate) async fn record_server_alarm(
     text: String,
     merge: String,
 ) {
-    if !insert_server_alarm(state, typ, &info).await {
-        return;
+    record_account_alarm(state, typ, None, info, text, merge).await;
+}
+
+/// [`record_server_alarm`] about account `owner`, who is told too even when
+/// not an admin.
+///
+/// 关于账号 `owner` 的 [`record_server_alarm`]；该账号即使不是管理员也会收到通知。
+pub(crate) async fn record_account_alarm(
+    state: &QrdState,
+    typ: i64,
+    owner: Option<Vec<u8>>,
+    info: Value,
+    text: String,
+    merge: String,
+) {
+    if insert_server_alarm(state, typ, &info).await {
+        push_alarm(state, typ, owner, info, text, merge).await;
     }
+}
+
+/// The pushing half of [`record_account_alarm`], for an alarm that must get out even when it
+/// cannot be written down.
+///
+/// [`record_account_alarm`] 的通知部分，用于写不进数据库也必须发出去的告警。
+pub(crate) async fn push_alarm(
+    state: &QrdState,
+    typ: i64,
+    owner: Option<Vec<u8>>,
+    info: Value,
+    text: String,
+    merge: String,
+) {
     let admins: Vec<User> = state
         .db
         .list_users()
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter(|u| u.is_admin && u.status == 1)
+        .filter(|u| u.status == 1 && (u.is_admin || Some(&u.guid) == owner.as_ref()))
         .collect();
     for a in admins {
         let cfg = load_notify(&state.db, &a.guid).await;
@@ -595,6 +754,7 @@ pub(crate) async fn record_cert_expiring(
     let what = match cert {
         "pinned" => "Key 绑定证书",
         "ca" => "私有 CA 根证书",
+        "web" => "浏览器控制证书",
         _ => "账号接口（TLS）证书",
     };
     let text = if days_left < 0 {
@@ -796,10 +956,15 @@ pub(crate) async fn verify_device(
     let row = match state.db.get_peer(id).await {
         Ok(Some(r)) => r,
         Ok(None) => return Err((StatusCode::UNAUTHORIZED, "unknown device")),
-        Err(e) if crate::database::is_busy(&e) => {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, "server_busy"))
+        // Doc 72 §1.5: whatever the fault, it does not make the device unknown; a 401 would have
+        // every device register again.
+        // 设计 72 §1.5：查库出错不等于没有这台设备；回 401 会让所有设备都来重新登记。
+        Err(e) => {
+            if !crate::database::is_busy(&e) {
+                log::error!("qrd: looking up a device failed: {e}");
+            }
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "server_busy"));
         }
-        Err(_) => return Err((StatusCode::UNAUTHORIZED, "unknown device")),
     };
     let nonce = header(headers, "x-qrd-nonce");
     if !sig2.is_empty() {
@@ -979,10 +1144,26 @@ fn is_online(last: Option<Instant>) -> bool {
 
 /// Whether the device registered with the rendezvous server recently enough to count as online.
 pub(crate) async fn online(state: &QrdState, id: &str) -> bool {
+    is_online(last_reg_time(state, id).await)
+}
+
+/// When the device last registered; `None` when it is not in memory.
+async fn last_reg_time(state: &QrdState, id: &str) -> Option<Instant> {
     match state.pm.get_in_memory(id).await {
-        Some(p) => is_online(Some(p.read().await.last_reg_time)),
-        None => false,
+        Some(p) => Some(p.read().await.last_reg_time),
+        None => None,
     }
+}
+
+/// Whether a registration `since` ago is certainly later than a wake task created `age` seconds
+/// ago. Only such a one shows that the device woke up: one that fell asleep just before still
+/// counts as online for a while (doc 70 §3). `age` comes from whole seconds, hence the second of
+/// margin; the next registration follows within seconds anyway.
+///
+/// `since` 之前的注册，是否肯定晚于 `age` 秒前建立的唤醒任务。只有这样才说明设备醒了：刚睡着的设备
+/// 还会有一阵算在线（文档 70 §3）。`age` 只精确到秒，所以留一秒余量，反正几秒内会再注册。
+fn woke_after(since: Duration, age: i64) -> bool {
+    since.as_secs_f64() + 1.0 < age as f64
 }
 
 /// legacy 1.9.3: the most readable name the device row has: the name the device set
@@ -1030,8 +1211,36 @@ fn device_label(id: &str, info: &Value) -> String {
 /// signature from the configured server key, so a man in the middle cannot
 /// strip features to force a downgrade.
 ///
+/// The relays and backup ID servers in it name this deployment's hosts to anybody
+/// who asks. With `QRD_CAPS_PRIVATE=Y` they go only to a device bound to an account
+/// (its signature, `verify_device`) or a signed-in user (Bearer token); everybody else
+/// gets the rest, with `"partial": true`. Being registered is not enough: one
+/// `RegisterPk` does that, with any key. The answer to a device with a nonce is QRD2R.
+///
 /// 用 QRD1R 签名：客户端只认配置的服务器密钥签过的能力表，中间人不能删减功能来迫使降级。
-pub async fn caps(Extension(state): Extension<QrdState>, uri: Uri) -> Response {
+///
+/// 其中的中继和备用 ID 服务器会把本部署的主机名告诉任何来访者。`QRD_CAPS_PRIVATE=Y` 时，只给
+/// 已绑定账号的设备（凭设备签名）或已登录的用户（凭登录令牌）；其他人拿到其余部分，并带
+/// `"partial": true`。只登记过不算：谁都能用自己的密钥发一个 `RegisterPk` 完成登记。
+/// 对带随机数的设备用 QRD2R 应答。
+pub async fn caps(
+    Extension(state): Extension<QrdState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let mut dev = None;
+    let known = if !crate::switches::caps_private() {
+        true
+    } else if !header(&headers, "x-qrd-id").is_empty() {
+        dev = verify_device(&state, &headers, "GET", uri.path(), b"")
+            .await
+            .ok();
+        dev.as_ref().is_some_and(|d| d.user.is_some())
+    } else {
+        crate::api::token_from_headers(&headers).is_some()
+            && bearer(&state.db, &state.limits, &headers, ip).await.is_ok()
+    };
     let mut f = vec![
         "audit",
         "wake",
@@ -1049,6 +1258,10 @@ pub async fn caps(Extension(state): Extension<QrdState>, uri: Uri) -> Response {
     }
     if crate::qrd_update::enabled() {
         f.push("update");
+    }
+    // Doc 66 §3.2: a client sends nothing about its sessions unless asked here.
+    if crate::switches::path_stats() {
+        f.push("path_stats");
     }
     let tls_port = crate::listener::TLS_PORT.load(std::sync::atomic::Ordering::Relaxed);
     if tls_port != 0 {
@@ -1068,14 +1281,23 @@ pub async fn caps(Extension(state): Extension<QrdState>, uri: Uri) -> Response {
         "tls_port": tls_port,
     });
     // b45 (doc 17 §2.2): the relays a client may measure and be given.
-    let relays = crate::relays::caps();
+    let relays = if known {
+        crate::relays::caps()
+    } else {
+        Vec::new()
+    };
     if !relays.is_empty() {
         body["relays"] = json!(relays);
     }
     // S6b (doc 17 §2.2, §3.3): backup ID servers, primary first on the
     // client side (the client's own configured server). The same list on
     // the backup (mirrored), so a client that reaches only the backup keeps it.
-    let ids = crate::cluster::idsrv::caps(&state.db).await;
+    let ids = if known {
+        crate::cluster::idsrv::caps(&state.db).await
+    } else {
+        body["partial"] = json!(true);
+        Vec::new()
+    };
     if !ids.is_empty() {
         body["id_servers"] = json!(ids);
     }
@@ -1095,7 +1317,7 @@ pub async fn caps(Extension(state): Extension<QrdState>, uri: Uri) -> Response {
         }
         body["tls_fp"] = json!(fp);
     }
-    signed(&state, uri.path(), body.to_string(), None)
+    signed(&state, uri.path(), body.to_string(), dev.as_ref())
 }
 
 // ------------------------------------------------------------------ relay heartbeat
@@ -1234,6 +1456,7 @@ pub async fn sysinfo_ver() -> &'static str {
 /// changes and hand back queued commands (update, disconnect, wake results).
 pub async fn heartbeat(
     Extension(state): Extension<QrdState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     uri: Uri,
     ContentLengthLimit(body): ContentLengthLimit<Bytes, DEVICE_LIMIT>,
@@ -1250,6 +1473,15 @@ pub async fn heartbeat(
     // b45 (doc 17 §2.3): the device's measured round trips to the relays.
     if v.get("relay_rtt").is_some() {
         crate::relays::set_device_rtt(&dev.id, crate::relays::parse_rtt(&v["relay_rtt"]));
+    }
+    // Whether the device takes browser sessions (doc 63 §3.6).
+    crate::web::relay::note_capability(&dev.id, &v["qrd_web"]);
+    // When it was started (doc 72 §7.6).
+    crate::uptime::note(&dev.id, &v["boot"], &v["uptime"], now_secs());
+    // The connections it has at this moment.
+    let conns = crate::live::Report::parse(&v["conns"]);
+    if let Some(r) = &conns {
+        state.live.note(&dev.id, r);
     }
 
     // Results of wake commands this device ran as a proxy.
@@ -1295,7 +1527,7 @@ pub async fn heartbeat(
         let token = v["account_token"].as_str().unwrap_or("");
         match action {
             Some(action) if seq_plausible(seq) => {
-                match bind_with_seq(&state, &dev, seq, action, token).await {
+                match bind_with_seq(&state, &dev, seq, action, token, ip).await {
                     Ok(_) | Err(BindError::Stale) => {}
                     Err(BindError::Db(e)) => {
                         log::warn!("qrd: heartbeat binding of {} failed: {e}", dev.id)
@@ -1325,6 +1557,10 @@ pub async fn heartbeat(
             _ => {}
         }
     }
+    let disconnect = state
+        .live
+        .to_end(&state.db, &dev.id, conns.as_ref(), disconnect)
+        .await;
     if !disconnect.is_empty() {
         out["disconnect"] = json!(disconnect);
     }
@@ -1459,6 +1695,7 @@ async fn bind_with_seq(
     seq: u64,
     action: BindAction,
     token: &str,
+    ip: std::net::IpAddr,
 ) -> Result<bool, BindError> {
     if !advance_seq(&state.db, &dev.id, seq)
         .await
@@ -1480,10 +1717,12 @@ async fn bind_with_seq(
     match binding_outcome(action, token.is_empty(), lookup.as_ref()) {
         None => Ok(dev.user.is_some()),
         Some(owner) => {
-            if owner != dev.user {
-                apply_binding(&state.db, &dev.id, owner.as_deref())
-                    .await
-                    .map_err(BindError::Db)?;
+            // Not compared with `dev.user`, which was read before: `bind` and
+            // the heartbeat arrive together after a sign-in.
+            let changed = apply_binding(&state.db, &dev.id, owner.as_deref())
+                .await
+                .map_err(BindError::Db)?;
+            if changed != Binding::Same {
                 log::info!(
                     "qrd: {} {} (seq {seq})",
                     dev.id,
@@ -1493,10 +1732,221 @@ async fn bind_with_seq(
                         "unbound"
                     }
                 );
+                if let Some(owner) = owner.clone() {
+                    let (st, id) = (state.clone(), dev.id.clone());
+                    tokio::spawn(async move {
+                        let ip = ip.to_string();
+                        let n = note_device_bound(&st.db, &id, &owner, changed, None, &ip).await;
+                        push(&st, n).await;
+                    });
+                }
             }
             Ok(owner.is_some())
         }
     }
+}
+
+/// A message about an account, and whom it goes to.
+pub struct Notice {
+    to: Vec<User>,
+    /// Same key and account within the merge window: sent once.
+    key: String,
+    text: String,
+    extra: Value,
+}
+
+/// Enabled accounts to tell about something concerning account `owner`: the
+/// account itself and, with `admins`, every admin.
+///
+/// 与账号 `owner` 有关的事要通知哪些启用中的账号：账号本人，`admins` 为真时再加上所有管理员。
+async fn recipients(db: &Database, owner: &[u8], admins: bool) -> Vec<User> {
+    db.list_users()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| u.status == 1 && (u.guid == owner || (admins && u.is_admin)))
+        .collect()
+}
+
+/// Stores one alarm the server raises itself; `device` is "" for the server.
+async fn insert_alarm(db: &Database, device: &str, typ: i64, info: &Value) {
+    let nonce = format!("server:{typ}:{}", crate::account::generate_token());
+    let nonce: String = nonce.chars().take(AUDIT_NONCE_MAX).collect();
+    let info = info.to_string();
+    let r = db
+        .with_conn(|mut c| async move {
+            sqlx::query("insert into audit_alarm(device_id, typ, info, nonce) values(?, ?, ?, ?)")
+                .bind(device)
+                .bind(typ)
+                .bind(&info)
+                .bind(&nonce)
+                .execute(c.deref_mut())
+                .await?;
+            Ok(())
+        })
+        .await;
+    if let Err(e) = r {
+        log::error!("qrd: alarm {typ} not stored: {e}");
+    }
+}
+
+/// Doc 63 item 23: device `id` joined account `owner` (`changed` is `New` or
+/// `Again`). Records alarm 2008 under the device and returns the message: for a
+/// new device to the account and the admins, for one that signed out and in
+/// again to the account only, worded differently. `by` names the admin who bound
+/// it, `from` the address (or tool) it came from. `skip_same_account` is about
+/// connections and plays no part here. Call it only for the call that changed
+/// the binding, so repeated heartbeats and devices bound before stay quiet.
+///
+/// 设备加入账号：在该设备名下记告警 2008，并返回要发的通知。新设备通知账号本人和管理员；
+/// 退出后又登录同一账号的，只通知本人，文案也不同。`by` 是手工绑定的管理员，`from` 是来源。
+/// “跳过同账号”只管连接，与此无关。只由真正改动了归属的那次调用。
+pub async fn note_device_bound(
+    db: &Database,
+    id: &str,
+    owner: &[u8],
+    changed: Binding,
+    by: Option<&str>,
+    from: &str,
+) -> Notice {
+    let again = changed == Binding::Again;
+    let info = match db.get_peer(id).await {
+        Ok(Some(p)) => serde_json::from_str(&p.info).unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let label = log_safe(&device_label(id, &info), 128);
+    let to = recipients(db, owner, !again).await;
+    let name = to
+        .iter()
+        .find(|u| u.guid == owner)
+        .map(|u| log_safe(&u.name, 64))
+        .unwrap_or_default();
+    let mut info = json!({"user": name, "ip": from, "again": again});
+    let mut text = if again {
+        format!("【QRDesk】设备 {label} 重新登录账号 {name}，来自 {from}")
+    } else {
+        format!("【QRDesk】账号 {name} 新增设备 {label}，来自 {from}")
+    };
+    if let Some(by) = by {
+        let by = log_safe(by, 64);
+        text.push_str(&format!("（由管理员 {by} 绑定）"));
+        info["by"] = json!(by);
+    }
+    insert_alarm(db, id, ALARM_DEVICE_BOUND, &info).await;
+    Notice {
+        to,
+        key: format!("{id}|bound|{}", base64::encode(owner)),
+        text,
+        extra: json!({"device": id, "typ": ALARM_DEVICE_BOUND, "info": info}),
+    }
+}
+
+/// Doc 63 §3.7: a bind code was issued for `user`. Records alarm 2024 (never the
+/// code) and returns the message: to the account and, with `admins`, to every
+/// admin (the console already tells them about its own writes).
+///
+/// 已给 `user` 签发绑定码：记 2024（不含绑定码本身），并返回通知。管理台的写操作本来就会通知
+/// 管理员，所以只有命令行签发时才带 `admins`。
+pub async fn note_bind_code(
+    db: &Database,
+    user: &User,
+    by: &str,
+    from: &str,
+    admins: bool,
+) -> Notice {
+    let (name, by) = (log_safe(&user.name, 64), log_safe(by, 64));
+    let info = json!({"user": name, "by": by, "ip": from});
+    insert_alarm(db, "", ALARM_TOTP_BIND_CODE, &info).await;
+    Notice {
+        to: recipients(db, &user.guid, admins).await,
+        key: format!("bindcode|{}", base64::encode(&user.guid)),
+        text: format!(
+            "【QRDesk】{by} 为账号 {name} 签发了两步验证绑定码，来自 {from}。如果不是你要求的，请立即改密码并联系管理员"
+        ),
+        extra: json!({"typ": ALARM_TOTP_BIND_CODE, "info": info}),
+    }
+}
+
+/// Doc 83 §6: the two-step verification of `user` was changed by `by`. `what` is one of the words
+/// below. Records alarm 2033 (2009 when it was turned on) and returns the message, to the
+/// account and, with `admins`, to every admin. Nothing secret is in either.
+///
+/// `by` 改了账号 `user` 的两步验证，`what` 是下面几个词之一。记告警 2033（开启时为 2009），并返回要发的
+/// 通知：发给本人，带 `admins` 时也发给所有管理员。两者都不含密钥或任何码。
+pub async fn note_totp_change(
+    db: &Database,
+    user: &User,
+    by: &str,
+    from: &str,
+    what: &str,
+    admins: bool,
+) -> Notice {
+    let (name, by) = (log_safe(&user.name, 64), log_safe(by, 64));
+    let words = match what {
+        "on" => "开启了两步验证",
+        "replaced" => "更换了两步验证的手机，旧手机已失效",
+        "lost" => "作废了旧手机和旧恢复码；重新绑定之前不能登录管理台和浏览器控制",
+        "off" => "关闭了两步验证",
+        "recovery" => "换了一批恢复码，旧的已作废",
+        "unlocked" => "解除了验证码的锁定",
+        "cancelled" => "撤销了两步验证的绑定链接",
+        "temp" => "签发了临时登录码（1 小时内可登录一次）",
+        "temp_cancelled" => "撤销了临时登录码",
+        _ => "修改了两步验证",
+    };
+    let typ = if what == "on" {
+        ALARM_TOTP_ON
+    } else {
+        ALARM_TOTP_CHANGED
+    };
+    let info = json!({"user": name, "by": by, "ip": from, "what": what});
+    insert_alarm(db, "", typ, &info).await;
+    Notice {
+        to: recipients(db, &user.guid, admins).await,
+        key: format!("totp|{what}|{}", base64::encode(&user.guid)),
+        text: format!(
+            "【QRDesk】{by} 为账号 {name} {words}，来自 {from}。如果不是你要求的，请立即改密码并联系管理员"
+        ),
+        extra: json!({"typ": typ, "info": info}),
+    }
+}
+
+/// Sends a notice from the running server. No per-device budget: a device must
+/// not be able to use it up beforehand and join unseen.
+///
+/// 由服务进程发出通知。不计设备的通知额度：否则设备可以先把额度用完，再悄悄加入。
+pub(crate) async fn push(state: &QrdState, n: Notice) {
+    for u in &n.to {
+        if !notify_on(&load_notify(&state.db, &u.guid).await, "on_alarm") {
+            continue;
+        }
+        let key = format!("{}|{}", n.key, u.name);
+        let (text, extra) = (n.text.clone(), n.extra.clone());
+        deliver(state, &u.guid, None, key, "on_alarm", text, extra).await;
+    }
+}
+
+/// Sends a notice from a command-line tool, which has no server state: every
+/// channel at once, 20 seconds at most. Returns (sent, failed) channels.
+///
+/// 由命令行工具直接发出通知（没有服务进程的状态）：所有渠道同时发，最多等 20 秒。
+pub async fn push_now(db: &Database, n: Notice) -> (usize, usize) {
+    let mut channels = Vec::new();
+    for u in &n.to {
+        let cfg = load_notify(db, &u.guid).await;
+        if notify_on(&cfg, "on_alarm") {
+            channels.extend(cfg["channels"].as_array().cloned().unwrap_or_default());
+        }
+    }
+    let send = channels.iter().map(|ch| async {
+        let one = send_channel(ch, "on_alarm", &n.text, &n.extra);
+        tokio::time::timeout(Duration::from_secs(20), one)
+            .await
+            .unwrap_or(false)
+    });
+    let ok = hbb_common::futures::future::join_all(send).await;
+    let sent = ok.iter().filter(|x| **x).count();
+    (sent, ok.len() - sent)
 }
 
 /// `POST /api/qrd/bind` (device-signed): `{"account_token", "action": "bind"|"unbind", "seq"}`.
@@ -1507,6 +1957,7 @@ async fn bind_with_seq(
 /// 旧请求即使被截获重放，也改不了归属。
 pub async fn bind(
     Extension(state): Extension<QrdState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     uri: Uri,
     ContentLengthLimit(body): ContentLengthLimit<Bytes, DEVICE_LIMIT>,
@@ -1525,7 +1976,7 @@ pub async fn bind(
         return err(StatusCode::BAD_REQUEST, "bad_seq");
     };
     let token = v["account_token"].as_str().unwrap_or("");
-    match bind_with_seq(&state, &dev, seq, action, token).await {
+    match bind_with_seq(&state, &dev, seq, action, token, ip).await {
         Ok(bound) => {
             let stored = stored_seq(&state.db, &dev.id).await;
             signed(
@@ -1738,6 +2189,13 @@ pub async fn audit_conn(
     let session_id = s_clip(&v["session_id"]);
     let peer_id = s_clip(&v["peer"][0]);
     let peer_name = s_clip(&v["peer"][1]);
+    // The report names the controller; this server knows its own sessions (doc 63 §3.7).
+    let known = peer_id
+        .as_deref()
+        .and_then(|p| crate::web::relay::browser_session(&dev.id, p));
+    let mut browser = known.is_some();
+    // Both have to say so: the server's word on the kind is the page's, the type is the device's.
+    let mut web_files = known == Some(crate::web::relay::Kind::Files) && v["type"] == 1;
     let mut ip = s_clip(&v["ip"]);
     let same_account = v["same_account"].as_bool().unwrap_or(false);
     let mut conn = match state.db.conn().await {
@@ -1758,10 +2216,26 @@ pub async fn audit_conn(
         .flatten()
         .and_then(|r| r.try_get::<Option<String>, _>("ip").ok().flatten());
     }
+    // Only the auth record names the controller. The close record takes the mark from this
+    // connection's latest one, and `new`, which came first, gets it below.
+    if action == "close" {
+        let last = sqlx::query_as::<_, (String, Option<i64>)>(
+            "select source, conn_type from audit_conn where device_id=? and conn_id=? and action in ('new', 'auth')
+             order by id desc limit 1",
+        )
+        .bind(&dev.id)
+        .bind(conn_id)
+        .fetch_optional(conn.deref_mut())
+        .await
+        .ok()
+        .flatten();
+        browser = last.as_ref().is_some_and(|(s, _)| s == "browser");
+        web_files = browser && last.is_some_and(|(_, t)| t == Some(1));
+    }
     let r = sqlx::query(
         "insert or ignore into audit_conn(device_id, conn_id, session_id, action, peer_id,
-         peer_name, ip, conn_type, primary_auth, two_factor, same_account, extra, nonce)
-         values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+         peer_name, ip, conn_type, primary_auth, two_factor, same_account, extra, nonce, source)
+         values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&dev.id)
     .bind(conn_id)
@@ -1776,12 +2250,29 @@ pub async fn audit_conn(
     .bind(same_account)
     .bind(s_clip(&v["conn_audit_ref"]))
     .bind(&nonce)
+    .bind(if browser { "browser" } else { "" })
     .execute(conn.deref_mut())
     .await;
     let fresh = matches!(&r, Ok(x) if x.rows_affected() == 1);
     if let Err(e) = r {
         log::error!("qrd: audit_conn insert failed: {e}");
         return err(StatusCode::INTERNAL_SERVER_ERROR, "db");
+    }
+    if fresh && browser && action == "auth" {
+        // Connection numbers begin again when a device restarts, so an old `new` with this number
+        // is another connection's: only a recent one is marked.
+        let r = sqlx::query(
+            "update audit_conn set source='browser' where id =
+             (select max(id) from audit_conn where device_id=? and conn_id=? and action='new')
+             and created_at >= datetime('now', '-1 hour')",
+        )
+        .bind(&dev.id)
+        .bind(conn_id)
+        .execute(conn.deref_mut())
+        .await;
+        if let Err(e) = r {
+            log::warn!("qrd: marking a browser connection failed: {e}");
+        }
     }
     drop(conn);
     if fresh {
@@ -1794,6 +2285,8 @@ pub async fn audit_conn(
             primary_auth: v["primary_auth"].as_i64(),
             same_account,
             conn_id,
+            browser,
+            web_files,
         };
         let st = state.clone();
         tokio::spawn(async move { notify_conn(st, dev, ev).await });
@@ -1920,6 +2413,9 @@ struct ConnEvent {
     primary_auth: Option<i64>,
     same_account: bool,
     conn_id: Option<i64>,
+    browser: bool,
+    /// The file connection beside a browser's screen session.
+    web_files: bool,
 }
 
 /// Chinese name of an audit connection type for alarm/notification text
@@ -1969,10 +2465,25 @@ pub fn alarm_name(typ: i64) -> &'static str {
         ALARM_PERM_CHANGE => "权限变更",
         ALARM_REMOTE_LOGOUT => "远程退出登录",
         ALARM_AGENT => "AI 自动化操作",
+        ALARM_POWER => "远程重启 / 关机",
         2001 => "服务器 TLS 证书即将到期",
         2002 => "网页管理台登录成功",
         2003 => "网页管理台登录失败",
         ALARM_ADMIN_ACTION => "网页管理台操作",
+        ALARM_WEB_LOGIN_OK => "浏览器登录成功",
+        ALARM_WEB_LOGIN_FAIL => "浏览器登录失败",
+        ALARM_DEVICE_BOUND => "账号新增设备",
+        ALARM_TOTP_ON => "账号已绑定两步验证",
+        ALARM_TOTP_BIND_CODE => "已签发两步验证绑定码",
+        ALARM_WEB_SESSION => "浏览器远程控制",
+        ALARM_DISK_LOW => "服务器磁盘空间不足",
+        ALARM_BACKUP_STOPPED => "服务器自动备份已停止",
+        ALARM_SELF_STUCK => "服务器卡住或已恢复",
+        ALARM_RESOURCE_HIGH => "服务器资源占用偏高",
+        ALARM_REKEY_ASKED => "设备请求更换密钥，等待放行",
+        ALARM_KEY_ROTATED => "设备密钥已更换（由旧密钥签名），账号绑定不变",
+        ALARM_TOTP_CHANGED => "账号的两步验证有变更",
+        ALARM_BACKUP_KEY => "拒绝了备用服务器对设备密钥的改动，已保留主服务器的记录",
         crate::ddns::ALARM_DDNS_FAILED => "DDNS 更新失败",
         crate::ddns::ALARM_DDNS_UPDATED => "DDNS 已更新",
         crate::relays::ALARM_RELAY_TOKEN => "中继报到令牌错误",
@@ -2008,9 +2519,27 @@ async fn try_load_notify(db: &Database, guid: &[u8]) -> hbb_common::ResultType<V
         .unwrap_or(json!({})))
 }
 
+/// The channels of every enabled admin who takes alarms, for alarms that must go out while the
+/// database does not answer (`selfcheck`).
+///
+/// 所有接收告警的在用管理员的渠道，供数据库不应答时也要发出的告警使用（`selfcheck`）。
+pub(crate) async fn admin_alarm_channels(db: &Database) -> hbb_common::ResultType<Vec<Value>> {
+    let mut all = Vec::new();
+    for u in db.list_users().await? {
+        if !u.is_admin || u.status != 1 {
+            continue;
+        }
+        let cfg = try_load_notify(db, &u.guid).await?;
+        if notify_on(&cfg, "on_alarm") {
+            all.extend(cfg["channels"].as_array().cloned().unwrap_or_default());
+        }
+    }
+    Ok(all)
+}
+
 /// Whether notification setting `key` is on; unset keys take the defaults
 /// (same-account connections stay quiet).
-fn notify_on(cfg: &Value, key: &str) -> bool {
+pub(crate) fn notify_on(cfg: &Value, key: &str) -> bool {
     let default = matches!(key, "on_auth" | "on_alarm" | "skip_same_account");
     cfg[key].as_bool().unwrap_or(default)
 }
@@ -2051,18 +2580,14 @@ async fn deliver(
         }
     }
     for ch in channels {
-        send_channel(state, &ch, event, &text, &extra).await;
+        send_channel(&ch, event, &text, &extra).await;
     }
 }
 
 /// One channel, two retries. Never logs the URL: for WeCom and Bark the key is in it.
-async fn send_channel(
-    _state: &QrdState,
-    ch: &Value,
-    event: &str,
-    text: &str,
-    extra: &Value,
-) -> bool {
+///
+/// 发往一个通知渠道，失败重试两次。绝不把 URL 写进日志：企业微信和 Bark 的密钥就在里面。
+pub(crate) async fn send_channel(ch: &Value, event: &str, text: &str, extra: &Value) -> bool {
     let kind = ch["kind"].as_str().unwrap_or("");
     let url = ch["url"].as_str().unwrap_or("");
     // legacy 1.8 (SSRF guard): checked again at send time (DNS may have changed since the
@@ -2146,6 +2671,10 @@ async fn post_notification(
 
 /// Notification for a connection event on a bound device, per the owner's settings.
 async fn notify_conn(state: QrdState, dev: Device, ev: ConnEvent) {
+    // Its screen session has been reported; the files are, by `notify_file`.
+    if ev.web_files {
+        return;
+    }
     let Some(guid) = dev.user.clone() else { return };
     let cfg = load_notify(&state.db, &guid).await;
     let name = device_label(&dev.id, &dev.info);
@@ -2154,6 +2683,11 @@ async fn notify_conn(state: QrdState, dev: Device, ev: ConnEvent) {
         (_, Some(i)) => i.clone(),
         _ => "未知设备".to_owned(),
     };
+    let who = if ev.browser {
+        format!("浏览器 {who}")
+    } else {
+        who
+    };
     let from = ev
         .ip
         .clone()
@@ -2161,9 +2695,10 @@ async fn notify_conn(state: QrdState, dev: Device, ev: ConnEvent) {
         .unwrap_or_default();
     let (key, text) = match ev.action.as_str() {
         "auth" => {
-            if !notify_on(&cfg, "on_auth")
-                || (ev.same_account && notify_on(&cfg, "skip_same_account"))
-            {
+            // The setting is about one's own devices. A browser session is always of the same
+            // account, so it would silence every one of them, a stranger's with it.
+            let own = ev.same_account && !ev.browser;
+            if !notify_on(&cfg, "on_auth") || (own && notify_on(&cfg, "skip_same_account")) {
                 return;
             }
             (
@@ -2229,6 +2764,10 @@ pub(crate) const ALARM_REMOTE_LOGOUT: i64 = 1006;
 /// Client alarm 1007 (doc 38 B.7): the controller's AI assistant started or
 /// stopped operating the device. Recorded only, like 1005.
 pub(crate) const ALARM_AGENT: i64 = 1007;
+/// Client alarm 1008 (doc 72 §7.9): a restart or shutdown without a session; info carries
+/// `event` (accepted, refused, cancelled, failed), `action`, `id`, `name`, `ip` and `error`.
+/// `verified` false: id and name are only what the other side calls itself.
+pub(crate) const ALARM_POWER: i64 = 1008;
 
 /// Server alarm 2005: a device's public key was replaced (same uuid and
 /// source IP), so its account binding was removed. Recorded under the device
@@ -2331,6 +2870,87 @@ pub(crate) async fn device_key_changed(
     }
 }
 
+/// Alarm 2031: the key of `id` (row `guid`) was replaced with the old key's signature. For the
+/// account it stays bound to and the admins.
+pub(crate) async fn device_key_rotated(db: &Database, id: &str, guid: &[u8], ip: std::net::IpAddr) {
+    let guid = guid.to_vec();
+    let owner = db
+        .with_conn(|mut c| async move {
+            Ok(
+                sqlx::query_scalar::<_, Option<Vec<u8>>>("select user from peer where guid = ?")
+                    .bind(&guid)
+                    .fetch_optional(c.deref_mut())
+                    .await?,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    let text = format!(
+        "【QRDesk】{}：{}（来自 {ip}）",
+        alarm_name(ALARM_KEY_ROTATED),
+        log_safe(id, 64)
+    );
+    let info = json!({"ip": ip.to_string()});
+    device_alarm(db, id, ALARM_KEY_ROTATED, owner, info, text).await;
+}
+
+/// Alarm 2005 after a release (doc 72 §6.4), whether or not the device was bound to `user`.
+pub(crate) async fn key_released(
+    db: &Database,
+    id: &str,
+    user: Option<Vec<u8>>,
+    peer_info: &str,
+    ip: &str,
+) {
+    if let (Some(user), Ok(ip)) = (user.clone(), ip.parse()) {
+        return device_key_changed(db, id, user, peer_info, ip).await;
+    }
+    let text = format!(
+        "【QRDesk】{}：{}",
+        alarm_name(ALARM_KEY_CHANGED),
+        log_safe(id, 64)
+    );
+    device_alarm(db, id, ALARM_KEY_CHANGED, user, json!({"ip": ip}), text).await;
+}
+
+/// An alarm the server itself raises about device `id`, recorded under the device and pushed to
+/// `owner` and the admins.
+///
+/// 服务端自己发的、关于设备 `id` 的告警：记在该设备名下，并通知 `owner` 和管理员。
+pub(crate) async fn device_alarm(
+    db: &Database,
+    id: &str,
+    typ: i64,
+    owner: Option<Vec<u8>>,
+    info: Value,
+    text: String,
+) {
+    // Devices cannot send a nonce with ':' in it.
+    let nonce = format!("srv:{typ}:{}", crate::account::generate_token());
+    let (id2, info_s) = (id.to_owned(), info.to_string());
+    let r = db
+        .with_conn(|mut c| async move {
+            sqlx::query("insert into audit_alarm(device_id, typ, info, nonce) values(?,?,?,?)")
+                .bind(&id2)
+                .bind(typ)
+                .bind(&info_s)
+                .bind(&nonce)
+                .execute(c.deref_mut())
+                .await?;
+            Ok(())
+        })
+        .await;
+    if let Err(e) = r {
+        log::error!("qrd: alarm {typ} for {} not stored: {e}", log_safe(id, 64));
+    }
+    if let Some(state) = PUSH_STATE.get() {
+        let (st, merge) = (state.clone(), format!("device|{id}"));
+        tokio::spawn(async move { push_alarm(&st, typ, owner, info, text, merge).await });
+    }
+}
+
 /// Whether a client alarm of type `typ` is sent to notification channels
 /// (permission changes and AI sessions are recorded only).
 fn alarm_is_pushed(typ: i64) -> bool {
@@ -2379,6 +2999,17 @@ async fn notify_file(state: QrdState, dev: Device, peer: String, typ: i64, info:
     }
     let iv: Value = serde_json::from_str(&info).unwrap_or(json!({}));
     let num = iv["num"].as_i64().unwrap_or(0);
+    // A browser's record covers several files after the fact, and `num` counts those that arrived
+    // (doc 71 §6.11). Its peer is a random name, so the account is named instead.
+    let browser = iv["via"] == "browser";
+    if browser && num <= 0 {
+        return;
+    }
+    let peer = match iv["name"].as_str().filter(|n| browser && !n.is_empty()) {
+        Some(n) => format!("浏览器（{}）", log_safe(n, 64)),
+        None if browser => "浏览器".to_owned(),
+        None => peer,
+    };
     let dir = if typ == 0 { "向" } else { "从" };
     let verb = if typ == 0 { "发送" } else { "接收" };
     let text = format!(
@@ -2535,7 +3166,11 @@ pub async fn wake(
     let Some(target) = owned_peer(&state, &user, &id).await else {
         return err(StatusCode::OK, "not_found");
     };
-    if online(&state, &id).await {
+    // One that did not answer a moment ago and has not registered since is most likely asleep:
+    // the 30 seconds until it counts as offline are not to be waited out (doc 70 §3).
+    // 刚才没有应答、此后也没再注册过的，多半已经睡着：不必等满 30 秒算离线再唤醒（文档 70 §3）。
+    let last = last_reg_time(&state, &id).await;
+    if is_online(last) && !last.is_some_and(|t| crate::noanswer::is_silent(&id, t)) {
         return (StatusCode::OK, Json(json!({"error": "already_online"}))).into_response();
     }
     let tinfo: Value = serde_json::from_str(&target.info).unwrap_or(json!({}));
@@ -2674,7 +3309,9 @@ pub async fn wake_status(
     let target: String = row.try_get("target_id").unwrap_or_default();
     let mut status: String = row.try_get("status").unwrap_or_default();
     let age: i64 = row.try_get("age").unwrap_or(0);
-    if status != "online" && online(&state, &target).await {
+    let last = last_reg_time(&state, &target).await;
+    let woke = is_online(last) && last.is_some_and(|t| woke_after(t.elapsed(), age));
+    if status != "online" && woke {
         status = "online".to_owned();
         let _ = set_wake_status_any(&state.db, &task, "online").await;
     } else if matches!(status.as_str(), "queued" | "sent") && age > WAKE_TIMEOUT_SECS {
@@ -2724,6 +3361,8 @@ pub struct ConnRow {
     pub conn_type: Option<i64>,
     pub primary_auth: Option<i64>,
     pub same_account: bool,
+    /// "" or "browser"; filled in by the server, never by a device's report.
+    pub source: String,
     pub at: String,
 }
 
@@ -2736,8 +3375,11 @@ pub fn fold_sessions(rows: &[ConnRow]) -> Vec<Value> {
         let k = (r.device_id.clone(), r.conn_id);
         let e = map.entry(k.clone()).or_insert_with(|| {
             order.push(k.clone());
-            json!({"device": r.device_id, "conn_id": r.conn_id, "cursor": r.id})
+            json!({"device": r.device_id, "conn_id": r.conn_id, "cursor": r.id, "source": ""})
         });
+        if !r.source.is_empty() {
+            e["source"] = json!(r.source);
+        }
         match r.action.as_str() {
             "new" => {
                 e["start"] = json!(r.at);
@@ -2789,6 +3431,7 @@ pub(crate) fn conn_row(r: &sqlx::sqlite::SqliteRow) -> ConnRow {
             .ok()
             .flatten()
             .unwrap_or(false),
+        source: r.try_get("source").unwrap_or_default(),
         at: r
             .try_get::<chrono::NaiveDateTime, _>("created_at")
             .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
@@ -2925,7 +3568,7 @@ pub async fn audit_list(
             // Fetch enough events to fill `limit` sessions (about three each).
             let sql = format!(
                 "select id, device_id, conn_id, session_id, action, peer_id, peer_name, ip,
-                 conn_type, primary_auth, same_account, created_at
+                 conn_type, primary_auth, same_account, source, created_at
                  from audit_conn where {scope}id < ? order by id desc limit ?"
             );
             let mut qq = sqlx::query(&sql);
@@ -3102,13 +3745,14 @@ pub async fn notify_set(
         }
     }
     // Without the stored secrets every webhook would silently get a new one.
-    match try_load_notify(&state.db, &user.guid).await {
-        Ok(old) => crate::webhook::assign_secrets(&mut v, &old),
+    let old = match try_load_notify(&state.db, &user.guid).await {
+        Ok(old) => old,
         Err(e) => {
             log::error!("qrd: load notify failed: {e}");
             return err(StatusCode::INTERNAL_SERVER_ERROR, "db");
         }
-    }
+    };
+    crate::webhook::assign_secrets(&mut v, &old);
     match set_user_json(&state.db, &user.guid, "notify", &v).await {
         Ok(_) => {
             log::info!(
@@ -3116,6 +3760,10 @@ pub async fn notify_set(
                 user.name,
                 v["channels"].as_array().map(|a| a.len()).unwrap_or(0)
             );
+            if sanitize_notify(&old) != v {
+                notify_changed(&user, &old, ip);
+            }
+            state.selfcheck.refresh_channels(&state.db).await;
             Json(v).into_response()
         }
         Err(e) => {
@@ -3123,6 +3771,29 @@ pub async fn notify_set(
             err(StatusCode::INTERNAL_SERVER_ERROR, "db")
         }
     }
+}
+
+/// Tells the channels an account had until now that its notification settings
+/// were changed, whatever its switches say: whoever took over an account would
+/// first turn its alarms off. In the background; per account and minute limited.
+///
+/// 通知设置被改后，告诉改动之前的渠道，不受各开关影响：盗用账号的人第一步就是关掉告警。
+/// 在后台发送，每个账号每分钟有次数限制。
+fn notify_changed(user: &User, old: &Value, ip: IpAddr) {
+    let channels = old["channels"].as_array().cloned().unwrap_or_default();
+    if channels.is_empty() || !crate::ratelimit::NOTIFY_CHANGED.allow(&user.name) {
+        return;
+    }
+    let name = log_safe(&user.name, 64);
+    let text = format!(
+        "【QRDesk】账号 {name} 的通知设置已被修改，来自 {ip}。如果不是你本人操作，请立即改密码"
+    );
+    let extra = json!({"user": name, "ip": ip.to_string()});
+    tokio::spawn(async move {
+        for ch in channels {
+            send_channel(&ch, "notify_changed", &text, &extra).await;
+        }
+    });
 }
 
 /// `POST /api/qrd/notify/test`: send a test notification to every channel.
@@ -3143,7 +3814,6 @@ pub async fn notify_test(
     let mut results = Vec::new();
     for ch in cfg["channels"].as_array().cloned().unwrap_or_default() {
         let ok = send_channel(
-            &state,
             &ch,
             "test",
             "【QRDesk】这是一条测试消息，提醒渠道工作正常。",
@@ -3459,6 +4129,106 @@ pub async fn list_audit_cli(
 mod tests {
     use super::*;
 
+    /// "Not for my own devices" does not cover a browser, which is always of the same account.
+    #[tokio::test]
+    async fn a_browser_connection_is_never_kept_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = dir.path().join("db_v2.sqlite3");
+        let db = Database::open(url.to_str().unwrap(), crate::database::OpenMode::Create)
+            .await
+            .unwrap();
+        db.insert_user("una", "x", false).await.unwrap();
+        // A channel that is refused before anything is sent (loopback).
+        let cfg = json!({"skip_same_account": true, "channels": [{"kind": "webhook", "url": "http://127.0.0.1:1/x"}]});
+        sqlx::query("update user set notify = ?")
+            .bind(cfg.to_string())
+            .execute(db.conn().await.unwrap().deref_mut())
+            .await
+            .unwrap();
+        let una = db.get_user_by_name("una").await.unwrap().unwrap();
+        let pm = PeerMap::from_db(db.clone());
+        let st = QrdState::new(db, pm, None, Arc::new(Limits::default())).await;
+        for (browser, peer) in [(false, "123456789"), (true, "web:abc")] {
+            let dev = Device {
+                id: "100000071".into(),
+                user: Some(una.guid.clone()),
+                info: json!({}),
+                nonce: None,
+            };
+            let ev = ConnEvent {
+                action: "auth".into(),
+                peer_id: Some(peer.into()),
+                peer_name: Some("una".into()),
+                ip: None,
+                conn_type: 0,
+                primary_auth: None,
+                same_account: true,
+                conn_id: Some(1),
+                browser,
+                web_files: false,
+            };
+            notify_conn(st.clone(), dev, ev).await;
+        }
+        let m = st.notified.lock().await;
+        let told: Vec<&String> = m.keys().collect();
+        assert_eq!(told, ["100000071|on_auth|web:abc"]);
+    }
+
+    /// Doc 71 §6.11: files moved by a browser are pushed once per record, if any arrived; its file
+    /// connection is not pushed as another connection.
+    #[tokio::test]
+    async fn files_of_a_browser_are_reported_when_some_arrived() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db_v2.sqlite3");
+        let mode = crate::database::OpenMode::Create;
+        let db = Database::open(file.to_str().unwrap(), mode).await.unwrap();
+        db.insert_user("una", "x", false).await.unwrap();
+        // Nothing listens there, and the address is refused anyway: only what would be sent counts.
+        let cfg = json!({"on_file": true, "on_close": true,
+                         "channels": [{"kind": "webhook", "url": "http://127.0.0.1:1/x"}]});
+        sqlx::query("update user set notify = ?")
+            .bind(cfg.to_string())
+            .execute(db.conn().await.unwrap().deref_mut())
+            .await
+            .unwrap();
+        let una = db.get_user_by_name("una").await.unwrap().unwrap();
+        let pm = PeerMap::from_db(db.clone());
+        let st = QrdState::new(db, pm, None, Arc::new(Limits::default())).await;
+        let dev = || Device {
+            id: "100000071".into(),
+            user: Some(una.guid.clone()),
+            info: json!({}),
+            nonce: None,
+        };
+        for action in ["auth", "close"] {
+            let ev = ConnEvent {
+                action: action.into(),
+                peer_id: Some("web:abc".into()),
+                peer_name: Some("una".into()),
+                ip: None,
+                conn_type: 1,
+                primary_auth: None,
+                same_account: true,
+                conn_id: Some(1),
+                browser: true,
+                web_files: true,
+            };
+            notify_conn(st.clone(), dev(), ev).await;
+        }
+        for (info, told) in [
+            (json!({"via": "browser", "num": 0, "total": 3}), 0),
+            (json!({"via": "browser"}), 0),
+            (json!({"via": "browser", "num": 2, "total": 3}), 1),
+        ] {
+            notify_file(st.clone(), dev(), "web:abc".into(), 1, info.to_string()).await;
+            assert_eq!(st.notified.lock().await.len(), told, "{info}");
+        }
+        // A native transfer is reported as before.
+        st.notified.lock().await.clear();
+        notify_file(st.clone(), dev(), "123456789".into(), 0, "{}".into()).await;
+        assert_eq!(st.notified.lock().await.len(), 1);
+    }
+
     #[test]
     fn device_names_are_cleaned_and_preferred_over_hostnames() {
         assert_eq!(
@@ -3633,6 +4403,11 @@ mod tests {
             conn_type: Some(0),
             primary_auth: Some(3),
             same_account: false,
+            source: if conn == 2 {
+                "browser".into()
+            } else {
+                String::new()
+            },
             at: at.into(),
         };
         // Newest first, as the query returns them.
@@ -3646,6 +4421,8 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert_eq!(s[0]["conn_id"], 2);
         assert!(s[0]["auth_at"].is_null());
+        assert_eq!(s[0]["source"], "browser");
+        assert_eq!(s[1]["source"], "");
         assert_eq!(s[1]["start"], "t3");
         assert_eq!(s[1]["end"], "t5");
         assert_eq!(s[1]["ip"], "1.2.3.4");
@@ -3666,6 +4443,8 @@ mod tests {
         assert!(alarm_is_pushed(ALARM_REMOTE_LOGOUT));
         assert_eq!(ALARM_AGENT, 1007);
         assert!(!alarm_is_pushed(ALARM_AGENT));
+        assert_eq!(alarm_name(1008), "远程重启 / 关机");
+        assert!(alarm_is_pushed(ALARM_POWER));
         assert!(notify_on(&v, "skip_same_account"));
         assert!(!notify_on(&v, "on_close"));
         assert!(!notify_on(&v, "on_file"));

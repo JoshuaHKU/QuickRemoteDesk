@@ -11,6 +11,8 @@
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <Security/AuthSession.h>
 #include <dlfcn.h>
 #include <stdint.h>
 
@@ -221,4 +223,28 @@ int32_t fr_lock_screen(void) {
     } @catch (NSException *e) {
         return 0;
     }
+}
+
+// The UUID of display `d` into `out`, NUL-terminated; it stays the same when the display is
+// numbered anew. Both objects come from a Create function, so both are released here.
+//
+// 把显示器 `d` 的 UUID 写入 `out`（以 NUL 结尾）；显示器重新编号后它不变。两个对象都由 Create 函数
+// 得到，因此都在这里释放。
+int32_t fr_display_uuid(uint32_t d, char *out, uint32_t cap) {
+    CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(d);
+    if (!uuid) return 0;
+    CFStringRef text = CFUUIDCreateString(kCFAllocatorDefault, uuid);
+    CFRelease(uuid);
+    if (!text) return 0;
+    int32_t ok = CFStringGetCString(text, out, cap, kCFStringEncodingUTF8) ? 1 : 0;
+    CFRelease(text);
+    return ok;
+}
+
+// The login session this process belongs to; another one after logging out and in. 0 = unknown.
+uint32_t fr_security_session(void) {
+    SecuritySessionId id = 0;
+    SessionAttributeBits bits = 0;
+    if (SessionGetInfo(callerSecuritySession, &id, &bits) != errSessionSuccess) return 0;
+    return id;
 }

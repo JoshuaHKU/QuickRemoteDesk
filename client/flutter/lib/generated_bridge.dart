@@ -55,6 +55,7 @@ abstract class Rustdesk {
       required String password,
       required bool isSharedPassword,
       String? connToken,
+      required bool qrdDrop,
       dynamic hint});
 
   FlutterRustBridgeTaskConstMeta get kSessionAddSyncConstMeta;
@@ -71,6 +72,14 @@ abstract class Rustdesk {
       dynamic hint});
 
   FlutterRustBridgeTaskConstMeta get kSessionStartWithDisplaysConstMeta;
+
+  /// Doc 70 §5: whether anybody can see this session window. When in doubt say `true`.
+  ///
+  /// Not asynchronous: a worker pool could take two calls in the other order.
+  void sessionSetVisible(
+      {required UuidValue sessionId, required bool visible, dynamic hint});
+
+  FlutterRustBridgeTaskConstMeta get kSessionSetVisibleConstMeta;
 
   Future<bool?> sessionGetRemember(
       {required UuidValue sessionId, dynamic hint});
@@ -434,6 +443,12 @@ abstract class Rustdesk {
       {required UuidValue sessionId, required String value, dynamic hint});
 
   FlutterRustBridgeTaskConstMeta get kSessionInputOsPasswordConstMeta;
+
+  /// The user has agreed to type the saved OS password although the host is not known to be locked.
+  Future<void> sessionQrdOsPasswordAnyway(
+      {required UuidValue sessionId, dynamic hint});
+
+  FlutterRustBridgeTaskConstMeta get kSessionQrdOsPasswordAnywayConstMeta;
 
   Future<void> sessionReadRemoteDir(
       {required UuidValue sessionId,
@@ -802,7 +817,7 @@ abstract class Rustdesk {
 
   FlutterRustBridgeTaskConstMeta get kMainQrdLoginConstMeta;
 
-  /// legacy 1.8 (HTTPS API): PEM of the compiled-in private API CA, or "".
+  /// legacy 1.8: PEM of the compiled-in private API CA, or "".
   String mainGetApiCa({dynamic hint});
 
   FlutterRustBridgeTaskConstMeta get kMainGetApiCaConstMeta;
@@ -1901,6 +1916,7 @@ class RustdeskImpl implements Rustdesk {
       required String password,
       required bool isSharedPassword,
       String? connToken,
+      required bool qrdDrop,
       dynamic hint}) {
     var arg0 = _platform.api2wire_Uuid(sessionId);
     var arg1 = _platform.api2wire_String(id);
@@ -1914,9 +1930,10 @@ class RustdeskImpl implements Rustdesk {
     var arg9 = _platform.api2wire_String(password);
     var arg10 = isSharedPassword;
     var arg11 = _platform.api2wire_opt_String(connToken);
+    var arg12 = qrdDrop;
     return _platform.executeSync(FlutterRustBridgeSyncTask(
       callFfi: () => _platform.inner.wire_session_add_sync(arg0, arg1, arg2,
-          arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11),
+          arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12),
       parseSuccessData: _wire2api_String,
       constMeta: kSessionAddSyncConstMeta,
       argValues: [
@@ -1931,7 +1948,8 @@ class RustdeskImpl implements Rustdesk {
         forceRelay,
         password,
         isSharedPassword,
-        connToken
+        connToken,
+        qrdDrop
       ],
       hint: hint,
     ));
@@ -1952,7 +1970,8 @@ class RustdeskImpl implements Rustdesk {
           "forceRelay",
           "password",
           "isSharedPassword",
-          "connToken"
+          "connToken",
+          "qrdDrop"
         ],
       );
 
@@ -1997,6 +2016,25 @@ class RustdeskImpl implements Rustdesk {
       const FlutterRustBridgeTaskConstMeta(
         debugName: "session_start_with_displays",
         argNames: ["sessionId", "id", "displays"],
+      );
+
+  void sessionSetVisible(
+      {required UuidValue sessionId, required bool visible, dynamic hint}) {
+    var arg0 = _platform.api2wire_Uuid(sessionId);
+    var arg1 = visible;
+    return _platform.executeSync(FlutterRustBridgeSyncTask(
+      callFfi: () => _platform.inner.wire_session_set_visible(arg0, arg1),
+      parseSuccessData: _wire2api_unit,
+      constMeta: kSessionSetVisibleConstMeta,
+      argValues: [sessionId, visible],
+      hint: hint,
+    ));
+  }
+
+  FlutterRustBridgeTaskConstMeta get kSessionSetVisibleConstMeta =>
+      const FlutterRustBridgeTaskConstMeta(
+        debugName: "session_set_visible",
+        argNames: ["sessionId", "visible"],
       );
 
   Future<bool?> sessionGetRemember(
@@ -3332,6 +3370,25 @@ class RustdeskImpl implements Rustdesk {
       const FlutterRustBridgeTaskConstMeta(
         debugName: "session_input_os_password",
         argNames: ["sessionId", "value"],
+      );
+
+  Future<void> sessionQrdOsPasswordAnyway(
+      {required UuidValue sessionId, dynamic hint}) {
+    var arg0 = _platform.api2wire_Uuid(sessionId);
+    return _platform.executeNormal(FlutterRustBridgeTask(
+      callFfi: (port_) =>
+          _platform.inner.wire_session_qrd_os_password_anyway(port_, arg0),
+      parseSuccessData: _wire2api_unit,
+      constMeta: kSessionQrdOsPasswordAnywayConstMeta,
+      argValues: [sessionId],
+      hint: hint,
+    ));
+  }
+
+  FlutterRustBridgeTaskConstMeta get kSessionQrdOsPasswordAnywayConstMeta =>
+      const FlutterRustBridgeTaskConstMeta(
+        debugName: "session_qrd_os_password_anyway",
+        argNames: ["sessionId"],
       );
 
   Future<void> sessionReadRemoteDir(
@@ -8336,6 +8393,20 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
           lookup)
       : _lookup = lookup;
 
+  int qrd_service_main_v1(
+    ffi.Pointer<ffi.Char> launcher_version,
+  ) {
+    return _qrd_service_main_v1(
+      launcher_version,
+    );
+  }
+
+  late final _qrd_service_main_v1Ptr =
+      _lookup<ffi.NativeFunction<ffi.Int Function(ffi.Pointer<ffi.Char>)>>(
+          'qrd_service_main_v1');
+  late final _qrd_service_main_v1 =
+      _qrd_service_main_v1Ptr.asFunction<int Function(ffi.Pointer<ffi.Char>)>();
+
   void store_dart_post_cobject(
     DartPostCObjectFnType ptr,
   ) {
@@ -8518,6 +8589,7 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
     ffi.Pointer<wire_uint_8_list> password,
     bool is_shared_password,
     ffi.Pointer<wire_uint_8_list> conn_token,
+    bool qrd_drop,
   ) {
     return _wire_session_add_sync(
       session_id,
@@ -8532,6 +8604,7 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
       password,
       is_shared_password,
       conn_token,
+      qrd_drop,
     );
   }
 
@@ -8549,7 +8622,8 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
               ffi.Bool,
               ffi.Pointer<wire_uint_8_list>,
               ffi.Bool,
-              ffi.Pointer<wire_uint_8_list>)>>('wire_session_add_sync');
+              ffi.Pointer<wire_uint_8_list>,
+              ffi.Bool)>>('wire_session_add_sync');
   late final _wire_session_add_sync = _wire_session_add_syncPtr.asFunction<
       WireSyncReturn Function(
           ffi.Pointer<wire_uint_8_list>,
@@ -8563,7 +8637,8 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
           bool,
           ffi.Pointer<wire_uint_8_list>,
           bool,
-          ffi.Pointer<wire_uint_8_list>)>();
+          ffi.Pointer<wire_uint_8_list>,
+          bool)>();
 
   void wire_session_start(
     int port_,
@@ -8611,6 +8686,24 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
       _wire_session_start_with_displaysPtr.asFunction<
           void Function(int, ffi.Pointer<wire_uint_8_list>,
               ffi.Pointer<wire_uint_8_list>, ffi.Pointer<wire_int_32_list>)>();
+
+  WireSyncReturn wire_session_set_visible(
+    ffi.Pointer<wire_uint_8_list> session_id,
+    bool visible,
+  ) {
+    return _wire_session_set_visible(
+      session_id,
+      visible,
+    );
+  }
+
+  late final _wire_session_set_visiblePtr = _lookup<
+      ffi.NativeFunction<
+          WireSyncReturn Function(ffi.Pointer<wire_uint_8_list>,
+              ffi.Bool)>>('wire_session_set_visible');
+  late final _wire_session_set_visible =
+      _wire_session_set_visiblePtr.asFunction<
+          WireSyncReturn Function(ffi.Pointer<wire_uint_8_list>, bool)>();
 
   void wire_session_get_remember(
     int port_,
@@ -9907,6 +10000,24 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
       _wire_session_input_os_passwordPtr.asFunction<
           void Function(int, ffi.Pointer<wire_uint_8_list>,
               ffi.Pointer<wire_uint_8_list>)>();
+
+  void wire_session_qrd_os_password_anyway(
+    int port_,
+    ffi.Pointer<wire_uint_8_list> session_id,
+  ) {
+    return _wire_session_qrd_os_password_anyway(
+      port_,
+      session_id,
+    );
+  }
+
+  late final _wire_session_qrd_os_password_anywayPtr = _lookup<
+          ffi.NativeFunction<
+              ffi.Void Function(ffi.Int64, ffi.Pointer<wire_uint_8_list>)>>(
+      'wire_session_qrd_os_password_anyway');
+  late final _wire_session_qrd_os_password_anyway =
+      _wire_session_qrd_os_password_anywayPtr
+          .asFunction<void Function(int, ffi.Pointer<wire_uint_8_list>)>();
 
   void wire_session_read_remote_dir(
     int port_,
@@ -14483,6 +14594,16 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
   late final _MacSetPrivacyMode =
       _MacSetPrivacyModePtr.asFunction<bool Function(bool)>();
 
+  bool MacPrivacyModeTakeLost() {
+    return _MacPrivacyModeTakeLost();
+  }
+
+  late final _MacPrivacyModeTakeLostPtr =
+      _lookup<ffi.NativeFunction<ffi.Bool Function()>>(
+          'MacPrivacyModeTakeLost');
+  late final _MacPrivacyModeTakeLost =
+      _MacPrivacyModeTakeLostPtr.asFunction<bool Function()>();
+
   void MacSetPrivacyUseGamma(
     bool use_gamma,
   ) {
@@ -14509,22 +14630,32 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
 
   int fr_notice_show(
     ffi.Pointer<ffi.Char> text,
-    ffi.Pointer<ffi.Uint32> ids,
-    int cap,
+    ffi.Pointer<
+            ffi.NativeFunction<
+                ffi.Void Function(ffi.Pointer<ffi.Uint32> ids, ffi.Uint32 n)>>
+        changed,
   ) {
     return _fr_notice_show(
       text,
-      ids,
-      cap,
+      changed,
     );
   }
 
   late final _fr_notice_showPtr = _lookup<
       ffi.NativeFunction<
-          ffi.Int32 Function(ffi.Pointer<ffi.Char>, ffi.Pointer<ffi.Uint32>,
-              ffi.Uint32)>>('fr_notice_show');
+          ffi.Int32 Function(
+              ffi.Pointer<ffi.Char>,
+              ffi.Pointer<
+                  ffi.NativeFunction<
+                      ffi.Void Function(ffi.Pointer<ffi.Uint32> ids,
+                          ffi.Uint32 n)>>)>>('fr_notice_show');
   late final _fr_notice_show = _fr_notice_showPtr.asFunction<
-      int Function(ffi.Pointer<ffi.Char>, ffi.Pointer<ffi.Uint32>, int)>();
+      int Function(
+          ffi.Pointer<ffi.Char>,
+          ffi.Pointer<
+              ffi.NativeFunction<
+                  ffi.Void Function(
+                      ffi.Pointer<ffi.Uint32> ids, ffi.Uint32 n)>>)>();
 
   void fr_notice_hide() {
     return _fr_notice_hide();
@@ -14894,6 +15025,16 @@ typedef DartPort = ffi.Int64;
 typedef XserverRegion = XID;
 typedef XID = ffi.UnsignedLong;
 
+const int QRD_CAP_SESSION_RESUME = 1;
+
+const int QRD_CAP_HELD = 2;
+
+const int QRD_CAP_FILE_CLIPBOARD = 4;
+
+const int QRD_CAP_TUNNEL_END = 8;
+
+const int QRD_CAP_TUNNEL_SIGN = 16;
+
 const int VIDEO_QUEUE_SIZE = 120;
 
 const int AUDIO_BUFFER_MS = 3000;
@@ -14910,70 +15051,98 @@ const int KCP_GRACE_MS = 500;
 
 const int PREFER_GRACE_MS = 500;
 
+const int TICKET_SECS = 90;
+
+const int REPORT_MAX = 4;
+
+const int DEFAULT_LAN_PORT = 21121;
+
+const int PROBE_MS = 3000;
+
+const int NEW_ID_AFTER = 1800;
+
+const int QRD_CLIPBOARD_RELAY_MAX_ITEM = 8388608;
+
 const int CLIPBOARD_INTERVAL = 333;
 
-const int ERR_SUCCESS = 0;
+const int MAX = 64;
 
-const int ERR_RUSTDESK_HANDLE_BASE = 10000;
+const int HARD_MAX = 256;
 
-const int ERR_PLUGIN_LOAD = 10001;
+const int CAP_TUNNEL_END = 2;
 
-const int ERR_PLUGIN_MSG_INIT = 10101;
+const int ACT_MOUSE = 1;
 
-const int ERR_PLUGIN_MSG_INIT_INVALID = 10102;
+const int ACT_KEYBOARD = 2;
 
-const int ERR_PLUGIN_MSG_GET_LOCAL_PEER_ID = 10103;
+const int ACT_CLIPBOARD = 4;
 
-const int ERR_PLUGIN_SIGNATURE_NOT_VERIFIED = 10104;
+const int ACT_FILE = 8;
 
-const int ERR_PLUGIN_SIGNATURE_VERIFICATION_FAILED = 10105;
+const int ACT_AGENT = 16;
 
-const int ERR_CALL_UNIMPLEMENTED = 10201;
+const int ACT_ALL = 31;
 
-const int ERR_CALL_INVALID_METHOD = 10202;
+const int QRD_ALARM_PERM_CHANGE = 1005;
 
-const int ERR_CALL_NOT_SUPPORTED_METHOD = 10203;
+const int QRD_ALARM_AGENT = 1007;
 
-const int ERR_CALL_INVALID_PEER = 10204;
+const int FETCHING = 0;
 
-const int ERR_CALL_INVALID_ARGS = 10301;
+const int MAX_UPLOAD = 1073741824;
 
-const int ERR_PEER_ID_MISMATCH = 10302;
+const int MAX_DOWNLOAD = 209715200;
 
-const int ERR_CALL_CONFIG_VALUE = 10303;
+const int MAX_BLOCK = 61440;
 
-const int ERR_NOT_HANDLED = 10401;
+const int WINDOW = 1048576;
 
-const int ERR_CALLBACK_HANDLE_BASE = 20000;
+const int MAX_NAME = 200;
 
-const int ERR_CALLBACK_PLUGIN_ID = 20001;
+const int MAX_EARLY_REFUSED = 20;
 
-const int ERR_CALLBACK_INVALID_ARGS = 20002;
-
-const int ERR_CALLBACK_INVALID_MSG = 20003;
-
-const int ERR_CALLBACK_TARGET = 20004;
-
-const int ERR_CALLBACK_TARGET_TYPE = 20005;
-
-const int ERR_CALLBACK_PEER_NOT_FOUND = 20006;
-
-const int ERR_CALLBACK_FAILED = 21001;
-
-const int ERR_PLUGIN_HANDLE_BASE = 30000;
-
-const int EER_CALL_FAILED = 30021;
-
-const int ERR_PEER_ON_FAILED = 40012;
-
-const int ERR_PEER_OFF_FAILED = 40012;
+const int MAX_LOGINS = 20;
 
 const int INVALID_PRIVACY_MODE_CONN_ID = 0;
 
-const int VENDOR = 18002;
+const int MAX_FAILS = 5;
 
-const int MAX_SLOTS = 4;
+const int LOCK_SECS = 600;
+
+const int MIN_LEN = 4;
+
+const int EXIT_GAVE_UP = 70;
+
+const int CAP_POWER = 1;
+
+const int SINCE_BUILD = 82;
+
+const int MAX_REQUESTS = 6;
+
+const int MAX_COUNTDOWN = 30;
+
+const int IDLE_UNKNOWN = 4294967295;
+
+const int IN_USE_SECS = 300;
 
 const int LOCKOUT_FAILURES = 5;
 
+const int OK = 0;
+
+const int FAILED = 1;
+
+const int BAD_ARGUMENT = 2;
+
+const int NOT_RUNNING = 3;
+
+const int OFFLINE = 4;
+
+const int NO_ACCESS = 5;
+
 const int HEALTH_SECS = 300;
+
+const int SPARE = 209715200;
+
+const int MAX_SLOTS = 4;
+
+const int VENDOR = 18002;

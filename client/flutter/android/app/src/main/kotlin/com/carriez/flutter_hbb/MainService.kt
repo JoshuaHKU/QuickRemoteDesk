@@ -17,6 +17,7 @@ import android.app.PendingIntent.FLAG_UPDATE_CURRENT
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.content.res.Configuration.ORIENTATION_LANDSCAPE
 import android.graphics.Color
@@ -46,7 +47,7 @@ import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.min
 
-const val DEFAULT_NOTIFY_TITLE = "RustDesk"
+const val DEFAULT_NOTIFY_TITLE = "QRDesk"
 const val DEFAULT_NOTIFY_TEXT = "Service is running"
 const val DEFAULT_NOTIFY_ID = 1
 const val NOTIFY_ID_OFFSET = 100
@@ -111,7 +112,18 @@ class MainService : Service() {
     }
 
     @Keep
+    // QRD (doc 86 R2): called from Rust threads; an exception must not go back there, as a pending
+    // Java exception can abort the process at the next JNI call.
+    // QRD（文档 86 R2）：由 Rust 线程调用；异常不能抛回去，未清除的 Java 异常会让下一次 JNI 调用中止进程。
     fun rustSetByName(name: String, arg1: String, arg2: String) {
+        try {
+            rustSetByNameInner(name, arg1, arg2)
+        } catch (e: Exception) {
+            Log.e(logTag, "rustSetByName $name: $e")
+        }
+    }
+
+    private fun rustSetByNameInner(name: String, arg1: String, arg2: String) {
         when (name) {
             "add_connection" -> {
                 try {
@@ -175,6 +187,22 @@ class MainService : Service() {
                 Log.d(logTag, "from rust:stop_capture")
                 stopCapture()
             }
+            // QRD: the video service asks for the capture when it (re)starts, so the picture
+            // comes back once screen recording has been allowed again (doc 85 K10).
+            // QRD：视频服务（重新）启动时要求开始采集，重新允许录屏后画面就能恢复（文档 85 K10）。
+            "start_capture" -> {
+                Log.d(logTag, "from rust:start_capture")
+                // An exception must not go back to the Rust thread (doc 86 M3): a pending Java
+                // exception can abort the process at the next JNI call.
+                // 异常不能抛回 Rust 线程（文档 86 M3）：未清除的 Java 异常会让下一次 JNI 调用中止进程。
+                try {
+                    if (!isStart) {
+                        startCapture()
+                    }
+                } catch (e: Exception) {
+                    Log.e(logTag, "start_capture: $e")
+                }
+            }
             "half_scale" -> {
                 val halfScale = arg1.toBoolean()
                 if (isHalfScale != halfScale) {
@@ -192,7 +220,7 @@ class MainService : Service() {
     private var serviceHandler: Handler? = null
 
     private val powerManager: PowerManager by lazy { applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager }
-    private val wakeLock: PowerManager.WakeLock by lazy { powerManager.newWakeLock(PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "rustdesk:wakelock")}
+    private val wakeLock: PowerManager.WakeLock by lazy { powerManager.newWakeLock(PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "qrdesk:wakelock")}
 
     companion object {
         private var _isReady = false // media permission ready status
@@ -231,6 +259,12 @@ class MainService : Service() {
     override fun onCreate() {
         super.onCreate()
         Log.d(logTag,"MainService onCreate, sdk int:${Build.VERSION.SDK_INT} reuseVirtualDisplay:$reuseVirtualDisplay")
+        // Nothing starts this service then; should the system do so, it ends at once.
+        // 此时没有谁会启动本服务；万一系统启动了，立即结束。
+        if (!FFI.available) {
+            stopSelf()
+            return
+        }
         FFI.init(this)
         HandlerThread("Service", Process.THREAD_PRIORITY_BACKGROUND).apply {
             start()
@@ -245,7 +279,13 @@ class MainService : Service() {
         val configPath = prefs.getString(KEY_APP_DIR_CONFIG_PATH, "") ?: ""
         FFI.startServer(configPath, "")
 
-        createForegroundNotification()
+        // QRD: on Android 14+ a screen-recording foreground service may start only after the
+        // consent; onStartCommand does it then (doc 85 A6). Before, this crashed the app.
+        // QRD：Android 14 起，录屏前台服务只能在用户同意录屏后启动，由 onStartCommand 负责
+        // （文档 85 A6）；之前在这里启动会让应用崩溃。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            createForegroundNotification()
+        }
     }
 
     override fun onDestroy() {
@@ -336,6 +376,10 @@ class MainService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d("whichService", "this service: ${Thread.currentThread()}")
         super.onStartCommand(intent, flags, startId)
+        if (!FFI.available) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACT_INIT_MEDIA_PROJECTION_AND_SERVICE) {
             createForegroundNotification()
 
@@ -347,10 +391,10 @@ class MainService : Service() {
                 getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
 
             intent.getParcelableExtra<Intent>(EXT_MEDIA_PROJECTION_RES_INTENT)?.let {
-                mediaProjection =
-                    mediaProjectionManager.getMediaProjection(Activity.RESULT_OK, it)
+                mediaProjectionManager.getMediaProjection(Activity.RESULT_OK, it)?.let { mp ->
+                    adoptProjection(mp)
+                }
                 checkMediaPermission()
-                _isReady = true
             } ?: let {
                 Log.d(logTag, "getParcelableExtra intent null, invoke requestMediaProjection")
                 requestMediaProjection()
@@ -362,6 +406,18 @@ class MainService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         updateScreenInfo(newConfig.orientation)
+    }
+
+    // QRD: asked by the capture itself, not by the person at the device: at most once a minute,
+    // so that an unattended device does not pile up consent dialogs (doc 86 M2).
+    // QRD：由采集自己发起、不是设备前的人要求的询问，最多一分钟一次，免得无人值守的设备上
+    // 授权框一层层叠起来（文档 86 M2）。
+    private fun askProjectionAgain() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastProjectionAsk > 60_000) {
+            lastProjectionAsk = now
+            requestMediaProjection()
+        }
     }
 
     private fun requestMediaProjection() {
@@ -413,23 +469,115 @@ class MainService : Service() {
         return audioRecordHandle.onVoiceCallClosed(mediaProjection)
     }
 
+    // QRD: the system can end the projection on its own (status-bar "stop sharing",
+    // a consent that does not fit our virtual display, ...). Without this callback the
+    // service kept saying "ready" and every controller waited for video forever.
+    // QRD：系统可能自行结束录屏授权（状态栏“停止共享”、授权方式与虚拟屏不匹配等）。
+    // 没有这个回调时，服务一直显示“就绪”，控制端只能一直等画面。
+    private var lastProjectionAsk = -60_000L
+
+    // QRD (doc 86 M2, M3): every consent gets its own callback, and only the one in use counts.
+    // A shared callback let the late onStop of an old consent clear a new one. The old consent is
+    // stopped, and its virtual display released, before the new one takes over. All of this runs
+    // under the same lock as startCapture / stopCapture (the service object).
+    // QRD（文档 86 M2、M3）：每次授权用自己的回调，只认正在用的那一个。原来共用一个回调，旧授权
+    // 迟到的 onStop 会清掉新授权。换新授权前先停掉旧的、释放旧虚拟屏。这些都与 startCapture /
+    // stopCapture 用同一把锁（服务对象本身）。
+    private fun adoptProjection(mp: MediaProjection) {
+        synchronized(this) {
+            val old = mediaProjection
+            val wasStarted = _isStart
+            if (old != null && old !== mp) {
+                stopCapture()
+                virtualDisplay?.release()
+                virtualDisplay = null
+                mediaProjection = null
+                try {
+                    old.stop()
+                } catch (e: Exception) {
+                    Log.w(logTag, "stopping the old projection: $e")
+                }
+            }
+            mediaProjection = mp
+            // Must be registered before createVirtualDisplay (required on API 34+).
+            // 必须在 createVirtualDisplay 之前注册（API 34 起是强制要求）。
+            mp.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    onProjectionStopped(mp)
+                }
+            }, Handler(Looper.getMainLooper()))
+            _isReady = true
+            if (wasStarted) {
+                startCapture()
+            }
+        }
+    }
+
+    private fun onProjectionStopped(mp: MediaProjection) {
+        synchronized(this) {
+            if (mediaProjection !== mp) {
+                return
+            }
+            Log.w(logTag, "MediaProjection stopped by the system")
+            stopCapture()
+            virtualDisplay?.release()
+            virtualDisplay = null
+            mediaProjection = null
+            _isReady = false
+        }
+        onSharingWithdrawn()
+    }
+
+    // Doc 86 M1, R3: the consent is gone, however that was found out: say so on the screen and, as
+    // the desktop's "stop sharing", end every incoming session. Posted, so that it never runs
+    // under the capture lock.
+    // 文档 86 M1、R3：授权没了，不论是怎么发现的：界面上显示出来，并像桌面的“停止共享”一样断开
+    // 所有连入的会话。投递到主线程执行，不在采集锁里调用。
+    private fun onSharingWithdrawn() {
+        checkMediaPermission()
+        Handler(Looper.getMainLooper()).post {
+            try {
+                FFI.onScreenSharingRevoked()
+            } catch (e: Throwable) {
+                Log.e(logTag, "onScreenSharingRevoked: $e")
+            }
+        }
+    }
+
+    // QRD: both the connection notice and the video service (doc 85 A0) can start the capture,
+    // on different threads; two at once created two audio recorders and AudioRecord aborted.
+    // QRD：连接通知和视频服务（文档 85 A0）可能在不同线程同时开始采集；同时进入会建两个
+    // 录音器，AudioRecord 直接让进程中止。
+    @Synchronized
     fun startCapture(): Boolean {
         if (isStart) {
             return true
         }
-        if (mediaProjection == null) {
+        val mp = mediaProjection
+        if (mp == null) {
             Log.w(logTag, "startCapture fail,mediaProjection is null")
+            // QRD: ask again so the person at the device can re-approve; the video service
+            // retries every few seconds, so ask at most once a minute.
+            // QRD：重新弹授权框，让设备前的人可以重新同意。视频服务每隔几秒重试一次，
+            // 所以最多一分钟问一次。
+            askProjectionAgain()
             return false
         }
-        
+
         updateScreenInfo(resources.configuration.orientation)
         Log.d(logTag, "Start Capture")
         surface = createSurface()
 
-        if (useVP9) {
-            startVP9VideoRecorder(mediaProjection!!)
+        val started = if (useVP9) {
+            startVP9VideoRecorder(mp)
         } else {
-            startRawVideoRecorder(mediaProjection!!)
+            startRawVideoRecorder(mp)
+        }
+        // QRD (doc 86 M3): no virtual display, no capture; up to b83 it still said "started".
+        // QRD（文档 86 M3）：建不了虚拟屏就没有采集；b83 及以前仍报“已开始”。
+        if (!started) {
+            stopCapture()
+            return false
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -486,17 +634,19 @@ class MainService : Service() {
 
     fun destroy() {
         Log.d(logTag, "destroy service")
-        _isReady = false
-        _isAudioStart = false
+        synchronized(this) {
+            _isReady = false
+            _isAudioStart = false
 
-        stopCapture()
+            stopCapture()
 
-        if (reuseVirtualDisplay) {
-            virtualDisplay?.release()
-            virtualDisplay = null
+            if (reuseVirtualDisplay) {
+                virtualDisplay?.release()
+                virtualDisplay = null
+            }
+
+            mediaProjection = null
         }
-
-        mediaProjection = null
         checkMediaPermission()
         stopForeground(true)
         stopService(Intent(this, FloatingWindowService::class.java))
@@ -519,31 +669,34 @@ class MainService : Service() {
         return isReady
     }
 
-    private fun startRawVideoRecorder(mp: MediaProjection) {
+    private fun startRawVideoRecorder(mp: MediaProjection): Boolean {
         Log.d(logTag, "startRawVideoRecorder,screen info:$SCREEN_INFO")
-        if (surface == null) {
+        val s = surface
+        if (s == null) {
             Log.d(logTag, "startRawVideoRecorder failed,surface is null")
-            return
+            return false
         }
-        createOrSetVirtualDisplay(mp, surface!!)
+        return createOrSetVirtualDisplay(mp, s)
     }
 
-    private fun startVP9VideoRecorder(mp: MediaProjection) {
+    private fun startVP9VideoRecorder(mp: MediaProjection): Boolean {
         createMediaCodec()
-        videoEncoder?.let {
-            surface = it.createInputSurface()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                surface!!.setFrameRate(1F, FRAME_RATE_COMPATIBILITY_DEFAULT)
-            }
-            it.setCallback(cb)
-            it.start()
-            createOrSetVirtualDisplay(mp, surface!!)
+        val encoder = videoEncoder ?: return false
+        val s = encoder.createInputSurface()
+        surface = s
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            s.setFrameRate(1F, FRAME_RATE_COMPATIBILITY_DEFAULT)
         }
+        encoder.setCallback(cb)
+        encoder.start()
+        return createOrSetVirtualDisplay(mp, s)
     }
 
     // https://github.com/bk138/droidVNC-NG/blob/b79af62db5a1c08ed94e6a91464859ffed6f4e97/app/src/main/java/net/christianbeier/droidvnc_ng/MediaProjectionService.java#L250
     // Reuse virtualDisplay if it exists, to avoid media projection confirmation dialog every connection.
-    private fun createOrSetVirtualDisplay(mp: MediaProjection, s: Surface) {
+    // QRD: says whether there is a virtual display now (doc 86 M3). Called from startCapture, under its lock.
+    // QRD：返回现在是否有虚拟屏（文档 86 M3）。由 startCapture 在其锁内调用。
+    private fun createOrSetVirtualDisplay(mp: MediaProjection, s: Surface): Boolean {
         try {
             virtualDisplay?.let {
                 it.resize(SCREEN_INFO.width, SCREEN_INFO.height, SCREEN_INFO.dpi)
@@ -555,10 +708,24 @@ class MainService : Service() {
                     s, null, null
                 )
             }
+            return virtualDisplay != null
         } catch (e: SecurityException) {
             Log.w(logTag, "createOrSetVirtualDisplay: got SecurityException, re-requesting confirmation");
-            // This initiates a prompt dialog for the user to confirm screen projection.
-            requestMediaProjection()
+            // QRD: this consent is of no use any more; drop it, then ask (at most once a minute).
+            // QRD：这次授权已经不能用了，先丢掉，再询问（最多一分钟一次）。
+            virtualDisplay?.release()
+            virtualDisplay = null
+            if (mediaProjection === mp) {
+                mediaProjection = null
+                _isReady = false
+                try {
+                    mp.stop()
+                } catch (ignored: Exception) {
+                }
+                onSharingWithdrawn()
+            }
+            askProjectionAgain()
+            return false
         }
     }
 
@@ -609,12 +776,12 @@ class MainService : Service() {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         notificationChannel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channelId = "RustDesk"
-            val channelName = "RustDesk Service"
+            val channelName = "QRDesk Service"
             val channel = NotificationChannel(
                 channelId,
                 channelName, NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "RustDesk Service Channel"
+                description = "QRDesk Service Channel"
             }
             channel.lightColor = Color.BLUE
             channel.lockscreenVisibility = Notification.VISIBILITY_PRIVATE
@@ -652,7 +819,13 @@ class MainService : Service() {
             .setColor(ContextCompat.getColor(this, R.color.primary))
             .setWhen(System.currentTimeMillis())
             .build()
-        startForeground(DEFAULT_NOTIFY_ID, notification)
+        // QRD: Android 14+ wants the type, and allows it only after the screen-recording consent.
+        // QRD：Android 14 起要写明类型，而且只能在用户同意录屏之后。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(DEFAULT_NOTIFY_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(DEFAULT_NOTIFY_ID, notification)
+        }
     }
 
     private fun loginRequestNotification(

@@ -622,6 +622,131 @@ extern "C"
         return nout;
     }
 
+    // Doc 70 item 1: what tells whether an OS password may be typed (see `from_windows` in
+    // server/qrd_lock_state.rs). Unlike the older functions here they all tell "no" from "could not
+    // find out": 1 yes, 0 no, -1 unknown. (In Chinese at `qrd_lock_look` in windows.rs: this file has to
+    // stay ASCII, MSVC reads it in the code page of the machine.)
+
+    // An elevation prompt (UAC) is open in this session.
+    int32_t qrd_consent_in_session(DWORD session_id)
+    {
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot == INVALID_HANDLE_VALUE)
+        {
+            return -1;
+        }
+        PROCESSENTRY32W entry;
+        entry.dwSize = sizeof entry;
+        int32_t found = 0;
+        BOOL more = Process32FirstW(snapshot, &entry);
+        while (more)
+        {
+            if (_wcsicmp(entry.szExeFile, L"consent.exe") == 0)
+            {
+                DWORD sid = 0;
+                if (!ProcessIdToSessionId(entry.th32ProcessID, &sid))
+                {
+                    // Another one may still prove to be ours.
+                    found = -1;
+                }
+                else if (sid == session_id)
+                {
+                    CloseHandle(snapshot);
+                    return 1;
+                }
+            }
+            more = Process32NextW(snapshot, &entry);
+        }
+        // The list has to end by itself; a list cut short proves nothing.
+        if (GetLastError() != ERROR_NO_MORE_FILES)
+        {
+            found = -1;
+        }
+        CloseHandle(snapshot);
+        return found;
+    }
+
+    // Somebody is logged in to this session.
+    int32_t qrd_user_in_session(DWORD session_id)
+    {
+        PWSTR name = NULL;
+        DWORD bytes = 0;
+        if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session_id, WTSUserName, &name, &bytes) || !name)
+        {
+            return -1;
+        }
+        int32_t user = name[0] != L'\0' && _wcsicmp(name, L"SYSTEM") != 0 ? 1 : 0;
+        WTSFreeMemory(name);
+        return user;
+    }
+
+    // This session is locked, as the system itself reports it.
+    int32_t qrd_session_locked(DWORD session_id)
+    {
+        PWTSINFOEXW info = NULL;
+        DWORD bytes = 0;
+        int32_t locked = -1;
+        if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session_id, WTSSessionInfoEx, (LPWSTR *)&info, &bytes) && info)
+        {
+            if (info->Level == 1)
+            {
+                LONG flags = info->Data.WTSInfoExLevel1.SessionFlags;
+                if (flags == WTS_SESSIONSTATE_LOCK)
+                {
+                    locked = 1;
+                }
+                else if (flags == WTS_SESSIONSTATE_UNLOCK)
+                {
+                    locked = 0;
+                }
+            }
+            WTSFreeMemory(info);
+        }
+        // Windows 7 and Server 2008 R2 report the two the wrong way round (documented).
+        if (locked >= 0 && !IsWindows8OrGreater())
+        {
+            locked = 1 - locked;
+        }
+        return locked;
+    }
+
+    // Doc 89a A6: somebody uses this session, at the screen or over Remote Desktop. 1 yes, 0 no, -1 unknown.
+    int32_t qrd_session_active(DWORD session_id)
+    {
+        PWSTR buf = NULL;
+        DWORD bytes = 0;
+        if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session_id, WTSConnectState, &buf, &bytes) || !buf)
+        {
+            return -1;
+        }
+        int32_t active = -1;
+        if (bytes >= sizeof(WTS_CONNECTSTATE_CLASS))
+        {
+            active = *(WTS_CONNECTSTATE_CLASS *)buf == WTSActive ? 1 : 0;
+        }
+        WTSFreeMemory(buf);
+        return active;
+    }
+
+    // Input goes to the desktop where the user's windows are, not to the secure one.
+    int32_t qrd_input_desktop_is_normal()
+    {
+        HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        if (!desktop)
+        {
+            return -1;
+        }
+        wchar_t name[256] = {0};
+        DWORD size = 0;
+        int32_t normal = -1;
+        if (GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name) - sizeof(wchar_t), &size))
+        {
+            normal = _wcsicmp(name, L"Default") == 0 ? 1 : 0;
+        }
+        CloseDesktop(desktop);
+        return normal;
+    }
+
     uint32_t get_session_user_info(PWSTR bufin, uint32_t nin, uint32_t id)
     {
         uint32_t nout = 0;

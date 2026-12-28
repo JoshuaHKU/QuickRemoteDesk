@@ -12,13 +12,11 @@ use serde_json::{json, Map, Value};
 use hbb_common::whoami;
 use hbb_common::{
     allow_err,
-    anyhow::{anyhow, Context},
+    anyhow::anyhow,
     async_recursion::async_recursion,
     bail, base64,
     bytes::Bytes,
-    config::{
-        self, keys, use_ws, Config, LocalConfig, CONNECT_TIMEOUT, READ_TIMEOUT, RENDEZVOUS_PORT,
-    },
+    config::{self, keys, Config, LocalConfig, CONNECT_TIMEOUT, READ_TIMEOUT, RENDEZVOUS_PORT},
     futures::future::join_all,
     futures_util::future::poll_fn,
     get_version_number, log,
@@ -285,12 +283,12 @@ pub fn valid_for_numlock(evt: &KeyEvent) -> bool {
 pub fn set_sound_input(device: String) {
     let prior_device = get_option("audio-input".to_owned());
     if prior_device != device {
-        log::info!("switch to audio input device {}", device);
+        log::info!("switch to another audio input device");
         std::thread::spawn(move || {
             set_option("audio-input".to_owned(), device);
         });
     } else {
-        log::info!("audio input is already set to {}", device);
+        log::info!("this audio input is already set");
     }
 }
 
@@ -776,6 +774,10 @@ pub async fn get_nat_type(_ms_timeout: u64) -> i32 {
 #[inline]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub async fn get_nat_type(ms_timeout: u64) -> i32 {
+    // The tests must not ask the QRDesk that is installed here, nor keep its answer.
+    if cfg!(test) {
+        return Config::get_nat_type();
+    }
     crate::ipc::get_nat_type(ms_timeout).await
 }
 
@@ -824,6 +826,11 @@ pub fn refresh_rendezvous_server() {
 }
 
 pub fn run_me<T: AsRef<std::ffi::OsStr>>(args: Vec<T>) -> std::io::Result<std::process::Child> {
+    // That would be the test program itself (doc 89c C3). Never so in a release build.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if hbb_common::config::qrd_is_test_run() {
+        return Err(std::io::Error::other("a test run starts no QRDesk"));
+    }
     #[cfg(target_os = "linux")]
     if let Ok(appdir) = std::env::var("APPDIR") {
         let appimage_cmd = std::path::Path::new(&appdir).join("AppRun");
@@ -1320,22 +1327,29 @@ pub fn get_audit_server(api: String, custom: String, typ: String) -> String {
     format!("{}/api/audit/{}", url, typ)
 }
 
-/// Check if we should use raw TCP proxy for API calls.
-/// Returns true if USE_RAW_TCP_FOR_API builtin option is "Y", WebSocket is off,
-/// and the target URL belongs to the configured non-public API host.
+/// Whether API calls go over the raw TCP proxy instead of HTTPS: never in QRDesk.
 #[inline]
-fn should_use_raw_tcp_for_api(url: &str) -> bool {
-    get_builtin_option(keys::OPTION_USE_RAW_TCP_FOR_API) == "Y"
-        && !use_ws()
-        && is_tcp_proxy_api_target(url)
+fn should_use_raw_tcp_for_api(_url: &str) -> bool {
+    // QRDesk: off. QRDeskServer has no `HttpProxyRequest` handler, and the channel is plain
+    // TCP (`secure_tcp`), so the request, bearer token included, would go out unencrypted
+    // and never be answered. Upstream also waited 18 s here before failing.
+    // QRDesk：关闭。QRDeskServer 不处理 `HttpProxyRequest`，这条通道又是明文 TCP
+    // （见 `secure_tcp`），请求连同 bearer 令牌会以明文发出且得不到回答。上游在这里还会
+    // 先白等 18 秒再失败。
+    false
 }
 
-/// Check if we can attempt raw TCP proxy fallback for this target URL.
+/// Whether a failed HTTPS API call is retried over the raw TCP proxy: never in QRDesk.
 #[inline]
-fn can_fallback_to_raw_tcp(url: &str) -> bool {
-    !use_ws() && is_tcp_proxy_api_target(url)
+fn can_fallback_to_raw_tcp(_url: &str) -> bool {
+    // QRDesk: off, for the reasons at `should_use_raw_tcp_for_api`.
+    // QRDesk：关闭，原因见 `should_use_raw_tcp_for_api`。
+    false
 }
 
+// Upstream's target check, unused while the TCP fallback is off; its test still runs.
+// 上游的目标判断；TCP 回退关闭期间不用，测试照常跑。
+#[allow(dead_code)]
 #[inline]
 fn should_use_tcp_proxy_for_api_url(url: &str, api_url: &str) -> bool {
     if api_url.is_empty() || is_public(api_url) {
@@ -1350,11 +1364,6 @@ fn should_use_tcp_proxy_for_api_url(url: &str, api_url: &str) -> bool {
         .and_then(|parsed| parsed.host_str().map(|host| host.to_ascii_lowercase()));
 
     matches!((target_host, api_host), (Some(target), Some(api)) if target == api)
-}
-
-#[inline]
-fn is_tcp_proxy_api_target(url: &str) -> bool {
-    should_use_tcp_proxy_for_api_url(url, &ui_get_api_server())
 }
 
 fn tcp_proxy_log_target(url: &str) -> String {
@@ -1417,7 +1426,7 @@ async fn tcp_proxy_request(
     timeout(overall_timeout, async {
         let mut conn = socket_client::connect_tcp(&*tcp_addr, CONNECT_TIMEOUT).await?;
         let key = crate::get_key(true).await;
-        secure_tcp_silent(&mut conn, &key).await?;
+        secure_tcp(&mut conn, &key).await?;
 
         let mut req = HttpProxyRequest::new();
         req.method = method.to_uppercase();
@@ -2264,6 +2273,9 @@ pub fn check_process(arg: &str, mut same_uid: bool) -> bool {
         if p.pid().to_string() == std::process::id().to_string() {
             continue;
         }
+        if !crate::platform::is_own_process(p.pid().as_u32()) {
+            continue;
+        }
         if same_uid && p.user_id() != my_uid {
             continue;
         }
@@ -2280,64 +2292,21 @@ pub fn check_process(arg: &str, mut same_uid: bool) -> bool {
     false
 }
 
-async fn secure_tcp_impl(conn: &mut Stream, key: &str, log_on_success: bool) -> ResultType<()> {
-    // Skip additional encryption when using WebSocket connections (wss://)
-    // as WebSocket Secure (wss://) already provides transport layer encryption.
-    // This doesn't affect the end-to-end encryption between clients,
-    // it only avoids redundant encryption between client and server.
-    if use_ws() {
-        return Ok(());
-    }
-    let rs_pk = get_rs_pk(key);
-    let Some(rs_pk) = rs_pk else {
-        bail!("Handshake failed: invalid public key from rendezvous server");
-    };
-    match timeout(READ_TIMEOUT, conn.next()).await? {
-        Some(Ok(bytes)) => {
-            if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
-                match msg_in.union {
-                    Some(rendezvous_message::Union::KeyExchange(ex)) => {
-                        if ex.keys.len() != 1 {
-                            bail!("Handshake failed: invalid key exchange message");
-                        }
-                        let their_pk_b = sign::verify(&ex.keys[0], &rs_pk)
-                            .map_err(|_| anyhow!("Signature mismatch in key exchange"))?;
-                        let (asymmetric_value, symmetric_value, key) = create_symmetric_key_msg(
-                            get_pk(&their_pk_b)
-                                .context("Wrong their public length in key exchange")?,
-                        );
-                        let mut msg_out = RendezvousMessage::new();
-                        msg_out.set_key_exchange(KeyExchange {
-                            keys: vec![asymmetric_value, symmetric_value],
-                            ..Default::default()
-                        });
-                        timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
-                        conn.set_key(key);
-                        if log_on_success {
-                            log::info!("Connection secured");
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Encrypts the connection to the ID server, using a key it signed. A bad signature is an
-/// error, but any other first message leaves the connection unencrypted without one: callers
-/// must not take `Ok` as "encrypted".
+/// Kept for the call sites upstream has, and does nothing: QRDeskServer never offers a
+/// `KeyExchange`, so the connection to the ID server stays plain TCP (or WSS, which is
+/// encrypted already). Upstream waited up to `READ_TIMEOUT` (18 s) for the server to speak
+/// first and then failed with "deadline has elapsed"; that broke the reverse connection of
+/// "switch sides" and the TCP registration (measured against the real server, doc 75 B.1).
+/// Nothing secret may be sent on these connections: the API fallback over this channel is
+/// off for that reason (`should_use_raw_tcp_for_api`).
 ///
-/// 用 ID 服务器签名过的密钥加密到它的连接。签名不对会报错，但首条消息若是别的内容，连接会保持明
-/// 文且不报错：调用者不能把 `Ok` 当作“已加密”。
-pub async fn secure_tcp(conn: &mut Stream, key: &str) -> ResultType<()> {
-    secure_tcp_impl(conn, key, true).await
-}
-
-async fn secure_tcp_silent(conn: &mut Stream, key: &str) -> ResultType<()> {
-    secure_tcp_impl(conn, key, false).await
+/// 保留上游的调用点，但什么也不做：QRDeskServer 从不发 `KeyExchange`，到 ID 服务器的连接
+/// 一直是明文 TCP（WSS 本身已加密）。上游会等服务器先发言，最多 `READ_TIMEOUT`（18 秒），
+/// 然后以 "deadline has elapsed" 失败，“切换控制方向”的反向连接和 TCP 注册因此都失败
+/// （已对真实服务端实测，文档 75 B.1）。这些连接上不能发送机密：经这条通道的 API 回退
+/// 为此关闭（`should_use_raw_tcp_for_api`）。
+pub async fn secure_tcp(_conn: &mut Stream, _key: &str) -> ResultType<()> {
+    Ok(())
 }
 
 #[inline]
@@ -2894,10 +2863,8 @@ pub async fn punch_udp(
                 // peer's firewall before its own first packet has opened it)
                 // surfaces on Windows as WSAECONNRESET / refused on the next
                 // recv. That is normal while punching: keep going.
-                Err(e) if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
-                ) && tm.elapsed() <= MAX_TIME => {
+                Err(e) if hbb_common::udp::is_about_one_datagram(&e)
+                    && tm.elapsed() <= MAX_TIME => {
                     resets += 1;
                     if resets == 1 {
                         log::debug!("UDP punch: {e} after {packets_sent} packets, continuing");
@@ -3009,9 +2976,231 @@ pub fn is_valid_untrusted_peer_id(id: &str) -> bool {
         })
 }
 
+/// A port of this machine that nobody listens on, and that stays so until the test itself does.
+///
+/// Not one the system gave out and that was closed again: it gives the same one to the next test
+/// that asks, a program another test is just starting holds a copy of the socket for a moment, and
+/// a connection to it can even get it as its own port and reach itself. The system gives out none
+/// from below 32768 on any of our systems.
+///
+/// 本机上没有人监听、并且在测试自己用它之前一直如此的端口。不能向系统要一个再关掉：系统会把它给下一个
+/// 来要端口的测试；别的测试正在启动的程序会短暂持有这个套接字的副本；连接它的一方甚至可能分到同一个端口，
+/// 连到自己。在我们支持的系统上，系统不会分配 32768 以下的端口。
+#[cfg(test)]
+pub(crate) fn qrd_unused_port() -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const FIRST: u32 = 22_000;
+    const COUNT: u32 = 10_000;
+    for _ in 0..COUNT {
+        // Another run of the tests at the same time starts elsewhere.
+        let n = std::process::id() * 40 + NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = (FIRST + n % COUNT) as u16;
+        // Not a bind: that would be a socket to copy. On Windows there are no copies, and a refused
+        // connection takes two seconds.
+        let free = if cfg!(windows) {
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        } else {
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+        };
+        if free {
+            return port;
+        }
+    }
+    panic!("no unused port");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Manual probe against a real ID server, not part of run-tests.sh: `QRD_PROBE_SERVER`
+    /// is `host:port` of its TCP port, `QRD_PROBE_KEY` its public key. Does what the
+    /// relay request and the TCP registration do first (`connect_tcp` + `secure_tcp`), then
+    /// sends one `TestNatRequest`, which the server answers without storing anything.
+    ///
+    /// 手工探测真实 ID 服务器，不在 run-tests.sh 里：`QRD_PROBE_SERVER` 是它 TCP 端口的
+    /// `host:port`，`QRD_PROBE_KEY` 是它的公钥。先做中继申请和 TCP 注册开头的两步
+    /// （`connect_tcp` + `secure_tcp`），再发一条服务端不留记录的 `TestNatRequest`。
+    #[tokio::test]
+    #[ignore]
+    async fn qrd_probe_secure_tcp() {
+        let (Ok(server), Ok(key)) = (
+            std::env::var("QRD_PROBE_SERVER"),
+            std::env::var("QRD_PROBE_KEY"),
+        ) else {
+            panic!("set QRD_PROBE_SERVER and QRD_PROBE_KEY");
+        };
+        let mut conn = socket_client::connect_tcp(&*server, CONNECT_TIMEOUT)
+            .await
+            .expect("connect");
+        let t = std::time::Instant::now();
+        let res = secure_tcp(&mut conn, &key).await;
+        eprintln!(
+            "probe: secure_tcp took {} ms, result {:?}",
+            t.elapsed().as_millis(),
+            res
+        );
+        res.expect("secure_tcp");
+        let mut msg_out = RendezvousMessage::new();
+        msg_out.set_test_nat_request(TestNatRequest::default());
+        conn.send(&msg_out).await.expect("send");
+        let msg_in = get_next_nonkeyexchange_msg(&mut conn, None).await;
+        let ok = matches!(
+            msg_in.and_then(|m| m.union),
+            Some(rendezvous_message::Union::TestNatResponse(_))
+        );
+        eprintln!("probe: TestNatResponse received: {}", ok);
+        assert!(ok);
+    }
+
+    /// Manual probe of TCP registration (doc 76), not part of run-tests.sh: needs a
+    /// QRDeskServer at `QRD_PROBE_SERVER` (`host:port` of its signalling port) with key
+    /// `QRD_PROBE_KEY`, and takes about a minute. Registers the way
+    /// `RendezvousMediator::start_tcp` does (same stream, `secure_tcp`, `RegisterPk`, echoed
+    /// heartbeats), stays online past `REG_TIMEOUT`, gets a relay-only PunchHole, and goes
+    /// offline as soon as the connection closes.
+    ///
+    /// 手工探测 TCP 注册（文档 76），不在 run-tests.sh 里：需要 `QRD_PROBE_SERVER`（信令端口的
+    /// `host:port`）上的 QRDeskServer 及其公钥 `QRD_PROBE_KEY`，约需一分钟。按
+    /// `RendezvousMediator::start_tcp` 的做法注册（同样的流、`secure_tcp`、`RegisterPk`、回送
+    /// 心跳），在线超过 `REG_TIMEOUT`，收到只许中继的 PunchHole，连接一关立即离线。
+    #[tokio::test]
+    #[ignore]
+    async fn qrd_probe_tcp_registration() {
+        use hbb_common::sodiumoxide::randombytes::randombytes;
+        let (Ok(server), Ok(key)) = (
+            std::env::var("QRD_PROBE_SERVER"),
+            std::env::var("QRD_PROBE_KEY"),
+        ) else {
+            panic!("set QRD_PROBE_SERVER and QRD_PROBE_KEY");
+        };
+        let id = format!("3102{:05}", hbb_common::rand::random::<u16>());
+        async fn online(server: &str, id: &str) -> bool {
+            let q = std::env::var("QRD_PROBE_ONLINE").unwrap_or(increase_port(server, -1));
+            let mut c = socket_client::connect_tcp(&*q, CONNECT_TIMEOUT)
+                .await
+                .unwrap();
+            let mut m = RendezvousMessage::new();
+            m.set_online_request(OnlineRequest {
+                id: "310099999".to_owned(),
+                peers: vec![id.to_owned()],
+                ..Default::default()
+            });
+            c.send(&m).await.unwrap();
+            let b = c.next_timeout(3000).await.unwrap().unwrap();
+            match RendezvousMessage::parse_from_bytes(&b).unwrap().union {
+                Some(rendezvous_message::Union::OnlineResponse(r)) => r.states[0] & 0x80 != 0,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        // The device: what start_tcp does.
+        let mut t = socket_client::connect_tcp(&*server, CONNECT_TIMEOUT)
+            .await
+            .unwrap();
+        secure_tcp(&mut t, &key).await.unwrap();
+        let nonce = randombytes(16);
+        let mut m = RendezvousMessage::new();
+        m.set_register_pk(RegisterPk {
+            id: id.clone(),
+            uuid: randombytes(16).into(),
+            pk: randombytes(32).into(),
+            hostname: "probe".to_owned(),
+            qrd_nonce: nonce.clone().into(),
+            ..Default::default()
+        });
+        t.send(&m).await.unwrap();
+        loop {
+            let b = t.next_timeout(3000).await.unwrap().unwrap();
+            if b.is_empty() {
+                t.send_bytes(Bytes::new()).await.unwrap();
+                continue;
+            }
+            match RendezvousMessage::parse_from_bytes(&b).unwrap().union {
+                Some(rendezvous_message::Union::RegisterPkResponse(r)) => {
+                    assert_eq!(r.result.enum_value(), Ok(register_pk_response::Result::OK));
+                    assert_eq!(r.qrd_nonce, nonce);
+                    eprintln!("probe: registered {id}, keep_alive {}", r.keep_alive);
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let (stop_tx, mut stop_rx) = hbb_common::tokio::sync::oneshot::channel::<()>();
+        let device = hbb_common::tokio::spawn(async move {
+            let (mut beats, mut got) = (0, Vec::new());
+            loop {
+                hbb_common::tokio::select! {
+                    _ = &mut stop_rx => break,
+                    r = t.next() => match r {
+                        Some(Ok(b)) if b.is_empty() => {
+                            beats += 1;
+                            t.send_bytes(Bytes::new()).await.unwrap();
+                        }
+                        Some(Ok(b)) => got.push(RendezvousMessage::parse_from_bytes(&b).unwrap()),
+                        _ => panic!("server closed the registered connection"),
+                    }
+                }
+            }
+            (beats, got, t)
+        });
+
+        // Online well past REG_TIMEOUT (30 s), on the heartbeat alone.
+        hbb_common::tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+        let on = online(&server, &id).await;
+        eprintln!("probe: online after 45 s: {on}");
+        assert!(on);
+
+        // A controller asks to connect: the device gets a relay-only PunchHole on its connection.
+        // From another address (`QRD_PROBE_CTL`, e.g. `[::1]:port`), or the server sees one
+        // LAN and sends FetchLocalAddr instead.
+        let ctl = std::env::var("QRD_PROBE_CTL").unwrap_or(server.clone());
+        let mut c = socket_client::connect_tcp(&*ctl, CONNECT_TIMEOUT)
+            .await
+            .unwrap();
+        let mut m = RendezvousMessage::new();
+        m.set_punch_hole_request(PunchHoleRequest {
+            id: id.clone(),
+            licence_key: key.clone(),
+            udp_port: 4000,
+            version: crate::VERSION.to_owned(),
+            ..Default::default()
+        });
+        c.send(&m).await.unwrap();
+        hbb_common::tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        stop_tx.send(()).unwrap();
+        let (beats, got, t) = device.await.unwrap();
+        let punch = got.iter().find_map(|m| match &m.union {
+            Some(rendezvous_message::Union::PunchHole(ph)) => Some(ph.clone()),
+            _ => None,
+        });
+        eprintln!(
+            "probe: delivered {:?}",
+            got.iter()
+                .map(|m| format!("{:?}", m.union)
+                    .chars()
+                    .take(40)
+                    .collect::<String>())
+                .collect::<Vec<_>>()
+        );
+        eprintln!(
+            "probe: {beats} heartbeats in 46 s; PunchHole force_relay={:?} udp_port={:?}",
+            punch.as_ref().map(|p| p.force_relay),
+            punch.as_ref().map(|p| p.udp_port)
+        );
+        assert!(beats >= 3);
+        let punch = punch.expect("PunchHole delivered over the TCP registration");
+        assert!(punch.force_relay);
+        assert_eq!(punch.udp_port, 0);
+
+        // Closing the connection takes the device offline at once.
+        drop(t);
+        hbb_common::tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let on = online(&server, &id).await;
+        eprintln!("probe: online right after close: {on}");
+        assert!(!on);
+    }
 
     #[test]
     fn qrd_device_names_are_cleaned() {
@@ -3029,17 +3218,6 @@ mod tests {
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
     };
-    use std::collections::HashSet;
-
-    #[inline]
-    fn get_timestamp_secs() -> u128 {
-        (std::time::SystemTime::UNIX_EPOCH
-            .elapsed()
-            .unwrap()
-            .as_millis()
-            + 500)
-            / 1000
-    }
 
     fn interval_maker() -> Interval {
         interval(Duration::from_secs(1))
@@ -3075,9 +3253,14 @@ mod tests {
         }
     }
 
+    /// The time between one tick and the next.
+    fn gaps(times: &[Instant]) -> Vec<Duration> {
+        times.windows(2).map(|t| t[1] - t[0]).collect()
+    }
+
     // ThrottledInterval tick at the same time as tokio interval, if no sleeps
     #[allow(non_snake_case)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_RustDesk_interval() {
         let base_intervals = [interval_maker, interval_at_maker];
         for maker in base_intervals.into_iter() {
@@ -3085,69 +3268,49 @@ mod tests {
             let mut tokio_times = Vec::new();
             let mut timer = rustdesk_interval(maker());
             let mut times = Vec::new();
-            loop {
+            while tokio_times.len() < 10 || times.len() < 10 {
                 tokio::select! {
-                    _ = timer.tick() => {
-                        if tokio_times.len() >= 10 && times.len() >= 10 {
-                            break;
-                        }
-                        times.push(get_timestamp_secs());
-                    }
-                    _ = tokio_timer.tick() => {
-                        if tokio_times.len() >= 10 && times.len() >= 10 {
-                            break;
-                        }
-                        tokio_times.push(get_timestamp_secs());
-                    }
+                    _ = timer.tick() => times.push(Instant::now()),
+                    _ = tokio_timer.tick() => tokio_times.push(Instant::now()),
                 }
             }
+            assert_eq!(gaps(&times), [Duration::from_secs(1); 9]);
             assert_eq!(times, tokio_times);
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_tokio_time_interval_sleep() {
         let mut timer = interval_maker();
         let mut times = Vec::new();
         sleep(Duration::from_secs(3)).await;
-        loop {
-            tokio::select! {
-                _ = timer.tick() => {
-                    times.push(get_timestamp_secs());
-                    if times.len() == 5 {
-                        break;
-                    }
-                }
-            }
+        while times.len() < 5 {
+            timer.tick().await;
+            times.push(Instant::now());
         }
-        let times2: HashSet<u128> = HashSet::from_iter(times.clone());
-        assert_eq!(times.len(), times2.len() + 3);
+        // Those that were due meanwhile come at once.
+        let (none, one) = (Duration::ZERO, Duration::from_secs(1));
+        assert_eq!(gaps(&times), [none, none, none, one]);
     }
 
     // ThrottledInterval tick less times than tokio interval, if there're sleeps
     #[allow(non_snake_case)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_RustDesk_interval_sleep() {
         let base_intervals = [interval_maker, interval_at_maker];
         for (i, maker) in base_intervals.into_iter().enumerate() {
             let mut timer = rustdesk_interval(maker());
             let mut times = Vec::new();
             sleep(Duration::from_secs(3)).await;
-            loop {
-                tokio::select! {
-                    _ = timer.tick() => {
-                        times.push(get_timestamp_secs());
-                        if times.len() == 5 {
-                            break;
-                        }
-                    }
-                }
+            while times.len() < 5 {
+                timer.tick().await;
+                times.push(Instant::now());
             }
             // No multiple ticks in the `interval` time.
-            // Values in "times" are unique and are less than normal tokio interval.
             // See previous test (test_tokio_time_interval_sleep) for comparison.
-            let times2: HashSet<u128> = HashSet::from_iter(times.clone());
-            assert_eq!(times.len(), times2.len(), "test: {}", i);
+            let gaps = gaps(&times);
+            let least = Duration::from_millis(900);
+            assert!(gaps.iter().all(|g| *g >= least), "test: {}: {:?}", i, gaps);
         }
     }
 
@@ -3681,5 +3844,14 @@ mod qrd_enc_handshake_tests {
         answer.qrd_enc = 0;
         let mut s = qrd_accept_session_key(&d.signed, &answer, &d.sk).unwrap();
         assert!(!talk(&mut c, &mut s));
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod qrd_test_run_tests {
+    /// Doc 89c C3-2. Otherwise it would start the test program itself.
+    #[test]
+    fn qrd_a_test_run_starts_no_program() {
+        assert!(super::run_me(vec!["--list"]).is_err());
     }
 }

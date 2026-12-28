@@ -126,6 +126,16 @@ impl Class {
         }
     }
 
+    /// The class in the server's count, see `qrd_path_stat`.
+    fn key(&self) -> &'static str {
+        match self {
+            Class::SameSubnet => "same_subnet",
+            Class::Routed => "routed",
+            Class::Direct => "direct",
+            Class::Relay => "relay",
+        }
+    }
+
     /// The class as written in the log.
     fn name(&self) -> &'static str {
         match self {
@@ -724,11 +734,12 @@ struct Ctl {
 }
 
 /// What this session learnt about reaching the peer directly (doc 60 step 0). It ends up
-/// in one line of the local log (`path summary:`, read by `tools/pathstats.py`) and
-/// nowhere else: no address, no name of the peer.
+/// in one line of the local log (`path summary:`, read by `tools/pathstats.py`): no address, no
+/// name of the peer. A server that counts paths gets the one word of [`Self::why_relayed`].
 ///
 /// 本次会话在寻找直连时了解到的情况（文档 60 第 0 步）。结束时在本机日志写一行 `path summary:`，
-/// 供 `tools/pathstats.py` 汇总；不上传，也不含地址和对端名称。
+/// 供 `tools/pathstats.py` 汇总，不含地址和对端名称。会统计路径的服务器只得到
+/// [`Self::why_relayed`] 的那一个词。
 #[derive(Default)]
 struct Findings {
     /// How NATs assign ports, ours and the peer's.
@@ -745,7 +756,13 @@ struct Findings {
     tries: std::collections::BTreeMap<String, u32>,
 }
 
+/// Ends the entry of an attempt that worked.
+const CONNECTED: &str = " connected";
+/// None of the peer's private addresses answered.
+const PRIVATE: &str = "private: no answer";
+
 impl Findings {
+    /// The two ends told each other their addresses: what decides whether a punch can work.
     fn exchanged(
         &mut self,
         me: &crate::qrd_repunch::Local,
@@ -759,8 +776,32 @@ impl Findings {
         self.same_ip = same_ip;
     }
 
+    /// Counts one more attempt with this outcome.
     fn tried(&mut self, what: impl Into<String>) {
         *self.tries.entry(what.into()).or_default() += 1;
+    }
+
+    /// Why the session was still on the relay at its end, in the words of `qrd_path_stat`.
+    fn why_relayed(&self, pinned: bool) -> &'static str {
+        use crate::qrd_nat::Mapping::Varies;
+        let connected = self.tries.keys().any(|k| k.ends_with(CONNECTED));
+        // Attempts that never got as far as a packet; and those inside the own network, where no
+        // router assigns ports.
+        // 没走到发包那一步的尝试；以及只在内网里的尝试，那里没有路由器分配端口。
+        let none = |k: &str| k.starts_with("no offer") || k.starts_with("no public");
+        let tried = self.tries.keys().any(|k| !none(k));
+        let punched = self.tries.keys().any(|k| !none(k) && k.as_str() != PRIVATE);
+        if pinned {
+            "pinned"
+        } else if connected {
+            "other"
+        } else if punched && (self.nat.0 == Varies || self.nat.1 == Varies) {
+            "nat"
+        } else if tried {
+            "no_answer"
+        } else {
+            "not_tried"
+        }
     }
 
     /// `key=value` fields; the attempts last, in quotes.
@@ -827,7 +868,8 @@ struct Finder {
     baseline: Option<Rtt>,
     last_resume: Option<Instant>,
     last_quiet_ping: Option<Instant>,
-    /// The session stays on the relay (`qrd-path-prefer=relay`, forced relay).
+    /// The session stays where it is: on the relay (`qrd-path-prefer=relay`, forced relay), or,
+    /// connected by address, on a path that no relay setting applies to.
     pin_relay: bool,
     /// The path our session frames go out on (from `Switched` / `Resumed`).
     sending_on: Option<u32>,
@@ -844,6 +886,8 @@ struct Finder {
     /// Address the session started on, for the diagnostics only.
     first: (u32, Option<SocketAddr>),
     findings: Findings,
+    /// See [`spawn_controller`].
+    count: bool,
     /// When, on which kind of path and under which label the session began; set by
     /// [`Self::run`], used by the summary line.
     began: Option<(Instant, Class, String)>,
@@ -867,9 +911,23 @@ impl Drop for Finder {
             end.map(|e| e.0.name()).unwrap_or("?"),
             end.map(|e| e.1.as_str()).unwrap_or("?"),
             t0.elapsed().as_secs(),
-            if self.pin_relay { "yes" } else { "no" },
+            if self.pin_relay && end.is_some_and(|e| e.0 == Class::Relay) {
+                "yes"
+            } else {
+                "no"
+            },
             self.findings.show()
         );
+        if !self.count {
+            return;
+        }
+        let why = self.findings.why_relayed(self.pin_relay);
+        let secs = t0.elapsed().as_secs();
+        if let Some(s) =
+            end.and_then(|e| crate::qrd_path_stat::Stat::new(start.key(), e.0.key(), secs, why))
+        {
+            crate::qrd_path_stat::report(s);
+        }
     }
 }
 
@@ -933,6 +991,7 @@ impl Finder {
             last_publish: None,
             first: (first, first_addr),
             findings: Findings::default(),
+            count: false,
             began: None,
         }
     }
@@ -1272,7 +1331,7 @@ impl Finder {
             match timeout(CONNECT_WAIT, hbb_common::futures::future::select_ok(futs)).await {
                 Ok(Ok((x, _))) => got = Some(x),
                 _ => {
-                    self.findings.tried("private: no answer");
+                    self.findings.tried(PRIVATE);
                     log::info!(
                         "path: none of {:?} answered",
                         addrs
@@ -1311,7 +1370,7 @@ impl Finder {
             }
         }
         let ((stream, kcp, label), addr, class) = got?;
-        self.findings.tried(format!("{label} connected"));
+        self.findings.tried(format!("{label}{CONNECTED}"));
         let (h, probe, done) = self.ctl.auth.spawn_path(stream, label).ok()?;
         // The router's port stays open as long as the path that may be using it.
         let guard = local.guard.take().filter(|_| class == Class::Direct);
@@ -1346,7 +1405,7 @@ impl Finder {
     async fn round(&mut self, why: &str) {
         self.last_round = Some(Instant::now());
         if self.pin_relay {
-            log::debug!("path: pinned to the relay, not looking ({})", why);
+            log::debug!("path: not looking for another path ({})", why);
             return;
         }
         if self.probe_bytes > PROBE_BUDGET {
@@ -1658,7 +1717,10 @@ impl Finder {
 /// must stay on the relay (`qrd-path-prefer=relay` or a forced-relay
 /// connection), so no better path is looked for.
 ///
-/// 控制端：随会话一起运行到结束。`pin_relay` 为真时会话必须留在中继上，不找更好的路径。
+/// `count`: our own server may count the session's path (not that of a device on another server).
+///
+/// 控制端：随会话一起运行到结束。`pin_relay` 为真时会话必须留在中继上，不找更好的路径。`count`：
+/// 可以计入自己服务器的路径统计；别的服务器上的设备不计。
 pub fn spawn_controller(
     ctl: MigCtl,
     peer: String,
@@ -1667,9 +1729,11 @@ pub fn spawn_controller(
     pin_relay: bool,
     notify: Option<PathNotify>,
     diag: std::sync::Arc<Diag>,
+    count: bool,
 ) {
     let mut f = Finder::new(ctl, peer, &first_label, first_addr, pin_relay);
     f.notify = notify;
+    f.count = count;
     f.diag = Some((diag.clone(), diag.round()));
     tokio::spawn(f.run(first_label));
 }
@@ -1689,8 +1753,13 @@ impl Finder {
         let f = self;
         if f.pin_relay {
             log::info!(
-                "path: migration on (session on {}, pinned to the relay)",
-                first_label
+                "path: migration on (session on {}, {})",
+                first_label,
+                if f.cur_class() == Class::Relay {
+                    "pinned to the relay"
+                } else {
+                    "not on the relay; no other path is looked for"
+                }
             );
         } else {
             log::info!("path: migration on (session on {})", first_label);
@@ -1771,7 +1840,12 @@ impl Finder {
 ///
 /// 被控端：会话期间应答控制端的找路请求。请求来自已验证身份的会话，仍限每分钟 3 次；新连接要出示
 /// 本次的密钥，并沿用会话的控制帧认证，才会加入会话。
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+///
+/// Doc 89f 8b: Android answers too. It already said it could move the session (`qrd_path_v`)
+/// without answering; to go back, put `android` back into these two `cfg`s.
+/// 文档 89f 8b：安卓也应答。它原来宣告能迁移（`qrd_path_v`）却不应答；要退回，把 `android` 放回
+/// 这两处 `cfg`。
+#[cfg(not(target_os = "ios"))]
 pub fn spawn_controlled(mut ctl: MigCtl) {
     tokio::spawn(async move {
         let mut recent: Vec<Instant> = Vec::new();
@@ -1890,8 +1964,9 @@ pub fn spawn_controlled(mut ctl: MigCtl) {
     });
 }
 
-/// Mobile builds do not answer path requests.
-#[cfg(any(target_os = "android", target_os = "ios"))]
+/// iOS builds do not answer path requests (they are never controlled).
+/// iOS 不应答找路请求（从不被控）。
+#[cfg(target_os = "ios")]
 pub fn spawn_controlled(_ctl: MigCtl) {}
 
 /// C-06 (doc 39): offers the peer sends between rounds are kept, but only the
@@ -1931,6 +2006,36 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn qrd_the_reason_for_staying_on_the_relay() {
+        let why = |tries: &[&str], varies: bool| {
+            let mut f = Findings::default();
+            for t in tries {
+                f.tried(*t);
+            }
+            if varies {
+                f.nat.1 = crate::qrd_nat::Mapping::Varies;
+            }
+            assert_eq!(f.why_relayed(true), "pinned");
+            f.why_relayed(false)
+        };
+        assert_eq!(why(&[], false), "not_tried");
+        assert_eq!(why(&["no offer from the peer"], false), "not_tried");
+        assert_eq!(why(&["no public address of our own"], false), "not_tried");
+        assert_eq!(why(&["private: no answer"], false), "no_answer");
+        assert_eq!(
+            why(&["no offer from the peer", "UDP nothing back"], false),
+            "no_answer"
+        );
+        assert_eq!(why(&["UDP nothing back"], true), "nat");
+        // Not the router's doing if nobody asked it for a port.
+        assert_eq!(why(&[], true), "not_tried");
+        assert_eq!(why(&["no offer from the peer"], true), "not_tried");
+        assert_eq!(why(&["private: no answer"], true), "no_answer");
+        // It got through, and the relay was the better one all the same.
+        assert_eq!(why(&["UDP nothing back", "UDP connected"], true), "other");
+    }
 
     /// The line `tools/pathstats.py` reads.
     #[test]

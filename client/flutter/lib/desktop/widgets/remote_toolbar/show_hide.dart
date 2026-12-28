@@ -287,6 +287,9 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
             ? _LinkButton.dot(ffi: widget.ffi)
             : const Offstage()),
         Obx(() => collapse.isTrue
+            ? QrdWatchSwitch(ffi: widget.ffi, label: false, size: iconSize)
+            : const Offstage()),
+        Obx(() => collapse.isTrue
             ? _MinimizedMonitorSwitchButton(id: widget.id, ffi: widget.ffi)
             : const Offstage()),
         Obx(() => buttonWrapper(
@@ -301,6 +304,8 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
                       ? Icons.fullscreen_exit
                       : Icons.fullscreen,
                   size: iconSize,
+                  semanticLabel: translate(
+                      isFullscreen.isTrue ? 'Exit Fullscreen' : 'Fullscreen'),
                 ),
               ),
             )),
@@ -314,6 +319,7 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
                     child: Icon(
                       Icons.remove,
                       size: iconSize,
+                      semanticLabel: translate('Minimize'),
                     ),
                   ),
                 ),
@@ -328,6 +334,8 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
                 child: Icon(
                   _toolbarCollapseIcon(widget.edge.value, collapse.isTrue),
                   size: iconSize,
+                  semanticLabel: translate(
+                      collapse.isFalse ? 'Hide Toolbar' : 'Show Toolbar'),
                 ),
               ))),
         ),

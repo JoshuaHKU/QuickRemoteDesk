@@ -66,6 +66,10 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
         final args = jsonDecode(call.arguments);
         final id = args['id'];
         windowOnTop(windowId());
+        // A tab that exists is only selected below.
+        final page = tabController.state.value.tabs
+            .firstWhereOrNull((tab) => tab.key == id)
+            ?.page;
         tabController.add(TabInfo(
             key: id,
             label: id,
@@ -83,6 +87,9 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
               forceRelay: args['forceRelay'],
               connToken: args['connToken'],
             )));
+        if (page is FileManagerPage) {
+          page.ffiOrNull?.ffiModel.qrdConnectAgainHere(args);
+        }
       } else if (call.method == "onDestroy") {
         tabController.clear();
       } else if (call.method == kWindowActionRebuild) {

@@ -63,6 +63,9 @@ class ViewCameraPage extends StatefulWidget {
 
   FFI get ffi => (_lastState.value! as _ViewCameraPageState)._ffi;
 
+  /// Null until the page has been built for the first time.
+  FFI? get ffiOrNull => (_lastState.value as _ViewCameraPageState?)?._ffi;
+
   @override
   State<ViewCameraPage> createState() {
     final state = _ViewCameraPageState(id);
@@ -129,7 +132,6 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     WakelockManager.enable(_uniqueKey);
 
     _ffi.ffiModel.updateEventListener(sessionId, widget.id);
-    if (!isWeb) bind.pluginSyncUi(syncTo: kAppTypeDesktopRemote);
     _ffi.dialogManager.loadMobileActionsOverlayVisible();
     DesktopMultiWindow.addListener(this);
     // if (!_isCustomCursorInited) {

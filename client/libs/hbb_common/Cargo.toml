@@ -9,6 +9,9 @@ edition = "2018"
 [features]
 default = []
 webrtc = ["dep:webrtc"]
+# The tests of a release profile keep away from the real config too, see `test_root` in config.rs.
+# Never in a build that is given to anybody: release/check-build-features.sh looks.
+qrd_test_root = []
 
 [dependencies]
 # new flexi_logger failed on rustc 1.75
@@ -84,12 +87,16 @@ webrtc = "0.14.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winapi = { version = "0.3", features = [
+    "winbase",
     "winuser",
     "synchapi",
     "pdh",
     "memoryapi",
     "sysinfoapi",
     "libloaderapi",
+    # Doc 92 B2: the file index of a claim, GetFileInformationByHandle.
+    # 文档 92 B2：占位文件的身份，GetFileInformationByHandle。
+    "fileapi",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -287,6 +287,7 @@ pub fn check_caps(
     sig: &str,
     body: &[u8],
     now: i64,
+    asked: Option<(&str, &str)>,
 ) -> Result<(), &'static str> {
     if ts.is_empty() || sig.is_empty() {
         return Err("not_qrd");
@@ -296,7 +297,13 @@ pub fn check_caps(
         Ok(_) => return Err("clock_skew"),
         Err(_) => return Err("not_qrd"),
     }
-    if !qrd_api::verify_with(key, "/api/qrd/caps", ts, sig, body) {
+    let good = match asked {
+        Some((id, nonce)) => {
+            qrd_api::verify_with_v2(key, "/api/qrd/caps", ts, id, nonce, sig, body)
+        }
+        None => qrd_api::verify_with(key, "/api/qrd/caps", ts, sig, body),
+    };
+    if !good {
         return Err("key_mismatch");
     }
     let v: Value = serde_json::from_slice(body).map_err(|_| "not_qrd")?;
@@ -323,8 +330,12 @@ async fn test_api(api: &str, host: &str, key: &str) -> Item {
         Ok(c) => c,
         Err(e) => return Item::new("api", State::Fail, "api_unreachable", e.to_string()),
     };
-    let resp = match client
-        .get(&url)
+    // Who we are is told only to the server in use, never to one that is just being tried.
+    let signed = (key == hbb_common::config::Config::get_option("key")
+        && api == qrd_api::base_url())
+    .then(qrd_api::sign_caps_request)
+    .flatten();
+    let resp = match qrd_api::with_signature(client.get(&url), signed.as_ref())
         .timeout(Duration::from_secs(8))
         .send()
         .await
@@ -358,6 +369,7 @@ async fn test_api(api: &str, host: &str, key: &str) -> Item {
             .to_owned()
     };
     let (ts, sig) = (header("x-qrd-ts"), header("x-qrd-sig"));
+    let sig_v2 = qrd_api::is_sig_v2(resp.headers());
     // b47: which kind of certificate was accepted ("ca" / "key").
     let tls = resp
         .extensions()
@@ -369,7 +381,11 @@ async fn test_api(api: &str, host: &str, key: &str) -> Item {
         Ok(b) => b,
         Err(e) => return Item::new("api", State::Fail, "api_unreachable", e.to_string()),
     };
-    match check_caps(key, &ts, &sig, &body, now_secs()) {
+    let asked = signed
+        .as_ref()
+        .filter(|_| sig_v2)
+        .map(|s| (s.id.as_str(), s.nonce.as_str()));
+    match check_caps(key, &ts, &sig, &body, now_secs(), asked) {
         Ok(()) => {
             let mut it = Item::new("api", State::Ok, "", api);
             (it.server_version, it.cert_days) = caps_extras(&body);
@@ -540,16 +556,24 @@ mod tests {
             .collect();
         let msg = format!("QRD1R\n/api/qrd/caps\n{ts}\n{hexd}");
         let sig = crate::encode64(sign::sign_detached(msg.as_bytes(), &sk).to_bytes());
-        assert_eq!(check_caps(&key, &ts, &sig, body, now), Ok(()));
+        assert_eq!(check_caps(&key, &ts, &sig, body, now, None), Ok(()));
         assert_eq!(
-            check_caps(&wrong, &ts, &sig, body, now),
+            check_caps(&wrong, &ts, &sig, body, now, None),
             Err("key_mismatch")
         );
         assert_eq!(
-            check_caps(&key, &ts, &sig, body, now + 3600),
+            check_caps(&key, &ts, &sig, body, now + 3600, None),
             Err("clock_skew")
         );
-        assert_eq!(check_caps(&key, "", "", body, now), Err("not_qrd"));
+        assert_eq!(check_caps(&key, "", "", body, now, None), Err("not_qrd"));
+        // The kind that is bound to who asked, and to this very request.
+        let v2 = qrd_api::response_message_v2("/api/qrd/caps", &ts, "111", "n1", body);
+        let sig2 = crate::encode64(sign::sign_detached(&v2, &sk).to_bytes());
+        let asked = |a| check_caps(&key, &ts, &sig2, body, now, a);
+        assert_eq!(asked(Some(("111", "n1"))), Ok(()));
+        assert_eq!(asked(Some(("222", "n1"))), Err("key_mismatch"));
+        assert_eq!(asked(Some(("111", "n2"))), Err("key_mismatch"));
+        assert_eq!(asked(None), Err("key_mismatch"));
         let other = br#"{"server":"other","api":3}"#;
         let hexo: String = sha256::hash(other)
             .0
@@ -558,7 +582,10 @@ mod tests {
             .collect();
         let msgo = format!("QRD1R\n/api/qrd/caps\n{ts}\n{hexo}");
         let sigo = crate::encode64(sign::sign_detached(msgo.as_bytes(), &sk).to_bytes());
-        assert_eq!(check_caps(&key, &ts, &sigo, other, now), Err("not_qrd"));
+        assert_eq!(
+            check_caps(&key, &ts, &sigo, other, now, None),
+            Err("not_qrd")
+        );
     }
 
     #[test]
@@ -610,11 +637,8 @@ mod tests {
     }
 
     /// A port nothing listens on.
-    async fn closed_port() -> String {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let a = l.local_addr().unwrap().to_string();
-        drop(l);
-        a
+    fn closed_port() -> String {
+        format!("127.0.0.1:{}", crate::common::qrd_unused_port())
     }
 
     fn answer(u: rendezvous_message::Union) -> Vec<u8> {
@@ -625,7 +649,7 @@ mod tests {
 
     #[hbb_common::tokio::test]
     async fn id_check_branches() {
-        let it = test_id(&closed_port().await, "k").await;
+        let it = test_id(&closed_port(), "k").await;
         assert_eq!(
             (it.state.clone(), it.reason),
             (State::Fail, "id_unreachable")
@@ -666,7 +690,7 @@ mod tests {
 
     #[hbb_common::tokio::test]
     async fn relay_check_branches() {
-        let it = test_relay_tcp(&closed_port().await).await;
+        let it = test_relay_tcp(&closed_port()).await;
         assert_eq!(
             (it.state.clone(), it.reason),
             (State::Fail, "relay_unreachable")

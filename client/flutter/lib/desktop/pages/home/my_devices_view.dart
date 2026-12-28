@@ -16,9 +16,13 @@ import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/qrd/qrd_api.dart';
+import 'package:flutter_hbb/common/qrd/qrd_power.dart';
 import 'package:flutter_hbb/common/qrd/qrd_serial_queue.dart';
 import 'package:flutter_hbb/common/widgets/qrd_features.dart';
+import 'package:flutter_hbb/common/widgets/qrd_power.dart';
+import 'package:flutter_hbb/common/widgets/qrd_power_progress.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/pages/home/online_state.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
     as mod_menu;
 import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
@@ -33,6 +37,9 @@ import 'package:provider/provider.dart';
 /// LocalConfig: `card` / `list`; empty = automatic (list above 6 devices).
 const kOptQrdDevicesView = 'qrd-devices-view';
 const _kAutoListAbove = 6;
+
+/// From this width of the list, not of the window, a list row has "Watch" and "Send files" as buttons.
+const kQrdRowButtonsFrom = 760.0;
 
 /// Whether [id] is this device.
 bool qrdIsSelf(String id) {
@@ -78,9 +85,14 @@ bool qrdDeviceMatches(ServerPeer p, String q) {
       p.ip.contains(s);
 }
 
+/// Whether a device stands among the online ones. One that is being restarted
+/// stays where it was (doc 72 §7.7).
+bool qrdOrderOnline(ServerPeer p) => qrdPower.onlineForOrder(p.id, p.online);
+
 /// Online first, then by name.
 int qrdDeviceOrder(ServerPeer a, ServerPeer b) {
-  if (a.online != b.online) return a.online ? -1 : 1;
+  final on = qrdOrderOnline(a);
+  if (on != qrdOrderOnline(b)) return on ? -1 : 1;
   return a.displayName.toLowerCase().compareTo(b.displayName.toLowerCase());
 }
 
@@ -113,7 +125,8 @@ List<String> qrdPrimaryKeys(
 }
 
 /// The "⋯" menu of a device, as translation keys; `-` is a divider
-/// and `qrd_upgrade_device_to` the upgrade entry. Pure, for tests.
+/// and `qrd_upgrade_device_to` the upgrade entry. [compact]: a list row, which
+/// unlike a card has no buttons for the first two. Pure, for tests.
 List<String> qrdMenuKeys(
   ServerPeer p, {
   required bool self,
@@ -122,10 +135,12 @@ List<String> qrdMenuKeys(
   required bool records,
   required bool canUpgrade,
   required bool canRestart,
+  bool compact = false,
 }) {
   if (self) return ['qrd_rename_self'];
   return [
     if (p.online) ...[
+      if (compact) ...['qrd_watch', 'qrd_send_files', '-'],
       if (secondScreen && p.platform == kPeerPlatformMacOS)
         'qrd_second_screen_menu',
       'View camera',
@@ -135,7 +150,10 @@ List<String> qrdMenuKeys(
     ],
     if (signedIn && records) 'qrd_access_records',
     if (signedIn && p.online && canUpgrade) 'qrd_upgrade_device_to',
+    // Without a session, for which the device has to be of this account (doc 72 §7). Another one is
+    // restarted from a session, and not shut down.
     if (p.online && canRestart) 'qrd_restart_device',
+    if (p.online && canRestart && signedIn) 'qrd_power_shutdown',
     if (signedIn || p.online) '-',
     'Rename',
     'Add to Favorites',
@@ -242,6 +260,7 @@ class _MyDevicesViewState extends State<MyDevicesView> {
     super.initState();
     _paths = qrdLastPathAll();
     // Sessions end in other windows; re-read the record now and then.
+    qrdPower.addListener(_powerChanged);
     _pathTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       if (mounted) setState(() => _paths = qrdLastPathAll());
     });
@@ -253,9 +272,15 @@ class _MyDevicesViewState extends State<MyDevicesView> {
 
   @override
   void dispose() {
+    qrdPower.removeListener(_powerChanged);
     _pathTimer?.cancel();
     _search.dispose();
     super.dispose();
+  }
+
+  /// The order of the devices may depend on it.
+  void _powerChanged() {
+    if (mounted) setState(() {});
   }
 
   bool _isList(int n) =>
@@ -282,6 +307,13 @@ class _MyDevicesViewState extends State<MyDevicesView> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 _header(context, model, model.peers.length, otherCount),
+                QrdPowerHidden(
+                    model: qrdPower,
+                    isVisible: (id) => !_other && own.any((p) => p.id == id),
+                    onTap: () => setState(() {
+                          _search.clear();
+                          _other = false;
+                        })),
                 const SizedBox(height: 12),
                 Expanded(
                   child: _other
@@ -315,7 +347,7 @@ class _MyDevicesViewState extends State<MyDevicesView> {
       Container(
         decoration: BoxDecoration(
             border: Border.all(color: Theme.of(context).dividerColor),
-            borderRadius: BorderRadius.circular(7)),
+            borderRadius: BorderRadius.circular(QrdTokens.radiusButton)),
         clipBehavior: Clip.antiAlias,
         child: Row(mainAxisSize: MainAxisSize.min, children: [
           seg('${translate('qrd_devices_own')} $ownCount', !_other,
@@ -342,8 +374,9 @@ class _MyDevicesViewState extends State<MyDevicesView> {
                 prefixIcon: const Icon(Icons.search, size: 18),
                 hintText: translate('qrd_devices_search_hint'),
                 contentPadding: const EdgeInsets.symmetric(vertical: 6),
-                border:
-                    OutlineInputBorder(borderRadius: BorderRadius.circular(7)),
+                border: OutlineInputBorder(
+                    borderRadius:
+                        BorderRadius.circular(QrdTokens.radiusButton)),
               ),
             ),
           ),
@@ -354,7 +387,7 @@ class _MyDevicesViewState extends State<MyDevicesView> {
         const SizedBox(width: 8),
         ToggleButtons(
           constraints: const BoxConstraints(minHeight: 30, minWidth: 36),
-          borderRadius: BorderRadius.circular(7),
+          borderRadius: BorderRadius.circular(QrdTokens.radiusButton),
           isSelected: [!_isList(ownCount), _isList(ownCount)],
           onPressed: (i) {
             final v = i == 0 ? 'card' : 'list';
@@ -443,8 +476,8 @@ class _MyDevicesViewState extends State<MyDevicesView> {
       );
 
   Widget _cards(BuildContext context, List<ServerPeer> own) {
-    final on = own.where((p) => p.online).toList();
-    final off = own.where((p) => !p.online).toList();
+    final on = own.where(qrdOrderOnline).toList();
+    final off = own.where((p) => !qrdOrderOnline(p)).toList();
     Widget group(String title, List<ServerPeer> list) {
       if (list.isEmpty) return const SizedBox.shrink();
       return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -499,7 +532,12 @@ class _MyDevicesViewState extends State<MyDevicesView> {
     return _asc ? c : -c;
   }
 
-  Widget _table(BuildContext context, List<ServerPeer> own) {
+  Widget _table(BuildContext context, List<ServerPeer> own) => LayoutBuilder(
+      builder: (context, c) =>
+          _tableIn(context, own, c.maxWidth >= kQrdRowButtonsFrom));
+
+  /// [wide]: room for "Watch" and "Send files" in each row.
+  Widget _tableIn(BuildContext context, List<ServerPeer> own, bool wide) {
     // Sorting by version needs every device's answer, not only the visible
     // rows': queue them here (cheap, de-duplicated), sort on the cache.
     if (_sort == _Sort.version) {
@@ -544,19 +582,21 @@ class _MyDevicesViewState extends State<MyDevicesView> {
           h('qrd_col_status', _Sort.status, 2),
           h('qrd_col_path', _Sort.path, 2),
           h('Version', _Sort.version, 2),
-          const SizedBox(width: 150),
+          SizedBox(width: _actionsWidth(wide)),
         ]),
       ),
       Expanded(
         child: ListView.builder(
           itemCount: rows.length,
-          itemBuilder: (context, i) => _tableRow(context, rows[i]),
+          itemBuilder: (context, i) => _tableRow(context, rows[i], wide),
         ),
       ),
     ]);
   }
 
-  Widget _tableRow(BuildContext context, ServerPeer p) {
+  double _actionsWidth(bool wide) => wide ? 178 : 150;
+
+  Widget _tableRow(BuildContext context, ServerPeer p, bool wide) {
     final self = qrdIsSelf(p.id);
     final b = _buildOf(p);
     final path = _paths[p.id];
@@ -567,56 +607,122 @@ class _MyDevicesViewState extends State<MyDevicesView> {
           border: Border(
               bottom: BorderSide(
                   color: Theme.of(context).dividerColor.withOpacity(0.5)))),
-      child: Row(children: [
-        Expanded(
-            flex: 4,
-            child: Row(children: [
-              _dot(p.online),
-              Flexible(
-                  child: _withMacs(
-                      p,
-                      Text(p.displayName,
-                          overflow: TextOverflow.ellipsis,
-                          style:
-                              const TextStyle(fontWeight: FontWeight.w500)))),
-              if (self) _chip(context, translate('qrd_this_device')),
-            ])),
-        Expanded(flex: 3, child: Text(formatID(p.id), style: small)),
-        Expanded(
-            flex: 2, child: Text(qrdPlatformLabel(p.platform), style: small)),
-        Expanded(
-            flex: 2,
-            child: Text(p.online ? translate('Online') : qrdAgo(p.lastRegMs),
-                style: small, overflow: TextOverflow.ellipsis)),
-        Expanded(
-            flex: 2,
-            child: Text(path == null ? '—' : translate('qrd_path_${path.path}'),
-                style: small)),
-        Expanded(
-            flex: 2,
-            child: Text(b == null || b.build == 0 ? '—' : '${b.build}',
-                style: small.copyWith(
-                    color: b?.outdated == true ? Colors.orange : null))),
-        SizedBox(
-          width: 150,
-          child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-            ..._primary(context, p, compact: true),
-            QrdDeviceMenuButton(peer: p),
-          ]),
-        ),
-      ]),
+      child: _withPower(
+          p,
+          Row(children: [
+            Expanded(
+                flex: 4,
+                child: Row(children: [
+                  QrdOnlineDot(p.online),
+                  Flexible(
+                      child: _withMacs(
+                          p,
+                          Text(p.displayName,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.w500)))),
+                  if (self) _chip(context, translate('qrd_this_device')),
+                ])),
+            Expanded(
+                flex: 3,
+                child: Text(formatID(p.id),
+                    style: small,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis)),
+            Expanded(
+                flex: 2,
+                child: Text(qrdPlatformLabel(p.platform),
+                    style: small,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis)),
+            Expanded(
+                flex: 2,
+                child: Text(
+                    p.online ? translate('Online') : qrdAgo(p.lastRegMs),
+                    style: small,
+                    overflow: TextOverflow.ellipsis)),
+            Expanded(
+                flex: 2,
+                child: Text(
+                    path == null ? '—' : translate('qrd_path_${path.path}'),
+                    style: small)),
+            Expanded(
+                flex: 2,
+                child: Text(b == null || b.build == 0 ? '—' : '${b.build}',
+                    style: small.copyWith(
+                        color: b?.outdated == true ? Colors.orange : null))),
+            SizedBox(
+              width: _actionsWidth(wide),
+              child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                // The word on it is longer in some languages.
+                ..._primary(context, p, compact: true)
+                    .map((w) => Flexible(child: w)),
+                if (wide && p.online && !self) ...[
+                  _iconButton('qrd_watch', 'qrd_say_watch', p.displayName,
+                      Icons.visibility, () => _watch(context, p.id)),
+                  _iconButton(
+                      'qrd_send_files',
+                      'qrd_say_send_files',
+                      p.displayName,
+                      Icons.swap_vert,
+                      () => _sendFiles(context, p.id)),
+                ],
+                QrdDeviceMenuButton(peer: p, compact: !wide),
+              ]),
+            ),
+          ])),
     );
   }
 }
 
-Widget _dot(bool online) => Container(
-      width: 8,
-      height: 8,
-      margin: const EdgeInsets.only(right: 7),
-      decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: online ? const Color(0xFF12B76A) : const Color(0xFF98A2B3)),
+/// A row of the list, with the progress of a restart below it.
+Widget _withPower(ServerPeer p, Widget row) =>
+    Column(mainAxisSize: MainAxisSize.min, children: [
+      row,
+      QrdPowerProgress(model: qrdPower, id: p.id, card: false),
+    ]);
+
+/// [say]: the key of what a screen reader says, with the device's [name] in it.
+Widget _iconButton(
+        String key, String say, String name, IconData icon, VoidCallback f) =>
+    Tooltip(
+      message: translate(key),
+      waitDuration: QrdTokens.tooltipWait,
+      excludeFromSemantics: true,
+      child: qrdSay(
+        say,
+        name,
+        f,
+        SizedBox.square(
+          dimension: QrdTokens.iconButton,
+          child: IconButton(
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(),
+            iconSize: 17,
+            icon: Icon(icon),
+            onPressed: f,
+          ),
+        ),
+      ),
     );
+
+/// What a screen reader says for button [child] of device [name]: `{name}` in the text of [key]
+/// is replaced.
+Widget qrdSay(String key, String name, VoidCallback f, Widget child) =>
+    Semantics(
+      container: true,
+      button: true,
+      label: translate(key).replaceAll('{name}', name),
+      onTap: f,
+      excludeSemantics: true,
+      child: child,
+    );
+
+void _watch(BuildContext context, String id) =>
+    qrdConnectWithIntent(context, id, kQrdIntentWatch);
+
+void _sendFiles(BuildContext context, String id) =>
+    connect(context, id, isFileTransfer: true);
 
 Widget _chip(BuildContext context, String text, {Color? bg, Color? fg}) =>
     Container(
@@ -624,7 +730,7 @@ Widget _chip(BuildContext context, String text, {Color? bg, Color? fg}) =>
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
       decoration: BoxDecoration(
           color: bg ?? MyTheme.tint(context),
-          borderRadius: BorderRadius.circular(9)),
+          borderRadius: BorderRadius.circular(QrdTokens.radiusSmall)),
       child: Text(text,
           style:
               TextStyle(fontSize: 11, color: fg ?? MyTheme.tintText(context))),
@@ -636,25 +742,34 @@ List<Widget> _primary(BuildContext context, ServerPeer p,
     {bool compact = false}) {
   if (qrdIsSelf(p.id)) return [];
   final signedIn = gFFI.userModel.userName.value.isNotEmpty;
-  Widget btn(String label, VoidCallback f, {bool primary = false}) => Padding(
-        padding: const EdgeInsets.only(right: 6),
-        child: SizedBox(
-          height: 28,
-          child: primary
-              ? ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 12)),
-                  onPressed: f,
-                  child: Text(translate(label),
-                      style: const TextStyle(fontSize: 12)))
-              : OutlinedButton(
-                  style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 10)),
-                  onPressed: f,
-                  child: Text(translate(label),
-                      style: const TextStyle(fontSize: 12))),
-        ),
-      );
+  Widget btn(String label, VoidCallback f,
+      {bool primary = false, String? say}) {
+    final text = Text(translate(label),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontSize: QrdTokens.textNote));
+    final button = SizedBox(
+      height: QrdTokens.iconButton,
+      child: primary
+          ? ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: QrdTokens.space12)),
+              onPressed: f,
+              child: text)
+          : OutlinedButton(
+              style: OutlinedButton.styleFrom(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: QrdTokens.space8)),
+              onPressed: f,
+              child: text),
+    );
+    return Padding(
+      padding: const EdgeInsets.only(right: QrdTokens.space4),
+      child: say == null ? button : qrdSay(say, p.displayName, f, button),
+    );
+  }
+
   final keys = qrdPrimaryKeys(p,
       self: false,
       signedIn: signedIn,
@@ -665,15 +780,16 @@ List<Widget> _primary(BuildContext context, ServerPeer p,
   return keys.map<Widget>((k) {
     switch (k) {
       case 'Connect':
-        return btn(k, () => connect(context, p.id), primary: true);
+        return btn(k, () => connect(context, p.id),
+            primary: true, say: 'qrd_say_connect');
       case 'qrd_watch':
-        return btn(
-            k, () => qrdConnectWithIntent(context, p.id, kQrdIntentWatch));
+        return btn(k, () => _watch(context, p.id), say: 'qrd_say_watch');
       case 'qrd_send_files':
-        return btn(k, () => connect(context, p.id, isFileTransfer: true));
+        return btn(k, () => _sendFiles(context, p.id),
+            say: 'qrd_say_send_files');
       case 'qrd_wake':
         return btn(k, () => showRemoteWakeDialog(p.id, p.displayName),
-            primary: true);
+            primary: true, say: 'qrd_say_wake');
       case '!qrd_not_wakeable':
         return Tooltip(
           message: translate('qrd_not_wakeable_tip'),
@@ -724,7 +840,7 @@ class QrdDeviceCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: Theme.of(context).cardColor,
         border: Border.all(color: Theme.of(context).dividerColor),
-        borderRadius: BorderRadius.circular(11),
+        borderRadius: BorderRadius.circular(QrdTokens.radiusCard),
       ),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
@@ -733,7 +849,7 @@ class QrdDeviceCard extends StatelessWidget {
             height: 34,
             decoration: BoxDecoration(
                 color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(9)),
+                borderRadius: BorderRadius.circular(QrdTokens.radiusRow)),
             child: Icon(qrdPlatformIcon(p.platform), size: 18),
           ),
           const SizedBox(width: 10),
@@ -741,7 +857,7 @@ class QrdDeviceCard extends StatelessWidget {
             child:
                 Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Row(children: [
-                _dot(p.online),
+                QrdOnlineDot(p.online),
                 Flexible(
                     child: _withMacs(
                         p,
@@ -756,6 +872,7 @@ class QrdDeviceCard extends StatelessWidget {
             ]),
           ),
         ]),
+        QrdPowerProgress(model: qrdPower, id: p.id, card: true),
         const SizedBox(height: 10),
         Row(children: [
           ..._primary(context, p),
@@ -772,18 +889,31 @@ class QrdDeviceCard extends StatelessWidget {
 /// The "⋯" button of a device, opening its menu.
 class QrdDeviceMenuButton extends StatelessWidget {
   final ServerPeer peer;
-  const QrdDeviceMenuButton({Key? key, required this.peer}) : super(key: key);
+
+  /// See [qrdMenuKeys].
+  final bool compact;
+
+  /// A device of this account; the entries that ask the server for it are left out otherwise.
+  final bool own;
+  const QrdDeviceMenuButton(
+      {Key? key, required this.peer, this.compact = false, this.own = true})
+      : super(key: key);
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      width: 30,
-      height: 28,
-      child: IconButton(
-        padding: EdgeInsets.zero,
-        iconSize: 18,
-        icon: const Icon(Icons.more_horiz),
-        onPressed: () => _open(context),
+    return qrdSay(
+      'qrd_say_more',
+      peer.displayName,
+      () => _open(context),
+      SizedBox.square(
+        dimension: QrdTokens.iconButton,
+        child: IconButton(
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(),
+          iconSize: 18,
+          icon: const Icon(Icons.more_horiz),
+          onPressed: () => _open(context),
+        ),
       ),
     );
   }
@@ -817,9 +947,27 @@ class QrdDeviceMenuButton extends StatelessWidget {
         dismissOnClicked: true,
       );
 
+  /// Restart and shut down without a session (doc 72 §7).
+  MenuEntryButton<String> _powerItem(String key, ServerPeer p) {
+    final restart = key == 'qrd_restart_device';
+    final (:text, :enabled) = qrdPowerItem(key,
+        build: p.build,
+        inProgress: qrdPower.shown(p.id)?.inProgress == true,
+        t: translate);
+    return MenuEntryButton<String>(
+      childBuilder: (style) => Text(text,
+          style:
+              restart || !enabled ? style : style?.copyWith(color: Colors.red)),
+      proc: () => showQrdPowerDialog(p, restart: restart),
+      padding: kDesktopMenuPadding,
+      dismissOnClicked: true,
+      enabled: enabled.obs,
+    );
+  }
+
   List<MenuEntryBase<String>> _items(BuildContext context) {
     final p = peer;
-    final signedIn = gFFI.userModel.userName.value.isNotEmpty;
+    final signedIn = own && gFFI.userModel.userName.value.isNotEmpty;
     if (qrdIsSelf(p.id)) {
       return [_btn('qrd_rename_self', () => _renameSelf())];
     }
@@ -832,11 +980,16 @@ class QrdDeviceMenuButton extends StatelessWidget {
         canUpgrade: b != null &&
             b.outdated &&
             qrdFeatureAvailable(QrdFeature.updateDevice),
-        canRestart: _canRestart(p.platform));
+        canRestart: _canRestart(p.platform),
+        compact: compact);
     return keys.map<MenuEntryBase<String>>((k) {
       switch (k) {
         case '-':
           return MenuEntryDivider<String>();
+        case 'qrd_watch':
+          return _btn(k, () => _watch(context, p.id));
+        case 'qrd_send_files':
+          return _btn(k, () => _sendFiles(context, p.id));
         case 'qrd_second_screen_menu':
           return _btn(
               k,
@@ -859,9 +1012,11 @@ class QrdDeviceMenuButton extends StatelessWidget {
                       b.latestVersion.isEmpty
                           ? '${b.latest}'
                           : '${b.latestVersion} (${b.latest})'));
-        case 'qrd_restart_device':
+        case 'qrd_restart_device' when !signedIn:
           return _btn(
               k, () => qrdConnectWithIntent(context, p.id, kQrdIntentRestart));
+        case 'qrd_restart_device' || 'qrd_power_shutdown':
+          return _powerItem(k, p);
         case 'Rename':
           return _btn(k, () => _rename(p));
         case 'Add to Favorites':

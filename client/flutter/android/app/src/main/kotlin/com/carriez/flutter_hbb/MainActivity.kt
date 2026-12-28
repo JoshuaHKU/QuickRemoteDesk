@@ -9,6 +9,7 @@ package com.carriez.flutter_hbb
 
 import ffi.FFI
 
+import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -49,6 +50,30 @@ class MainActivity : FlutterActivity() {
 
     private var isAudioStart = false
     private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
+
+    /** Ends FlutterActivity.onCreate before it makes an engine. 在建引擎之前中止 FlutterActivity.onCreate。 */
+    private class CoreUnavailable : RuntimeException()
+
+    override fun provideFlutterEngine(context: Context): FlutterEngine? {
+        // Without the core library the pages would only crash. FlutterActivity has no other way to
+        // go without an engine; its later callbacks do nothing when none was attached.
+        // 没有核心库，界面只会崩溃。FlutterActivity 没有别的办法不建引擎；没有挂上引擎时，它之后的回调
+        // 都什么也不做。
+        if (!FFI.available) {
+            throw CoreUnavailable()
+        }
+        return super.provideFlutterEngine(context)
+    }
+
+    /** The only thing a damaged package shows. 损坏的安装包只显示这一句。 */
+    private fun showCoreUnavailable() {
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Light_Dialog_Alert)
+            .setTitle(R.string.app_name)
+            .setMessage(R.string.qrd_core_unavailable)
+            .setCancelable(false)
+            .setPositiveButton(android.R.string.ok) { _, _ -> finishAndRemoveTask() }
+            .show()
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -97,7 +122,12 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+        try {
+            super.onCreate(savedInstanceState)
+        } catch (e: CoreUnavailable) {
+            showCoreUnavailable()
+            return
+        }
         if (_rdClipboardManager == null) {
             _rdClipboardManager = RdClipboardManager(getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
             FFI.setClipboardManager(_rdClipboardManager!!)
@@ -113,7 +143,7 @@ class MainActivity : FlutterActivity() {
         // `isFinishing` distinguishes the user really leaving from a destroy
         // for recreation (configuration change, "don't keep activities"),
         // which must not tear down a live session.
-        if (isFinishing) {
+        if (isFinishing && FFI.available) {
             FFI.closeAllSessions()
         }
         mainService?.let {
@@ -412,6 +442,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onStop() {
         super.onStop()
+        if (!FFI.available) {
+            return
+        }
         val disableFloatingWindow = FFI.getLocalOption("disable-floating-window") == "Y"
         if (!disableFloatingWindow && MainService.isReady) {
             startService(Intent(this, FloatingWindowService::class.java))

@@ -11,6 +11,9 @@ class _IconMenuButton extends StatefulWidget {
   final double? vMargin;
   final bool topLevel;
   final double? width;
+
+  /// For screen readers, already translated; the tooltip if not given.
+  final String? spoken;
   const _IconMenuButton({
     Key? key,
     this.assetName,
@@ -23,6 +26,7 @@ class _IconMenuButton extends StatefulWidget {
     this.vMargin,
     this.topLevel = true,
     this.width,
+    this.spoken,
   }) : super(key: key);
 
   @override
@@ -56,21 +60,26 @@ class _IconMenuButtonState extends State<_IconMenuButton> {
           onPressed: widget.onPressed,
           child: Tooltip(
             message: translate(widget.tooltip),
-            child: Material(
-                type: MaterialType.transparency,
-                child: Ink(
-                    decoration: BoxDecoration(
-                      borderRadius:
-                          BorderRadius.circular(_ToolbarTheme.iconRadius),
-                      color: hover ? widget.hoverColor : widget.color,
-                    ),
-                    child: icon)),
+            excludeFromSemantics: true,
+            child: Semantics(
+              label: widget.spoken ?? translate(widget.tooltip),
+              child: Material(
+                  type: MaterialType.transparency,
+                  child: Ink(
+                      decoration: BoxDecoration(
+                        borderRadius:
+                            BorderRadius.circular(_ToolbarTheme.iconRadius),
+                        color: hover ? widget.hoverColor : widget.color,
+                      ),
+                      child: icon)),
+            ),
           )),
     ).marginSymmetric(
         horizontal: widget.hMargin ?? _ToolbarTheme.buttonHMargin,
         vertical: widget.vMargin ?? _ToolbarTheme.buttonVMargin);
     button = Tooltip(
       message: translate(widget.tooltip),
+      excludeFromSemantics: true,
       child: button,
     );
     if (widget.topLevel) {
@@ -139,15 +148,19 @@ class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
                 }),
             child: Tooltip(
                 message: translate(widget.tooltip),
-                child: Material(
-                    type: MaterialType.transparency,
-                    child: Ink(
-                        decoration: BoxDecoration(
-                          borderRadius:
-                              BorderRadius.circular(_ToolbarTheme.iconRadius),
-                          color: hover ? widget.hoverColor : widget.color,
-                        ),
-                        child: icon))),
+                excludeFromSemantics: true,
+                child: Semantics(
+                  label: translate(widget.tooltip),
+                  child: Material(
+                      type: MaterialType.transparency,
+                      child: Ink(
+                          decoration: BoxDecoration(
+                            borderRadius:
+                                BorderRadius.circular(_ToolbarTheme.iconRadius),
+                            color: hover ? widget.hoverColor : widget.color,
+                          ),
+                          child: icon)),
+                )),
             menuChildren: widget
                 .menuChildrenGetter(this)
                 .map((e) => _buildPointerTrackWidget(e, widget.ffi))
@@ -164,11 +177,13 @@ class _SubmenuButton extends StatelessWidget {
   final List<Widget> menuChildren;
   final Widget? child;
   final FFI ffi;
+  final VoidCallback? onOpen;
   const _SubmenuButton({
     Key? key,
     required this.menuChildren,
     required this.child,
     required this.ffi,
+    this.onOpen,
   }) : super(key: key);
 
   @override
@@ -176,6 +191,7 @@ class _SubmenuButton extends StatelessWidget {
     return SubmenuButton(
       key: key,
       child: child,
+      onOpen: onOpen,
       menuChildren:
           menuChildren.map((e) => _buildPointerTrackWidget(e, ffi)).toList(),
       menuStyle: _ToolbarTheme.defaultMenuStyle(context),

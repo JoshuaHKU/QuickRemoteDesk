@@ -7,6 +7,8 @@
 //! 主备重新同步、备份、删除设备旧记录、更换与密钥绑定的证书；操作记录也在这里。
 
 use super::*;
+use crate::certmgr::Slot;
+use crate::database::OpRecord;
 
 /// Fewest days of records the console may purge down to (the CLI allows 1).
 pub const PURGE_MIN_DAYS: i64 = 30;
@@ -30,42 +32,43 @@ pub(super) async fn oplog(
     target: &str,
     result: &str,
 ) {
-    let session8: String = cookie_token(headers)
-        .map(|t| database::token_hash(&t).chars().take(8).collect())
-        .unwrap_or_default();
-    let (admin, ip, action, target, result) = (
-        admin.to_owned(),
-        ip.to_string(),
-        action.to_owned(),
-        target.chars().take(500).collect::<String>(),
-        result.to_owned(),
-    );
-    let r = st
-        .qrd
-        .db
-        .with_conn(|mut c| async move {
-            sqlx::query(
-                "insert into qrd_admin_oplog(admin, ip, session8, action, level, target, result)
-                 values(?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&admin)
-            .bind(&ip)
-            .bind(&session8)
-            .bind(&action)
-            .bind(level as i64)
-            .bind(&target)
-            .bind(&result)
-            .execute(c.deref_mut())
-            .await?;
-            // Keep a year.
-            sqlx::query("delete from qrd_admin_oplog where at < datetime('now', '-366 days')")
-                .execute(c.deref_mut())
-                .await?;
-            Ok(())
-        })
+    let record = OpRecord {
+        by: admin.to_owned(),
+        from: ip.to_string(),
+        session8: cookie_token(headers)
+            .map(|t| session8(&database::token_hash(&t)))
+            .unwrap_or_default(),
+        action: action.to_owned(),
+        level,
+        target: target.to_owned(),
+        result: result.to_owned(),
+    };
+    write_oplog(&st.qrd.db, record).await;
+}
+
+/// What the log shows of a session: the beginning of its token's hash.
+pub(super) fn session8(token_hash: &str) -> String {
+    token_hash.chars().take(8).collect()
+}
+
+/// The same for a change made by the server's command line. `by` is who.
+///
+/// 记录服务器命令行做的修改。`by` 是操作者。
+pub async fn oplog_from(db: &database::Database, by: &str, from: &str, action: &str, target: &str) {
+    let mut record = OpRecord::own(by, from, action);
+    record.target = target.to_owned();
+    write_oplog(db, record).await;
+}
+
+async fn write_oplog(db: &database::Database, record: OpRecord) {
+    let r = record.clone();
+    let r = db
+        .with_conn(|mut c| async move { Ok(r.write(&mut c).await?) })
         .await;
     if let Err(e) = r {
-        log::error!("admin console: operation log: {e}");
+        // The change stands: the server's log keeps what the table could not take.
+        // 修改已经生效：表里写不进的，留在服务日志里。
+        log::error!("admin console: operation log: {e}; not recorded: {record:?}");
     }
 }
 
@@ -154,10 +157,13 @@ pub(super) async fn apply(
     st: &AdminState,
     act: &str,
     b: &Value,
-    me: &str,
+    by: &User,
+    op: &Operator,
+    ip: IpAddr,
 ) -> Option<Result<String, Response>> {
     let s = |k: &str| b[k].as_str().unwrap_or("").trim().to_owned();
     let db = &st.qrd.db;
+    let me = by.name.as_str();
     let r = match act {
         "user_delete" => {
             let name = s("name");
@@ -168,25 +174,16 @@ pub(super) async fn apply(
             if u.name == me {
                 return Some(Err(json_err(StatusCode::CONFLICT, "self")));
             }
-            db.delete_user_keep_admin(&u.guid)
-                .await
-                .map(|n| format!("{name} ({n} device(s) unbound)"))
-                .map_err(|e| last_admin_or_db(&e))
-        }
-        "user_admin" => {
-            let name = s("name");
-            let on = b["on"].as_bool().unwrap_or(false);
-            let u = match target_user(st, &name).await {
-                Ok(u) => u,
+            let code = s("totp_code");
+            let w = match coded_write(st, by, op, &u, ip, &code).await {
+                Ok(w) => w,
                 Err(r) => return Some(Err(r)),
             };
-            if u.name == me && !on {
-                return Some(Err(json_err(StatusCode::CONFLICT, "self")));
+            match db.delete_user_console(&u.guid, &w).await {
+                Ok(Ok(n)) => Ok(format!("{name} ({n} device(s) unbound)")),
+                Ok(Err(e)) => Err(super::totp::refusal(e)),
+                Err(e) => Err(last_admin_or_db(&e)),
             }
-            db.set_user_admin_keep_admin(&u.guid, on)
-                .await
-                .map(|_| format!("{name} admin={}", if on { "on" } else { "off" }))
-                .map_err(|e| last_admin_or_db(&e))
         }
         "token_revoke" => {
             let sel = if !s("prefix").is_empty() {
@@ -235,6 +232,9 @@ pub(super) async fn apply(
         }
         "backup_now" => backup_now(st).await,
         "device_delete" => device_delete(st, &s("id")).await,
+        "rekey_release" | "rekey_drop" | "device_rekey_once" | "device_rekey_all" => {
+            super::rekey::apply(st, act, b, ip).await
+        }
         "cert_pinned_rotate" => {
             if !crate::tls_pinned::enabled() {
                 return Some(Err(json_err(StatusCode::CONFLICT, "pinned_off")));
@@ -329,13 +329,19 @@ pub(super) async fn apply(
                 .map_err(|e| db_error(&e))
         }
         "acme_set" => {
-            let mut c = crate::acme::config(db).await;
+            let slot = match acme_slot(b) {
+                Ok(s) => s,
+                Err(r) => return Some(Err(r)),
+            };
+            let mut c = crate::acme::config_for(slot, db).await;
             let flag = |k: &str| b[k].as_bool().unwrap_or(false);
             c.enabled = flag("enabled");
             if let Some(d) = b["directory"].as_str() {
                 c.directory = d.trim().to_owned();
             }
-            if let Some(t) = b["names_text"].as_str() {
+            // Left empty for the entrance: QRD_WEB_HOST (as it is until changed).
+            let typed = b["names_text"].as_str();
+            if let Some(t) = typed.filter(|t| slot == Slot::Api || !t.trim().is_empty()) {
                 c.names = t
                     .split([',', ' ', '\n'])
                     .map(|n| n.trim().trim_end_matches('.').to_ascii_lowercase())
@@ -355,11 +361,12 @@ pub(super) async fn apply(
             if let Some(w) = b["dns_wait_secs"].as_u64() {
                 c.dns_wait_secs = w.clamp(0, 600);
             }
-            c.confirmed =
-                flag("confirm_clients") && flag("confirm_relay") && flag("confirm_cluster");
-            match crate::acme::save(db, &c, me).await {
+            c.confirmed = slot == Slot::Web
+                || (flag("confirm_clients") && flag("confirm_relay") && flag("confirm_cluster"));
+            match crate::acme::save_for(slot, db, &c, me).await {
                 Ok(()) => Ok(format!(
-                    "enabled={} {} {}",
+                    "{}enabled={} {} {}",
+                    if slot == Slot::Web { "web " } else { "" },
                     c.enabled,
                     c.directory,
                     c.names.join(",")
@@ -368,15 +375,22 @@ pub(super) async fn apply(
             }
         }
         "acme_renew_now" => {
-            let c = crate::acme::config(db).await;
+            let slot = match acme_slot(b) {
+                Ok(s) => s,
+                Err(r) => return Some(Err(r)),
+            };
+            let c = crate::acme::config_for(slot, db).await;
             if !c.confirmed || c.names.is_empty() {
                 return Some(Err(json_err(StatusCode::CONFLICT, "acme_unconfigured")));
             }
             let state = st.qrd.clone();
             let by = me.to_owned();
             tokio::spawn(async move {
-                match crate::acme::renew(&state, &by).await {
+                match crate::acme::renew_for(slot, &state, &by).await {
                     Ok(m) => log::info!("ACME renewal by {by}: {m}"),
+                    Err(e) if e == crate::acme::TEST_OK => {
+                        log::info!("ACME test run by {by} went through")
+                    }
                     Err(e) => log::warn!("ACME renewal by {by} failed: {e}"),
                 }
             });
@@ -459,10 +473,26 @@ pub(super) async fn apply(
             }
         }
         "cert_csr_discard" => {
-            if crate::certrenew::discard_pending() {
-                crate::certrenew::record_event(db, "discard", "api", "", "", "", me, "ok", "")
-                    .await;
-                Ok("discarded".to_owned())
+            let slot = match acme_slot(b) {
+                Ok(s) => s,
+                Err(r) => return Some(Err(r)),
+            };
+            let had = match slot {
+                Slot::Api => crate::certrenew::discard_pending(),
+                Slot::Web => match crate::acme::discard_web() {
+                    Ok(had) => had,
+                    Err((code, detail)) => {
+                        return Some(Err(json_err_detail(StatusCode::CONFLICT, code, &detail)))
+                    }
+                },
+            };
+            if had {
+                let cert = slot.as_str();
+                crate::certrenew::record_event(db, "discard", cert, "", "", "", me, "ok", "").await;
+                Ok(match slot {
+                    Slot::Api => "discarded".to_owned(),
+                    Slot::Web => "web discarded".to_owned(),
+                })
             } else {
                 Err(json_err(StatusCode::NOT_FOUND, "no_pending"))
             }
@@ -529,7 +559,7 @@ pub(super) async fn apply(
     Some(r)
 }
 
-fn last_admin_or_db(e: &hbb_common::anyhow::Error) -> Response {
+pub(super) fn last_admin_or_db(e: &hbb_common::anyhow::Error) -> Response {
     if e.downcast_ref::<crate::database::LastAdmin>().is_some() {
         json_err(StatusCode::CONFLICT, "last_admin")
     } else {
@@ -590,6 +620,9 @@ async fn device_delete(st: &AdminState, id: &str) -> Result<String, Response> {
                     "qrd_device_group",
                     "qrd_update_status",
                     "qrd_release_target",
+                    "qrd_device_owner",
+                    "qrd_device_proof",
+                    "qrd_rekey_pending",
                 ] {
                     sqlx::query(&format!("delete from {t} where device_id = ?"))
                         .bind(&id2)
@@ -615,6 +648,7 @@ async fn device_delete(st: &AdminState, id: &str) -> Result<String, Response> {
     if n == 0 {
         return Err(json_err(StatusCode::NOT_FOUND, "no_device"));
     }
+    st.qrd.pm.proofs.forget(&[id.to_owned()]);
     qrd::refresh_device_users(&st.qrd.db).await;
     Ok(id.to_owned())
 }
@@ -806,7 +840,7 @@ pub(super) async fn cert_upload(
     Extension(st): Extension<AdminState>,
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
-    ContentLengthLimit(Json(body)): ContentLengthLimit<Json<Value>, { 2 * 64 * 1024 }>,
+    ContentLengthLimit(Json(body)): ContentLengthLimit<Json<Value>, CERT_UPLOAD_LIMIT>,
 ) -> Response {
     let act = "cert_upload";
     let pw = body["password"].as_str().unwrap_or("");
@@ -828,7 +862,6 @@ pub(super) async fn cert_upload(
     oplog(&st, &u.name, ip, &headers, act, 2, &target, result).await;
     crate::certrenew::record_event(&st.qrd.db, "upload", "api", "", "", "", &u.name, result, "")
         .await;
-    let (l1, l2) = elevate::remaining(&headers);
     let status = if ok {
         StatusCode::OK
     } else {
@@ -838,7 +871,7 @@ pub(super) async fn cert_upload(
         status,
         Json(
             json!({"ok": ok, "error": if ok { Value::Null } else { json!("checks_failed") },
-            "checks": checks, "windows": {"l1": l1, "l2": l2}}),
+            "checks": checks, "windows": elevate::view(&headers)}),
         ),
     )
         .into_response()
@@ -863,6 +896,16 @@ pub(super) async fn update_source_view(
 ) -> Response {
     let _u = signed_in!(st, headers, ip);
     Json(crate::update_source::view(&st.qrd.db).await).into_response()
+}
+
+/// Which certificate an ACME action is about: `"cert": "web"` for the browser
+/// entrance's (only while it is on), otherwise the API's.
+fn acme_slot(b: &Value) -> Result<Slot, Response> {
+    match b["cert"].as_str() {
+        None | Some("" | "api") => Ok(Slot::Api),
+        Some("web") if crate::switches::web() => Ok(Slot::Web),
+        Some(_) => Err(json_err(StatusCode::BAD_REQUEST, "bad_value")),
+    }
 }
 
 /// `GET /admin/api/acme`: ACME settings and state.

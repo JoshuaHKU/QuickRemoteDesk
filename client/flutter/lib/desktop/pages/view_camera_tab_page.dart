@@ -364,6 +364,16 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
   _update_remote_count() =>
       RemoteCountState.find().value = tabController.length;
 
+  /// See [FfiModel.qrdConnectAgainHere].
+  void _connectAgain(Map<String, dynamic> request) {
+    final page = tabController.state.value.tabs
+        .firstWhereOrNull((tab) => tab.key == request['id'])
+        ?.page;
+    if (page is ViewCameraPage) {
+      page.ffiOrNull?.ffiModel.qrdConnectAgainHere(request);
+    }
+  }
+
   Future<dynamic> _remoteMethodHandler(call, fromWindowId) async {
     debugPrint(
         "[View Camera Page] call ${call.method} from window $fromWindowId");
@@ -379,6 +389,10 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
       final displays = args['displays'];
       final screenRect = parseParamScreenRect(args);
       final prePeerCount = tabController.length;
+      // "Open connections in tabs": a tab that exists is only selected below.
+      final connectAgain = sessionId == null &&
+          tabWindowId == null &&
+          tabController.state.value.tabs.any((tab) => tab.key == id);
       Future.delayed(Duration.zero, () async {
         if (stateGlobal.fullscreen.isTrue) {
           await WindowController.fromWindowId(windowId()).setFullscreen(false);
@@ -414,6 +428,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
           isSharedPassword: args['isSharedPassword'],
         ),
       ));
+      if (connectAgain) _connectAgain(args);
     } else if (call.method == kWindowDisableGrabKeyboard) {
       // ???
     } else if (call.method == "onDestroy") {
@@ -421,9 +436,11 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
     } else if (call.method == kWindowActionRebuild) {
       reloadCurrentWindow();
     } else if (call.method == kWindowEventActiveSession) {
-      final jumpOk = tabController.jumpToByKey(call.arguments);
+      final args = jsonDecode(call.arguments);
+      final jumpOk = tabController.jumpToByKey(args['id']);
       if (jumpOk) {
         windowOnTop(windowId());
+        _connectAgain(args);
       }
       return jumpOk;
     } else if (call.method == kWindowEventActiveDisplaySession) {

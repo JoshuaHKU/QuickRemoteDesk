@@ -358,3 +358,31 @@ async fn store_and_reload() {
     assert!(load_all(&db).await.unwrap().is_empty());
     assert_eq!(load_state(&db, c.id, 6).await.unwrap(), State::default());
 }
+
+/// The API's host and the browser entrance's, under one domain and one account (doc 63 §3.12).
+#[hbb_common::tokio::test]
+async fn one_configuration_keeps_two_hosts_of_a_domain() {
+    let c = cfg("two", &["rd.example.com", "control.example.com"]);
+    assert!(validate(&c, &[]).is_ok());
+    // Or one configuration each.
+    let one = cfg("one", &["rd.example.com"]);
+    assert!(validate(&cfg("other", &["control.example.com"]), &[one]).is_ok());
+    let f = Fake {
+        zones: vec!["example.com".into()],
+        ..Default::default()
+    };
+    for (ip, want) in [
+        ("2001:db8::1", "created"),
+        ("2001:db8::1", "unchanged"),
+        ("2001:db8::2", "updated"),
+    ] {
+        let (doms, ok, _) = sync_all(&f, &c, &c.v6, ip, "AAAA", 6).await;
+        assert!(ok);
+        let st: Vec<&str> = doms.iter().map(|d| d["status"].as_str().unwrap()).collect();
+        assert_eq!(st, [want, want]);
+        for rr in ["rd", "control"] {
+            let r = f.get("example.com", rr, "AAAA").await.unwrap();
+            assert_eq!((r.len(), r[0].value.as_str()), (1, ip));
+        }
+    }
+}

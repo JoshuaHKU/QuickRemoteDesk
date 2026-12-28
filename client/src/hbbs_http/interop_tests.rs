@@ -120,33 +120,26 @@ async fn login(c: &mut Checks, tag: &str) -> (String, String) {
         crate::hbbs_http::qrd_auth::OPT_RDV_TOKEN.to_owned(),
         rdv.clone(),
     );
+    // As right after signing in to a server not seen before.
     LocalConfig::set_option(
-        crate::hbbs_http::qrd_auth::OPT_RDV_PROOF.to_owned(),
+        crate::hbbs_http::qrd_auth::OPT_RDV_CAPS.to_owned(),
         "".to_owned(),
     );
+    let p = crate::hbbs_http::qrd_auth::rdv_credential("123456789");
     c.check(
         &format!("{tag}.rdv_credential"),
-        crate::hbbs_http::qrd_auth::rdv_credential("123456789") == rdv,
-        "signalling credential = rdv_token (no proof support recorded)",
+        p.starts_with("p2:") && !p.contains(&rdv) && !p.contains(&api),
+        "signalling credential = a proof that names this device",
     );
     c.check(
         &format!("{tag}.rdv_proof_flag"),
         v["rdv_proof"] == "p1",
         "login answer offers one-time proofs (D19 step 2)",
     );
-    LocalConfig::set_option(
-        crate::hbbs_http::qrd_auth::OPT_RDV_PROOF.to_owned(),
-        "p1".to_owned(),
-    );
-    let p = crate::hbbs_http::qrd_auth::rdv_credential("123456789");
     c.check(
         &format!("{tag}.rdv_proof"),
-        p.starts_with("p1:") && p != crate::hbbs_http::qrd_auth::rdv_credential("123456789"),
-        "with proofs on, every call gives a fresh p1 proof",
-    );
-    LocalConfig::set_option(
-        crate::hbbs_http::qrd_auth::OPT_RDV_PROOF.to_owned(),
-        "".to_owned(),
+        p != crate::hbbs_http::qrd_auth::rdv_credential("123456789"),
+        "every call gives a fresh proof",
     );
     (api, rdv)
 }
@@ -764,7 +757,7 @@ fn interop_18() {
             // One-time signalling proofs (split signalling credential, step 2), over the real signalling port. The driver starts the
             // server with QRD_LISTPEERS_TOKEN=Y QRD_RDV_RAW=N.
             "proof" => {
-                use crate::hbbs_http::qrd_auth::OPT_RDV_PROOF;
+                use crate::hbbs_http::qrd_auth::{OPT_RDV_CAPS, OPT_RDV_PROOF};
                 set_server(&env("INTEROP_SERVER_KEY"));
                 login(&mut c, "proof").await;
                 // The server answers loopback connections on P-1 as admin
@@ -780,7 +773,7 @@ fn interop_18() {
                     crate::ui_interface::refresh_options();
                 }
                 let list = || crate::client::peer_online::list_server_peers(Duration::from_secs(5));
-                LocalConfig::set_option(OPT_RDV_PROOF.to_owned(), "p1".to_owned());
+                LocalConfig::set_option(OPT_RDV_CAPS.to_owned(), "p1".to_owned());
                 let r = list().await;
                 c.check(
                     "proof.list_with_proof",
@@ -796,22 +789,30 @@ fn interop_18() {
                     r.is_ok(),
                     "a new proof per request",
                 );
-                LocalConfig::set_option(OPT_RDV_PROOF.to_owned(), "".to_owned());
+                LocalConfig::set_option(OPT_RDV_CAPS.to_owned(), "".to_owned());
                 let r = list().await;
                 c.check(
-                    "proof.raw_refused_when_rdv_raw_n",
+                    "proof.list_before_caps",
+                    r.is_ok(),
+                    "caps not seen yet: a p2 proof",
+                );
+                LocalConfig::set_option(OPT_RDV_CAPS.to_owned(), "none".to_owned());
+                let r = list().await;
+                c.check(
+                    "proof.no_proofs_means_not_signed_in",
                     matches!(&r, Err(e) if e.to_string() == "login_required"),
                     format!("{:?}", r.map(|v| v.len()).map_err(|e| e.to_string())),
                 );
-                // Caps carry p1, and the probe turns proofs on by itself.
+                // Caps carry p1 and p2, and the probe turns proofs on by itself.
                 forget_caps();
                 let base = base_url();
                 let caps = caps_for(&base).await;
                 c.check(
-                    "proof.caps_p1_sets_flag",
-                    caps.map(|x| x.features.iter().any(|f| f == "p1"))
+                    "proof.caps_set_the_format",
+                    caps.map(|x| x.features.iter().any(|f| f == "p2"))
                         .unwrap_or(false)
-                        && LocalConfig::get_option(OPT_RDV_PROOF) == "p1",
+                        && LocalConfig::get_option(OPT_RDV_CAPS) == "p1,p2"
+                        && LocalConfig::get_option(OPT_RDV_PROOF) == "p2",
                     format!("flag={}", LocalConfig::get_option(OPT_RDV_PROOF)),
                 );
             }

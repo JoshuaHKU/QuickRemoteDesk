@@ -48,6 +48,8 @@ pub enum Type {
         max: i64,
     },
     Text,
+    /// One of these.
+    Choice(&'static [&'static str]),
 }
 
 /// One setting the console knows.
@@ -103,6 +105,26 @@ pub const KEYS: &[Key] = &[
             max: 100_000,
         },
         "240",
+        Policy::Edit,
+    ),
+    k(
+        "QRD_TCP_REG_MAX",
+        "conn",
+        Type::Int {
+            min: 16,
+            max: 1_000_000,
+        },
+        "4096",
+        Policy::Edit,
+    ),
+    k(
+        "QRD_TCP_REG_PER_SOURCE",
+        "conn",
+        Type::Int {
+            min: 1,
+            max: 100_000,
+        },
+        "64",
         Policy::Edit,
     ),
     k(
@@ -186,6 +208,14 @@ pub const KEYS: &[Key] = &[
         Type::Text,
         "",
         Policy::ReadOnly,
+    ),
+    k(
+        "QRD_REG_PROOF",
+        "security",
+        // To `change` only under the conditions of `change_blocked`.
+        Type::Choice(&["record", "change"]),
+        "record",
+        Policy::Edit,
     ),
     k("QRD_UPDATE", "features", Type::YesNo, "Y", Policy::Edit),
     k("QRD_TLS_PINNED", "features", Type::YesNo, "Y", Policy::Edit),
@@ -439,12 +469,79 @@ pub fn validate(k: &Key, value: &str) -> Result<String, &'static str> {
             _ => return Err("out_of_range"),
         },
         Type::Text => v.to_owned(),
+        Type::Choice(list) => match list.iter().find(|c| c.eq_ignore_ascii_case(v)) {
+            Some(c) => (*c).to_owned(),
+            None => return Err("bad_value"),
+        },
     };
     match k.policy {
         Policy::ReadOnly => Err("read_only"),
         Policy::StrictOnly(s) if v != s => Err("strict_only"),
         _ => Ok(v),
     }
+}
+
+/// Doc 72 §6.2: why `QRD_REG_PROOF` may not be set to `change` on this server now; `None` when it
+/// may. Asked by the server when the setting is saved, whatever the page showed. Going back to
+/// `record` is always allowed. `peer`: the state of the link to the other server of a pair.
+///
+/// Some device must have proved its key, or nothing would be protected although it looks so. In a
+/// pair the other server must know the rules: an older one would replace a key and mirror that.
+/// The backup server goes first, then the primary, which therefore needs a backup already on
+/// `change`: this way there is no moment when the backup may do what the primary refuses.
+///
+/// 设计 72 §6.2：本服务器现在为什么不能把 `QRD_REG_PROOF` 设为 `change`；可以时返回 `None`。保存设置时
+/// 由服务端判断，不管页面上显示什么。改回 `record` 总是允许。`peer` 是主备中另一台的连接状态。
+///
+/// 至少要有一台设备证明过密钥，否则看起来生效了、其实什么都没保护。主备的另一台必须认识这套规则，旧版本
+/// 会自己换掉密钥再同步过来。次序是先备用、后主服务器，所以主服务器要求备用已经是 `change`：这样不会出现
+/// 主服务器拒绝、备用却放行的时段。
+pub async fn change_blocked(
+    db: &crate::database::Database,
+    role: crate::cluster::Role,
+    peer: Option<&crate::cluster::Status>,
+) -> Option<&'static str> {
+    use crate::cluster::Role;
+    if let Some(s) = peer {
+        if s.state != "ok" {
+            return Some("peer_unknown");
+        }
+        if s.peer_schema.unwrap_or(0) < REG_PROOF_SCHEMA {
+            return Some("peer_too_old");
+        }
+        if role == Role::Primary && s.peer_reg_proof.as_deref() != Some("change") {
+            return Some("peer_mode_differs");
+        }
+    }
+    if role == Role::Backup {
+        // Devices prove their keys to the primary; here all count as proven.
+        return None;
+    }
+    let proven: Result<i64, _> = db
+        .with_conn(|mut c| async move {
+            Ok(sqlx::query_scalar(
+                "select count(*) from qrd_device_proof d join peer p on p.id = d.device_id
+                 where p.pk = d.pk",
+            )
+            .fetch_one(std::ops::DerefMut::deref_mut(&mut c))
+            .await?)
+        })
+        .await;
+    match proven {
+        Ok(n) if n > 0 => None,
+        Ok(_) => Some("none_proven"),
+        Err(_) => Some("db"),
+    }
+}
+
+/// The schema of the first version that knows `QRD_REG_PROOF=change`.
+const REG_PROOF_SCHEMA: i64 = 12;
+
+/// [`change_blocked`] for this server as it runs.
+pub async fn change_blocked_here(db: &crate::database::Database) -> Option<&'static str> {
+    let st = crate::cluster::status();
+    let peer = crate::cluster::enabled().then_some(&st);
+    change_blocked(db, crate::cluster::role(), peer).await
 }
 
 /// Saves `changes` (name -> value, or null to clear) in `qrd_config`.
@@ -480,6 +577,15 @@ pub async fn save(
                 Some(validate(k, if *b { "Y" } else { "N" }).map_err(|e| (k.name.to_owned(), e))?),
             )),
             _ => return Err((k.name.to_owned(), "bad_value")),
+        }
+    }
+    if plan
+        .iter()
+        .any(|(n, v)| *n == "QRD_REG_PROOF" && v.as_deref() == Some("change"))
+        && crate::switches::reg_proof() != crate::switches::RegProofMode::Change
+    {
+        if let Some(why) = change_blocked_here(db).await {
+            return Err(("QRD_REG_PROOF".to_owned(), why));
         }
     }
     let by = by.to_owned();
@@ -581,9 +687,15 @@ pub async fn view(db: &crate::database::Database) -> Value {
                 Type::YesNo => ("yesno", None, None),
                 Type::Int { min, max } => ("int", Some(min), Some(max)),
                 Type::Text => ("text", None, None),
+                Type::Choice(_) => ("choice", None, None),
+            };
+            let choices = match k.typ {
+                Type::Choice(list) => Some(list),
+                _ => None,
             };
             json!({
                 "name": k.name, "group": k.group, "type": typ, "min": min, "max": max,
+                "choices": choices,
                 "default": k.default, "policy": policy, "strict": strict,
                 "current": current.unwrap_or_else(|| k.default.to_owned()),
                 "source": source,
@@ -603,6 +715,27 @@ pub async fn view(db: &crate::database::Database) -> Value {
     })
 }
 
+/// The settings changed since `started`, with what they were: what a start-up that keeps
+/// failing puts back. Rows that are no settings begin with `@`.
+///
+/// 从 `started` 起改过的设置及其原值：启动一再失败时据此改回。以 `@` 开头的行不是设置。
+pub(crate) async fn changed_since(
+    db: &crate::database::Database,
+    started: i64,
+) -> hbb_common::ResultType<Vec<(String, Option<String>)>> {
+    db.with_conn(|mut c| async move {
+        let r: Vec<(String, Option<String>, chrono::NaiveDateTime)> =
+            sqlx::query_as("select key, prev, at from qrd_config where key not like '@%'")
+                .fetch_all(std::ops::DerefMut::deref_mut(&mut c))
+                .await?;
+        Ok(r.into_iter()
+            .filter(|(_, _, at)| at.and_utc().timestamp() >= started)
+            .map(|(k, p, _)| (k, p))
+            .collect())
+    })
+    .await
+}
+
 /// "Save and restart" (doc 33 D6): refuses within [`RESTART_MIN_SECS`] of
 /// the last one, notes the settings changed since this process started (so
 /// a start-up that keeps failing puts them back), then exits after the
@@ -620,28 +753,20 @@ pub async fn restart(db: &crate::database::Database, by: &str) -> Result<(), &'s
     }
     let started = ORIGIN.read().map(|o| o.started).unwrap_or(0);
     let by2 = by.to_owned();
-    let changed: Vec<(String, Option<String>)> = db
-        .with_conn(|mut c| async move {
-            use std::ops::DerefMut;
-            let r: Vec<(String, Option<String>, chrono::NaiveDateTime)> =
-                sqlx::query_as("select key, prev, at from qrd_config where key not like '@%'")
-                    .fetch_all(c.deref_mut())
-                    .await?;
-            sqlx::query(
-                "insert into qrd_config(key, value, by_user) values(?, '', ?)
-                 on conflict(key) do update set by_user = excluded.by_user, at = current_timestamp",
-            )
-            .bind(RESTART_ROW)
-            .bind(&by2)
-            .execute(c.deref_mut())
-            .await?;
-            Ok(r.into_iter()
-                .filter(|(_, _, at)| at.and_utc().timestamp() >= started)
-                .map(|(k, p, _)| (k, p))
-                .collect())
-        })
-        .await
-        .map_err(|_| "db")?;
+    let changed = changed_since(db, started).await.map_err(|_| "db")?;
+    db.with_conn(|mut c| async move {
+        sqlx::query(
+            "insert into qrd_config(key, value, by_user) values(?, '', ?)
+             on conflict(key) do update set by_user = excluded.by_user, at = current_timestamp",
+        )
+        .bind(RESTART_ROW)
+        .bind(&by2)
+        .execute(std::ops::DerefMut::deref_mut(&mut c))
+        .await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "db")?;
     if cfg!(test) {
         // Tests run in the source tree: no marker file, no exit.
         return Ok(());
@@ -655,6 +780,7 @@ pub async fn restart(db: &crate::database::Database, by: &str) -> Result<(), &'s
     log::warn!("restart requested from the console by {by}");
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        crate::admin::finish_writes(std::time::Duration::from_secs(10)).await;
         log::warn!("exiting for a restart (systemd starts the service again)");
         std::process::exit(0);
     });

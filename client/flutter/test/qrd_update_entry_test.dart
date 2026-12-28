@@ -29,6 +29,34 @@ void main() {
     });
   });
 
+  test('an update that was undone is told until the next one is on its way',
+      () {
+    expect(qrdUpdateRolledBack({'phase': 'idle'}), isNull);
+    expect(qrdUpdateRolledBack({'phase': 'idle', 'rolled_back': null}), isNull);
+    final s = {'phase': 'idle', 'rolled_back': 82};
+    expect(qrdUpdateRolledBack(s), 82);
+    expect(qrdUpdateRolledBack({...s, 'phase': 'failed'}), 82);
+    expect(qrdUpdateRolledBack({...s, 'phase': 'installing'}), isNull);
+  });
+
+  test('files that are not all back are told apart from an undone update', () {
+    expect(qrdUpdateNotRestored({'phase': 'idle'}), isFalse);
+    final s = {'phase': 'failed', 'rolled_back': 84, 'not_restored': true};
+    expect(qrdUpdateNotRestored(s), isTrue);
+    expect(qrdUpdateNotRestored({...s, 'not_restored': false}), isFalse);
+    expect(qrdUpdateNotRestored({...s, 'phase': 'installing'}), isFalse);
+  });
+
+  test('a disk that is too full is named with what it needs', () {
+    final s = {
+      'phase': 'failed',
+      'no_room': {'volume': 'C:', 'need_mb': 650, 'free_mb': 12},
+    };
+    expect(qrdUpdateNoRoom(s), (disk: 'C:', need: 650, free: 12));
+    expect(qrdUpdateNoRoom({...s, 'phase': 'checking'}), isNull);
+    expect(qrdUpdateNoRoom({'phase': 'failed', 'no_room': null}), isNull);
+  });
+
   group('qrdPushOffer', () {
     final info = {
       'build': 20,

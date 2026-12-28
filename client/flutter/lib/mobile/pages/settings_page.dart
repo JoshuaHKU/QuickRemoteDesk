@@ -3,6 +3,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/widgets/qrd_change_password.dart';
+import 'package:flutter_hbb/common/widgets/qrd_features.dart';
+import 'package:flutter_hbb/common/widgets/qrd_server_setup.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/desktop/pages/settings/settings_page.dart';
 import 'package:get/get.dart';
@@ -77,6 +80,10 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   var _onlyIdWhiteList = false;
   var _enableDirectIPAccess = false;
   var _enableRecordSession = false;
+  // QRD (doc 92 §J J1): allowed unless explicitly refused, like the server's
+  // own reading of the option.
+  // QRD（文档 92 §J J1）：未设置视为允许，与服务端对该选项的读法一致。
+  var _enableTunnel = true;
   var _enableHardwareCodec = false;
   var _allowWebSocket = false;
   var _autoRecordIncomingSession = false;
@@ -111,6 +118,8 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         kOptionDirectServer, bind.mainGetOptionSync(key: kOptionDirectServer));
     _enableRecordSession = option2bool(kOptionEnableRecordSession,
         bind.mainGetOptionSync(key: kOptionEnableRecordSession));
+    _enableTunnel = qrdTunnelAllowedFromOption(
+        bind.mainGetOptionSync(key: kOptionEnableTunnel));
     _enableHardwareCodec = option2bool(kOptionEnableHwcodec,
         bind.mainGetOptionSync(key: kOptionEnableHwcodec));
     _allowWebSocket = mainGetBoolOptionSync(kOptionAllowWebSocket);
@@ -452,6 +461,29 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 });
               },
       ),
+      // QRD (doc 92 §J J1): the phone could see a "port forwarding"
+      // connection card since b85, but had no way to refuse it. Same option
+      // as the desktop's "Enable TCP tunneling"; new forwards are refused
+      // the moment it is off (the server asks per connection).
+      //
+      // QRD（文档 92 §J J1）：b85 起手机能看到“端口转发”连接卡片，却没有任何入口
+      // 拒绝它。对应桌面 “Enable TCP tunneling” 选项；关闭后新的转发请求即刻被拒
+      // （服务端按连接现读该选项）。
+      SettingsTile.switchTile(
+        title: Text(translate('Enable TCP tunneling')),
+        initialValue: _enableTunnel,
+        onToggle: isOptionFixed(kOptionEnableTunnel)
+            ? null
+            : (v) async {
+                await bind.mainSetOption(
+                    key: kOptionEnableTunnel, value: qrdTunnelOptionFor(v));
+                final newValue = qrdTunnelAllowedFromOption(
+                    await bind.mainGetOption(key: kOptionEnableTunnel));
+                setState(() {
+                  _enableTunnel = newValue;
+                });
+              },
+      ),
       SettingsTile.switchTile(
         title: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -726,9 +758,48 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                   }
                 },
               ),
+              // QRD (doc 92 §J J2): the same change-password dialog as the
+              // desktop's account tab; only a signed-in account can call
+              // `/api/password`. Offstage keeps the row out of the layout
+              // until the reactive name says otherwise.
+              //
+              // QRD（文档 92 §J J2）：与桌面账号页相同的改密对话框；需已登录才能调
+              // `/api/password`。未登录时 Offstage 不占布局。
+              CustomSettingsTile(
+                child: Obx(() => Offstage(
+                      offstage: !qrdShowChangePasswordEntry(
+                          gFFI.userModel.userName.value),
+                      child: SettingsTile(
+                        title: Text(translate('qrd_change_password')),
+                        leading: Icon(Icons.password),
+                        onPressed: (context) => showChangePasswordDialog(),
+                      ),
+                    )),
+              ),
             ],
           ),
         SettingsSection(title: Text(translate("Settings")), tiles: [
+          // QRD (doc 85 A9): the same server wizard as the desktop (paste a configuration, test).
+          // QRD（文档 85 A9）：与桌面端相同的服务器向导（可粘贴配置、测试连接）。
+          if (!disabledSettings && !_hideNetwork && !_hideServer)
+            SettingsTile(
+                title: Text(translate('qrd_wizard_title')),
+                leading: Icon(Icons.dns),
+                onPressed: (context) => showQrdFirstRunWizard()),
+          // QRD (doc 87): the same update card as on the desktop.
+          // QRD（文档 87）：与桌面相同的更新卡片。
+          if (isAndroid)
+            SettingsTile(
+                title: Text(translate('qrd_update_settings')),
+                leading: Icon(Icons.system_update),
+                onPressed: (context) => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => Scaffold(
+                            appBar: AppBar(
+                                title: Text(translate('qrd_update_settings'))),
+                            body: ListView(
+                                children: const [QrdUpdateSettings()]))))),
           if (!disabledSettings && !_hideNetwork && !_hideServer)
             SettingsTile(
                 title: Text(translate('ID/Relay Server')),

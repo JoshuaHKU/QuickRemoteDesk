@@ -107,8 +107,9 @@ python3 build.py --flutter --hwcodec
 
 ```bash
 cd client
-(cd libs/hbb_common && cargo test --lib sealed)
+(cd libs/hbb_common && cargo test --lib -- sealed qrd_ key_bound_tests bytes_codec fs::)
 (cd libs/enigo && cargo test --lib qrd_)
+(cd libs/scrap && cargo test --lib qrd_)
 cargo test --lib --features flutter -- qrd_ vdisplay video_qos http_client common::tests fork_translation_tests clipboard_forward
 (cd flutter && flutter test)
 (cd ../server && cargo test)
@@ -120,3 +121,21 @@ Rust 测试里有一部分会读写本地配置；在一台装着 QRDesk 的机�
 
 - 版本号在 `client/flutter/pubspec.yaml`（`1.0.0+<build>`），build 号每次发布严格递增；`Cargo.toml` 的版本要与主版本一致。
 - 签名前确认产物就是这次编译的：macOS 看 `Info.plist` 的 `CFBundleVersion`，Windows 看 `QRDesk.exe` 的文件版本，Linux 看 `dpkg-deb -f <包> Version`。
+
+## 3. 浏览器控制的网页
+
+`web/` 是浏览器控制的网页：协议、加密和按键对照用 Rust 写，编译成 WebAssembly，外面是普通的 JavaScript。生成的文件已经提交在 `server/src/web/page/`，编译服务端时直接编进程序，**只编译服务端或客户端时不需要这一步**。
+
+改了 `web/` 下的文件或 `client/libs/hbb_common/protos/message.proto` 之后才要重新生成，并把两边一起提交；文件和清单对不上时，服务端会编译失败。
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+cd web
+./build.sh            # 生成并替换 server/src/web/page/
+./build.sh --quick    # 只核对现有文件是否由当前源码生成
+./test.sh             # 测试，需要 Node.js
+./test.sh --browser   # 另外在 Chrome 里测试页面，还需要 ffmpeg 和 openssl
+```
+
+更多说明见 [web/README.md](../web/README.md)。

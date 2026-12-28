@@ -105,6 +105,7 @@ pub fn for_udp(tcp: i32) -> i32 {
     decide(current(), tcp)
 }
 
+/// [`for_udp`] without the global state.
 fn decide(udp: Mapping, tcp: i32) -> i32 {
     match udp {
         Mapping::Unknown => tcp,

@@ -1,3 +1,6 @@
+import 'package:flutter_hbb/common/widgets/qrd_features.dart';
+import 'package:flutter_hbb/common/widgets/qrd_key_pending.dart';
+import 'package:flutter_hbb/models/user_model.dart';
 import 'dart:async';
 
 import 'package:auto_size_text_field/auto_size_text_field.dart';
@@ -82,6 +85,13 @@ class _ConnectionPageState extends State<ConnectionPage> {
       slivers: [
         SliverList(
             delegate: SliverChildListDelegate([
+          // QRD (doc 85 A9): see server_page; nothing unless a key is pending.
+          // QRD（文档 85 A9）：同 server_page；没有待放行时不显示。
+          if (isAndroid)
+            const QrdKeyPendingBanner(onReleased: UserModel.bindAgain),
+          // QRD (doc 87): nothing unless the server offers a newer build.
+          // QRD（文档 87）：服务端没有更新的 build 时不显示。
+          if (isAndroid) const QrdUpdateBanner(),
           _buildRemoteIDTextField(),
         ])),
         SliverFillRemaining(

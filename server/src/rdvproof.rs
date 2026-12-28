@@ -1,7 +1,7 @@
 //! One-time proofs instead of the
 //! raw rdv token on the signalling channel.
 //!
-//! Since legacy server 1.8 (before 1.0); current as of 1.0 b71.
+//! Since legacy server 1.8 (before 1.0); current as of 1.0 b77.
 //!
 //! PunchHoleRequest / RequestRelay / ListPeersRequest travel as plaintext TCP
 //! or UDP. With the raw rdv token in them, one captured connection was enough

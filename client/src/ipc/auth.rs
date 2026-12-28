@@ -34,7 +34,7 @@
 //!     (`portable_service_helper_is_trusted`).
 //!
 //! A rejection must stay cheap to log: a peer that retries in a loop would
-//! otherwise fill the log, so `UnauthorizedIpcLogThrottle` collapses repeats.
+//! otherwise fill the log, so `RefusalLog` collapses repeats.
 //!
 //! **When editing, keep the default deny.** Every helper here returns `false` /
 //! `Err` on anything it cannot positively verify — an unreadable `/proc` entry, a
@@ -88,15 +88,27 @@ use std::os::windows::io::AsRawHandle;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 #[cfg(windows)]
 use windows::Win32::{
     Foundation::HANDLE,
-    System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
+    System::Pipes::{
+        GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, GetNamedPipeServerSessionId,
+    },
 };
 
 #[cfg(windows)]
+/// Whether this pipe is created with an ACL that lets Everyone create/open it on Windows (the main
+/// channel `""` and service-scoped postfixes). `_portable_service` and `_mcp` are excluded in the
+/// caller and get a tighter DACL instead. On a pipe with this permissive ACL the pipe ACL is not the
+/// access control: the caller must run the `authorize_*` peer user/session and executable checks
+/// after `accept`.
+///
+/// Windows 上该通道是否用允许 Everyone 创建/打开的 ACL 建管道（主通道 `""` 与 `_service` 等服务类后缀；
+/// `_portable_service` 与 `_mcp` 由调用处另行排除，走更严的 DACL）。在这类宽松 ACL 的管道上，真正的访问控制
+/// 不在管道 ACL，调用者必须在 `accept` 后执行 `authorize_*` 的对端用户/会话与可执行文件核对，不能省略。
 #[inline]
 pub(crate) fn should_allow_everyone_create_on_windows(postfix: &str) -> bool {
     postfix.is_empty() || hbb_common::config::is_service_ipc_postfix(postfix)
@@ -611,6 +623,12 @@ pub(crate) fn ensure_peer_executable_matches_current_by_pid_opt(
     ensure_peer_executable_matches_current_by_pid(peer_pid, postfix)
 }
 
+/// Linux: resolves the peer's pid from the socket fd itself (`SO_PEERCRED` via `peer_pid_from_fd`),
+/// then requires its executable to be the same file as ours. If the pid cannot be read, `Err` is
+/// returned (default deny) — a pid supplied by the peer is never accepted as a substitute.
+///
+/// Linux：从套接字 fd 本身读取对端 pid（经 `peer_pid_from_fd` 走 `SO_PEERCRED`），再核对它的可执行文件
+/// 是否与本进程为同一文件。读不到 pid 时直接返回 `Err`（默认拒绝），绝不退而采用对端自报的 pid。
 #[cfg(target_os = "linux")]
 #[inline]
 pub(crate) fn ensure_peer_executable_matches_current_by_fd(
@@ -623,68 +641,150 @@ pub(crate) fn ensure_peer_executable_matches_current_by_fd(
     ensure_peer_executable_matches_current_by_pid(peer_pid, postfix)
 }
 
+/// The pause after each line about the same source; the last one stays.
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-const UNAUTHORIZED_IPC_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const REFUSAL_LOG_PAUSES: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(60),
+    Duration::from_secs(600),
+    Duration::from_secs(3600),
+];
+/// After so long without any refusal, the next one is a new affair.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+const REFUSAL_LOG_QUIET: Duration = Duration::from_secs(60);
+/// More than any process has channels, twice: their names are our own, not the peer's.
+///
+/// 比任何进程的通道数的两倍还多：通道名由本程序决定，不是对方说的。
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+const REFUSAL_LOGS: usize = 32;
 
+/// Where a refused peer comes from, and what was expected: login sessions on Windows, users elsewhere.
+/// Not its pid: the main window and the tray take turns, so every one would be a new source.
+///
+/// 被拒绝的对方来自哪里、应当是哪里：Windows 上是登录会话，其他系统上是用户。不含进程号：主窗口和托盘会交替出现，
+/// 算进去就永远是“新来源”。
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+type RefusalSource = (Option<u32>, Option<u32>);
+
+/// Which refusals of one kind on one channel get a line. The first of an affair does at once, unless the
+/// last line is less than 5 s old; whatever has none is counted in the next one. Who is refused has nothing
+/// to do with it.
+///
+/// 同一个通道上同一种拒绝中，哪些要写日志。每次事件的第一个立即写，除非上一行还不到 5 秒；没有写的计入下一行。它不影响是否拒绝。
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[derive(Default)]
-struct UnauthorizedIpcLogThrottle {
-    last_log_at: Option<std::time::Instant>,
+struct RefusalLog {
+    source: RefusalSource,
+    last_refusal: Option<Instant>,
+    last_line: Option<Instant>,
+    /// Lines written about this source.
+    lines: usize,
     suppressed: u64,
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-impl UnauthorizedIpcLogThrottle {
-    #[inline]
-    fn on_reject(&mut self, now: std::time::Instant) -> Option<u64> {
-        if let Some(last) = self.last_log_at {
-            if now.saturating_duration_since(last) < UNAUTHORIZED_IPC_LOG_INTERVAL {
-                self.suppressed += 1;
-                return None;
-            }
+impl RefusalLog {
+    /// Whether to write, and how many refusals had no line before this one.
+    fn on_reject(&mut self, now: Instant, source: RefusalSource) -> Option<u64> {
+        let last = self.last_refusal.replace(now);
+        let quiet = last.map_or(true, |l| {
+            now.saturating_duration_since(l) > REFUSAL_LOG_QUIET
+        });
+        if quiet || source != self.source {
+            self.source = source;
+            self.lines = 0;
         }
-        self.last_log_at = Some(now);
+        let n = self
+            .lines
+            .saturating_sub(1)
+            .min(REFUSAL_LOG_PAUSES.len() - 1);
+        if self
+            .last_line
+            .is_some_and(|l| now.saturating_duration_since(l) < REFUSAL_LOG_PAUSES[n])
+        {
+            self.suppressed += 1;
+            return None;
+        }
+        self.last_line = Some(now);
+        self.lines += 1;
         Some(std::mem::take(&mut self.suppressed))
     }
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-#[inline]
-fn throttled_unauthorized_ipc_log(
-    throttle_cell: &OnceLock<Mutex<UnauthorizedIpcLogThrottle>>,
-    emit: impl FnOnce(u64),
-) {
-    let throttle = throttle_cell.get_or_init(|| Mutex::new(UnauthorizedIpcLogThrottle::default()));
-    let should_log = match throttle.lock() {
-        Ok(mut throttle) => throttle.on_reject(std::time::Instant::now()),
-        Err(_) => Some(0),
-    };
-    if let Some(suppressed) = should_log {
-        emit(suppressed);
+#[derive(Clone, Copy, PartialEq)]
+enum Refused {
+    /// The peer's user or login session.
+    User,
+    /// The peer's program.
+    Program,
+}
+
+/// A log for every kind of refusal on every channel, so that none hides another: an old window that tries
+/// on and on must not leave a stranger on `_mcp`, say, without a line for an hour.
+///
+/// 每个通道上的每种拒绝各记各的，谁也不会把谁挤掉：旧窗口不停重试时，不能让连接别的通道（例如 `_mcp`）的外来程序一小时没有日志。
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+struct RefusalLogs(Vec<(Refused, String, RefusalLog)>);
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+impl RefusalLogs {
+    fn on_reject(
+        &mut self,
+        now: Instant,
+        kind: Refused,
+        postfix: &str,
+        source: RefusalSource,
+    ) -> Option<u64> {
+        let logs = &mut self.0;
+        let known = logs.iter().position(|l| l.0 == kind && l.1 == postfix);
+        let i = known.unwrap_or_else(|| {
+            if logs.len() >= REFUSAL_LOGS {
+                // The one unused for longest.
+                let oldest = (0..logs.len()).min_by_key(|i| logs[*i].2.last_refusal);
+                logs.swap_remove(oldest.unwrap_or(0));
+            }
+            logs.push((kind, postfix.to_owned(), RefusalLog::default()));
+            logs.len() - 1
+        });
+        logs[i].2.on_reject(now, source)
+    }
+}
+
+/// `line` without its end, if this refusal gets one.
+///
+/// Only throttles logging; it never changes the allow/deny outcome. Refusals are bucketed by
+/// `(kind, postfix)` (capped at `REFUSAL_LOGS`, evicting the least recently used): the first refusal in a
+/// window is logged as a warning, later repeats are counted and reported as `suppressed N similar events`
+/// on the next emitted line. `line` is only evaluated when a line is actually written.
+///
+/// 只对拒绝日志做限速，绝不改变放行/拒绝结果。按 `(kind, postfix)` 分桶（桶数上限 `REFUSAL_LOGS`，满了淘汰
+/// 最久未命中的桶）：窗口内首次拒绝记一条 warn，后续重复拒绝只计数并在下一条输出时附带
+/// `suppressed N similar events`。只有确实要输出日志时才执行 `line()` 构造字符串。
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn log_refusal(kind: Refused, postfix: &str, source: RefusalSource, line: impl FnOnce() -> String) {
+    static LOGS: Mutex<RefusalLogs> = Mutex::new(RefusalLogs(Vec::new()));
+    let suppressed = LOGS.lock().unwrap_or_else(|e| e.into_inner()).on_reject(
+        Instant::now(),
+        kind,
+        postfix,
+        source,
+    );
+    match suppressed {
+        Some(0) => log::warn!("{}", line()),
+        Some(n) => log::warn!("{} (suppressed {n} similar events)", line()),
+        None => {}
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[inline]
 fn log_rejected_service_connection(postfix: &str, peer_uid: Option<u32>, active_uid: Option<u32>) {
-    static LOG_THROTTLE: OnceLock<Mutex<UnauthorizedIpcLogThrottle>> = OnceLock::new();
-    throttled_unauthorized_ipc_log(&LOG_THROTTLE, |suppressed| {
-        if suppressed > 0 {
-            log::warn!(
-                "Rejected unauthorized connection on protected service-scoped IPC channel: postfix={}, peer_uid={:?}, active_uid={:?} (suppressed {} similar events)",
-                postfix,
-                peer_uid,
-                active_uid,
-                suppressed
-            );
-        } else {
-            log::warn!(
-                "Rejected unauthorized connection on protected service-scoped IPC channel: postfix={}, peer_uid={:?}, active_uid={:?}",
-                postfix,
-                peer_uid,
-                active_uid
-            );
-        }
+    log_refusal(Refused::User, postfix, (peer_uid, active_uid), || {
+        format!(
+            "Rejected unauthorized connection on protected service-scoped IPC channel: postfix={}, peer_uid={:?}, active_uid={:?}",
+            postfix, peer_uid, active_uid
+        )
     });
 }
 
@@ -695,24 +795,11 @@ pub(crate) fn log_rejected_uinput_connection(
     peer_uid: Option<u32>,
     active_uid: Option<u32>,
 ) {
-    static LOG_THROTTLE: OnceLock<Mutex<UnauthorizedIpcLogThrottle>> = OnceLock::new();
-    throttled_unauthorized_ipc_log(&LOG_THROTTLE, |suppressed| {
-        if suppressed > 0 {
-            log::warn!(
-                "Rejected unauthorized connection on uinput ipc channel: postfix={}, peer_uid={:?}, active_uid={:?} (suppressed {} similar events)",
-                postfix,
-                peer_uid,
-                active_uid,
-                suppressed
-            );
-        } else {
-            log::warn!(
-                "Rejected unauthorized connection on uinput ipc channel: postfix={}, peer_uid={:?}, active_uid={:?}",
-                postfix,
-                peer_uid,
-                active_uid
-            );
-        }
+    log_refusal(Refused::User, postfix, (peer_uid, active_uid), || {
+        format!(
+            "Rejected unauthorized connection on uinput ipc channel: postfix={}, peer_uid={:?}, active_uid={:?}",
+            postfix, peer_uid, active_uid
+        )
     });
 }
 
@@ -726,30 +813,30 @@ pub(crate) fn log_rejected_windows_ipc_connection(
     peer_is_system: Option<bool>,
     peer_is_elevated: Option<bool>,
 ) {
-    static LOG_THROTTLE: OnceLock<Mutex<UnauthorizedIpcLogThrottle>> = OnceLock::new();
-    throttled_unauthorized_ipc_log(&LOG_THROTTLE, |suppressed| {
-        if suppressed > 0 {
-            log::warn!(
-                "Rejected unauthorized connection on ipc channel: postfix={}, peer_pid={:?}, peer_session_id={:?}, expected_session_id={:?}, peer_is_system={:?}, peer_is_elevated={:?} (suppressed {} similar events)",
-                postfix,
-                peer_pid,
-                peer_session_id,
-                expected_session_id,
-                peer_is_system,
-                peer_is_elevated,
-                suppressed
-            );
-        } else {
-            log::warn!(
-                "Rejected unauthorized connection on ipc channel: postfix={}, peer_pid={:?}, peer_session_id={:?}, expected_session_id={:?}, peer_is_system={:?}, peer_is_elevated={:?}",
-                postfix,
-                peer_pid,
-                peer_session_id,
-                expected_session_id,
-                peer_is_system,
-                peer_is_elevated
-            );
-        }
+    log_refusal(
+        Refused::User,
+        postfix,
+        (peer_session_id, expected_session_id),
+        || {
+            format!(
+            "Rejected unauthorized connection on ipc channel: postfix={}, peer_pid={:?}, peer_session_id={:?}, expected_session_id={:?}, peer_is_system={:?}, peer_is_elevated={:?}",
+            postfix, peer_pid, peer_session_id, expected_session_id, peer_is_system, peer_is_elevated
+        )
+        },
+    );
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn log_other_program(
+    postfix: &str,
+    peer_pid: Option<u32>,
+    source: RefusalSource,
+    err: &anyhow::Error,
+) {
+    log_refusal(Refused::Program, postfix, source, || {
+        format!(
+            "Rejected unauthorized connection on ipc channel due to executable mismatch: postfix={postfix}, peer_pid={peer_pid:?}, err={err}"
+        )
     });
 }
 
@@ -766,12 +853,7 @@ pub(crate) fn authorize_service_scoped_ipc_connection(stream: &Connection, postf
         return false;
     }
     if let Err(err) = ensure_peer_executable_matches_current_by_pid_opt(peer_pid, postfix) {
-        log::warn!(
-            "Rejected unauthorized connection on protected service-scoped IPC channel due to executable mismatch: postfix={}, peer_pid={:?}, err={}",
-            postfix,
-            peer_pid,
-            err
-        );
+        log_other_program(postfix, peer_pid, (peer_uid, active_uid), &err);
         return false;
     }
     true
@@ -835,12 +917,8 @@ pub(crate) fn authorize_windows_main_ipc_connection(stream: &Connection, postfix
         return false;
     }
     if let Err(err) = ensure_peer_executable_matches_current_by_pid_opt(peer_pid, postfix) {
-        log::warn!(
-            "Rejected unauthorized connection on ipc channel due to executable mismatch: postfix={}, peer_pid={:?}, err={}",
-            postfix,
-            peer_pid,
-            err
-        );
+        let source = (peer_session_id, server_session_id);
+        log_other_program(postfix, peer_pid, source, &err);
         return false;
     }
     true
@@ -891,6 +969,27 @@ pub(crate) fn authorize_same_app(stream: &Connection, postfix: &str) -> Result<u
     pid.ok_or(false)
 }
 
+/// For changing the power switch and signing power requests (doc 72 §7): this program, run by
+/// this user, or by root, which is how `--option` is used on macOS. On Linux a user's process
+/// cannot read which program a process of root is, so root is refused here, and `--option`
+/// writes the switch itself (`qrd_power::switch`).
+///
+/// 用于修改电源开关和给电源请求签名：只接受本用户运行的本程序，或者 root 运行的（macOS 上的 `--option`
+/// 就是这样）。Linux 上普通用户的进程读不到 root 的进程是哪个程序，所以这里会拒绝 root，`--option` 改为
+/// 自己写入开关（见 `qrd_power::switch`）。
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn authorize_power_switch(stream: &Connection) -> bool {
+    #[cfg(not(windows))]
+    if stream.peer_uid() == Some(0) {
+        let r = ensure_peer_executable_matches_current_by_pid_opt(stream.peer_pid(), "");
+        if let Err(e) = &r {
+            log::warn!("ipc: a power message refused: {e}");
+        }
+        return r.is_ok();
+    }
+    authorize_same_app(stream, "").is_ok()
+}
+
 /// The other way round: that `--mcp` talks to this user's QRDesk, not to a program of another
 /// user that took the name first.
 ///
@@ -898,6 +997,78 @@ pub(crate) fn authorize_same_app(stream: &Connection, postfix: &str) -> Result<u
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(crate) fn authorize_mcp_server(
     conn: &super::ConnectionTmpl<super::ConnClient>,
+) -> ResultType<()> {
+    authorize_server_of_this_user(conn, crate::qrd_mcp::IPC_POSTFIX)
+}
+
+/// Whether the connection manager at the other end belongs to the user this process works for (doc 71
+/// §6.6). On Windows its pipe has one name for the whole computer: after a switch of users the manager of
+/// the one before may still answer, and another user may have made the pipe first. Elsewhere the socket
+/// lies in a folder of the user.
+///
+/// 另一端的连接管理进程是否属于本进程服务的用户（文档 71 §6.6）。Windows 上它的管道全机同名：切换用户后，
+/// 应答的可能还是前一个用户的进程，别的用户也可能抢先建立管道。其他系统的套接字在用户自己的目录里。
+#[cfg(windows)]
+pub(crate) fn authorize_connection_manager(
+    conn: &super::ConnectionTmpl<super::ConnClient>,
+) -> ResultType<()> {
+    authorize_server_of_this_user(conn, "_cm")
+}
+
+#[cfg(windows)]
+fn pipe_server_pid(conn: &super::ConnectionTmpl<super::ConnClient>) -> ResultType<u32> {
+    let mut pid = 0u32;
+    let pipe = HANDLE(conn.inner.get_ref().as_raw_handle());
+    // SAFETY: `pipe` is the open handle owned by `conn`, which outlives the call; `pid` is
+    // a valid u32 to write to.
+    unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) }?;
+    Ok(pid)
+}
+
+/// The login session of the server at the other end, which the pipe itself knows. By its pid it takes the
+/// right to query that process, which a program of normal privileges may lack for one of SYSTEM; that way
+/// is left for when the first fails.
+///
+/// 另一端后台所在的登录会话，管道自己就知道。按进程号去查，需要对该进程的查询权限，普通权限的程序对 SYSTEM 的进程可能没有；
+/// 只在第一种办法失败时才用。
+#[cfg(windows)]
+fn pipe_server_session(conn: &super::ConnectionTmpl<super::ConnClient>) -> Option<u32> {
+    let mut session = 0u32;
+    let pipe = HANDLE(conn.inner.get_ref().as_raw_handle());
+    // SAFETY: `pipe` is the handle owned by `conn`, which outlives the call: it stays open even if the
+    // server has closed its end. `session` is a valid u32 to write to.
+    // SAFETY：`pipe` 归 `conn` 所有，`conn` 在调用期间一直存在：即使后台已关闭它那一端，句柄仍然有效。
+    // `session` 是可写的 u32。
+    match unsafe { GetNamedPipeServerSessionId(pipe, &mut session) } {
+        Ok(()) => Some(session),
+        Err(_) => pipe_server_pid(conn)
+            .ok()
+            .and_then(crate::platform::windows::get_session_id_of_process),
+    }
+}
+
+/// Whether the server at the other end runs in another login session than this process (doc 89a A6). None:
+/// not known, and off Windows, where every user has a channel of his own. Only for what the user is told.
+///
+/// 另一端的后台是否在别的登录会话里（文档 89a A6）。None 表示不知道；Windows 以外也是 None，那里每个用户各有通道。
+/// 只用来决定向用户显示什么。
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub(crate) fn qrd_server_in_other_session(
+    _conn: &super::ConnectionTmpl<super::ConnClient>,
+) -> Option<bool> {
+    #[cfg(windows)]
+    return crate::qrd_ipc_wait::is_other_session(
+        pipe_server_session(_conn),
+        crate::platform::windows::get_current_process_session_id(),
+    );
+    #[cfg(not(windows))]
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn authorize_server_of_this_user(
+    conn: &super::ConnectionTmpl<super::ConnClient>,
+    postfix: &str,
 ) -> ResultType<()> {
     #[cfg(not(windows))]
     let pid = {
@@ -910,11 +1081,7 @@ pub(crate) fn authorize_mcp_server(
     };
     #[cfg(windows)]
     let pid = {
-        let mut pid = 0u32;
-        let pipe = HANDLE(conn.inner.get_ref().as_raw_handle());
-        // SAFETY: `pipe` is the open handle owned by `conn`, which outlives the call; `pid` is
-        // a valid u32 to write to.
-        unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) }?;
+        let pid = pipe_server_pid(conn)?;
         let session = crate::platform::windows::get_session_id_of_process(pid);
         if session.is_none()
             || session != crate::platform::windows::get_current_process_session_id()
@@ -923,7 +1090,7 @@ pub(crate) fn authorize_mcp_server(
         }
         Some(pid)
     };
-    ensure_peer_executable_matches_current_by_pid_opt(pid, crate::qrd_mcp::IPC_POSTFIX)
+    ensure_peer_executable_matches_current_by_pid_opt(pid, postfix)
 }
 
 /// `true` does not finish the authorization: when the peer's identity cannot be read it only
@@ -1153,8 +1320,167 @@ impl ConnectionTmpl<parity_tokio_ipc::Connection> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(target_os = "windows", target_os = "linux", target_os = "macos")
+))]
 mod tests {
+    use super::{RefusalLog, RefusalLogs, RefusalSource, Refused};
+    #[cfg(windows)]
+    use hbb_common::tokio;
+    use std::time::{Duration, Instant};
+
+    const ELSEWHERE: RefusalSource = (Some(1), Some(2));
+
+    /// At which of these seconds there is a line, and how many each says were left out.
+    fn lines(
+        log: &mut RefusalLog,
+        start: Instant,
+        at: impl IntoIterator<Item = (u64, RefusalSource)>,
+    ) -> Vec<(u64, u64)> {
+        let one = |(s, source)| {
+            let n = log.on_reject(start + Duration::from_secs(s), source);
+            n.map(|n| (s, n))
+        };
+        at.into_iter().filter_map(one).collect()
+    }
+
+    /// Doc 89a T11. The main window and the tray are refused every second.
+    #[test]
+    fn qrd_refusals_from_the_same_source_have_few_lines() {
+        let start = Instant::now();
+        let twice = |s| [(s, ELSEWHERE), (s, ELSEWHERE)];
+        let got = lines(
+            &mut RefusalLog::default(),
+            start,
+            (0..3 * 3600).flat_map(twice),
+        );
+        assert_eq!(
+            got,
+            [
+                (0, 0),
+                (5, 9),
+                (65, 119),
+                (665, 1199),
+                (4265, 7199),
+                (7865, 7199)
+            ]
+        );
+        // One that tries rarely is no new affair every time.
+        let rarely = (0..=80).map(|n| (45 * n, ELSEWHERE));
+        let got = lines(&mut RefusalLog::default(), start, rarely);
+        assert!(got.len() <= 5, "{got:?}");
+    }
+
+    #[test]
+    fn qrd_refusals_after_a_quiet_minute_are_new() {
+        let start = Instant::now();
+        let mut log = RefusalLog::default();
+        lines(&mut log, start, (0..700).map(|s| (s, ELSEWHERE)));
+        let got = lines(&mut log, start, (800..870).map(|s| (s, ELSEWHERE)));
+        let at: Vec<_> = got.iter().map(|l| l.0).collect();
+        assert_eq!(at, [800, 805, 865]);
+    }
+
+    #[test]
+    fn qrd_refusals_from_another_source_start_anew() {
+        let start = Instant::now();
+        let mut log = RefusalLog::default();
+        let source = |s| {
+            if s < 100 {
+                ELSEWHERE
+            } else {
+                (Some(3), Some(2))
+            }
+        };
+        let got = lines(&mut log, start, (0..110).map(|s| (s, source(s))));
+        let at: Vec<_> = got.iter().map(|l| l.0).collect();
+        assert_eq!(at, [0, 5, 65, 100, 105]);
+        // Every time another one: still not more than one line in 5 s.
+        let many = (0..60).map(|s| (s, (Some(s as u32), None)));
+        let got = lines(&mut RefusalLog::default(), start, many);
+        assert_eq!(got.len(), 12);
+        assert!(got.windows(2).all(|l| l[1].0 - l[0].0 == 5), "{got:?}");
+    }
+
+    /// An old window is refused every second. Others that are refused meanwhile, from the same place, have
+    /// their line at once: on another channel, or for another reason.
+    #[test]
+    fn qrd_refusals_on_one_channel_do_not_hide_others() {
+        let start = Instant::now();
+        let mut logs = RefusalLogs(vec![]);
+        let mut got = vec![];
+        for s in 0..1000 {
+            let now = start + Duration::from_secs(s);
+            let mut refuse = |kind, postfix| {
+                if let Some(n) = logs.on_reject(now, kind, postfix, ELSEWHERE) {
+                    got.push((s, postfix, n));
+                }
+            };
+            refuse(Refused::Program, "");
+            match s {
+                700 => refuse(Refused::Program, "_mcp"),
+                750 => refuse(Refused::User, ""),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                (0, "", 0),
+                (5, "", 4),
+                (65, "", 59),
+                (665, "", 599),
+                (700, "_mcp", 0),
+                (750, "", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn qrd_refusals_are_kept_for_few_channels() {
+        let start = Instant::now();
+        let mut logs = RefusalLogs(vec![]);
+        for s in 0..200 {
+            let now = start + Duration::from_secs(s);
+            assert_eq!(
+                logs.on_reject(now, Refused::User, "", ELSEWHERE).is_some(),
+                matches!(s, 0 | 5 | 65),
+                "the one in use is not dropped: {s}"
+            );
+            logs.on_reject(now, Refused::User, &format!("_{s}"), ELSEWHERE);
+            assert!(logs.0.len() <= super::REFUSAL_LOGS);
+        }
+    }
+
+    /// By hand, with the installed program running, in a normal (not elevated) window at the desktop: the
+    /// service is SYSTEM in session 0. Nothing is sent to it, nothing is changed.
+    ///
+    /// 手工运行：装好的程序正在运行，在桌面上普通权限（不提权）的窗口里。服务是会话 0 的 SYSTEM。不向它发送任何内容，
+    /// 不改任何设置。
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore]
+    async fn qrd_manual_session_of_a_system_program_is_known() {
+        use crate::platform::windows::{get_current_process_session_id, is_elevated};
+        assert!(!is_elevated(None).unwrap(), "run it without elevation");
+        let own = get_current_process_session_id();
+        assert_ne!(own, Some(0), "run it at the desktop, not over SSH");
+        // Under test the names of our own channels are others.
+        let pipe = r"\\.\pipe\QRDesk\query_service";
+        let conn = super::super::connect_with_path(1000, pipe).await.unwrap();
+        let by_pid = super::pipe_server_pid(&conn)
+            .ok()
+            .and_then(crate::platform::windows::get_session_id_of_process);
+        println!("own {own:?}, by pid {by_pid:?}");
+        // At once, and after the service has closed its end.
+        for _ in 0..2 {
+            assert_eq!(super::pipe_server_session(&conn), Some(0));
+            assert_eq!(super::qrd_server_in_other_session(&conn), Some(true));
+            hbb_common::sleep(1.).await;
+        }
+    }
+
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn qrd_only_root_is_the_service() {

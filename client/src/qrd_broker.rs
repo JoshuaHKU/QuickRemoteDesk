@@ -42,11 +42,13 @@ use hbb_common::{
     rendezvous_proto::*,
     tokio::{
         self,
-        sync::{mpsc, oneshot},
+        sync::{mpsc, oneshot, watch},
         time::{timeout, Duration, Instant},
     },
     ResultType, Stream,
 };
+#[cfg(target_os = "macos")]
+use hbb_common::{stream::Sign, tokio::time::timeout_at};
 use serde_derive::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -56,12 +58,22 @@ use std::{
         Mutex,
     },
 };
+#[cfg(target_os = "macos")]
+use std::{
+    future::poll_fn,
+    io::ErrorKind,
+    task::{Context, Poll},
+};
 
 /// The broker's local socket, in the root-owned service IPC directory.
 pub const IPC_POSTFIX: &str = "_broker";
 /// Local protocol version (agents and broker come from the same build, but
-/// an update replaces them at different moments).
-const PROTO: u32 = 1;
+/// an update replaces them at different moments). 2: `MetaWire::qrd_web`. An agent of version 1
+/// does not know it and would serve a browser like any other controller, without its limits.
+///
+/// 本机协议版本。agent 与代理来自同一个 build，但升级时先后替换。2：新增 `MetaWire::qrd_web`；版本
+/// 1 的 agent 不认识它，会把浏览器当成普通控制端，各项限制都不生效。
+const PROTO: u32 = 2;
 /// How long a new session waits for an agent to serve it.
 const WAIT_AGENT: Duration = Duration::from_secs(15);
 /// How long the broker waits for the agent's data link after `Attach`.
@@ -72,6 +84,8 @@ const WAIT_CLOSED: Duration = Duration::from_millis(400);
 
 /// Field keys of `Message.union` as the first byte of an encoded message
 /// (field number << 3 | wire type 2).
+#[cfg(target_os = "macos")]
+const KEY_TEST_DELAY: u8 = (5 << 3) | 2;
 const KEY_LOGIN_REQUEST: u8 = (7 << 3) | 2;
 const KEY_LOGIN_RESPONSE: u8 = (8 << 3) | 2;
 
@@ -103,7 +117,15 @@ pub enum BrokerMsg {
     LinkOk,
     /// Agent → broker: the session ended on purpose (the controller left or
     /// was refused); the network side can go too.
-    Closed { token: String },
+    Closed {
+        token: String,
+        /// Why, if the controller is to be told: it may not have got that from the agent. Before b84
+        /// nobody sends it, and a broker of that time passes over it.
+        ///
+        /// 需要告诉控制端的原因：控制端可能还没从 agent 那里收到。b84 以前没有这一项，那时的代理会忽略它。
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// Broker → agent: the ID server latency (0 = not online), for the
     /// agent's main window, which asks its `--server` (`Data::OnlineStatus`).
     Online { latency: i64 },
@@ -155,6 +177,8 @@ pub struct MetaWire {
     /// controller logged in there; let the replayed login in.
     #[serde(default)]
     pub qrd_broker_resume: bool,
+    #[serde(default)]
+    pub qrd_web: Option<crate::qrd_web_host::WebOrigin>,
 }
 
 impl MetaWire {
@@ -175,6 +199,7 @@ impl MetaWire {
             qrd_routed_peer: m.qrd_routed_peer.map(|a| a.to_string()),
             qrd_lan_bind: m.qrd_lan_bind.map(|b| b.to_vec()),
             qrd_broker_resume: m.qrd_broker_resume,
+            qrd_web: m.qrd_web.clone(),
         }
     }
 
@@ -193,6 +218,7 @@ impl MetaWire {
                 .qrd_lan_bind
                 .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()),
             qrd_broker_resume: self.qrd_broker_resume,
+            qrd_web: self.qrd_web,
         }
     }
 }
@@ -216,6 +242,37 @@ pub fn is_broker() -> bool {
     IS_BROKER.load(Ordering::Relaxed)
 }
 
+#[cfg(target_os = "macos")]
+static IS_AGENT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the broker holds the connections of this process, a `--server`. When it exits, the broker
+/// moves its sessions to the next one, but only if they have not ended.
+///
+/// 本进程（`--server`）的连接是否由代理持有。进程退出后，代理会把会话转给下一个，前提是会话没有结束。
+#[cfg(target_os = "macos")]
+pub fn is_agent() -> bool {
+    IS_AGENT.load(Ordering::Relaxed)
+}
+
+/// Makes this process an agent until it is dropped.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) struct AsAgent;
+
+#[cfg(all(test, target_os = "macos"))]
+impl AsAgent {
+    pub(crate) fn new() -> Self {
+        IS_AGENT.store(true, Ordering::Relaxed);
+        Self
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl Drop for AsAgent {
+    fn drop(&mut self) {
+        IS_AGENT.store(false, Ordering::Relaxed);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Broker side (root service)
 // ---------------------------------------------------------------------------
@@ -234,7 +291,7 @@ lazy_static::lazy_static! {
     static ref AGENTS: Mutex<Vec<Agent>> = Default::default();
     static ref LINKS: Mutex<HashMap<String, oneshot::Sender<ipc::Connection>>> = Default::default();
     /// token → (agent id, sender of the agent's `Closed`).
-    static ref SESSIONS: Mutex<HashMap<String, (u64, Option<oneshot::Sender<()>>)>> = Default::default();
+    static ref SESSIONS: Mutex<HashMap<String, (u64, Option<oneshot::Sender<Option<String>>>)>> = Default::default();
 }
 static NEXT_AGENT: AtomicU64 = AtomicU64::new(1);
 
@@ -261,10 +318,83 @@ pub fn start() {
             rt.block_on(async {
                 tokio::spawn(listen());
                 tokio::spawn(push_online());
+                tokio::spawn(end_on_sigterm());
                 crate::RendezvousMediator::start_all().await;
             });
         })
         .ok();
+}
+
+#[cfg(target_os = "macos")]
+lazy_static::lazy_static! {
+    /// Every session listens to this, until it has done what is left to do.
+    static ref LEAVES: watch::Sender<Leaves> = watch::channel(Leaves::No).0;
+}
+
+/// Why this process ends. Either way a tunnel in use is broken off at both ends, so that neither the
+/// program nor the service takes what it has for everything.
+///
+/// 本进程为什么要结束。无论哪一种，正在使用的隧道都在两侧中断，让两边的程序都不会把已收到的部分当成全部。
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Leaves {
+    No,
+    /// "Stop service". Other sessions say so to their controllers, which do not come back.
+    Stopped,
+    /// An update, a shutdown. Other sessions just end, and their controllers come back.
+    Replaced,
+}
+
+/// How long a tunnel has to be broken off when this process is replaced. What it takes is written at
+/// once; it is only that the update waits for this process.
+#[cfg(target_os = "macos")]
+const REPLACED_WAIT: Duration = Duration::from_millis(500);
+
+/// Tells the sessions, and waits until each has done what is left to do, also one that moves and has no
+/// agent; for a limited time.
+///
+/// 通知所有会话，并等它们各自收尾（正在转移、没有 agent 的也算在内），有时限。
+#[cfg(target_os = "macos")]
+pub(crate) async fn leave(leaves: &watch::Sender<Leaves>, why: Leaves) {
+    let limit = match why {
+        Leaves::Stopped => crate::qrd_stop_service::WAIT,
+        _ => REPLACED_WAIT,
+    };
+    leaves.send_replace(why);
+    let start = Instant::now();
+    while start.elapsed() < limit && leaves.receiver_count() > 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// launchd ends this process. "Stop service" removes the agent's file first (`uninstall.scpt`),
+/// after the person authorised it; then the controllers are told, as with "stop sharing", and do
+/// not come back. Otherwise (update, shutdown) nobody is told; only the tunnels are broken off.
+///
+/// launchd 要结束本进程。“停止服务”在用户授权后先删除 agent 的文件（`uninstall.scpt`），这时像“停止
+/// 共享”一样告诉控制端，控制端不会重连。其他情况（升级、关机）不通知，只中断隧道。
+#[cfg(target_os = "macos")]
+async fn end_on_sigterm() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = match signal(SignalKind::terminate()) {
+        Ok(term) => term,
+        Err(e) => {
+            log::error!("session broker: cannot handle SIGTERM: {e}");
+            return;
+        }
+    };
+    term.recv().await;
+    let agent = format!(
+        "/Library/LaunchAgents/{}_server.plist",
+        crate::get_full_name()
+    );
+    let why = match std::path::Path::new(&agent).exists() {
+        true => Leaves::Replaced,
+        false => Leaves::Stopped,
+    };
+    log::info!("session broker: this process ends: {why:?}");
+    leave(&LEAVES, why).await;
+    std::process::exit(0);
 }
 
 /// Accepts agents. Each peer's executable and uid are checked before anything is read from it.
@@ -307,6 +437,28 @@ async fn push_online() {
     }
 }
 
+lazy_static::lazy_static! {
+    /// By user: how often it was tried, `RESTARTS` once it worked.
+    static ref RESTARTED: Mutex<HashMap<u32, u32>> = Default::default();
+}
+
+const RESTARTS: u32 = 3;
+
+/// Whether to restart the agent of `uid`, which speaks `proto`: only an older one, of a desktop,
+/// and once, or `RESTARTS` times if that fails. If the program on disk is the old one too, restarting it again changes nothing. (An
+/// older broker is restarted by the update itself; until then a newer agent asks every 5 s.)
+///
+/// 是否重启 `uid` 的 agent（它的协议版本是 `proto`）：只限较旧的、桌面的，而且只重启一次（没成
+/// 功的话最多试 `RESTARTS` 次）；磁盘上的程序若也是旧的，再重启也没有用。（较旧的代理由升级程序重启，在那之前新的 agent 每 5 秒问一次。）
+fn outdated(restarted: &mut HashMap<u32, u32>, uid: u32, proto: u32) -> bool {
+    if proto >= PROTO || uid == 0 {
+        return false;
+    }
+    let tries = restarted.entry(uid).or_default();
+    *tries += 1;
+    *tries <= RESTARTS
+}
+
 /// One local connection: an agent's control connection or a data link.
 #[cfg(target_os = "macos")]
 async fn serve_local(mut conn: ipc::Connection, peer_uid: u32) {
@@ -333,6 +485,15 @@ async fn serve_local(mut conn: ipc::Connection, peer_uid: u32) {
                 log::warn!(
                     "session broker: check-in refused (uid {uid} on a socket of uid {peer_uid}, proto {proto})"
                 );
+                #[cfg(target_os = "macos")]
+                if uid == peer_uid && outdated(&mut RESTARTED.lock().unwrap(), uid, proto) {
+                    // An update has replaced its program; it must not go on asking for ever.
+                    std::thread::spawn(move || {
+                        if crate::platform::macos::qrd_restart_desktop_agent(uid) {
+                            RESTARTED.lock().unwrap().insert(uid, RESTARTS);
+                        }
+                    });
+                }
                 return;
             }
             let login_window = session == "LoginWindow";
@@ -396,12 +557,8 @@ async fn run_agent(mut conn: ipc::Connection, uid: u32, login_window: bool, pid:
             },
             r = conn.next() => match r {
                 Ok(Some(Data::QrdBroker(m))) => {
-                    if let BrokerMsg::Closed { token } = *m {
-                        if let Some((_, tx)) = SESSIONS.lock().unwrap().get_mut(&token) {
-                            if let Some(tx) = tx.take() {
-                                tx.send(()).ok();
-                            }
-                        }
+                    if let BrokerMsg::Closed { token, reason } = *m {
+                        agent_closed(&token, reason);
                     }
                 }
                 Ok(Some(_)) => {}
@@ -411,6 +568,16 @@ async fn run_agent(mut conn: ipc::Connection, uid: u32, login_window: bool, pid:
     }
     AGENTS.lock().unwrap().retain(|a| a.id != id);
     log::info!("session broker: agent #{id} gone");
+}
+
+/// An agent says that it ended a session on purpose. `reason`: see [`BrokerMsg::Closed`].
+#[cfg(target_os = "macos")]
+pub(crate) fn agent_closed(token: &str, reason: Option<String>) {
+    if let Some((_, tx)) = SESSIONS.lock().unwrap().get_mut(token) {
+        if let Some(tx) = tx.take() {
+            tx.send(reason).ok();
+        }
+    }
 }
 
 /// The agent that should serve sessions now: the console user's desktop, or
@@ -444,26 +611,150 @@ fn new_token() -> String {
 /// 接手一个已完成握手的会话：交给一个 agent，并在网络与 agent 之间转发，直到会话结束。agent 所
 /// 在的图形会话结束（登录、注销、切换用户）时，若控制端能跟随，会话会转到新的控制台会话的
 /// agent，而不是断开。
+///
+/// "Stop service" ends it at any point, also while it waits for the next agent.
+///
+/// “停止服务”随时可以结束它，等待下一个 agent 时也一样。
+///
+/// A tunnel in use is never moved: the program at the controller talks to a service that the old agent
+/// had connected to, and the stream has no room for a message about it. If its agent goes away, or the
+/// service stops, it is broken off, so that the program sees an error.
+///
+/// 正在使用的隧道绝不转移：控制端的程序对应的是旧 agent 连上的那个服务，流里也没有地方放通知消息。它的 agent
+/// 消失或服务停止时，直接中断它，让程序看到出错。
 #[cfg(target_os = "macos")]
-pub async fn adopt(addr: SocketAddr, mut net: Stream, meta: crate::server::ConnectionMeta) {
-    let enc_version = net.enc_version();
+pub async fn adopt(addr: SocketAddr, net: Stream, meta: crate::server::ConnectionMeta) {
+    adopt_until(LEAVES.subscribe(), addr, net, meta).await
+}
+
+#[cfg(target_os = "macos")]
+async fn adopt_until(
+    mut leaves: watch::Receiver<Leaves>,
+    addr: SocketAddr,
+    mut net: Stream,
+    meta: crate::server::ConnectionMeta,
+) {
     let mut st = SessionState {
         meta: MetaWire::from_meta(&meta),
         ..Default::default()
     };
+    let mut link = None;
+    let why = async { leaves.wait_for(|l| *l != Leaves::No).await.map(|l| *l) };
+    let rest = tokio::select! {
+        rest = carry(addr, &mut net, &mut st, &mut link) => {
+            link = None;
+            rest
+        }
+        Ok(why) = why => {
+            log::info!("session broker: session from {addr} ends, as this process does: {why:?}");
+            // The agent may be ahead: it has let the login in, and the answer has not come here yet. So
+            // for the agent it counts what was asked for.
+            // agent 可能走在前面：它已接受登录，回应还没到这里。所以对 agent 这一侧，看的是请求了什么。
+            if !st.forwards {
+                link = None;
+            }
+            match why {
+                _ if st.raw => Rest::Tunnel { whole: false },
+                Leaves::Stopped => Rest::Say(crate::common::QRD_CLOSE_STOPPED_LOCALLY.to_owned()),
+                _ => Rest::Nothing,
+            }
+        }
+    };
+    // Only left if this process ends. At the same time as the network side and before this returns: the
+    // process waits for that and for nothing else.
+    // 只有本进程要结束时才还在。与网络一侧同时做，而且做完才返回：进程只等到这里返回为止。
+    let agent = async {
+        if let Some(mut link) = link {
+            break_link(&mut link);
+            crate::qrd_tunnel_pump::LastPart::Close.finish(link).await;
+        }
+    };
+    tokio::join!(end_net(net, rest, st.logged_in), agent);
+}
+
+/// Does what is left to do on the network side, and closes it.
+#[cfg(target_os = "macos")]
+async fn end_net(net: Stream, rest: Rest, logged_in: bool) {
+    match rest {
+        Rest::Nothing => {}
+        Rest::Say(why) => {
+            // As `LastWords` does.
+            let limit = match logged_in {
+                true => crate::qrd_stop_service::WAIT,
+                false => Duration::from_secs(1),
+            };
+            say_why(net, why, limit).await
+        }
+        Rest::Tunnel { whole } => end_tunnel(net, whole).await,
+    }
+}
+
+/// As `Stream::break_off` for the link to an agent. That has frames also for a tunnel that is not
+/// encrypted. `LastPart::Close` has to follow.
+///
+/// 对到 agent 的本机链路做 `Stream::break_off` 的事；不加密的隧道在本机链路上也分帧。之后必须做 `LastPart::Close`。
+#[cfg(target_os = "macos")]
+fn break_link(link: &mut Stream) {
+    if let Stream::Local(s, _) = link {
+        hbb_common::bytes_codec::cut_mid_frame(s.write_buffer_mut());
+    }
+}
+
+/// What is left to do for a session that has ended.
+#[cfg(target_os = "macos")]
+enum Rest {
+    Nothing,
+    /// The controller may not have been told yet why.
+    Say(String),
+    /// A tunnel in use, see [`end_tunnel`].
+    Tunnel {
+        whole: bool,
+    },
+}
+
+/// Ends a tunnel in use, whose stream carries the forwarded bytes only: no message may go into it.
+/// Unless it is `whole`, the controller must not take the end for the end of the data: it finds a frame
+/// that breaks off, or over WebSocket, which only has whole ones, one that cannot be opened. Neither
+/// reaches the program. A stream without encryption version 2 has no way to say it.
+///
+/// 结束正在使用的隧道。它的流里只有转发的数据，绝不能写入任何消息。不是 `whole` 时，不能让控制端当成数据的结尾：
+/// 它会读到一个中断的帧；WebSocket 只有整帧，就读到一个解不开的帧。两者都不会交给程序。没有第 2 版加密的流无法
+/// 表示。
+#[cfg(target_os = "macos")]
+async fn end_tunnel(mut net: Stream, whole: bool) {
+    if !whole && !net.break_off() && net.enc_version() >= 2 {
+        // Not one byte: that would be a sign of life, see `Sign::Byte`.
+        allow_err!(net.queue_bytes(vec![0; 2].into()));
+    }
+    crate::qrd_tunnel_pump::LastPart::Close.finish(net).await;
+}
+
+/// [`adopt`] as long as this process runs. `link`: the one to the agent, for as long as there is one.
+///
+/// 在本进程存活期内维持 [`adopt`] 的会话转移循环；`link` 是当前到桌面 agent 的本机连接（无 agent 期间为 `None`）。
+/// 返回 `Rest` 后本函数只结束会话循环：调用者必须把 `Rest` 交给 `end_net` 与 agent 侧一起执行完，不能只退出
+/// 循环而让网络对端悬着，或把未传完的隧道当成正常结束。
+#[cfg(target_os = "macos")]
+async fn carry(
+    addr: SocketAddr,
+    net: &mut Stream,
+    st: &mut SessionState,
+    link: &mut Option<Stream>,
+) -> Rest {
+    let enc_version = net.enc_version();
     let mut old_agent: Option<u64> = None;
     loop {
         let moving = old_agent.is_some();
         let agent = if moving {
-            wait_new_agent(&mut net, &mut st, old_agent).await
+            wait_new_agent(net, st, old_agent).await
         } else {
             wait_first_agent(addr).await
         };
         let Some((agent_id, agent_tx)) = agent else {
             if moving {
-                end_switch(&mut net, &st, "no desktop came up").await;
+                end_switch(net, st, "no desktop came up").await;
             }
-            return;
+            return Rest::Nothing;
         };
         let token = new_token();
         let mut wire = st.meta.clone();
@@ -473,57 +764,96 @@ pub async fn adopt(addr: SocketAddr, mut net: Stream, meta: crate::server::Conne
         // 唯一免再次登录的地方：由代理为它已看到登录成功的会话设置，绝不取自控制端发来的任何内
         // 容。
         wire.qrd_broker_resume = moving;
-        let Some((local, closed_rx)) =
+        let Some((local, mut closed_rx)) =
             attach(addr, &token, agent_id, &agent_tx, wire, enc_version).await
         else {
             if moving {
-                end_switch(&mut net, &st, "the desktop did not take the session").await;
+                end_switch(net, st, "the desktop did not take the session").await;
             }
-            return;
+            return Rest::Nothing;
         };
-        let mut local = local;
+        let local = link.insert(local);
         if moving {
-            if let Err(e) = resume_on(&mut local, &st).await {
+            if let Err(e) = resume_on(local, st).await {
                 SESSIONS.lock().unwrap().remove(&token);
-                end_switch(&mut net, &st, &e.to_string()).await;
-                return;
+                end_switch(net, st, &e.to_string()).await;
+                return Rest::Nothing;
             }
             st.resuming = true;
             log::info!("session broker: session from {addr} moved to agent #{agent_id}");
         } else {
             log::info!("session broker: session from {addr} served by agent #{agent_id}");
         }
-        let end = relay(&mut net, &mut local, &mut st).await;
-        drop(local);
+        let (end, closed) = pass_until_closed(net, local, st, &mut closed_rx).await;
+        // The agent broke a tunnel off: `Stream::break_off`.
+        let broken_off = local.is_mid_frame();
+        if let End::Tunnel { whole } = end {
+            SESSIONS.lock().unwrap().remove(&token);
+            log::info!(
+                "session broker: tunnel from {addr} closed by the network side{}",
+                if whole { "" } else { "; it broke off" }
+            );
+            if let Some(mut local) = link.take() {
+                if !whole {
+                    break_link(&mut local);
+                }
+                // On its own: the controller waits for the end of its connection.
+                // 单独进行：控制端在等它的连接结束。
+                tokio::spawn(crate::qrd_tunnel_pump::LastPart::Close.finish(local));
+            }
+            // The controller may be there and only take nothing.
+            return match whole {
+                true => Rest::Nothing,
+                false => Rest::Tunnel { whole },
+            };
+        }
+        *link = None;
         match end {
+            // Dealt with above.
+            End::Raw | End::Tunnel { .. } => return Rest::Nothing,
             End::Network => {
                 SESSIONS.lock().unwrap().remove(&token);
                 log::info!("session broker: session from {addr} closed by the network side");
-                return;
+                return Rest::Nothing;
             }
             End::Agent => {
                 // On purpose (the agent closed the session), or the agent went
                 // away (its GUI session ended)?
-                let on_purpose = timeout(WAIT_CLOSED, closed_rx)
-                    .await
-                    .map_or(false, |r| r.is_ok());
+                let closed = match closed {
+                    Some(closed) => closed,
+                    None => timeout(WAIT_CLOSED, closed_rx)
+                        .await
+                        .ok()
+                        .and_then(Result::ok),
+                };
                 SESSIONS.lock().unwrap().remove(&token);
-                if on_purpose {
-                    net.flush(1000).await;
+                if st.raw {
+                    let whole = matches!(closed, Some(None)) && !broken_off;
+                    log::info!(
+                        "session broker: the agent ended the tunnel from {addr}{}",
+                        if whole { "" } else { "; it is broken off" }
+                    );
+                    return Rest::Tunnel { whole };
+                }
+                if let Some(reason) = closed {
                     log::info!("session broker: session from {addr} closed by the agent");
-                    return;
+                    if let Some(why) = reason {
+                        return Rest::Say(why);
+                    }
+                    net.flush(1000).await;
+                    return Rest::Nothing;
                 }
                 if !st.logged_in || !st.can_follow() {
                     log::info!(
                         "session broker: the agent of the session from {addr} went away; ending it"
                     );
-                    end_with_ticket(&mut net, &st).await;
-                    return;
+                    end_with_ticket(net, st).await;
+                    return Rest::Nothing;
                 }
                 log::info!(
                     "session broker: the agent of the session from {addr} went away; moving the session"
                 );
-                send_switch(&mut net, PHASE_LEAVING).await;
+                send_switch(net, PHASE_LEAVING).await;
                 old_agent = Some(agent_id);
             }
         }
@@ -553,6 +883,13 @@ struct SessionState {
     my_id: String,
     /// The first agent accepted the login (path migration is on).
     logged_in: bool,
+    /// The login asks for a tunnel.
+    forwards: bool,
+    /// It was accepted, so the stream carries the forwarded bytes only: nothing in them is a message,
+    /// whatever it looks like, and none may be added.
+    ///
+    /// 登录已被接受，此后流里只有转发的数据：无论看上去像什么，都不是消息，也不能往里加消息。
+    raw: bool,
     /// The next `LoginResponse` is a moved session's: send it as
     /// `qrd_session_resumed`, then replay the settings.
     resuming: bool,
@@ -561,8 +898,12 @@ struct SessionState {
 }
 
 impl SessionState {
+    /// Never a browser session (doc 63 §3.6): it would be let in elsewhere without its ticket
+    /// being looked at again. It ends, and the page asks the server for a new ticket.
+    ///
+    /// 浏览器会话绝不转移：否则另一处不再核对票据就放行。它就此结束，由网页向服务器要新票据。
     fn can_follow(&self) -> bool {
-        self.caps & 1 != 0 && self.login_request.is_some()
+        self.meta.qrd_web.is_none() && self.caps & 1 != 0 && self.login_request.is_some()
     }
 
     /// The ID a hand-over ticket may name: only once the agent accepted the
@@ -570,8 +911,11 @@ impl SessionState {
     ///
     /// 交接票据可以写明的 ID：只有 agent 接受登录之后才有。否则从未通过验证的控制端也能拿到免密
     /// 票据。
+    /// Nor a browser: with it, the page could come back as a native controller, without limits.
+    ///
+    /// 浏览器会话也没有：拿到它就能换成一条不受限制的原生连接。
     fn ticket_id(&self) -> Option<&str> {
-        self.logged_in.then_some(self.my_id.as_str())
+        (self.logged_in && self.meta.qrd_web.is_none()).then_some(self.my_id.as_str())
     }
 
     /// Notes what the controller sends that a next agent needs.
@@ -592,6 +936,8 @@ impl SessionState {
                     if let Some(message::Union::LoginRequest(lr)) = m.union {
                         self.caps = lr.qrd_caps;
                         self.my_id = lr.my_id.clone();
+                        self.forwards =
+                            matches!(lr.union, Some(login_request::Union::PortForward(_)));
                         self.login_request = Some(bytes.to_vec());
                     }
                 }
@@ -693,7 +1039,7 @@ async fn attach(
     agent_tx: &mpsc::UnboundedSender<BrokerMsg>,
     wire: MetaWire,
     enc_version: u32,
-) -> Option<(Stream, oneshot::Receiver<()>)> {
+) -> Option<(Stream, oneshot::Receiver<Option<String>>)> {
     let (link_tx, link_rx) = oneshot::channel();
     LINKS.lock().unwrap().insert(token.to_owned(), link_tx);
     let (closed_tx, closed_rx) = oneshot::channel();
@@ -764,9 +1110,75 @@ async fn resume_on(local: &mut Stream, st: &SessionState) -> ResultType<()> {
     Ok(())
 }
 
+/// A session that was ended goes on for so long at most, for what is on its way: as long as a send that
+/// is stuck has without the broker (`qrd_hurry::LEFT`).
+#[cfg(target_os = "macos")]
+const LEFT: Duration = Duration::from_secs(3);
+
+/// Passes everything on until one side ends. If the agent says meanwhile that it has ended the session,
+/// and why, there is a limit: a controller that takes nothing would hold the reason up for good. What is
+/// still at the agent then is given up; `net` has whole frames only, so the reason can follow them. Also
+/// returns what the agent said: the outer `None` is nothing yet, the inner one that it is gone.
+///
+/// 转发一切，直到一侧结束。期间 agent 如果说明它已结束会话以及原因，就有时限：不接收数据的控制端会让原因永远送不出去。
+/// 到时放弃还在 agent 那边的内容；`net` 里排队的都是整帧，原因可以接在后面。同时返回 agent 的说明：外层 `None`
+/// 表示还没有，内层表示它已不在。
+#[cfg(target_os = "macos")]
+async fn pass_until_closed(
+    net: &mut Stream,
+    local: &mut Stream,
+    st: &mut SessionState,
+    closed_rx: &mut oneshot::Receiver<Option<String>>,
+) -> (End, Option<Option<Option<String>>>) {
+    let mut closed = None;
+    let mut until = None;
+    let pass = async {
+        match relay(net, local, st).await {
+            End::Raw => pass_tunnel(net, local, TUNNEL_WRITE).await,
+            end => end,
+        }
+    };
+    tokio::pin!(pass);
+    loop {
+        tokio::select! {
+            end = &mut pass => return (end, closed),
+            r = &mut *closed_rx, if closed.is_none() => {
+                let said = r.ok();
+                if matches!(said, Some(Some(_))) {
+                    until = Some(Instant::now() + LEFT);
+                }
+                closed = Some(said);
+            }
+            _ = tokio::time::sleep_until(until.unwrap_or_else(Instant::now)), if until.is_some() => {
+                return (End::Agent, closed);
+            }
+        }
+    }
+}
+
 enum End {
     Network,
     Agent,
+    /// Not an end: from here on the stream carries a tunnel's bytes, see [`pass_tunnel`].
+    Raw,
+    /// The network side of a tunnel ended. `whole`: nothing is known to be missing.
+    Tunnel {
+        whole: bool,
+    },
+}
+
+/// Ends a session and tells the controller why, after what is queued already. Without that it takes the
+/// end for a lost connection, and comes back. One that has been told before does not read it again.
+///
+/// 结束会话，并在已排队的内容之后告诉控制端原因。没有原因时它会当成断线，又连回来。已经知道原因的不会再读第二遍。
+#[cfg(target_os = "macos")]
+async fn say_why(mut net: Stream, why: String, limit: Duration) {
+    let mut misc = Misc::new();
+    misc.set_close_reason(why);
+    let mut msg = Message::new();
+    msg.set_misc(misc);
+    allow_err!(net.say_last(&msg));
+    net.last_words(limit).await;
 }
 
 /// Moves frames between the network session and an agent's local link.
@@ -774,6 +1186,8 @@ enum End {
 /// 在网络会话与 agent 的本机链路之间转发数据帧，并记下转移时需要的内容。返回哪一侧先结束。
 #[cfg(target_os = "macos")]
 async fn relay(net: &mut Stream, local: &mut Stream, st: &mut SessionState) -> End {
+    // The agent has asked how long the way is, and the answer has not come yet.
+    let mut asked = false;
     loop {
         tokio::select! {
             r = net.next() => match r {
@@ -782,12 +1196,21 @@ async fn relay(net: &mut Stream, local: &mut Stream, st: &mut SessionState) -> E
                     if local.send_raw(bytes.to_vec()).await.is_err() {
                         return End::Agent;
                     }
+                    if is_delay_test(&bytes) {
+                        asked = false;
+                        if st.raw {
+                            net.start_tunnel();
+                            return End::Raw;
+                        }
+                    }
                 }
+                _ if st.raw => return End::Tunnel { whole: false },
                 _ => return End::Network,
             },
             r = local.next() => match r {
                 Some(Ok(bytes)) => {
-                    if bytes.first() == Some(&KEY_LOGIN_RESPONSE) {
+                    asked |= is_delay_test(&bytes);
+                    if !st.raw && bytes.first() == Some(&KEY_LOGIN_RESPONSE) {
                         if let Some(pi) = login_peer_info(&bytes) {
                             if st.resuming {
                                 st.resuming = false;
@@ -808,12 +1231,28 @@ async fn relay(net: &mut Stream, local: &mut Stream, st: &mut SessionState) -> E
                                 }
                                 continue;
                             }
+                            // Before it is sent: "stop service" may come at any moment, and the
+                            // controller may have it then.
+                            // 先于发送：“停止服务”随时可能到来，那时控制端可能已经收到。
+                            st.raw = st.forwards;
                             if net.send_raw(bytes.to_vec()).await.is_err() {
                                 return End::Network;
                             }
                             if !st.logged_in {
                                 st.logged_in = true;
-                                after_login(net, pi.qrd_path_v);
+                                if st.meta.qrd_web.is_none() {
+                                    after_login(net, pi.qrd_path_v);
+                                }
+                            }
+                            // The answer still comes as a message, before the first of the tunnel's
+                            // bytes, and the agent waits for it. Without encryption those have no
+                            // frames any more, so it must be read before that changes.
+                            //
+                            // 回应仍是一条消息，在隧道的数据之前到达，agent 也在等它。不加密时，隧道的数据
+                            // 不再分帧，所以必须先读到回应，再切换。
+                            if st.raw && !asked {
+                                net.start_tunnel();
+                                return End::Raw;
                             }
                             continue;
                         }
@@ -824,6 +1263,133 @@ async fn relay(net: &mut Stream, local: &mut Stream, st: &mut SessionState) -> E
                 }
                 _ => return End::Agent,
             },
+        }
+    }
+}
+
+/// The agent's question how long the way to the controller is, and the answer to it.
+#[cfg(target_os = "macos")]
+fn is_delay_test(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&KEY_TEST_DELAY)
+        && Message::parse_from_bytes(bytes)
+            .is_ok_and(|m| m.has_test_delay() && !m.test_delay().from_client)
+}
+
+/// As long as an unused tunnel lasts, see `Limits::tunnel` at the agent.
+#[cfg(target_os = "macos")]
+const TUNNEL_WRITE: Duration = Duration::from_secs(3600);
+
+/// One direction of a tunnel through the broker. One frame at most is held: the next is read when this
+/// one is written.
+///
+/// 隧道经过代理的一个方向。最多只留一帧：写完这一帧才读下一帧。
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct Way {
+    /// Since when a frame is being written.
+    writing: Option<Instant>,
+    /// Nothing more can be written. What still comes is thrown away.
+    shut: bool,
+    /// And that was because the other end had reset the connection.
+    reset: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl Way {
+    /// Passes on as much as is possible now. Ready when nothing more comes from `from`: with the error,
+    /// if there was one. A write that takes longer than allowed is dealt with by [`pass_tunnel`].
+    fn poll(
+        &mut self,
+        from: &mut Stream,
+        to: &mut Stream,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::io::Error>> {
+        // Now and then the other direction has its turn.
+        for _ in 0..16 {
+            if self.writing.is_some() {
+                let Poll::Ready(r) = to.poll_flush(cx) else {
+                    return Poll::Pending;
+                };
+                self.writing = None;
+                self.note(r);
+            }
+            let bytes = match from.poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(bytes))) => bytes,
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(e)),
+                Poll::Ready(None) => return Poll::Ready(None),
+            };
+            if self.shut {
+                continue;
+            }
+            // An empty one is a sign of life. It stays one.
+            let queued = match bytes.is_empty() {
+                true => to.queue_sign(Sign::Sealed),
+                false => to.queue_tunnel(bytes.into()),
+            };
+            self.writing = queued.is_ok().then(Instant::now);
+            self.note(queued);
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    fn note(&mut self, r: ResultType<()>) {
+        if let Err(e) = r {
+            self.shut = true;
+            self.reset = e
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::ConnectionReset);
+        }
+    }
+}
+
+/// Passes on a tunnel's bytes until one side ends. The two directions do not wait for each other: with
+/// much going both ways the tunnel would stand still for good, see `qrd_tunnel_pump`.
+///
+/// Whether the controller's end was a proper one is seen as in `qrd_tunnel_pump::Pump` for a controller
+/// that does not say so: behind the broker none does. An error of WebSocket tells nothing, as a relay
+/// closes such a connection without a word after a proper end, too.
+///
+/// 转发隧道的数据，直到一侧结束。两个方向互不等待：否则双向都有大量数据时，隧道会永远停住，见
+/// `qrd_tunnel_pump`。
+///
+/// 控制端是否正常结束，判断方法与 `qrd_tunnel_pump::Pump` 对“不会说明正常结束的控制端”相同：经过代理时都不会
+/// 说明。WebSocket 的错误说明不了什么：正常结束之后，中继同样会不打招呼就关闭这种连接。
+#[cfg(target_os = "macos")]
+async fn pass_tunnel(net: &mut Stream, local: &mut Stream, limit: Duration) -> End {
+    let (mut down, mut up) = (Way::default(), Way::default());
+    loop {
+        let since = down.writing.into_iter().chain(up.writing).min();
+        let step = poll_fn(|cx| {
+            // The agent first: when both end, what it says counts.
+            // 先看 agent：两侧同时结束时，以它说的为准。
+            if up.poll(local, net, cx).is_ready() {
+                return Poll::Ready(Some(End::Agent));
+            }
+            if let Poll::Ready(e) = down.poll(net, local, cx) {
+                let broken = e.is_some_and(|e| e.kind() != ErrorKind::Other)
+                    || up.reset
+                    || net.is_mid_frame();
+                return Poll::Ready(Some(End::Tunnel { whole: !broken }));
+            }
+            // What is being written has changed, and so has the limit.
+            match down.writing.into_iter().chain(up.writing).min() == since {
+                true => Poll::Pending,
+                false => Poll::Ready(None),
+            }
+        });
+        let step = match since {
+            Some(t) => timeout_at(t + limit, step).await.unwrap_or_else(|_| {
+                Some(match up.writing == Some(t) {
+                    true => End::Tunnel { whole: false },
+                    false => End::Agent,
+                })
+            }),
+            None => step.await,
+        };
+        if let Some(end) = step {
+            return end;
         }
     }
 }
@@ -927,6 +1493,7 @@ fn after_login(net: &mut Stream, path_v: u32) {
 /// 行，代理重启后自动重连。
 #[cfg(target_os = "macos")]
 pub async fn run_agent_side(server: crate::server::ServerPtr) {
+    IS_AGENT.store(true, Ordering::Relaxed);
     // SAFETY: geteuid takes no arguments, touches no memory and cannot fail.
     let uid = unsafe { hbb_common::libc::geteuid() };
     let session = if uid == 0 { "LoginWindow" } else { "Aqua" };
@@ -942,7 +1509,7 @@ pub async fn run_agent_side(server: crate::server::ServerPtr) {
                 };
                 if conn.send(&Data::QrdBroker(Box::new(hello))).await.is_ok() {
                     log::info!("session agent: checked in with the broker ({session})");
-                    let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<String>();
+                    let (closed_tx, mut closed_rx) = mpsc::unbounded_channel();
                     loop {
                         tokio::select! {
                             r = conn.next() => match r {
@@ -964,10 +1531,10 @@ pub async fn run_agent_side(server: crate::server::ServerPtr) {
                                     let server = server.clone();
                                     let closed_tx = closed_tx.clone();
                                     tokio::spawn(async move {
-                                        if let Err(e) = serve(server, &token, &addr, meta, enc_version).await {
+                                        if let Err(e) = serve(server, &token, &addr, meta, enc_version, &closed_tx).await {
                                             log::warn!("session agent: session from {addr}: {e}");
+                                            closed_tx.send((token, None, None)).ok();
                                         }
-                                        closed_tx.send(token).ok();
                                     });
                                 }
                                 _ => {}
@@ -975,8 +1542,8 @@ pub async fn run_agent_side(server: crate::server::ServerPtr) {
                                 Ok(Some(_)) => {}
                                 _ => break,
                             },
-                            Some(token) = closed_rx.recv() => {
-                                allow_err!(conn.send(&Data::QrdBroker(Box::new(BrokerMsg::Closed { token }))).await);
+                            Some((token, reason, _served)) = closed_rx.recv() => {
+                                allow_err!(conn.send(&Data::QrdBroker(Box::new(BrokerMsg::Closed { token, reason }))).await);
                             }
                         }
                     }
@@ -999,6 +1566,7 @@ async fn serve(
     addr: &str,
     meta: MetaWire,
     enc_version: u32,
+    closed_tx: &ClosedTx,
 ) -> ResultType<()> {
     let addr: SocketAddr = addr.parse()?;
     let mut link = ipc::connect(1000, IPC_POSTFIX).await?;
@@ -1016,20 +1584,154 @@ async fn serve(
     let stream = Stream::local_with_buffered(io, addr, enc_version, buffered);
     let id = server.write().unwrap().get_new_id();
     log::info!("session agent: serving the session from {addr} as #{id}");
-    crate::server::Connection::start(
-        addr,
-        stream,
-        id,
-        std::sync::Arc::downgrade(&server),
-        meta.into_meta(),
-    )
-    .await;
+    let server = std::sync::Arc::downgrade(&server);
+    let session = crate::server::Connection::run(addr, stream, id, server, meta.into_meta());
+    hold(id, session, token.to_owned(), closed_tx).await;
     Ok(())
 }
 
+/// Serves connection `id` to its end, and has the broker told of that.
+#[cfg(target_os = "macos")]
+pub(crate) async fn hold(
+    id: i32,
+    session: impl std::future::Future<Output = Option<crate::server::LastWords>>,
+    token: String,
+    closed_tx: &ClosedTx,
+) {
+    let served = Served::new(id, token.clone(), closed_tx.clone());
+    let rest = session.await;
+    // Before the last words: if this process goes away while the controller has not closed yet, the
+    // broker must not take the session for one to move to the next desktop.
+    // 先于收尾：对方还没关闭时本进程若退出，代理绝不能把这个已结束的会话当成要转到下一个桌面的会话。
+    //
+    // A tunnel is never moved, and its last words are how it ended. If they do not get out, the broker
+    // must take the end for a break, so there it is told afterwards.
+    // 隧道不会被转移，而它的收尾内容正是结束的方式。没有送出去时，代理必须当作中断，所以隧道在收尾之后才告诉代理。
+    match rest {
+        Some(rest) if rest.is_tunnel() => {
+            rest.finish().await;
+            closed_tx.send((token, None, Some(served))).ok();
+        }
+        rest => {
+            // It may not get out of this process any more.
+            let reason = rest.as_ref().and_then(|r| r.reason());
+            closed_tx.send((token, reason, Some(served))).ok();
+            if let Some(rest) = rest {
+                rest.finish().await;
+            }
+        }
+    }
+}
+
+/// Tokens of sessions that have ended, and why, to tell the broker.
+#[cfg(target_os = "macos")]
+pub(crate) type ClosedTx = mpsc::UnboundedSender<(String, Option<String>, Option<Served>)>;
+
+/// The connections this agent serves, each until the broker has been told that it ended.
+#[cfg(target_os = "macos")]
+static SERVED: Mutex<Vec<Serving>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "macos")]
+struct Serving {
+    id: i32,
+    token: String,
+    closed_tx: ClosedTx,
+    /// Nothing to do any more for [`tell_of_ends`].
+    told: bool,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct Served(i32);
+
+#[cfg(target_os = "macos")]
+impl Served {
+    fn new(id: i32, token: String, closed_tx: ClosedTx) -> Self {
+        SERVED.lock().unwrap().push(Serving {
+            id,
+            token,
+            closed_tx,
+            told: false,
+        });
+        Self(id)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Served {
+    fn drop(&mut self) {
+        SERVED.lock().unwrap().retain(|s| s.id != self.0);
+    }
+}
+
+/// Whether a session of this agent is ending or has ended, and the broker does not know yet. If the
+/// process went away now, the broker would move it to the next desktop.
+///
+/// 本 agent 是否有正在结束或已经结束、而代理还不知道的会话。进程如果此刻退出，代理会把它转给下一个桌面。
+#[cfg(target_os = "macos")]
+pub(crate) fn has_untold_end() -> bool {
+    let served = SERVED.lock().unwrap();
+    served.iter().any(|s| !crate::server::qrd_goes_on(s.id))
+}
+
+/// The connection carries a tunnel now. The broker hears of its end only when it is over, see [`hold`].
+#[cfg(target_os = "macos")]
+pub(crate) fn tunnel_begins(id: i32) {
+    let mut served = SERVED.lock().unwrap();
+    for s in served.iter_mut().filter(|s| s.id == id) {
+        s.told = true;
+    }
+}
+
+/// This process goes away soon: tells the broker of the sessions that something has ended, before they
+/// are over. One that is stuck in sending to a slow controller may take longer than there is time.
+///
+/// 本进程即将退出：已有结束原因的会话，不等它们收尾就先告诉代理。卡在向很慢的控制端发送的会话，收尾可能来不及。
+#[cfg(target_os = "macos")]
+pub(crate) fn tell_of_ends() {
+    let mut served = SERVED.lock().unwrap();
+    for s in served.iter_mut().filter(|s| !s.told) {
+        if let Some(why) = crate::server::qrd_end_reason(s.id) {
+            s.told = true;
+            let reason = Some(why.to_owned());
+            s.closed_tx.send((s.token.clone(), reason, None)).ok();
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A session from `net` that the broker has given to the agent of this desktop, which is the
+    /// caller: its end of the link, before the first frame. That agent takes no other one. For one test
+    /// at a time. Also the session's token, for [`agent_closed`].
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn carried(
+        postfix: &str,
+        leaves: watch::Receiver<Leaves>,
+        addr: SocketAddr,
+        net: Stream,
+    ) -> (ipc::Connection, tokio::task::JoinHandle<()>, String) {
+        let console = crate::platform::macos::qrd_console_uid();
+        let (tx, mut attached) = mpsc::unbounded_channel();
+        AGENTS.lock().unwrap().push(Agent {
+            id: u64::MAX,
+            uid: console.unwrap_or_default(),
+            login_window: console.is_none(),
+            tx,
+        });
+        let session = tokio::spawn(adopt_until(leaves, addr, net, Default::default()));
+        let Some(BrokerMsg::Attach { token, .. }) = attached.recv().await else {
+            panic!("no session");
+        };
+        AGENTS.lock().unwrap().retain(|a| a.id != u64::MAX);
+        let mut incoming = ipc::new_listener(postfix).await.unwrap();
+        let (agent, broker) = tokio::join!(ipc::connect(1000, postfix), incoming.next());
+        let link = LINKS.lock().unwrap().remove(&token).unwrap();
+        let broker = ipc::Connection::new(broker.unwrap().unwrap());
+        assert!(link.send(broker).is_ok());
+        (agent.unwrap(), session, token)
+    }
 
     fn login(id: &str, file_transfer: bool) -> Vec<u8> {
         let mut lr = LoginRequest::new();
@@ -1054,6 +1756,291 @@ mod tests {
         st.note_from_controller(&login("B", false));
         assert_eq!(st.ticket_id(), Some("A"));
         assert_eq!(st.login_request.as_deref(), Some(&login("A", true)[..]));
+    }
+
+    /// "Stop service" reaches the controller of a session the broker carries.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn qrd_a_stopped_session_says_so() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (c, s) = tokio::join!(tokio::net::TcpStream::connect(addr), l.accept());
+        let mut controller = Stream::from(c.unwrap(), addr);
+        let said = tokio::spawn(say_why(
+            Stream::from(s.unwrap().0, addr),
+            crate::common::QRD_CLOSE_STOPPED_LOCALLY.to_owned(),
+            crate::qrd_stop_service::WAIT,
+        ));
+        let b = controller.next().await.unwrap().unwrap();
+        let msg = Message::parse_from_bytes(&b).unwrap();
+        assert_eq!(
+            msg.misc().close_reason(),
+            crate::common::QRD_CLOSE_STOPPED_LOCALLY
+        );
+        drop(controller);
+        said.await.unwrap();
+    }
+
+    /// "Stop service" while the session has left one desktop and no other has taken it yet.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qrd_a_session_between_two_desktops_hears_of_the_stop() {
+        let _one = crate::qrd_web_host::tests::SESSIONS.write().await;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (c, s) = tokio::join!(tokio::net::TcpStream::connect(addr), l.accept());
+        let mut controller = Stream::from(c.unwrap(), addr);
+        let net = Stream::from(s.unwrap().0, addr);
+
+        let (stop, stopped) = watch::channel(Leaves::No);
+        let (mut agent, session, _) = carried("_qrd_test_move", stopped, addr, net).await;
+        agent.send_raw(Default::default()).await.unwrap();
+
+        // The controller logs in, then the desktop goes.
+        controller.send_raw(login("A", false)).await.unwrap();
+        agent.next_raw().await.unwrap();
+        let mut lr = LoginResponse::new();
+        lr.set_peer_info(PeerInfo::new());
+        let mut m = Message::new();
+        m.set_login_response(lr);
+        let accepted = m.write_to_bytes().unwrap();
+        agent.send_raw(accepted.into()).await.unwrap();
+        let said = |m: Message| -> Option<String> {
+            m.misc()
+                .has_close_reason()
+                .then(|| m.misc().close_reason().to_owned())
+        };
+        let mut next = async || {
+            let b = timeout(Duration::from_secs(5), controller.next()).await;
+            Message::parse_from_bytes(&b.unwrap().unwrap().unwrap()).unwrap()
+        };
+        assert!(next().await.has_login_response());
+        drop(agent);
+        assert_eq!(
+            next().await.misc().qrd_session_switch().phase,
+            PHASE_LEAVING
+        );
+
+        stop.send_replace(Leaves::Stopped);
+        let why = loop {
+            if let Some(why) = said(next().await) {
+                break why;
+            }
+        };
+        assert_eq!(why, crate::common::QRD_CLOSE_STOPPED_LOCALLY);
+        // The process waits for this before it ends.
+        assert_eq!(stop.receiver_count(), 1);
+        drop(controller);
+        session.await.unwrap();
+        assert_eq!(stop.receiver_count(), 0);
+    }
+
+    /// A session of the broker whose login has come to the agent: the controller, the agent, the
+    /// broker's side.
+    #[cfg(target_os = "macos")]
+    async fn asked_for(
+        postfix: &str,
+        leaves: watch::Receiver<Leaves>,
+        kind: login_request::Union,
+    ) -> (Stream, Stream, tokio::task::JoinHandle<()>) {
+        let (mut controller, net) = pair();
+        let addr: SocketAddr = "192.0.2.7:1000".parse().unwrap();
+        let (mut agent, session, _) = carried(postfix, leaves, addr, net).await;
+        agent.send_raw(Default::default()).await.unwrap();
+        let (io, buffered) = agent.into_parts();
+        let mut agent = Stream::local_with_buffered(io, addr, 2, buffered);
+
+        let mut m = Message::new();
+        m.set_login_request(LoginRequest {
+            union: Some(kind),
+            ..Default::default()
+        });
+        controller.send(&m).await.unwrap();
+        assert!(recv(&mut agent).await.has_login_request());
+        (controller, agent, session)
+    }
+
+    /// The same, up to the accepted login.
+    #[cfg(target_os = "macos")]
+    async fn logged_in(
+        postfix: &str,
+        leaves: watch::Receiver<Leaves>,
+        kind: login_request::Union,
+    ) -> (Stream, Stream, tokio::task::JoinHandle<()>) {
+        let (mut controller, mut agent, session) = asked_for(postfix, leaves, kind).await;
+        let mut lr = LoginResponse::new();
+        lr.set_peer_info(PeerInfo::new());
+        let mut m = Message::new();
+        m.set_login_response(lr);
+        agent.send(&m).await.unwrap();
+        assert!(recv(&mut controller).await.has_login_response());
+        (controller, agent, session)
+    }
+
+    /// Doc 89a T7: this process ends while a tunnel is in use. Both ends of it hear that it broke off, and
+    /// that is before the session is over, which is all that the process waits for.
+    ///
+    /// 文档 89a T7：隧道正在使用时本进程结束。两侧都得知它被中断，而且是在会话结束之前：进程只等会话结束。
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qrd_a_tunnel_is_broken_off_at_both_ends_before_the_process_ends() {
+        let _one = crate::qrd_web_host::tests::SESSIONS.write().await;
+        for why in [Leaves::Stopped, Leaves::Replaced] {
+            let (leaves, listens) = watch::channel(Leaves::No);
+            let kind = login_request::Union::PortForward(Default::default());
+            let (mut controller, mut agent, session) =
+                logged_in("_qrd_test_tunnel", listens, kind).await;
+            controller.send_raw(vec![1; 9]).await.unwrap();
+            assert_eq!(agent.next().await.unwrap().unwrap()[..], [1; 9]);
+            agent.send_raw(vec![2; 9]).await.unwrap();
+            assert_eq!(controller.next().await.unwrap().unwrap()[..], [2; 9]);
+
+            leaves.send_replace(why);
+            for (end, name) in [(&mut agent, "agent"), (&mut controller, "controller")] {
+                let next = timeout(Duration::from_secs(5), end.next()).await;
+                assert!(!matches!(next.expect("no end"), Some(Ok(_))), "{name}");
+                assert!(end.is_mid_frame(), "{why:?}: whole for the {name}");
+            }
+            assert!(!session.is_finished(), "{why:?}");
+            assert_eq!(leaves.receiver_count(), 1);
+            drop((controller, agent));
+            session.await.unwrap();
+            assert_eq!(leaves.receiver_count(), 0);
+        }
+    }
+
+    /// The agent has let a tunnel in and reached the service, and this process ends before the answer has
+    /// come here: the agent hears of a break all the same, the controller what it would hear before a login.
+    ///
+    /// agent 已接受隧道并连上本地服务，回应还没到这里，本进程就要结束：agent 同样得知中断；控制端得到的与登录之前相同。
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qrd_a_tunnel_that_the_broker_has_not_seen_let_in_is_broken_off() {
+        let _one = crate::qrd_web_host::tests::SESSIONS.write().await;
+        let mut whole = vec![];
+        for why in [Leaves::Stopped, Leaves::Replaced] {
+            let (leaves, listens) = watch::channel(Leaves::No);
+            let kind = login_request::Union::PortForward(Default::default());
+            let (mut controller, mut agent, session) =
+                asked_for("_qrd_test_early", listens, kind).await;
+            leaves.send_replace(why);
+            let next = timeout(Duration::from_secs(5), agent.next()).await;
+            assert!(!matches!(next.expect("no end"), Some(Ok(_))));
+            if !agent.is_mid_frame() {
+                whole.push(why);
+            }
+            if why == Leaves::Stopped {
+                let said = recv(&mut controller).await;
+                assert_eq!(
+                    said.misc().close_reason(),
+                    crate::common::QRD_CLOSE_STOPPED_LOCALLY
+                );
+            }
+            let next = timeout(Duration::from_secs(5), controller.next()).await;
+            assert!(!matches!(next.expect("no end"), Some(Ok(_))));
+            assert!(!controller.is_mid_frame());
+            drop((controller, agent));
+            session.await.unwrap();
+        }
+        assert!(whole.is_empty(), "whole for the agent: {whole:?}");
+    }
+
+    /// An update: a session that is no tunnel is over at once, and nobody hears that sharing was stopped.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qrd_a_session_of_a_replaced_broker_just_ends() {
+        let _one = crate::qrd_web_host::tests::SESSIONS.write().await;
+        let (leaves, listens) = watch::channel(Leaves::No);
+        let kind = login_request::Union::FileTransfer(Default::default());
+        let (mut controller, _agent, session) = logged_in("_qrd_test_files", listens, kind).await;
+        leaves.send_replace(Leaves::Replaced);
+        // Though both ends are still open.
+        let over = timeout(Duration::from_secs(5), session).await;
+        over.expect("it waits for something").unwrap();
+        assert!(!matches!(controller.next().await, Some(Ok(_))));
+    }
+
+    /// The process waits for the sessions, but not for long, and for none not at all.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn qrd_the_process_waits_for_its_sessions_but_not_for_long() {
+        for (why, limit) in [
+            (Leaves::Stopped, crate::qrd_stop_service::WAIT),
+            (Leaves::Replaced, REPLACED_WAIT),
+        ] {
+            let (leaves, listens) = watch::channel(Leaves::No);
+            let start = Instant::now();
+            leave(&leaves, why).await;
+            assert_eq!(*listens.borrow(), why);
+            let took = start.elapsed();
+            assert!(
+                took >= limit && took < 2 * limit + Duration::from_secs(2),
+                "{took:?}"
+            );
+            drop(listens);
+            let start = Instant::now();
+            leave(&leaves, why).await;
+            assert!(start.elapsed() < limit);
+        }
+    }
+
+    /// A controller that takes nothing for too long, though it is there: neither side takes the end of
+    /// the tunnel for a proper one.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn qrd_a_tunnel_that_nobody_reads_is_broken_off() {
+        let (mut controller, mut net) = pair();
+        let (mut agent, mut local) = pair();
+        let full = vec![7; 200_000];
+        let fills = tokio::spawn(async move {
+            for _ in 0..20 {
+                agent.send_raw(full.clone()).await.ok();
+            }
+        });
+        let end = pass_tunnel(&mut net, &mut local, Duration::from_secs(1)).await;
+        assert!(matches!(end, End::Tunnel { whole: false }));
+        drop(local);
+        fills.await.unwrap();
+        let ends = tokio::spawn(end_tunnel(net, false));
+        while let Some(Ok(_)) = controller.next().await {}
+        assert!(controller.is_mid_frame());
+        drop(controller);
+        ends.await.unwrap();
+    }
+
+    /// An agent or a broker up to b83 may be at the other end for a moment.
+    #[test]
+    fn qrd_the_reason_is_optional_between_versions() {
+        #[derive(Serialize, Deserialize)]
+        #[serde(tag = "t", content = "c")]
+        enum Old {
+            Closed { token: String },
+        }
+        let old = serde_json::to_string(&Old::Closed { token: "a".into() }).unwrap();
+        let read: BrokerMsg = serde_json::from_str(&old).unwrap();
+        assert!(matches!(read, BrokerMsg::Closed { token, reason: None } if token == "a"));
+        let new = BrokerMsg::Closed {
+            token: "b".into(),
+            reason: Some("why".into()),
+        };
+        let Old::Closed { token } =
+            serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_eq!(token, "b");
+    }
+
+    #[test]
+    fn qrd_an_older_agent_is_restarted_once() {
+        let mut done = Default::default();
+        assert!(outdated(&mut done, 501, PROTO - 1));
+        // It worked; if the agent is still old, so is the program on disk.
+        done.insert(501, RESTARTS);
+        assert!(!outdated(&mut done, 501, PROTO - 1));
+        // It never works.
+        let tries = (0..100).filter(|_| outdated(&mut done, 502, PROTO - 1));
+        assert_eq!(tries.count(), RESTARTS as usize);
+        // Newer than this broker, or the login window.
+        assert!(!outdated(&mut done, 503, PROTO + 1));
+        assert!(!outdated(&mut done, 0, PROTO - 1));
     }
 
     #[test]
@@ -1241,5 +2228,41 @@ mod tests {
         assert_eq!(back.qrd_lan_bind, m.qrd_lan_bind);
         assert_eq!(back.control_permissions.map(|p| p.permissions), Some(5));
         assert!(back.controlled_context.is_none());
+    }
+    /// Doc 63 §3.6: a browser session keeps what makes it one on the way to the agent, and is
+    /// neither moved nor given a hand-over ticket, whatever the page says it can do.
+    #[test]
+    fn qrd_browser_session_is_never_moved() {
+        let web = crate::qrd_web_host::WebOrigin {
+            ticket: hbb_common::qrd_web_ticket::WebTicket {
+                target: "111".to_owned(),
+                session: "s-1".to_owned(),
+                account: "alice".to_owned(),
+                page_pk: [1; 32],
+                nonce: [2; 16],
+                ip: "2001:db8::1".parse().unwrap(),
+                exp: 5,
+            },
+            transcript: Some([3; 32]),
+        };
+        let meta = crate::server::ConnectionMeta {
+            qrd_web: Some(web.clone()),
+            ..Default::default()
+        };
+        let wire: MetaWire =
+            serde_json::from_str(&serde_json::to_string(&MetaWire::from_meta(&meta)).unwrap())
+                .unwrap();
+        assert_eq!(wire.clone().into_meta().qrd_web, Some(web));
+        let mut st = SessionState {
+            meta: wire,
+            login_request: Some(vec![1]),
+            caps: u32::MAX,
+            my_id: "123456789".to_owned(),
+            logged_in: true,
+            ..Default::default()
+        };
+        assert!(!st.can_follow() && st.ticket_id().is_none());
+        st.meta.qrd_web = None;
+        assert!(st.can_follow() && st.ticket_id().is_some());
     }
 }

@@ -14,6 +14,7 @@ extern "C" {
         changed: extern "C" fn(ids: *const u32, n: u32),
     ) -> i32;
     fn fr_notice_hide();
+    #[cfg(not(test))]
     fn fr_lock_screen() -> i32;
 }
 
@@ -72,7 +73,10 @@ impl PrivacyModeImpl {
         if ending && self.conn_id != 0 && Config::get_option(OPT_LOCK_ON_END) != "N" {
             // SAFETY: takes no arguments; the private function is looked up at run time and checked.
             // SAFETY：没有参数；私有函数在运行时查找，找不到就换别的办法。
+            #[cfg(not(test))]
             let r = unsafe { fr_lock_screen() };
+            #[cfg(test)]
+            let r = 0;
             log::info!("privacy mode: session ended, lock screen -> {}", r);
             // Give the lock screen a moment to come up before gamma is restored.
             std::thread::sleep(std::time::Duration::from_millis(400));

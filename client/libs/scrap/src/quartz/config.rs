@@ -30,12 +30,10 @@ impl Default for Config {
         Config {
             cursor: false,
             letterbox: true,
-            // Cap capture at 30 fps. RustDesk itself clamps the session to 30
-            // (`custom_fps > 30` is reduced in client.rs unless the peer allows
-            // more), so anything ScreenCaptureKit delivers above that is copied
-            // out of the IOSurface and then thrown away — 59 MB per wasted frame
-            // on a 5K display. Leaving this at 0.0 asked for 60.
-            throttle: 1.0 / 30.0,
+            // The rate a capture starts with: a session of 30, plus a little (see
+            // `VideoQoS::capture_fps`). The video service sets the session's own rate after the
+            // first frame and whenever it changes (`Capturer::set_fps`).
+            throttle: 1.0 / 33.0,
             queue_length: 3,
         }
     }

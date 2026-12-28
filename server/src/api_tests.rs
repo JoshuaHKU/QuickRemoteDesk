@@ -16,7 +16,7 @@ use axum::{
     http::{HeaderMap, Request, StatusCode},
     Router,
 };
-use hbb_common::{sealed, tokio};
+use hbb_common::{futures::FutureExt, sealed, tokio};
 use serde_json::{json, Value};
 use sodiumoxide::crypto::sign;
 use std::{
@@ -29,13 +29,13 @@ use tower::ServiceExt;
 static ENV: Mutex<()> = Mutex::new(());
 
 /// Holds the env lock; restores the variables it set when dropped.
-struct Env {
+pub(crate) struct Env {
     _g: MutexGuard<'static, ()>,
     set: Vec<String>,
 }
 
 impl Env {
-    fn lock() -> Self {
+    pub(crate) fn lock() -> Self {
         let g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         for k in [
             "QRD_LOGIN_PLAIN",
@@ -154,7 +154,7 @@ async fn send(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u
     (status, headers, body)
 }
 
-async fn post_json(
+pub(crate) async fn post_json(
     app: &Router,
     uri: &str,
     v: &Value,
@@ -170,12 +170,12 @@ async fn post_json(
     (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
 }
 
-async fn add_user(db: &Database, name: &str, pw: &str, admin: bool) {
+pub(crate) async fn add_user(db: &Database, name: &str, pw: &str, admin: bool) {
     let h = crate::account::hash_password(pw).unwrap();
     db.insert_user(name, &h, admin).await.unwrap();
 }
 
-const PW: &str = "correct horse battery";
+pub(crate) const PW: &str = "correct horse battery";
 
 async fn login_plain(t: &T, name: &str, pw: &str, ip: &str) -> Value {
     post_json(
@@ -555,6 +555,29 @@ async fn plain_scope_updates_mode() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
+    // Stuck (doc 72 §3.3): 503, told from memory and without a reason. Asked while every
+    // connection to the database is taken, a hundred times.
+    let mut taken = Vec::new();
+    while let Ok(Ok(c)) =
+        hbb_common::tokio::time::timeout(std::time::Duration::from_millis(100), t.db.conn()).await
+    {
+        taken.push(c);
+    }
+    for stuck in [true, false] {
+        t.qrd.selfcheck.set_stuck(stuck);
+        let want: (StatusCode, &[u8]) = if stuck {
+            (StatusCode::SERVICE_UNAVAILABLE, b"unhealthy")
+        } else {
+            (StatusCode::OK, b"ok")
+        };
+        for _ in 0..100 {
+            // Asked once and never again: a database would have to be waited for.
+            let answer = send(&app, request("GET", "/api/health", None, "192.0.2.40", &[]));
+            let (s, _, b) = answer.now_or_never().expect("it waits for something");
+            assert_eq!((s, b.as_slice()), want);
+        }
+    }
+    drop(taken);
     // Full mode serves everything.
     let full = router(t.state.clone(), t.qrd.clone()).layer(PlainScopeLayer::new(PlainApi::Full));
     let (s, _, _) = send(
@@ -606,6 +629,83 @@ async fn caps_are_signed_and_advertise_1_8() {
     assert!(v.get("relays").is_none(), "no relays configured: {v}");
 }
 
+/// Doc 66 §4: no sign-in and no password change from a limited address.
+#[tokio::test]
+async fn a_limited_source_cannot_sign_in() {
+    use crate::templimit::{self as limit, Target};
+    let _e = Env::lock();
+    let _l = limit::TEST.lock().await;
+    let t = setup().await;
+    add_user(&t.db, "alice", PW, false).await;
+    let at = "192.0.2.233";
+    let r = login_plain(&t, "alice", PW, at).await;
+    let bearer = format!("Bearer {}", r["access_token"].as_str().unwrap());
+    let now = qrd::now_secs();
+    let net = Target::Source(limit::parse_source(at).unwrap());
+    limit::set(&t.db, &net, "r", "b", now, now + 60)
+        .await
+        .unwrap();
+    for ip in [at, "::ffff:192.0.2.233"] {
+        let r = login_plain(&t, "alice", PW, ip).await;
+        assert_eq!(r["error"], limit::REFUSED, "{ip}");
+    }
+    let r = login_plain(&t, "alice", PW, "192.0.2.234").await;
+    assert!(r["access_token"].is_string(), "its neighbour: {r}");
+    let b = json!({"old_password": PW, "new_password": "another-long-one"});
+    let h = [("authorization", bearer.as_str())];
+    let (_, r) = post_json(&t.app, "/api/password", &b, at, &h).await;
+    assert_eq!(r["error"], limit::REFUSED);
+    let id = limit::list(&t.db, now).await.unwrap().0[0]["id"].as_i64();
+    limit::end(&t.db, id.unwrap(), "b", now).await.unwrap();
+    let r = login_plain(&t, "alice", PW, at).await;
+    assert!(r["access_token"].is_string(), "lifted: {r}");
+    limit::clear_for_test();
+}
+
+/// Doc 66 §3.2: off by default and then unknown to clients; on, only signed reports count.
+#[tokio::test]
+async fn path_statistics_when_asked_for() {
+    let mut e = Env::lock();
+    let _r = crate::relays::test_guard().await;
+    let t = setup().await;
+    let d = add_device(&t.db, "100000071").await;
+    let path = "/api/qrd/path-stat";
+    let good = br#"{"v":1,"start":"relay","end":"direct","secs":320,"why":""}"#;
+    let mut n = 0u64;
+    let mut ask = |body: &[u8]| {
+        n += 1;
+        signed_req_v2(&d, "POST", path, body, &format!("{n:032x}"), None)
+    };
+    let caps = || request("GET", "/api/qrd/caps", None, "192.0.2.50", &[]);
+    let named = |b: &[u8]| String::from_utf8_lossy(b).contains("\"path_stats\"");
+    assert!(!named(&send(&t.app, caps()).await.2));
+    assert_eq!(send(&t.app, ask(good)).await.0, StatusCode::NOT_FOUND);
+
+    e.set("QRD_PATH_STATS", "Y");
+    assert!(named(&send(&t.app, caps()).await.2));
+    let r = request("POST", path, Some(good), "192.0.2.50", &[]);
+    assert_eq!(send(&t.app, r).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&t.app, ask(good)).await.0, StatusCode::OK);
+    let bad = br#"{"v":1,"start":"relay","end":"moon","secs":320,"why":""}"#;
+    assert_eq!(send(&t.app, ask(bad)).await.0, StatusCode::BAD_REQUEST);
+    let long = [b' '; 513];
+    assert_eq!(
+        send(&t.app, ask(&long)).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let v = crate::pathstat::summary(&t.db).await.unwrap().unwrap();
+    assert_eq!(v["days"][29]["direct"], 1);
+    assert_eq!(v["days"][29]["relay"], 0);
+    // Two of an hour's sixty are used up.
+    for i in 2..60 {
+        assert_eq!(send(&t.app, ask(good)).await.0, StatusCode::OK, "{i}");
+    }
+    assert_eq!(
+        send(&t.app, ask(good)).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
 /// b45 (doc 17 §2.2): enabled relays not known to be down are in the signed caps.
 #[tokio::test]
 async fn caps_list_relays() {
@@ -639,6 +739,81 @@ async fn caps_list_relays() {
             {"id": id, "name": "st", "addr": "[2409::1]:41117", "udp": true},
         ])
     );
+}
+
+/// Doc 63 §3.12: with `QRD_CAPS_PRIVATE=Y` the hosts of this deployment are named only to a
+/// device bound to an account or a signed-in user. Without it nothing changes.
+#[tokio::test]
+async fn private_caps_name_no_hosts_to_strangers() {
+    let mut e = Env::lock();
+    let _r = crate::relays::test_guard().await;
+    let t = setup().await;
+    crate::relays::set_cli(vec!["rd.example.com:41117".into()]);
+    crate::relays::reload(&t.db).await;
+    crate::cluster::idsrv::add(&t.db, "backup", "ids.example.com:41116", "")
+        .await
+        .unwrap();
+    let path = "/api/qrd/caps";
+    let d = add_device(&t.db, "100000021").await;
+    let other = add_device(&t.db, "100000022").await;
+    add_user(&t.db, "alice", PW, false).await;
+    let tok = login_plain(&t, "alice", PW, "192.0.2.52").await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let get = |h: &[(&str, &str)]| request("GET", path, None, "192.0.2.52", h);
+    let named = |b: &[u8]| {
+        let v: Value = serde_json::from_slice(b).unwrap();
+        assert_eq!(v["server"], "QRDeskServer");
+        let text = v.to_string();
+        let all = v["relays"].is_array() && v["id_servers"].is_array();
+        assert!(all || !text.contains("example.com"), "{text}");
+        assert_eq!(v["partial"] == true, !all);
+        all
+    };
+    let (_, _, b) = send(&t.app, get(&[])).await;
+    assert!(named(&b), "off: as before");
+
+    e.set("QRD_CAPS_PRIVATE", "Y");
+    let (s, h, b) = send(&t.app, get(&[])).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!named(&b));
+    let msg = qrd::response_message(path, hdr(&h, "x-qrd-ts"), &b);
+    assert!(
+        verify(&t.server_pk, &msg, hdr(&h, "x-qrd-sig")),
+        "still signed"
+    );
+    let bearer = |t: &str| format!("Bearer {t}");
+    let (s, _, b) = send(&t.app, get(&[("authorization", &bearer("made-up"))])).await;
+    assert!(s == StatusCode::OK && !named(&b));
+    let (_, _, b) = send(&t.app, get(&[("authorization", &bearer(&tok))])).await;
+    assert!(named(&b));
+    // Anybody can register a device with a key of their own; it is told no names until
+    // somebody signs in on it.
+    let n = "00112233445566778899aabbccddee20";
+    let (s, h, b) = send(&t.app, signed_req_v2(&d, "GET", path, b"", n, None)).await;
+    assert!(s == StatusCode::OK && !named(&b), "registered, no account");
+    assert_eq!(hdr(&h, "x-qrd-sig-v"), "2", "its signature is good");
+    let alice = t.db.get_user_by_name("alice").await.unwrap().unwrap().guid;
+    for id in [&d.id, &other.id] {
+        t.db.set_peer_user(id, Some(&alice)).await.unwrap();
+    }
+    // A bound device: its own valid signature, once.
+    let n = "00112233445566778899aabbccddee21";
+    let (s, h, b) = send(&t.app, signed_req_v2(&d, "GET", path, b"", n, None)).await;
+    assert!(s == StatusCode::OK && named(&b));
+    assert_eq!(hdr(&h, "x-qrd-sig-v"), "2");
+    let msg = qrd::response_message_v2(path, hdr(&h, "x-qrd-ts"), &d.id, n, &b);
+    assert!(verify(&t.server_pk, &msg, hdr(&h, "x-qrd-sig")));
+    let (s, _, b) = send(&t.app, signed_req_v2(&d, "GET", path, b"", n, None)).await;
+    assert!(s == StatusCode::OK && !named(&b), "a replay");
+    let forged = Dev {
+        id: other.id,
+        sk: d.sk.clone(),
+    };
+    let n = "00112233445566778899aabbccddee22";
+    let (_, _, b) = send(&t.app, signed_req_v2(&forged, "GET", path, b"", n, None)).await;
+    assert!(!named(&b), "another device's key");
 }
 
 /// b45: relay heartbeats need a valid token; an `auto` relay is then handed
@@ -988,6 +1163,214 @@ async fn heartbeat_binding_and_seq() {
     .await;
     assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["bound"], false);
     assert!(bound_to(&t.db, &d.id).await.is_none());
+}
+
+/// Doc 63 item 23: a device joining an account, or moving to another one, is
+/// recorded and pushed once -- whatever `skip_same_account` says -- and a
+/// repeated heartbeat or an existing binding is silent.
+#[tokio::test]
+async fn a_new_device_on_an_account_is_reported() {
+    let _e = Env::lock();
+    let t = setup().await;
+    let mut tokens = Vec::new();
+    for name in ["una", "vic"] {
+        add_user(&t.db, name, PW, false).await;
+        let r = login_plain(&t, name, PW, "192.0.2.63").await;
+        tokens.push(r["access_token"].as_str().unwrap().to_owned());
+    }
+    add_user(&t.db, "zed-admin", PW, true).await;
+    // A channel that is refused before anything is sent (loopback).
+    let cfg = json!({"skip_same_account": true, "channels": [{"kind": "webhook", "url": "http://127.0.0.1:1/x"}]});
+    sqlx::query("update user set notify = ?")
+        .bind(cfg.to_string())
+        .execute(t.db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
+    let d = add_device(&t.db, "100000063").await;
+    let beat = |token: &str, seq: u64| {
+        let body = json!({"account_token": token, "bind_seq": seq}).to_string();
+        signed_req(&d, "/api/heartbeat", body.as_bytes(), None, None)
+    };
+    let sql = "select count(*) from audit_alarm where typ = 2008 and device_id = ?";
+    let settled = |want: i64| {
+        let (db, id) = (t.db.clone(), d.id.clone());
+        async move {
+            for _ in 0..100 {
+                if count(&db, sql, &id).await == want {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Long enough for one more to show up.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert_eq!(count(&db, sql, &id).await, want);
+        }
+    };
+    send(&t.app, beat(&tokens[0], 1)).await;
+    settled(1).await;
+    send(&t.app, beat(&tokens[0], 2)).await;
+    settled(1).await;
+    // To another account, through the other endpoint.
+    let body = json!({"account_token": tokens[1], "action": "bind", "seq": 3}).to_string();
+    send(
+        &t.app,
+        signed_req(&d, "/api/qrd/bind", body.as_bytes(), None, None),
+    )
+    .await;
+    settled(2).await;
+    // Signing out is no new device.
+    let body = json!({"action": "unbind", "seq": 4}).to_string();
+    send(
+        &t.app,
+        signed_req(&d, "/api/qrd/bind", body.as_bytes(), None, None),
+    )
+    .await;
+    settled(2).await;
+    // Back into the same account: recorded, but told apart from a new device.
+    let body = json!({"account_token": tokens[1], "action": "bind", "seq": 5}).to_string();
+    send(
+        &t.app,
+        signed_req(&d, "/api/qrd/bind", body.as_bytes(), None, None),
+    )
+    .await;
+    settled(3).await;
+    let sql_new = "select count(*) from audit_alarm where typ = 2008 and info like '%\"again\":false%' and device_id = ?";
+    assert_eq!(count(&t.db, sql_new, &d.id).await, 2);
+    let info: String =
+        sqlx::query_scalar("select info from audit_alarm where typ = 2008 order by id limit 1")
+            .fetch_one(t.db.conn().await.unwrap().deref_mut())
+            .await
+            .unwrap();
+    assert!(info.contains("\"ip\""), "{info}");
+    // To the account, and for a new device to the admins.
+    let m = t.qrd.notified.lock().await;
+    let mut to: Vec<&str> = m
+        .keys()
+        .filter(|k| k.starts_with("100000063|bound|"))
+        .filter_map(|k| k.rsplit('|').next())
+        .collect();
+    to.sort_unstable();
+    assert_eq!(to, ["una", "vic", "zed-admin", "zed-admin"]);
+}
+
+/// The heartbeat and the bind request of one sign-in arrive together, with
+/// different sequence numbers: one of them reports the device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_bindings_report_once() {
+    let _e = Env::lock();
+    let t = setup().await;
+    add_user(&t.db, "una", PW, false).await;
+    let r = login_plain(&t, "una", PW, "192.0.2.65").await;
+    let token = r["access_token"].as_str().unwrap().to_owned();
+    let d = add_device(&t.db, "100000065").await;
+    let reqs = (1..=8u64).map(|seq| {
+        let (path, body) = if seq % 2 == 0 {
+            (
+                "/api/heartbeat",
+                json!({"account_token": token, "bind_seq": seq}),
+            )
+        } else {
+            (
+                "/api/qrd/bind",
+                json!({"account_token": token, "action": "bind", "seq": seq}),
+            )
+        };
+        send(
+            &t.app,
+            signed_req(&d, path, body.to_string().as_bytes(), None, None),
+        )
+    });
+    hbb_common::futures::future::join_all(reqs).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let sql = "select count(*) from audit_alarm where typ = 2008 and device_id = ?";
+    assert_eq!(count(&t.db, sql, &d.id).await, 1);
+    // The same at the database, where the decision is made.
+    let g = t.db.get_user_by_name("una").await.unwrap().unwrap().guid;
+    t.db.set_peer_user(&d.id, None).await.unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        let (db, id, g) = (t.db.clone(), d.id.clone(), g.clone());
+        tasks.push(tokio::spawn(async move {
+            db.set_peer_user(&id, Some(&g)).await.unwrap()
+        }));
+    }
+    let mut changed = 0;
+    for x in tasks {
+        changed += (x.await.unwrap() != crate::database::Binding::Same) as i32;
+    }
+    assert_eq!(changed, 1);
+}
+
+/// Changing or clearing the notification settings tells the channels that were
+/// there before; saving the same again does not. Names over the limit are
+/// refused uncounted.
+#[tokio::test]
+async fn changed_notify_settings_are_told() {
+    let _e = Env::lock();
+    let t = setup().await;
+    add_user(&t.db, "una", PW, false).await;
+    let r = login_plain(&t, "una", PW, "192.0.2.66").await;
+    let auth = format!("Bearer {}", r["access_token"].as_str().unwrap());
+    let old = json!({"channels": [{"kind": "bark", "url": "http://127.0.0.1:1/x"}]});
+    sqlx::query("update user set notify = ?")
+        .bind(old.to_string())
+        .execute(t.db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
+    // One token of the per-account limit is used per message.
+    let left = || {
+        (0..10)
+            .filter(|_| crate::ratelimit::NOTIFY_CHANGED.allow("una"))
+            .count()
+    };
+    let save = |v: Value| {
+        send(
+            &t.app,
+            request(
+                "POST",
+                "/api/qrd/notify",
+                Some(v.to_string().as_bytes()),
+                "192.0.2.66",
+                &[
+                    ("authorization", &auth),
+                    ("content-type", "application/json"),
+                ],
+            ),
+        )
+    };
+    assert_eq!(save(json!({"channels": []})).await.0, StatusCode::OK);
+    assert_eq!(save(json!({"channels": []})).await.0, StatusCode::OK);
+    assert_eq!(left(), crate::ratelimit::NOTIFY_TEST_PER_MIN as usize - 1);
+
+    let long = "n".repeat(crate::account::NAME_MAX_BYTES + 1);
+    let r = login_plain(&t, &long, PW, "192.0.2.66").await;
+    assert_eq!(r["error"], "Wrong username or password");
+    assert_eq!(t.qrd.limits.login.tracked(), 0);
+}
+
+/// Doc 63 §3.7: where a connection came from is the server's to say; a device
+/// that reports a `source` is not believed.
+#[tokio::test]
+async fn audit_source_is_not_taken_from_the_device() {
+    let _e = Env::lock();
+    let t = setup().await;
+    let d = add_device(&t.db, "100000064").await;
+    bind_direct(&t.db, &d.id, "wes").await;
+    let body = json!({"action": "new", "conn_id": 1, "ip": "192.0.2.9", "source": "browser", "nonce": "n-1"});
+    let (s, _, _) = send(
+        &t.app,
+        signed_req(
+            &d,
+            "/api/audit/conn",
+            body.to_string().as_bytes(),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let sql = "select count(*) from audit_conn where source = '' and device_id = ?";
+    assert_eq!(count(&t.db, sql, &d.id).await, 1);
 }
 
 #[tokio::test]
@@ -1960,6 +2343,73 @@ async fn post_as(t: &T, uri: &str, v: &Value, auth: &str) -> (StatusCode, Value)
     post_json(&t.app, uri, v, "192.0.2.70", &[("authorization", auth)]).await
 }
 
+/// Lets a wake task be ten seconds old.
+async fn age_task(t: &T, task: &str) {
+    sqlx::query("update wake_task set created_at=datetime('now', '-10 seconds') where task=?")
+        .bind(task)
+        .execute(t.db.conn().await.unwrap().deref_mut())
+        .await
+        .unwrap();
+}
+
+/// Doc 70 §3: a device that has just not answered can be woken although it still counts as
+/// online, by its owner only, and not once it has registered again; the registration from
+/// before the task does not count as waking up.
+#[tokio::test]
+async fn a_device_that_did_not_answer_can_be_woken_at_once() {
+    let _e = Env::lock();
+    let t = setup().await;
+    let alice = bearer_of(&t, "wk-alice", "192.0.2.73").await;
+    let bob = bearer_of(&t, "wk-bob", "192.0.2.74").await;
+    let gb = t.db.get_user_by_name("wk-bob").await.unwrap().unwrap().guid;
+    let target = add_device(&t.db, "330000004").await;
+    let proxy = add_device(&t.db, "330000005").await;
+    for (d, caps, ip) in [
+        (&target, json!([]), "192.168.78.10"),
+        (&proxy, json!(["wake_proxy"]), "192.168.78.11"),
+    ] {
+        let info = json!({"caps": caps, "nics": [
+            {"mac": "aa:bb:cc:00:00:03", "ipv4": ip, "prefix": 24}]});
+        t.db.set_peer_info(&d.id, &info.to_string()).await.unwrap();
+        qrd::apply_binding(&t.db, &d.id, Some(&gb)).await.unwrap();
+        mark_online(&t, &d.id).await;
+    }
+    let wake = |who: String| {
+        let (t, id) = (&t, target.id.clone());
+        async move {
+            post_as(t, "/api/qrd/wake", &json!({ "id": id }), &who)
+                .await
+                .1
+        }
+    };
+    assert_eq!(wake(bob.clone()).await["error"], "already_online");
+    let last = |t: &T| {
+        let pm = t.pm.clone();
+        let id = target.id.clone();
+        async move { pm.get(&id).await.unwrap().read().await.last_reg_time }
+    };
+    let reg = last(&t).await;
+    let text = crate::noanswer::note(&target.id, std::time::Instant::now(), reg, "x");
+    assert_eq!(text, crate::noanswer::SILENT);
+    assert_eq!(wake(alice).await["error"], "not_found", "not her device");
+    let v = wake(bob.clone()).await;
+    let task = v["task"].as_str().unwrap_or_else(|| panic!("{v}"));
+    // It still counts as online from before, which is no waking up.
+    let uri = format!("/api/qrd/wake/{task}");
+    assert_eq!(get_json(&t, &uri, &bob).await.1["status"], "queued");
+    age_task(&t, task).await;
+    t.pm.get(&target.id)
+        .await
+        .unwrap()
+        .write()
+        .await
+        .last_reg_time = std::time::Instant::now() - std::time::Duration::from_secs(12);
+    assert_eq!(get_json(&t, &uri, &bob).await.1["status"], "queued");
+    mark_online(&t, &target.id).await;
+    assert_eq!(get_json(&t, &uri, &bob).await.1["status"], "online");
+    assert_eq!(wake(bob).await["error"], "already_online");
+}
+
 /// The user endpoints answer someone else's device exactly like a missing one
 /// (200 `{"error":"not_found"}`), and change nothing.
 #[tokio::test]
@@ -2078,6 +2528,8 @@ async fn other_accounts_devices_are_out_of_reach() {
         "the target itself is no proxy"
     );
     assert_eq!(status().await, "queued");
+    // Its last registration has to be later than the task (doc 70 §3), which is only a moment old.
+    age_task(&t, &task).await;
     let (_, v) = get_json(&t, &format!("/api/qrd/wake/{task}"), &bob).await;
     assert_eq!(v["status"], "online");
 
@@ -2267,6 +2719,10 @@ fn signed_get(d: &Dev, path: &str, extra: &[(&str, &str)]) -> Request<Body> {
 
 #[tokio::test]
 async fn release_download_end_to_end() {
+    // The console's tests set and remove QRD_RELEASE_DIR too.
+    let _other = crate::admin_tests::ENV
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut e = Env::lock();
     let t = setup().await;
     let store = tempfile::tempdir().unwrap();
@@ -2473,21 +2929,24 @@ async fn nonce_cache_holds_only_requests_within_the_rate_limit() {
     let t = setup().await;
     let d = add_device(&t.db, "100000302").await;
     let before = t.qrd.limits.device_nonce.len();
-    let mut limited = 0;
-    for i in 0..(crate::ratelimit::DEVICE_PER_MIN + 40) {
-        let n = format!("{i:032x}");
+    let start = std::time::Instant::now();
+    let (mut accepted, mut limited) = (0, 0);
+    // The budget refills meanwhile, so how many it takes depends on the machine.
+    while limited < 40 {
+        let n = format!("{:032x}", accepted + limited);
         let (s, _, _) = send(&t.app, sig2_only_req(&d, "/api/heartbeat", b"{}", &n)).await;
-        if s == StatusCode::TOO_MANY_REQUESTS {
-            limited += 1;
+        match s {
+            StatusCode::OK => accepted += 1,
+            StatusCode::TOO_MANY_REQUESTS => limited += 1,
+            s => panic!("{s}"),
         }
+        // One a second comes back.
+        let budget = u64::from(crate::ratelimit::DEVICE_PER_MIN) + start.elapsed().as_secs() + 1;
+        assert!(accepted as u64 <= budget, "{accepted} of {budget}");
     }
-    assert!(limited >= 40, "{limited}");
+    assert!(accepted >= crate::ratelimit::DEVICE_PER_MIN as usize);
     // Refused requests left nothing behind.
-    assert!(
-        t.qrd.limits.device_nonce.len() - before <= crate::ratelimit::DEVICE_PER_MIN as usize,
-        "{}",
-        t.qrd.limits.device_nonce.len()
-    );
+    assert_eq!(t.qrd.limits.device_nonce.len() - before, accepted);
 }
 
 #[tokio::test]
@@ -2687,4 +3146,375 @@ async fn backup_role_api() {
     );
     assert_eq!(v["id_servers"][0]["name"], "st-server");
     crate::cluster::set_test_role(None);
+}
+
+// ------------------------------------------------------------------ `/api/qrd/rekey` (doc 72 §6.4)
+
+/// Device `id` of `alice`, whose proven key another key wants to replace.
+struct Reinstalled {
+    t: T,
+    id: &'static str,
+    old: sign::PublicKey,
+    new: (sign::PublicKey, sign::SecretKey),
+    token: String,
+}
+
+impl Reinstalled {
+    async fn new(id: &'static str) -> Self {
+        crate::cluster::set_test_peer(false);
+        let t = setup().await;
+        add_user(&t.db, "alice", PW, false).await;
+        let r = login_plain(&t, "alice", PW, "192.0.2.110").await;
+        let token = r["access_token"].as_str().unwrap().to_owned();
+        let old = sign::gen_keypair().0;
+        t.db.insert_peer(id, b"uuid", &old.0, "{}").await.unwrap();
+        t.pm.proofs.set_change(true);
+        t.pm.proofs.registered(id, &old.0, true);
+        let me = Self {
+            t,
+            id,
+            old,
+            new: sign::gen_keypair(),
+            token,
+        };
+        me.sql("update peer set user = (select guid from user where name = 'alice')")
+            .await;
+        me.seen(25).await;
+        me.asks();
+        me
+    }
+
+    async fn sql(&self, sql: &str) {
+        let mut c = self.t.db.conn().await.unwrap();
+        sqlx::query(sql).execute(c.deref_mut()).await.unwrap();
+    }
+
+    async fn number(&self, sql: &str) -> i64 {
+        let mut c = self.t.db.conn().await.unwrap();
+        sqlx::query_scalar(sql)
+            .fetch_one(c.deref_mut())
+            .await
+            .unwrap()
+    }
+
+    /// The device was last online so many hours ago.
+    async fn seen(&self, hours: i64) {
+        let id = self.id;
+        self.sql(&format!(
+            "insert or replace into qrd_update_status(device_id, seen_at)
+             values('{id}', datetime('now', '-{hours} hours', '-1 minute'))"
+        ))
+        .await;
+    }
+
+    fn asks(&self) {
+        self.asks_with(self.new.0 .0, b"uuid-2", "192.0.2.110");
+    }
+
+    fn asks_with(&self, pk: [u8; 32], uuid: &'static [u8], ip: &str) {
+        self.t.pm.proofs.rekey.ask(crate::rekey::Ask {
+            id: self.id.to_owned(),
+            pk,
+            uuid: uuid.to_vec().into(),
+            ip: ip.to_owned(),
+            name: String::new(),
+            platform: String::new(),
+            at: qrd::now_secs(),
+            n: 1,
+            vouched: false,
+        });
+    }
+
+    /// The answer to a request signed by `key` at `ts`, sent with `token`.
+    async fn with(&self, key: &(sign::PublicKey, sign::SecretKey), ts: i64, token: &str) -> Value {
+        let pk = base64::encode(key.0);
+        let uuid = base64::encode("uuid-2");
+        let m = crate::rekey::self_release_message(self.id, &pk, &uuid, ts, &self.token);
+        let sig = base64::encode(sign::sign_detached(&m, &key.1).to_bytes());
+        let b = json!({"id": self.id, "pk": pk, "uuid": uuid, "ts": ts, "sig": sig});
+        self.send(b, token).await.1
+    }
+
+    async fn send(&self, body: Value, token: &str) -> (StatusCode, Value) {
+        let auth = format!("Bearer {token}");
+        let h = [("authorization", auth.as_str())];
+        post_json(&self.t.app, "/api/qrd/rekey", &body, "192.0.2.110", &h).await
+    }
+
+    async fn go(&self) -> Value {
+        self.with(&self.new, qrd::now_secs(), &self.token).await
+    }
+
+    async fn pk(&self) -> Vec<u8> {
+        self.t.db.get_peer(self.id).await.unwrap().unwrap().pk
+    }
+}
+
+/// The client's test (`qrd_api.rs`) has the same bytes.
+#[test]
+fn key_release_message() {
+    let m = crate::rekey::self_release_message("310000001", "cGs=", "dXU=", 1_700_000_000, "abc");
+    assert_eq!(
+        String::from_utf8(m).unwrap(),
+        "QRDK1\n310000001\ncGs=\ndXU=\n1700000000\n\
+         ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+fn refused(code: &str) -> Value {
+    json!({ "error": code })
+}
+
+#[tokio::test]
+async fn an_account_releases_its_reinstalled_device() {
+    let _e = Env::lock();
+    let r = Reinstalled::new("310000701").await;
+    assert_eq!(r.go().await, json!({"ok": true}));
+    let p = r.t.db.get_peer(r.id).await.unwrap().unwrap();
+    // The device binds by itself after that, with its new key.
+    assert_eq!((p.pk, p.user), (r.new.0 .0.to_vec(), None));
+    assert_eq!(p.uuid, b"uuid-2");
+    // Once.
+    assert_eq!(r.go().await, refused("not_available"));
+}
+
+/// Doc 72 §6.8: everything else is refused, and the device stays as it is.
+#[tokio::test]
+async fn a_release_by_the_account_is_refused() {
+    let _e = Env::lock();
+    let r = Reinstalled::new("310000702").await;
+    let now = qrd::now_secs();
+    let other = sign::gen_keypair();
+    // The key is not the one that asked, though it signed.
+    assert_eq!(
+        r.with(&other, now, &r.token).await,
+        refused("not_available")
+    );
+    // Signed by another key, for another time, for another sign-in; and no signature.
+    let pk = base64::encode(r.new.0);
+    let signed = |sk: &sign::SecretKey, ts: i64, token: &str| {
+        let m = crate::rekey::self_release_message(r.id, &pk, "", ts, token);
+        base64::encode(sign::sign_detached(&m, sk).to_bytes())
+    };
+    for sig in [
+        signed(&other.1, now, &r.token),
+        signed(&r.new.1, now - 1, &r.token),
+        signed(&r.new.1, now, "another"),
+        String::new(),
+    ] {
+        let b = json!({"id": r.id, "pk": pk, "ts": now, "sig": sig});
+        assert_eq!(r.send(b, &r.token).await.1, refused("bad_signature"));
+    }
+    assert_eq!(
+        r.send(json!({}), &r.token).await.1,
+        refused("bad_signature")
+    );
+    for ts in [now - 400, now + 400, i64::MIN, i64::MAX] {
+        assert_eq!(r.with(&r.new, ts, &r.token).await, refused("expired"));
+    }
+    // The uuid is signed, too.
+    let b = json!({"id": r.id, "pk": pk, "uuid": "eA==", "ts": now,
+        "sig": signed(&r.new.1, now, &r.token)});
+    assert_eq!(r.send(b, &r.token).await.1, refused("bad_signature"));
+    // Not signed in.
+    let b = json!({"id": r.id, "pk": pk, "ts": now, "sig": signed(&r.new.1, now, "x")});
+    assert_eq!(r.send(b, "x").await.0, StatusCode::UNAUTHORIZED);
+
+    // Another account, which hears nothing about the device, whenever that was online.
+    let me = "update peer set user = (select guid from user where name = 'alice')";
+    r.sql("insert into user(guid, name, password) values(x'77', 'mallory', 'x')")
+        .await;
+    for hours in [1, 25] {
+        r.seen(hours).await;
+        r.sql("update peer set user = x'77'").await;
+        assert_eq!(r.go().await, refused("not_available"));
+        r.sql("update peer set user = null").await;
+        assert_eq!(r.go().await, refused("not_available"), "bound to nobody");
+    }
+    r.sql(me).await;
+
+    // The sign-in is older than ten minutes.
+    r.sql("update user_token set created_at = datetime('now', '-11 minutes')")
+        .await;
+    assert_eq!(r.go().await, refused("sign_in_again"));
+    r.sql("update user_token set created_at = datetime('now', '-9 minutes')")
+        .await;
+
+    // The original was online 23 hours ago; not known when; and online now, over there.
+    r.seen(23).await;
+    assert_eq!(r.go().await, refused("admin_only"));
+    r.sql("delete from qrd_update_status").await;
+    assert_eq!(r.go().await, refused("admin_only"));
+    r.seen(25).await;
+    // It called the API since, and could not register.
+    r.sql("update qrd_update_status set api_at = datetime('now', '-2 hours')")
+        .await;
+    assert_eq!(r.go().await, refused("admin_only"));
+    r.sql("update qrd_update_status set api_at = datetime('now', '-30 hours')")
+        .await;
+    {
+        let p = r.t.pm.get(r.id).await.unwrap();
+        let mut w = p.write().await;
+        w.socket_addr = "192.0.2.111:5".parse().unwrap();
+        w.last_reg_time = std::time::Instant::now();
+    }
+    assert_eq!(r.go().await, refused("admin_only"));
+    {
+        let p = r.t.pm.get(r.id).await.unwrap();
+        *p.write().await = crate::peer::Peer {
+            pk: r.old.0.to_vec().into(),
+            ..Default::default()
+        };
+    }
+
+    // On the backup server; with `record`.
+    crate::cluster::set_test_role(Some(crate::cluster::Role::Backup));
+    let on_backup = r.go().await;
+    crate::cluster::set_test_role(None);
+    assert_eq!(on_backup, refused("not_available"));
+    r.t.pm.proofs.set_change(false);
+    assert_eq!(r.go().await, refused("not_available"));
+    r.t.pm.proofs.set_change(true);
+
+    // The original proved its key again.
+    r.t.pm.proofs.rekey.void(r.id);
+    assert_eq!(r.go().await, refused("not_available"));
+    r.asks();
+    // The request is too old.
+    r.t.pm.proofs.rekey.flush(&r.t.db).await.unwrap();
+    r.sql("update qrd_rekey_pending set last_at = last_at - 7 * 86400 - 60")
+        .await;
+    assert_eq!(r.go().await, refused("not_available"));
+    r.asks();
+
+    assert_eq!(r.pk().await, r.old.0);
+    // All of that spoiled nothing.
+    assert_eq!(r.go().await, json!({"ok": true}));
+}
+
+/// The server before this one died: its devices' last times are lost, so for a day the account
+/// cannot release a device that has not been here since.
+#[tokio::test]
+async fn after_a_crash_only_an_admin_releases() {
+    let _e = Env::lock();
+    let r = Reinstalled::new("310000703").await;
+    let rekey = &r.t.pm.proofs.rekey;
+    rekey.flush(&r.t.db).await.unwrap();
+    rekey.load(&r.t.db).await.unwrap();
+    assert_eq!(r.go().await, refused("admin_only"));
+    // A clean stop, which counts once.
+    r.t.pm.flush_last_seen().await.unwrap();
+    rekey.load(&r.t.db).await.unwrap();
+    assert_eq!(r.go().await, json!({"ok": true}));
+    rekey.load(&r.t.db).await.unwrap();
+    r.t.pm.proofs.registered(r.id, &r.new.0 .0, true);
+    r.sql("update peer set user = (select guid from user where name = 'alice')")
+        .await;
+    let again = Reinstalled {
+        new: sign::gen_keypair(),
+        ..r
+    };
+    again.asks();
+    assert_eq!(again.go().await, refused("admin_only"));
+}
+
+/// With a backup server the primary cannot know whether the device was online over there.
+#[tokio::test]
+async fn with_a_backup_server_only_an_admin_releases() {
+    let _e = Env::lock();
+    let r = Reinstalled::new("310000704").await;
+    crate::cluster::set_test_peer(true);
+    let v = r.go().await;
+    crate::cluster::set_test_peer(false);
+    assert_eq!(v, refused("admin_only"));
+    assert_eq!(r.pk().await, r.old.0);
+    assert_eq!(r.go().await, json!({"ok": true}));
+}
+
+/// Doc 72 §6.4: an account with two-step verification must have given a code for this sign-in.
+#[tokio::test]
+async fn a_release_takes_the_code_of_an_account_that_has_one() {
+    // The console's tests change where the server keeps the key of the secrets.
+    let _other = crate::admin_tests::ENV
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut e = Env::lock();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("secret.key");
+    e.set("QRD_SECRET_KEY", key.to_str().unwrap());
+    for recovery in [false, true] {
+        let mut r = Reinstalled::new("310000705").await;
+        let user = r.t.db.get_user_by_name("alice").await.unwrap().unwrap();
+        let (secret, codes) = crate::totp::enrolled_for_test(&r.t.db, &user.guid).await;
+        // Signed in before, or with the password alone, as every client does otherwise.
+        assert_eq!(r.go().await, refused("sign_in_again"));
+        let sign_in = |more: Value| {
+            let mut b = json!({"username": "alice", "password": PW, "id": r.id});
+            b.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            let app = r.t.app.clone();
+            async move { post_json(&app, "/api/login", &b, "127.0.0.1", &[]).await.1 }
+        };
+        let v = sign_in(json!({})).await;
+        assert_eq!(v["type"], "access_token");
+        r.token = v["access_token"].as_str().unwrap().to_owned();
+        assert_eq!(r.go().await, refused("sign_in_again"));
+        // It asks for one, and gives no token.
+        let v = sign_in(json!({"qrd_code": true})).await;
+        assert_eq!(v, json!({"type": "email_check", "tfa_type": "tfa_check"}));
+        for wrong in ["000000", "AAAA-AAAA-AAAA-AAAA"] {
+            let v = sign_in(json!({"qrd_code": true, "tfaCode": wrong})).await;
+            assert_eq!(v, json!({"error": "Wrong 2FA Code"}));
+        }
+        let code = if recovery {
+            codes[0].clone()
+        } else {
+            crate::totp::code_at(&secret, crate::totp::step_of(qrd::now_secs())).unwrap()
+        };
+        let v = sign_in(json!({"qrd_code": true, "tfaCode": code})).await;
+        r.token = v["access_token"].as_str().unwrap_or("").to_owned();
+        assert!(!r.token.is_empty(), "{recovery}: {v}");
+        // Once only.
+        let v = sign_in(json!({"qrd_code": true, "tfaCode": code})).await;
+        assert_eq!(v, json!({"error": "Wrong 2FA Code"}));
+        assert_eq!(r.go().await, json!({"ok": true}), "{recovery}");
+    }
+}
+
+/// Strangers who know the ID left no room. The owner, signed in on the device, is on record all
+/// the same, and nobody else's request is lost for it.
+#[tokio::test]
+async fn the_owner_gets_on_record_when_strangers_left_no_room() {
+    let _e = Env::lock();
+    let r = Reinstalled::new("310000706").await;
+    let rekey = &r.t.pm.proofs.rekey;
+    rekey.void(r.id);
+    rekey.flush(&r.t.db).await.unwrap();
+    for i in 0..20 {
+        r.asks_with(
+            sign::gen_keypair().0 .0,
+            b"x",
+            &format!("198.51.100.{}", i / 2),
+        );
+        rekey.flush(&r.t.db).await.unwrap();
+    }
+    let rows = "select count(*) from qrd_rekey_pending";
+    assert_eq!(r.number(rows).await, crate::rekey::MAX_PER_ID as i64);
+    r.asks();
+    rekey.flush(&r.t.db).await.unwrap();
+    assert!(!rekey.waits(r.id, &r.new.0 .0));
+    // Another account does not get there.
+    r.sql("update peer set user = null").await;
+    assert_eq!(r.go().await, refused("not_available"));
+    r.sql("update peer set user = (select guid from user where name = 'alice')")
+        .await;
+    // The old key was here today, so an administrator has to look: the request is there to see.
+    r.seen(2).await;
+    assert_eq!(r.go().await, refused("admin_only"));
+    let vouched = "select count(*) from qrd_rekey_pending where vouched = 1";
+    assert_eq!(r.number(vouched).await, 1);
+    assert_eq!(r.number(rows).await, crate::rekey::MAX_PER_ID as i64 + 1);
+    r.seen(25).await;
+    assert_eq!(r.go().await, json!({"ok": true}));
 }

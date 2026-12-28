@@ -1,7 +1,7 @@
 //! SSRF guard for user-configured
 //! notification URLs (WeCom / Bark / webhook).
 //!
-//! Since legacy server 1.8.0 (before 1.0); current as of 1.0 b71.
+//! Since legacy server 1.8.0 (before 1.0); current as of 1.0 b77.
 //!
 //! A signed-in user chooses where the server POSTs. Without a guard that is a
 //! way to make the server reach its own plain ports, the router's admin page

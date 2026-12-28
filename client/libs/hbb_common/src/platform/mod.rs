@@ -15,6 +15,15 @@ use std::process::exit;
 #[cfg(not(debug_assertions))]
 static mut GLOBAL_CALLBACK: Option<Box<dyn Fn()>> = None;
 
+/// Set by the process that checks the hardware codecs. It exists so that a driver can crash without
+/// harm; its crash must not switch the hardware codecs off for good, or the items that work are lost
+/// with the one that does not.
+///
+/// 由检测硬件编解码的进程设置。这个进程就是为了让驱动崩溃时不影响别人；它崩溃不能把硬件编解码永久关掉，
+/// 否则一项有问题，能用的也一起没了。
+pub static CRASH_KEEPS_HWCODEC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(not(debug_assertions))]
 extern "C" fn breakdown_signal_handler(sig: i32) {
     // QRD (restart after crash): nothing below is async-signal-safe (allocation, logging,
@@ -61,7 +70,10 @@ extern "C" fn breakdown_signal_handler(sig: i32) {
         modules.push(base);
         true // keep going to the next frame
     });
-    let (software_render, no_hwcodec) = crash_config_hints(&modules);
+    let (software_render, mut no_hwcodec) = crash_config_hints(&modules);
+    if CRASH_KEEPS_HWCODEC.load(std::sync::atomic::Ordering::Relaxed) {
+        no_hwcodec = false;
+    }
     let mut info = String::default();
     if software_render {
         Config::set_option("allow-always-software-render".to_string(), "Y".to_string());
@@ -149,7 +161,12 @@ pub fn crash_config_hints(modules: &[String]) -> (bool, bool) {
     let software_render =
         cfg!(target_os = "linux") && has(&["nouveau", "nvidia", "libgdk", "libgl"]);
     // Hardware codecs: NVIDIA (CUDA / NVENC / NVDEC), AMD AMF, Intel MFX.
-    let no_hwcodec = has(&["nvidia", "nvcuda", "nvenc", "nvcuvid", "amfrt", "mfx"]);
+    // AMD's Direct3D drivers too: D3D11VA decodes in them, without AMF. Flutter draws through the
+    // same drivers; a crash below Flutter says nothing about the codecs.
+    // 还有 AMD 的 Direct3D 驱动：D3D11VA 解码走的是它们，不经过 AMF。Flutter 绘制也用同一套驱动，
+    // 堆栈里有 Flutter 的崩溃与编解码无关。
+    let amd_d3d = has(&["atidxx", "amdxx", "amdxc", "atiumd"]) && !has(&["flutter_windows"]);
+    let no_hwcodec = amd_d3d || has(&["nvidia", "nvcuda", "nvenc", "nvcuvid", "amfrt", "mfx"]);
     (software_render, no_hwcodec)
 }
 
@@ -174,6 +191,12 @@ mod qrd_crash_tests {
         );
         assert_eq!(crash_config_hints(&m(&["amfrt64.dll"])).1, true);
         assert_eq!(crash_config_hints(&m(&["libmfxhw64.dll"])).1, true);
+        for driver in ["atidxx64.dll", "amdxx64.dll", "amdxc64.dll", "atiumd6a.dll"] {
+            let decoding = m(&["libqrdesk.dll", driver, "d3d11.dll", "libqrdesk.dll"]);
+            assert!(crash_config_hints(&decoding).1, "{}", driver);
+            let drawing = m(&["libqrdesk.dll", driver, "d3d11.dll", "flutter_windows.dll"]);
+            assert!(!crash_config_hints(&drawing).1, "{}", driver);
+        }
         assert_eq!(
             crash_config_hints(&m(&["libGL.so.1"])).0,
             cfg!(target_os = "linux")

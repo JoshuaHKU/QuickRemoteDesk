@@ -7,6 +7,7 @@ use std::{
 use crate::{
     codec::{enable_vram_option, EncoderApi, EncoderCfg},
     hwcodec::HwCodecConfig,
+    still::{self, SameLength, StillCost},
     AdapterDevice, CodecFormat, EncodeInput, EncodeYuvFormat, Pixfmt,
 };
 use hbb_common::{
@@ -49,8 +50,9 @@ pub struct VRamEncoder {
     pub format: DataFormat,
     ctx: EncodeContext,
     bitrate: u32,
-    last_frame_len: usize,
-    same_bad_len_counter: usize,
+    same_length: SameLength,
+    /// An extra picture of a still screen is being encoded.
+    extra: bool,
 }
 
 impl EncoderApi for VRamEncoder {
@@ -84,8 +86,8 @@ impl EncoderApi for VRamEncoder {
                         ctx,
                         format: config.feature.data_format,
                         bitrate,
-                        last_frame_len: 0,
-                        same_bad_len_counter: 0,
+                        same_length: Default::default(),
+                        extra: false,
                     }),
                     Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
                 }
@@ -121,23 +123,14 @@ impl EncoderApi for VRamEncoder {
         if frames.len() > 0 {
             // This kind of problem is occurred after a period of time when using AMD encoding,
             // the encoding length is fixed at about 40, and the picture is still
-            const MIN_BAD_LEN: usize = 100;
-            const MAX_BAD_COUNTER: usize = 30;
-            let this_frame_len = frames[0].data.len();
-            if this_frame_len < MIN_BAD_LEN && this_frame_len == self.last_frame_len {
-                self.same_bad_len_counter += 1;
-                if self.same_bad_len_counter >= MAX_BAD_COUNTER {
-                    log::info!(
-                        "{} times encoding len is {}, switch",
-                        self.same_bad_len_counter,
-                        self.last_frame_len
-                    );
-                    bail!(crate::codec::ENCODE_NEED_SWITCH);
-                }
-            } else {
-                self.same_bad_len_counter = 0;
+            let len = frames[0].data.len();
+            if self.same_length.stuck(len, self.extra) {
+                log::info!(
+                    "{} times encoding len is {len}, switch",
+                    self.same_length.times()
+                );
+                bail!(crate::codec::ENCODE_NEED_SWITCH);
             }
-            self.last_frame_len = this_frame_len;
             let frames = EncodedVideoFrames {
                 frames: frames.into(),
                 ..Default::default()
@@ -203,6 +196,23 @@ impl EncoderApi for VRamEncoder {
 
     fn disable(&self) {
         HwCodecConfig::clear(true, true);
+    }
+
+    fn encode_extra(&mut self, frame: EncodeInput, ms: i64) -> ResultType<VideoFrame> {
+        self.extra = true;
+        let vf = self.encode_to_message(frame, ms);
+        self.extra = false;
+        vf
+    }
+
+    fn still_cost(&self) -> Option<StillCost> {
+        still::of_vram(
+            self.ctx.f.driver == Driver::FFMPEG,
+            self.ctx.f.vendor == Driver::NV,
+            self.format == DataFormat::H265,
+            self.ctx.d.width as _,
+            self.ctx.d.height as _,
+        )
     }
 }
 
@@ -381,24 +391,232 @@ pub struct VRamDecoderImage<'a> {
 
 impl VRamDecoderImage<'_> {}
 
-pub(crate) fn check_available_vram() -> (Vec<FeatureContext>, Vec<DecodeContext>, String) {
-    let d = DynamicContext {
+pub(crate) fn check_encoders() -> Vec<FeatureContext> {
+    encode::available(DynamicContext {
         device: None,
         width: 1280,
         height: 720,
         kbitrate: 5000,
         framerate: 60,
         gop: MAX_GOP as _,
-    };
-    let encoders = encode::available(d);
-    let decoders = decode::available();
+    })
+}
+
+pub(crate) fn check_decoders() -> Vec<DecodeContext> {
+    decode::available()
+}
+
+/// What the check of the other encoders is told about these.
+pub(crate) fn available_string(e: &[FeatureContext], d: &[DecodeContext]) -> String {
     let available = Available {
-        e: encoders.clone(),
-        d: decoders.clone(),
+        e: e.to_vec(),
+        d: d.to_vec(),
     };
-    (
-        encoders,
-        decoders,
-        available.serialize().unwrap_or_default(),
-    )
+    available.serialize().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod qrd_nvenc_tests {
+    use super::*;
+    use crate::{
+        codec::Encoder,
+        common::still_page::{psnr, text, Refined, Test, BEYOND, QUALITY},
+        dxgi::Kept,
+    };
+    use std::{mem, ptr};
+    use winapi::{
+        shared::{dxgi::*, dxgiformat::DXGI_FORMAT_B8G8R8A8_UNORM, dxgitype::DXGI_SAMPLE_DESC},
+        um::{d3d11::*, d3dcommon::D3D_DRIVER_TYPE_UNKNOWN},
+        Interface,
+    };
+
+    /// The NVIDIA card, and a texture that stands for the one Windows gives out. Nothing of the
+    /// screen is read. It lives as long as the test program.
+    struct Card {
+        adapter: AdapterDevice,
+        device: *mut ID3D11Device,
+        context: *mut ID3D11DeviceContext,
+        given: *mut ID3D11Texture2D,
+        width: usize,
+        height: usize,
+    }
+
+    impl Card {
+        fn new(width: usize, height: usize) -> Self {
+            // SAFETY: every out pointer is a live local, and what is used was checked before.
+            // SAFETY：输出指针都是有效的局部变量，用到的对象都先检查过。
+            unsafe {
+                let mut factory: *mut IDXGIFactory1 = ptr::null_mut();
+                let res = CreateDXGIFactory1(
+                    &IDXGIFactory1::uuidof(),
+                    &mut factory as *mut *mut _ as *mut _,
+                );
+                assert!(res == 0 && !factory.is_null());
+                for n in 0.. {
+                    let mut adapter: *mut IDXGIAdapter1 = ptr::null_mut();
+                    if (*factory).EnumAdapters1(n, &mut adapter) != 0 {
+                        break;
+                    }
+                    let mut desc: DXGI_ADAPTER_DESC1 = mem::zeroed();
+                    (*adapter).GetDesc1(&mut desc);
+                    if desc.VendorId != 0x10de {
+                        continue;
+                    }
+                    let mut device = ptr::null_mut();
+                    let mut context = ptr::null_mut();
+                    let res = D3D11CreateDevice(
+                        adapter as *mut _,
+                        D3D_DRIVER_TYPE_UNKNOWN,
+                        ptr::null_mut(),
+                        0,
+                        ptr::null_mut(),
+                        0,
+                        D3D11_SDK_VERSION,
+                        &mut device,
+                        ptr::null_mut(),
+                        &mut context,
+                    );
+                    assert!(res == 0, "{:x}", res);
+                    let texture = D3D11_TEXTURE2D_DESC {
+                        Width: width as _,
+                        Height: height as _,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                        CPUAccessFlags: 0,
+                        MiscFlags: 0,
+                    };
+                    let mut given = ptr::null_mut();
+                    let res = (*device).CreateTexture2D(&texture, ptr::null(), &mut given);
+                    assert!(res == 0, "{:x}", res);
+                    let luid = desc.AdapterLuid;
+                    return Self {
+                        adapter: AdapterDevice {
+                            device: device as _,
+                            vendor_id: desc.VendorId,
+                            luid: (luid.HighPart as i64) << 32 | luid.LowPart as i64,
+                        },
+                        device,
+                        context,
+                        given,
+                        width,
+                        height,
+                    };
+                }
+            }
+            panic!("no NVIDIA card here");
+        }
+
+        fn paint(&self, page: &[u8], top: usize) {
+            let bgra: Vec<u8> = page[top * self.width..][..self.width * self.height]
+                .iter()
+                .flat_map(|y| [*y, *y, *y, 255])
+                .collect();
+            // SAFETY: `bgra` has `height` lines of `width` pixels, as the texture has.
+            // SAFETY：`bgra` 与纹理一样大：`height` 行，每行 `width` 个像素。
+            unsafe {
+                (*self.context).UpdateSubresource(
+                    self.given as *mut _,
+                    0,
+                    ptr::null(),
+                    bgra.as_ptr() as *const _,
+                    (self.width * 4) as _,
+                    0,
+                );
+            }
+        }
+
+        fn encoder(&self) -> Encoder {
+            let config = VRamEncoderConfig {
+                device: self.adapter.clone(),
+                width: self.width,
+                height: self.height,
+                quality: QUALITY,
+                feature: FeatureContext {
+                    driver: Driver::FFMPEG,
+                    vendor: Driver::NV,
+                    luid: self.adapter.luid,
+                    data_format: DataFormat::H265,
+                },
+                keyframe_interval: None,
+            };
+            Encoder::new(EncoderCfg::VRAM(config), false).expect("no NVENC here")
+        }
+
+        /// Encodes as the product does: each picture is kept, and the extra ones come from there.
+        fn run(&self, name: &str, page: &[u8], tops: Vec<usize>) -> Refined {
+            let mut enc = self.encoder();
+            let mut kept = Kept::new(true);
+            let mut ms = 0;
+            let test = Test {
+                name,
+                page,
+                size: (self.width, self.height),
+                cost: enc.still_cost().unwrap(),
+                tops,
+            };
+            test.run(&mut |top| {
+                let Some(top) = top else {
+                    ms += 100;
+                    // Windows has taken the other one back and drawn something else there.
+                    // 原来那张已被 Windows 收回，画上了别的东西。
+                    self.paint(page, 777);
+                    enc.set_quality(QUALITY * 2.0).unwrap();
+                    let input = EncodeInput::Texture((kept.get().unwrap(), 0));
+                    let vf = enc.encode_extra(input, ms).unwrap();
+                    enc.set_quality(QUALITY).unwrap();
+                    return vf;
+                };
+                ms += 33;
+                self.paint(page, top);
+                // SAFETY: all three are live and of the same device.
+                // SAFETY：三者都有效，且属于同一个设备。
+                unsafe { kept.copy(self.device, self.context, self.given, 0) };
+                enc.encode_to_message(EncodeInput::Texture((self.given as _, 0)), ms)
+                    .unwrap()
+            })
+        }
+    }
+
+    const PAGES: [usize; 6] = [0, 1507, 300, 1207, 80, 1400];
+
+    /// Half a second each.
+    fn five_pages() -> Vec<usize> {
+        PAGES.iter().flat_map(|top| [*top; 15]).collect()
+    }
+
+    /// Doc 89d H2, by hand before each release: `cargo test -p scrap --lib --features hwcodec,vram
+    /// -- --ignored --nocapture qrd_real_nvenc_vram`. It fails without NVENC.
+    #[test]
+    #[ignore = "needs an NVIDIA card"]
+    fn qrd_real_nvenc_vram_makes_the_last_picture_clearer() {
+        let card = Card::new(1920, 1080);
+        let page = text(card.width, card.height + BEYOND, 20);
+        card.run("scrolled", &page, (0..75).map(|n| n * 20).collect())
+            .check();
+        card.run("still from the beginning", &page, vec![300])
+            .check();
+        // Compared with the last page: an earlier one would come out near 10 dB.
+        // 与最后一页比较：如果补的是更早的一页，只会有 10 dB 上下。
+        let pages = card.run("five new pages", &page, five_pages());
+        pages.check();
+        let at = |top: usize| &page[top * card.width..][..card.width * card.height];
+        let other = psnr(at(PAGES[4]), at(PAGES[5]));
+        assert!(pages.after > other + 5.0, "{} {other}", pages.after);
+    }
+
+    /// 4K after five new pages, which was not measured before (doc 89d §0.1). Only printed.
+    #[test]
+    #[ignore = "needs an NVIDIA card"]
+    fn qrd_real_nvenc_vram_4k_is_measured() {
+        let card = Card::new(3840, 2160);
+        let page = text(card.width, card.height + BEYOND, 20);
+        card.run("4K, five new pages", &page, five_pages());
+    }
 }

@@ -9,7 +9,7 @@ class _General extends StatefulWidget {
   State<_General> createState() => _GeneralState();
 }
 
-class _GeneralState extends State<_General> {
+class _GeneralState extends State<_General> with _FollowsOptions {
   final RxBool serviceStop =
       isWeb ? RxBool(false) : Get.find<RxBool>(tag: 'stop-service');
   RxBool serviceBtnEnabled = true.obs;
@@ -23,7 +23,9 @@ class _GeneralState extends State<_General> {
         // LOCAL FORK (110): the name this device reports to the server.
         if (!isWeb && !bind.isOutgoingOnly())
           _Card(title: 'qrd_device_name', children: [
-            const QrdDeviceNameField().marginOnly(left: _kContentHMargin)
+            // Not const: it follows the option.
+            // ignore: prefer_const_constructors
+            QrdDeviceNameField().marginOnly(left: _kContentHMargin)
           ]),
         if (!isWeb) service(),
         theme(),

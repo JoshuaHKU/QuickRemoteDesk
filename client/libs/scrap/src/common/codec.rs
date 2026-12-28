@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::{Deref, DerefMut},
     sync::{Arc, Mutex},
     time::Instant,
@@ -14,6 +14,7 @@ use crate::vram::*;
 use crate::{
     aom::{self, AomDecoder, AomEncoder, AomEncoderConfig},
     common::GoogleImage,
+    still::StillCost,
     vpxcodec::{self, VpxDecoder, VpxDecoderConfig, VpxEncoder, VpxEncoderConfig, VpxVideoCodecId},
     CodecFormat, EncodeInput, EncodeYuvFormat, ImageRgb, ImageTexture,
 };
@@ -40,12 +41,16 @@ use hbb_common::{
 
 lazy_static::lazy_static! {
     static ref PEER_DECODINGS: Arc<Mutex<HashMap<i32, SupportedDecoding>>> = Default::default();
+    /// The peers that want no pictures now. Lock it after `PEER_DECODINGS`.
+    static ref PAUSED_PEERS: Mutex<HashSet<i32>> = Default::default();
     static ref ENCODE_CODEC_FORMAT: Arc<Mutex<CodecFormat>> = Arc::new(Mutex::new(CodecFormat::VP9));
     static ref THREAD_LOG_TIME: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     static ref USABLE_ENCODING: Arc<Mutex<Option<SupportedEncoding>>> = Arc::new(Mutex::new(None));
 }
 
 pub const ENCODE_NEED_SWITCH: &'static str = "ENCODE_NEED_SWITCH";
+/// The encoder left the picture out to keep to its bitrate. It works; the next one may come out.
+pub const ENCODE_DROPPED: &'static str = "the encoder dropped the frame";
 
 #[derive(Debug, Clone)]
 pub enum EncoderCfg {
@@ -66,6 +71,21 @@ pub trait EncoderApi {
         Self: Sized;
 
     fn encode_to_message(&mut self, frame: EncodeInput, ms: i64) -> ResultType<VideoFrame>;
+
+    /// The same for an extra picture of a still screen (doc 89d): it says nothing about whether the
+    /// encoder works.
+    ///
+    /// 同上，用于静止画面补的那些（文档 89d）：不拿它们判断编码器是否正常。
+    fn encode_extra(&mut self, frame: EncodeInput, ms: i64) -> ResultType<VideoFrame> {
+        self.encode_to_message(frame, ms)
+    }
+
+    /// None: extra pictures of a still screen bring nothing here, or cannot be made (doc 89d).
+    ///
+    /// None：对静止画面补编没有好处，或者做不到（文档 89d）。
+    fn still_cost(&self) -> Option<StillCost> {
+        None
+    }
 
     fn yuvfmt(&self) -> EncodeYuvFormat;
 
@@ -89,7 +109,23 @@ pub trait EncoderApi {
 
     fn is_hardware(&self) -> bool;
 
+    /// The frame rate to expect from now on, for the rate control. Encoders that take it only when
+    /// they are created ignore it.
+    fn set_framerate(&mut self, _fps: u32) {}
+
     fn disable(&self);
+
+    /// Whether `request_keyframe` works. Where it does not, a viewer who needs a key frame gets a
+    /// new encoder.
+    fn can_request_keyframe(&self) -> bool {
+        false
+    }
+
+    /// Make the next encoded frame a key frame. False: not supported. The caller must still check
+    /// that the frame is one; an encoder may ignore the request.
+    fn request_keyframe(&mut self) -> bool {
+        false
+    }
 }
 
 pub struct Encoder {
@@ -137,7 +173,27 @@ pub enum EncodingUpdate {
     Update(i32, SupportedDecoding),
     Remove(i32),
     NewOnlyVP9(i32),
+    /// Whether the peer wants pictures now. While it does not (a browser tab in the background),
+    /// what it can decode does not hold back the others.
+    Watching(i32, bool),
     Check,
+}
+
+/// The peers whose abilities count: those who want pictures, or all if nobody does.
+fn watching(
+    all: &HashMap<i32, SupportedDecoding>,
+    paused: &HashSet<i32>,
+) -> HashMap<i32, SupportedDecoding> {
+    let some: HashMap<_, _> = all
+        .iter()
+        .filter(|(id, _)| !paused.contains(id))
+        .map(|(id, s)| (*id, s.clone()))
+        .collect();
+    if some.is_empty() {
+        all.clone()
+    } else {
+        some
+    }
 }
 
 impl Encoder {
@@ -186,6 +242,7 @@ impl Encoder {
     pub fn update(update: EncodingUpdate) {
         log::info!("update:{:?}", update);
         let mut decodings = PEER_DECODINGS.lock().unwrap();
+        let mut paused = PAUSED_PEERS.lock().unwrap();
         match update {
             EncodingUpdate::Update(id, decoding) => {
                 decodings.insert(id, decoding);
@@ -202,8 +259,16 @@ impl Encoder {
                     },
                 );
             }
+            EncodingUpdate::Watching(id, true) => {
+                paused.remove(&id);
+            }
+            EncodingUpdate::Watching(id, false) => {
+                paused.insert(id);
+            }
             EncodingUpdate::Check => {}
         }
+        paused.retain(|id| decodings.contains_key(id));
+        let decodings = watching(&decodings, &paused);
 
         let vp8_useable = decodings.len() > 0 && decodings.iter().all(|(_, s)| s.ability_vp8 > 0);
         let av1_useable = decodings.len() > 0
@@ -237,12 +302,14 @@ impl Encoder {
         #[cfg(feature = "hwcodec")]
         if enable_hwcodec_option() {
             if _all_support_h264_decoding {
-                h264hw_encoding =
-                    HwRamEncoder::try_get(CodecFormat::H264).map_or(None, |c| Some(c.name));
+                h264hw_encoding = HwRamEncoder::try_get(CodecFormat::H264)
+                    .map(|c| c.name)
+                    .or_else(|| vt_h264().then(|| "vtenc h264".to_owned()));
             }
             if _all_support_h265_decoding {
-                h265hw_encoding =
-                    HwRamEncoder::try_get(CodecFormat::H265).map_or(None, |c| Some(c.name));
+                h265hw_encoding = HwRamEncoder::try_get(CodecFormat::H265)
+                    .map(|c| c.name)
+                    .or_else(|| vt_h265().then(|| "vtenc h265".to_owned()));
             }
         }
         let h264_useable =
@@ -268,20 +335,7 @@ impl Encoder {
             h265: h265_useable,
             ..Default::default()
         });
-        // find the most frequent preference
-        let mut counts = Vec::new();
-        for pref in &preferences {
-            match counts.iter_mut().find(|(p, _)| p == pref) {
-                Some((_, count)) => *count += 1,
-                None => counts.push((pref.clone(), 1)),
-            }
-        }
-        let max_count = counts.iter().map(|(_, count)| *count).max().unwrap_or(0);
-        let (most_frequent, _) = counts
-            .into_iter()
-            .find(|(_, count)| *count == max_count)
-            .unwrap_or((PreferCodec::Auto.into(), 0));
-        let preference = most_frequent.enum_value_or(PreferCodec::Auto);
+        let preference = most_frequent(&preferences);
 
         // auto: h265 > h264 > av1/vp9/vp8
         let av1_test = Config::get_option(hbb_common::config::keys::OPTION_AV1_TEST) != "N";
@@ -358,8 +412,8 @@ impl Encoder {
         };
         #[cfg(feature = "hwcodec")]
         if enable_hwcodec_option() {
-            encoding.h264 |= HwRamEncoder::try_get(CodecFormat::H264).is_some();
-            encoding.h265 |= HwRamEncoder::try_get(CodecFormat::H265).is_some();
+            encoding.h264 |= HwRamEncoder::try_get(CodecFormat::H264).is_some() || vt_h264();
+            encoding.h265 |= HwRamEncoder::try_get(CodecFormat::H265).is_some() || vt_h265();
         }
         #[cfg(feature = "vram")]
         if enable_vram_option(true) {
@@ -380,9 +434,11 @@ impl Encoder {
                 VpxVideoCodecId::VP9 => CodecFormat::VP9,
             },
             EncoderCfg::AOM(_) => CodecFormat::AV1,
-            // The zero-copy VideoToolbox encoder only ever produces HEVC.
             #[cfg(quartz)]
-            EncoderCfg::VTENC(_) => CodecFormat::H265,
+            EncoderCfg::VTENC(vt) => match vt.codec {
+                crate::vtenc::encoder::CodecKind::H264 => CodecFormat::H264,
+                crate::vtenc::encoder::CodecKind::H265 => CodecFormat::H265,
+            },
             #[cfg(feature = "hwcodec")]
             EncoderCfg::HWRAM(hw) => {
                 let name = hw.name.to_lowercase();
@@ -419,7 +475,10 @@ impl Encoder {
     }
 
     pub fn use_i444(config: &EncoderCfg) -> bool {
-        let decodings = PEER_DECODINGS.lock().unwrap().clone();
+        let decodings = {
+            let all = PEER_DECODINGS.lock().unwrap();
+            watching(&all, &PAUSED_PEERS.lock().unwrap())
+        };
         let prefer_i444 = decodings
             .iter()
             .all(|d| d.1.prefer_chroma == Chroma::I444.into());
@@ -868,6 +927,24 @@ impl Decoder {
     }
 }
 
+/// Whether the zero-copy encoder of a Mac has done H.265 and is not resting after a failure.
+#[cfg(feature = "hwcodec")]
+fn vt_h265() -> bool {
+    #[cfg(quartz)]
+    return crate::vtenc::rest::h265_worked();
+    #[cfg(not(quartz))]
+    false
+}
+
+/// Whether the zero-copy encoder of a Mac does H.264 (design 63, item 20).
+#[cfg(feature = "hwcodec")]
+fn vt_h264() -> bool {
+    #[cfg(quartz)]
+    return crate::vtenc::h264::usable();
+    #[cfg(not(quartz))]
+    false
+}
+
 #[cfg(any(feature = "hwcodec", feature = "mediacodec"))]
 pub fn enable_hwcodec_option() -> bool {
     use hbb_common::config::keys::OPTION_ENABLE_HWCODEC;
@@ -1175,4 +1252,69 @@ pub fn test_av1() {
             );
         });
     });
+}
+
+/// The codec most peers prefer; `Auto` if none prefers any. Equal numbers go by
+/// the order of the codec menu (`toolbarCodec`): the peers come from a map, whose
+/// order differs from run to run.
+fn most_frequent(preferences: &[hbb_common::protobuf::EnumOrUnknown<PreferCodec>]) -> PreferCodec {
+    let mut best = (PreferCodec::Auto, 0);
+    for codec in [
+        PreferCodec::VP8,
+        PreferCodec::VP9,
+        PreferCodec::AV1,
+        PreferCodec::H264,
+        PreferCodec::H265,
+    ] {
+        let count = preferences.iter().filter(|p| **p == codec.into()).count();
+        if count > best.1 {
+            best = (codec, count);
+        }
+    }
+    best.0
+}
+
+#[cfg(test)]
+mod watching_tests {
+    use super::*;
+
+    #[test]
+    fn qrd_equal_preferences_go_by_the_menu() {
+        use hbb_common::protobuf::EnumOrUnknown;
+        use PreferCodec::*;
+        let of = |p: &[PreferCodec]| {
+            let mut p: Vec<_> = p.iter().map(|c| EnumOrUnknown::from(*c)).collect();
+            let forward = most_frequent(&p);
+            p.reverse();
+            assert_eq!(forward, most_frequent(&p));
+            forward
+        };
+        assert_eq!(of(&[]), Auto);
+        assert_eq!(of(&[H264, VP9]), VP9);
+        assert_eq!(of(&[H265, H264, AV1, VP9, VP8]), VP8);
+        assert_eq!(of(&[H265, AV1, H265, AV1, VP8]), AV1);
+        // No tie: the number decides, as before.
+        assert_eq!(of(&[H265]), H265);
+        assert_eq!(of(&[VP8, H265, H265]), H265);
+        assert_eq!(of(&[H264, VP9, VP9, H264, H264]), H264);
+    }
+
+    #[test]
+    fn qrd_a_peer_without_pictures_does_not_choose_the_codec() {
+        let h265 = SupportedDecoding {
+            ability_h265: 1,
+            ..Default::default()
+        };
+        let all = HashMap::from([(1, h265), (2, SupportedDecoding::default())]);
+        let ids = |paused: &[i32]| {
+            let mut v: Vec<_> = watching(&all, &paused.iter().copied().collect())
+                .into_keys()
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(ids(&[]), [1, 2]);
+        assert_eq!(ids(&[2]), [1]);
+        assert_eq!(ids(&[1, 2]), [1, 2]);
+    }
 }

@@ -13,17 +13,25 @@
 //! gone after a restart, a sign-out or when the session ends (a password
 //! change, a disabled or demoted account all end it).
 //!
+//! A third window is not about the password: a two-step code given to change the two-step
+//! verification of an ordinary account holds for 5 minutes for further such changes
+//! ([`open_coded`], doc 83 §4). It belongs to the session and to the authenticator it came from.
+//!
 //! 写操作分级与密码确认窗口：L1 日常可撤销，L2 影响账号、发布、网络和备份，
 //! L3 难以挽回或会把人锁在外面。
 //! 输入一次密码后，10 分钟内 L1、5 分钟内 L2 不用再输；L3 每次都要密码，并重新
 //! 输入操作对象。窗口只在内存里、只属于当前会话，退出登录、会话失效或服务重启
 //! 即关闭。
+//! 第三个窗口与密码无关：为改普通账号的两步验证给出的验证码，5 分钟内对同类修改继续有效
+//! （[`open_coded`]，设计 83 §4），只属于当前会话和给出它的那个验证器。
 
 use super::*;
 use std::time::Instant;
 
 pub const L1_WINDOW: Duration = Duration::from_secs(600);
 pub const L2_WINDOW: Duration = Duration::from_secs(300);
+/// How long a two-step code covers changes of ordinary accounts' two-step verification.
+pub const CODE_WINDOW: Duration = Duration::from_secs(300);
 
 /// The level of a console write (unknown names count as L3).
 pub fn level(act: &str) -> u8 {
@@ -47,6 +55,15 @@ pub fn level(act: &str) -> u8 {
         "user_create"
         | "user_passwd"
         | "user_disable"
+        | "user_totp_begin"
+        | "user_totp_confirm"
+        | "user_totp_link"
+        | "user_totp_cancel"
+        | "user_totp_recovery"
+        | "user_totp_unlock"
+        | "user_totp_temp"
+        | "user_totp_temp_cancel"
+        | "user_totp_policy"
         | "token_revoke"
         | "release_upload"
         | "release_promote"
@@ -58,7 +75,13 @@ pub fn level(act: &str) -> u8 {
         | "cert_upload"
         | "update_offer_accept"
         | "update_source_set"
-        | "acme_renew_now" => 2,
+        | "acme_renew_now"
+        | "limit_set"
+        | "limit_end"
+        | "conn_disconnect"
+        | "rekey_release"
+        | "rekey_drop"
+        | "device_rekey_once" => 2,
         a if a.starts_with("relay_") || a.starts_with("idsrv_") || a.starts_with("ddns_") => 2,
         _ => 3,
     }
@@ -71,6 +94,8 @@ pub fn confirm_expected(act: &str, b: &Value) -> String {
     let s = |k: &str| b[k].as_str().unwrap_or("").trim().to_owned();
     match act {
         "user_delete" | "user_admin" => s("name"),
+        // Only `user_totp_off` is L3; the others name the account in the operation log.
+        a if a.starts_with("user_totp_") => s("name"),
         "device_delete" => s("id"),
         "allow_add" | "allow_remove" => s("cidr"),
         "release_withdraw" => format!(
@@ -91,6 +116,7 @@ pub fn confirm_expected(act: &str, b: &Value) -> String {
         "cert_pinned_rotate" => "rotate".to_owned(),
         "acme_set" => "ACME".to_owned(),
         "cluster_resync" => "resync".to_owned(),
+        "device_rekey_all" => "allow-all".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -98,6 +124,55 @@ pub fn confirm_expected(act: &str, b: &Value) -> String {
 lazy_static::lazy_static! {
     /// token hash -> (L1 until, L2 until).
     static ref WINDOWS: std::sync::Mutex<HashMap<String, (Instant, Instant)>> = Default::default();
+    /// token hash -> (until, the enrolment whose code was given).
+    static ref CODED: std::sync::Mutex<HashMap<String, (Instant, i64)>> = Default::default();
+}
+
+fn coded_map() -> std::sync::MutexGuard<'static, HashMap<String, (Instant, i64)>> {
+    CODED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A code of the authenticator bound at `enrolment` was accepted for a change of an ordinary
+/// account: this session needs no other for [`CODE_WINDOW`]. Changes covered by it do not
+/// extend it.
+///
+/// 刚为修改普通账号核对过验证码（来自 `enrolment` 时绑定的验证器）：本会话在 [`CODE_WINDOW`] 内不用再给。
+/// 靠它放行的修改不会顺延时间。
+pub fn open_coded(headers: &HeaderMap, enrolment: i64) {
+    let Some(k) = session_key(headers) else {
+        return;
+    };
+    let now = Instant::now();
+    let mut m = coded_map();
+    m.retain(|_, (end, _)| *end > now);
+    m.insert(k, (now + CODE_WINDOW, enrolment));
+}
+
+/// Seconds left of [`open_coded`] for this session and that very enrolment.
+///
+/// 本会话、同一次绑定的 [`open_coded`] 还剩多少秒。
+pub fn coded(headers: &HeaderMap, enrolment: i64) -> u64 {
+    let Some(k) = session_key(headers) else {
+        return 0;
+    };
+    match coded_map().get(&k) {
+        Some((end, e)) if *e == enrolment => {
+            end.saturating_duration_since(Instant::now()).as_secs()
+        }
+        _ => 0,
+    }
+}
+
+/// The session's windows as the page gets them. `code` only shapes the dialogs, so it does not
+/// say which enrolment it is for; [`coded`] decides.
+pub fn view(headers: &HeaderMap) -> Value {
+    let (l1, l2) = remaining(headers);
+    let code = session_key(headers)
+        .and_then(|k| coded_map().get(&k).map(|x| x.0))
+        .map_or(0, |end| {
+            end.saturating_duration_since(Instant::now()).as_secs()
+        });
+    json!({"l1": l1, "l2": l2, "code": code})
 }
 
 fn windows() -> std::sync::MutexGuard<'static, HashMap<String, (Instant, Instant)>> {
@@ -123,12 +198,14 @@ pub fn open(headers: &HeaderMap) {
 #[cfg(test)]
 pub fn clear_all() {
     windows().clear();
+    coded_map().clear();
 }
 
 /// Closes the session's windows (sign-out).
 pub fn close(headers: &HeaderMap) {
     if let Some(k) = session_key(headers) {
         windows().remove(&k);
+        coded_map().remove(&k);
     }
 }
 
@@ -295,8 +372,16 @@ mod tests {
         assert_eq!(level("user_create"), 2);
         assert_eq!(level("relay_add"), 2);
         assert_eq!(level("ddns_save"), 2);
+        assert_eq!(level("limit_set"), 2);
+        assert_eq!(level("limit_end"), 2);
+        assert_eq!(level("conn_disconnect"), 2);
+        assert_eq!(level("rekey_release"), 2);
+        assert_eq!(level("device_rekey_once"), 2);
+        assert_eq!(level("device_rekey_all"), 3);
         assert_eq!(level("relay_test"), 1);
         assert_eq!(level("user_delete"), 3);
+        assert_eq!(level("user_totp_begin"), 2);
+        assert_eq!(level("user_totp_off"), 3);
         assert_eq!(level("allow_add"), 3);
         assert_eq!(level("release_withdraw"), 3);
         assert_eq!(level("anything_new"), 3);
@@ -316,6 +401,10 @@ mod tests {
             "windows-x86_64 50"
         );
         assert_eq!(confirm_expected("cluster_resync", &json!({})), "resync");
+        assert_eq!(
+            confirm_expected("device_rekey_all", &json!({})),
+            "allow-all"
+        );
         assert_eq!(confirm_expected("service_restart", &json!({})), "restart");
         assert_eq!(confirm_expected("cert_rollback", &json!({})), "rollback");
         assert_eq!(confirm_expected("some_new_l3", &json!({})), "some_new_l3");

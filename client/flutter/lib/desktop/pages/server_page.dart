@@ -18,12 +18,14 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../common.dart';
 import '../../common/widgets/chat_page.dart';
+import '../../common/widgets/qrd_auth_label.dart';
 import '../../models/file_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/qrd_cm_activity.dart';
 import '../../models/qrd_cm_close.dart';
 import '../../models/server_model.dart';
 import 'qrd_cm_window.dart';
+import 'qrd_power_notice.dart';
 
 class DesktopServerPage extends StatefulWidget {
   const DesktopServerPage({Key? key}) : super(key: key);
@@ -194,6 +196,13 @@ class ConnectionManagerState extends State<ConnectionManager>
     super.dispose();
   }
 
+  Widget _powerNotice() => Obx(() {
+        final notice = qrdPowerNotice.value;
+        return notice == null
+            ? const SizedBox.shrink()
+            : QrdPowerNoticeBanner(notice: notice);
+      });
+
   @override
   Widget build(BuildContext context) {
     final serverModel = Provider.of<ServerModel>(context);
@@ -209,9 +218,12 @@ class ConnectionManagerState extends State<ConnectionManager>
       return Column(
         children: [
           buildTitleBar(),
+          _powerNotice(),
           Expanded(
             child: Center(
-              child: Text(translate("Waiting")),
+              child: Obx(() => qrdPowerNoticeShown
+                  ? const SizedBox.shrink()
+                  : Text(translate("Waiting"))),
             ),
           ),
         ],
@@ -227,6 +239,7 @@ class ConnectionManagerState extends State<ConnectionManager>
         child: Column(
           children: [
             _buildQrdTitleBar(serverModel),
+            _powerNotice(),
             Expanded(
               child: LayoutBuilder(
                 builder: (context, constrains) {
@@ -533,29 +546,10 @@ Widget buildConnectionCard(Client client) {
   );
 }
 
-/// Small label for how the controller was let in (same account, permanent
-/// password, one-time password, accepted, switched sides).
-///
-/// 认证方式小标签（同账号 / 固定密码 / 临时密码 / 已接受 / 切换方向）。
-Widget? _qrdAuthChip(BuildContext context, Client client,
-    {bool onDark = false}) {
-  final key = qrdAuthKindKey(client.authKind);
-  if (key.isEmpty) return null;
-  return Container(
-    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-    decoration: BoxDecoration(
-      color: onDark ? Colors.white.withOpacity(0.22) : MyTheme.tint(context),
-      borderRadius: BorderRadius.circular(8),
-    ),
-    child: Text(
-      translate(key),
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: TextStyle(
-          fontSize: 11,
-          color: onDark ? Colors.white : MyTheme.tintText(context)),
-    ),
-  );
+/// How the controller was let in, see [qrdAuthLabelKeys]; null if there is nothing to say.
+Widget? _qrdAuthChip(Client client, {bool onDark = false}) {
+  final text = qrdAuthLabelKeys(client).map(translate).join(' · ');
+  return text.isEmpty ? null : QrdAuthLabel(text, onDark: onDark);
 }
 
 /// One row of the list shown for several connections; opens to the permission
@@ -584,7 +578,7 @@ class _QrdCmRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final chip = _qrdAuthChip(context, client);
+    final chip = _qrdAuthChip(client);
     final showBoard = !(client.type_() == ClientType.file ||
         client.type_() == ClientType.portForward ||
         client.type_() == ClientType.terminal ||
@@ -633,21 +627,20 @@ class _QrdCmRow extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(children: [
-                          Flexible(
-                            child: Text(client.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.w600)),
-                          ),
-                          if (chip != null) chip.marginOnly(left: 6),
+                        QrdSideOrBelow(children: [
+                          Text(client.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w600)),
+                          if (chip != null) chip,
                         ]),
                         Text(
                           [
                             if (client.peerDeviceName.isNotEmpty)
                               client.peerDeviceName,
-                            client.peerId,
+                            // The number of a browser session says nothing.
+                            if (!client.fromBrowser) client.peerId,
                             _status(),
                           ].join(' · '),
                           maxLines: 1,
@@ -763,6 +756,7 @@ class _CmHeaderState extends State<_CmHeader>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    final chip = _qrdAuthChip(client, onDark: true);
     return Container(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(10.0),
@@ -802,12 +796,13 @@ class _CmHeaderState extends State<_CmHeader>
                   ),
                   maxLines: 1,
                 )),
-                FittedBox(
-                  child: Text(
-                    "(${client.peerId})",
-                    style: TextStyle(color: Colors.white, fontSize: 14),
+                if (!client.fromBrowser)
+                  FittedBox(
+                    child: Text(
+                      "(${client.peerId})",
+                      style: TextStyle(color: Colors.white, fontSize: 14),
+                    ),
                   ),
-                ),
                 // The controller's device name.
                 //
                 // 对方设备名称。
@@ -873,12 +868,9 @@ class _CmHeaderState extends State<_CmHeader>
                 //
                 // 认证方式与“正在使用”指示。
                 if (client.authorized && !client.disconnected)
-                  Row(
+                  QrdSideOrBelow(
                     children: [
-                      if (_qrdAuthChip(context, client, onDark: true) != null)
-                        Flexible(
-                            child: _qrdAuthChip(context, client, onDark: true)!
-                                .marginOnly(right: 8)),
+                      if (chip != null) chip,
                       QrdActivityIcons(
                         activeKinds: client.activity.activeKinds,
                         activeColor: Colors.white,
@@ -1047,6 +1039,8 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
               padding: EdgeInsets.symmetric(horizontal: spacing),
               mainAxisSpacing: spacing,
               crossAxisSpacing: spacing,
+              // A browser has keyboard and clipboard only (doc 63 §3.6), and files of its own if it was
+              // let in with them (doc 71 §6.3).
               children: client.type_() == ClientType.camera
                   ? [
                       buildPermissionIcon(
@@ -1111,83 +1105,101 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
                         translate('Enable clipboard'),
                         canModify: canModifyPermission,
                       ),
-                      buildPermissionIcon(
-                        client.audio,
-                        Icons.volume_up_rounded,
-                        (enabled) {
-                          bind.cmSwitchPermission(
-                              connId: client.id,
-                              name: "audio",
-                              enabled: enabled);
-                          setState(() {
-                            client.audio = enabled;
-                          });
-                        },
-                        translate('Enable audio'),
-                        canModify: canModifyPermission,
-                      ),
-                      buildPermissionIcon(
-                        client.file,
-                        Icons.upload_file_rounded,
-                        (enabled) {
-                          bind.cmSwitchPermission(
-                              connId: client.id,
-                              name: "file",
-                              enabled: enabled);
-                          setState(() {
-                            client.file = enabled;
-                          });
-                        },
-                        translate('Enable file copy and paste'),
-                        canModify: canModifyPermission,
-                      ),
-                      buildPermissionIcon(
-                        client.restart,
-                        Icons.restart_alt_rounded,
-                        (enabled) {
-                          bind.cmSwitchPermission(
-                              connId: client.id,
-                              name: "restart",
-                              enabled: enabled);
-                          setState(() {
-                            client.restart = enabled;
-                          });
-                        },
-                        translate('Enable remote restart'),
-                        canModify: canModifyPermission,
-                      ),
-                      buildPermissionIcon(
-                        client.recording,
-                        Icons.videocam_rounded,
-                        (enabled) {
-                          bind.cmSwitchPermission(
-                              connId: client.id,
-                              name: "recording",
-                              enabled: enabled);
-                          setState(() {
-                            client.recording = enabled;
-                          });
-                        },
-                        translate('Enable recording session'),
-                        canModify: canModifyPermission,
-                      ),
-                      // only windows support block input
-                      if (isWindows)
+                      if (client.fromBrowser && client.webFilesOffered)
                         buildPermissionIcon(
-                          client.blockInput,
-                          Icons.block,
+                          client.webFiles,
+                          Icons.upload_file_rounded,
                           (enabled) {
                             bind.cmSwitchPermission(
                                 connId: client.id,
-                                name: "block_input",
+                                name: "web_files",
                                 enabled: enabled);
                             setState(() {
-                              client.blockInput = enabled;
+                              client.webFiles = enabled;
                             });
                           },
-                          translate('Enable blocking user input'),
+                          translate('qrd_cm_browser_files'),
                           canModify: canModifyPermission,
                         ),
+                      if (!client.fromBrowser) ...[
+                        buildPermissionIcon(
+                          client.audio,
+                          Icons.volume_up_rounded,
+                          (enabled) {
+                            bind.cmSwitchPermission(
+                                connId: client.id,
+                                name: "audio",
+                                enabled: enabled);
+                            setState(() {
+                              client.audio = enabled;
+                            });
+                          },
+                          translate('Enable audio'),
+                          canModify: canModifyPermission,
+                        ),
+                        buildPermissionIcon(
+                          client.file,
+                          Icons.upload_file_rounded,
+                          (enabled) {
+                            bind.cmSwitchPermission(
+                                connId: client.id,
+                                name: "file",
+                                enabled: enabled);
+                            setState(() {
+                              client.file = enabled;
+                            });
+                          },
+                          translate('Enable file copy and paste'),
+                          canModify: canModifyPermission,
+                        ),
+                        buildPermissionIcon(
+                          client.restart,
+                          Icons.restart_alt_rounded,
+                          (enabled) {
+                            bind.cmSwitchPermission(
+                                connId: client.id,
+                                name: "restart",
+                                enabled: enabled);
+                            setState(() {
+                              client.restart = enabled;
+                            });
+                          },
+                          translate('Enable remote restart'),
+                          canModify: canModifyPermission,
+                        ),
+                        buildPermissionIcon(
+                          client.recording,
+                          Icons.videocam_rounded,
+                          (enabled) {
+                            bind.cmSwitchPermission(
+                                connId: client.id,
+                                name: "recording",
+                                enabled: enabled);
+                            setState(() {
+                              client.recording = enabled;
+                            });
+                          },
+                          translate('Enable recording session'),
+                          canModify: canModifyPermission,
+                        ),
+                        // only windows support block input
+                        if (isWindows)
+                          buildPermissionIcon(
+                            client.blockInput,
+                            Icons.block,
+                            (enabled) {
+                              bind.cmSwitchPermission(
+                                  connId: client.id,
+                                  name: "block_input",
+                                  enabled: enabled);
+                              setState(() {
+                                client.blockInput = enabled;
+                              });
+                            },
+                            translate('Enable blocking user input'),
+                            canModify: canModifyPermission,
+                          ),
+                      ],
                       // Turn the privacy screen on now, from
                       // this side; independent of the permission below.
                       if (bind.mainSupportedPrivacyModeImpls() != '[]')
@@ -1206,7 +1218,8 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
                           translate('qrd_cm_privacy_now'),
                           canModify: true,
                         ),
-                      if (bind.mainSupportedPrivacyModeImpls() != '[]')
+                      if (!client.fromBrowser &&
+                          bind.mainSupportedPrivacyModeImpls() != '[]')
                         buildPermissionIcon(
                           client.privacyMode,
                           Icons.visibility_off,

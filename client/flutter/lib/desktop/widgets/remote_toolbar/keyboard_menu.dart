@@ -219,26 +219,8 @@ class _KeyboardMenu extends StatelessWidget {
     return CkbMenuButton(
         value: ffiModel.viewOnly,
         onChanged: enabled
-            ? (value) async {
-                if (value == null) return;
-                // legacy 1.6.0: a second screen's "view only" lives in this
-                // session only (qrd_features.dart). Unticking it lifts that, and
-                // must not flip the persisted option into the wrong state.
-                if (ffiModel.qrdLocalViewOnly && !value) {
-                  ffiModel.qrdLocalViewOnly = false;
-                  final persisted = await bind.sessionGetToggleOption(
-                      sessionId: ffi.sessionId, arg: kOptionToggleViewOnly);
-                  ffiModel.setViewOnly(id, persisted ?? false);
-                  return;
-                }
-                await bind.sessionToggleOption(
-                    sessionId: ffi.sessionId, value: kOptionToggleViewOnly);
-                final viewOnly = await bind.sessionGetToggleOption(
-                    sessionId: ffi.sessionId, arg: kOptionToggleViewOnly);
-                ffiModel.setViewOnly(id, viewOnly ?? value);
-                final showMyCursor = await bind.sessionGetToggleOption(
-                    sessionId: ffi.sessionId, arg: kOptionToggleShowMyCursor);
-                ffiModel.setShowMyCursor(showMyCursor ?? value);
+            ? (value) {
+                if (value != null) qrdSaveViewOnly(ffi, value);
               }
             : null,
         ffi: ffi,

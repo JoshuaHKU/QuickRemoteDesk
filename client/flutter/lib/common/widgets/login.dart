@@ -13,6 +13,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../common.dart';
 import './dialog.dart';
 import './oidc_auth_status.dart';
+import './qrd_key_pending.dart';
 
 const kOpSvgList = [
   'github',
@@ -838,14 +839,25 @@ Future<bool?> _openLoginDialog() async {
       curOP.value = 'rustdesk';
       setState(() => isInProgress = true);
       try {
-        final resp = await gFFI.userModel.login(LoginRequest(
+        final request = LoginRequest(
             username: username.text,
             password: password.text,
             id: await bind.mainGetMyId(),
             uuid: await bind.mainGetUuid(),
             autoLogin: true,
-            type: HttpType.kAuthReqTypeAccount));
-        await handleLoginResponse(resp, true, close);
+            type: HttpType.kAuthReqTypeAccount,
+            qrdCode:
+                (isDesktop || isAndroid) && await QrdKeyPending.now() != null);
+        final resp = await gFFI.userModel.login(request);
+        if (request.qrdCode && resp.tfa_type == HttpType.kAuthResTypeTfaCheck) {
+          if (await verificationCodeDialog(resp.user, resp.secret, false,
+                  request: request) ==
+              true) {
+            close(true);
+          }
+        } else {
+          await handleLoginResponse(resp, true, close);
+        }
       } on RequestException catch (err) {
         passwordMsg = translate(err.cause);
       } catch (err) {
@@ -999,8 +1011,11 @@ Future<bool?> _openLoginDialog() async {
   return res;
 }
 
+/// [request]: the sign-in the server asked a code for; it is sent again with the code, which may be
+/// a recovery code (doc 72 §6.4).
 Future<bool?> verificationCodeDialog(
-    UserPayload? user, String? secret, bool isEmailVerification) async {
+    UserPayload? user, String? secret, bool isEmailVerification,
+    {LoginRequest? request}) async {
   var autoLogin = true;
   var isInProgress = false;
   String? errorText;
@@ -1012,20 +1027,26 @@ Future<bool?> verificationCodeDialog(
       setState(() => isInProgress = true);
 
       try {
-        final resp = await gFFI.userModel.login(LoginRequest(
-            verificationCode: code.text,
-            tfaCode: isEmailVerification ? null : code.text,
-            secret: secret,
-            username: user?.name,
-            id: await bind.mainGetMyId(),
-            uuid: await bind.mainGetUuid(),
-            autoLogin: autoLogin,
-            type: HttpType.kAuthReqTypeEmailCode));
+        request?.tfaCode = code.text;
+        final resp = await gFFI.userModel.login(request ??
+            LoginRequest(
+                verificationCode: code.text,
+                tfaCode: isEmailVerification ? null : code.text,
+                secret: secret,
+                username: user?.name,
+                id: await bind.mainGetMyId(),
+                uuid: await bind.mainGetUuid(),
+                autoLogin: autoLogin,
+                type: HttpType.kAuthReqTypeEmailCode));
 
         switch (resp.type) {
           case HttpType.kAuthResTypeToken:
             if (resp.access_token != null) {
               await UserModel.storeLoginTokens(resp);
+              if (request != null) {
+                await bind.mainSetLocalOption(
+                    key: 'user_info', value: jsonEncode(resp.user ?? {}));
+              }
               close(true);
               return;
             }
@@ -1052,9 +1073,15 @@ Future<bool?> verificationCodeDialog(
           )
         : Dialog2FaField(
             controller: code,
+            recovery: request != null,
+            hintText:
+                request != null ? translate('qrd_code_or_recovery') : null,
             errorText: errorText,
             readyCallback: onVerify,
-            onChanged: () => errorText = null,
+            // The button depends on what is typed: a recovery code is not sent by itself.
+            onChanged: () => request == null
+                ? errorText = null
+                : setState(() => errorText = null),
           );
 
     getOnSubmit() => codeField.isReady ? onVerify : null;

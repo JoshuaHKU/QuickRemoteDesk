@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>QRDesk</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="app.webmanifest">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<noscript>QRDesk needs JavaScript. 需要启用 JavaScript。</noscript>
+
+<header id="top">
+  <strong>QRDesk</strong>
+  <span class="grow"></span>
+  <span id="who"></span>
+  <button id="to-own" type="button" class="plain" data-t="own" hidden></button>
+  <button id="lang" type="button" class="plain"></button>
+  <button id="logout" type="button" class="plain" data-t="logout" hidden></button>
+</header>
+
+<main id="start" class="panel" hidden>
+  <p id="start-text" role="alert"></p>
+  <button id="start-again" type="button" class="main" data-t="try_again"></button>
+</main>
+
+<main id="login" class="panel" hidden>
+  <h1 data-t="login"></h1>
+  <form id="login-form">
+    <label><span data-t="username"></span><input id="user" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+    <label><span data-t="password"></span><input id="pass" type="password" autocomplete="current-password" required></label>
+    <div id="second" hidden>
+      <label><span id="code-label"></span><input id="code" autocomplete="one-time-code" autocapitalize="none" spellcheck="false"></label>
+      <button id="use-recovery" type="button" class="link"></button>
+      <button id="use-temp" type="button" class="link" data-t="use_temp"></button>
+      <p class="muted" data-t="code_scope"></p>
+    </div>
+    <p id="login-error" class="error" role="alert"></p>
+    <button class="main" data-t="login"></button>
+  </form>
+  <button id="to-bind" type="button" class="link" data-t="first_time"></button>
+</main>
+
+<main id="bind" class="panel" hidden>
+  <h1 data-t="bind_title"></h1>
+  <form id="bind-form">
+    <div id="bind-who">
+    <p data-t="bind_help"></p>
+    <label><span data-t="username"></span><input id="bind-user" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+    <label><span data-t="password"></span><input id="bind-pass" type="password" autocomplete="current-password" required></label>
+    <label><span data-t="bind_code"></span><input id="bind-code" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>
+    </div>
+    <p id="bind-own" data-t="own_keep" hidden></p>
+    <div id="secret-box" hidden>
+      <p data-t="scan"></p>
+      <canvas id="qr"></canvas>
+      <code id="secret"></code>
+      <label><span data-t="code"></span><input id="bind-totp" inputmode="numeric" autocomplete="one-time-code"></label>
+    </div>
+    <p id="bind-error" class="error" role="alert"></p>
+    <button class="main" data-t="next"></button>
+  </form>
+  <div id="recovery-box" hidden>
+    <p data-t="recovery_help"></p>
+    <pre id="recovery"></pre>
+  </div>
+  <button id="to-login" type="button" class="link" data-t="back_to_login"></button>
+</main>
+
+<main id="own" class="panel" hidden>
+  <h1 data-t="own_title"></h1>
+  <form id="own-form">
+    <p data-t="own_help"></p>
+    <label class="pick"><input type="radio" name="own-what" value="begin" checked><span data-t="own_phone"></span></label>
+    <label class="pick"><input type="radio" name="own-what" value="recovery"><span data-t="own_codes"></span></label>
+    <label><span data-t="password"></span><input id="own-pass" type="password" autocomplete="current-password" required></label>
+    <label><span id="own-label"></span><input id="own-code" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" required></label>
+    <button id="own-other" type="button" class="link"></button>
+    <p id="own-error" class="error" role="alert"></p>
+    <button class="main" data-t="next"></button>
+  </form>
+  <div id="own-done" hidden>
+    <p data-t="own_codes_done"></p>
+    <pre id="own-codes"></pre>
+  </div>
+  <button id="own-back" type="button" class="link" data-t="own_back"></button>
+</main>
+
+<main id="devices" hidden>
+  <div class="row">
+    <h1 data-t="my_devices"></h1>
+    <span class="grow"></span>
+    <button id="refresh" type="button" class="plain" data-t="refresh"></button>
+  </div>
+  <p id="devices-error" class="error" role="alert"></p>
+  <p id="devices-note" role="status"></p>
+  <p id="devices-said" class="aloud" role="status"></p>
+  <ul id="list"></ul>
+  <p class="muted" data-t="public_computer"></p>
+</main>
+
+<section id="remote" hidden>
+  <!-- What moves between the bar and the panel is here once; panel.js puts it in its place. -->
+  <div id="bar" role="toolbar" data-label="menu">
+    <strong id="r-name"></strong>
+    <select id="r-display" data-title="display" data-slot="p-common" hidden></select>
+    <select id="r-special" data-title="special_keys" data-slot="p-common">
+      <option value="" data-t="special_keys"></option>
+      <option value="ctrl_alt_del">Ctrl+Alt+Del</option>
+      <option value="switch_window" data-t="switch_window"></option>
+      <option value="lock_screen" data-t="lock_screen"></option>
+    </select>
+    <button id="r-keyboard" type="button" data-t="t_keyboard" data-slot="p-touch" hidden></button>
+    <button id="r-watch" type="button" data-t="watch_only" data-title="watch_only_help" data-slot="p-common" aria-pressed="false"></button>
+    <button id="r-files" type="button" data-t="files" data-slot="p-common" aria-haspopup="dialog" hidden></button>
+    <span id="r-denied" class="tag" data-t="input_denied" hidden></span>
+    <button id="r-menu" type="button" data-t="menu" aria-haspopup="dialog"></button>
+    <span class="grow"></span>
+    <button id="r-copy" type="button" data-t="copy" data-title="copy_help" hidden></button>
+    <span id="r-rtt" class="muted"></span>
+    <button id="r-full" type="button" data-t="fullscreen" data-slot="p-other"></button>
+    <button id="r-leave" type="button" data-t="disconnect"></button>
+    <select id="r-leave-more" data-title="leave_lock">
+      <option value="" hidden>▾</option>
+      <option id="r-lock" value="lock" data-t="leave_lock"></option>
+      <option disabled data-t="leave_lock_help"></option>
+    </select>
+  </div>
+  <div id="area">
+  <div id="stage" tabindex="0" role="application">
+    <canvas id="screen" width="1" height="1"></canvas>
+    <canvas id="pointer" width="1" height="1" hidden></canvas>
+    <textarea id="keys" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="enter" tabindex="-1" data-label="t_keyboard"></textarea>
+    <div id="cover">
+      <form id="cover-box">
+        <p id="cover-text" role="status"></p>
+        <p id="cover-more" class="muted"></p>
+        <input id="cover-input" autocapitalize="none" spellcheck="false" hidden>
+        <div class="row">
+          <button id="cover-ok" class="main" hidden></button>
+          <button id="cover-back" type="button" class="plain" data-t="back"></button>
+        </div>
+      </form>
+    </div>
+  </div>
+  <div id="r-top">
+    <div id="r-notice" hidden>
+      <span id="r-notice-text" aria-hidden="true"></span>
+      <button id="r-now" type="button" class="main" data-t="w_now"></button>
+    </div>
+    <span id="r-notice-said" class="aloud" aria-live="polite"></span>
+    <button id="r-tag" type="button" class="tag" data-t="watch_only" data-title="watch_only_tap" hidden></button>
+    <div id="r-blocked" role="status" hidden></div>
+    <div id="r-typing" hidden>
+      <span id="r-typing-text"></span>
+      <button id="r-typing-stop" type="button" data-t="cancel"></button>
+    </div>
+  </div>
+  <button id="ball" type="button" aria-haspopup="dialog" data-title="menu" hidden><span id="ball-dots" aria-hidden="true">•••</span><span id="ball-mark" aria-hidden="true" hidden></span></button>
+  <div id="row" role="toolbar" data-label="t_keyboard" hidden>
+    <div id="row-keys"></div>
+    <button id="row-hide" type="button" data-t="t_hide_keys"></button>
+  </div>
+  </div>
+  <div id="toast" role="status" hidden></div>
+
+  <dialog id="panel" data-label="menu">
+    <div id="p-head" class="row">
+      <strong id="p-name"></strong>
+      <span id="p-rtt" class="muted"></span>
+      <span class="grow"></span>
+      <button id="p-close" type="button" data-t="close"></button>
+    </div>
+    <div id="p-body">
+      <section id="p-touch" class="chips" hidden>
+        <button id="t-right" type="button" data-t="t_right"></button>
+        <button id="t-hold" type="button" data-t="t_hold"></button>
+        <button id="t-fit" type="button" data-t="t_fit"></button>
+      </section>
+      <section id="p-common" class="chips">
+        <button id="p-paste" type="button" data-t="paste_text"></button>
+      </section>
+      <fieldset id="p-touch-mode" class="cards" hidden>
+        <legend data-t="t_mode"></legend>
+        <label><input type="radio" name="touch" value="pad"><span><b data-t="t_mode_pad"></b><small data-t="t_mode_pad_help"></small></span></label>
+        <label><input type="radio" name="touch" value="direct"><span><b data-t="t_mode_direct"></b><small data-t="t_mode_direct_help"></small></span></label>
+        <label><input type="radio" name="touch" value="off"><span><b data-t="t_mode_off"></b><small data-t="t_mode_off_help"></small></span></label>
+      </fieldset>
+      <fieldset class="cards">
+        <legend data-t="quality"></legend>
+        <label><input type="radio" name="quality" value="low"><span><b data-t="q_low"></b><small data-t="q_low_help"></small></span></label>
+        <label><input type="radio" name="quality" value="balanced"><span><b data-t="q_balanced"></b><small data-t="q_balanced_help"></small></span></label>
+        <label><input type="radio" name="quality" value="best"><span><b data-t="q_best"></b><small data-t="q_best_help"></small></span></label>
+        <p class="muted" data-t="q_note"></p>
+      </fieldset>
+      <fieldset class="cards">
+        <legend data-t="fps"></legend>
+        <label><input type="radio" name="fps" value="30"><span><b>30</b><small data-t="fps30_help"></small></span></label>
+        <label><input type="radio" name="fps" value="60"><span><b>60</b><small data-t="fps60_help"></small></span></label>
+        <p class="muted" data-t="fps_note"></p>
+      </fieldset>
+      <fieldset class="cards">
+        <legend data-t="slow_net"></legend>
+        <label><input type="radio" name="slow" value="scale"><span><b data-t="slow_scale"></b><small data-t="scale_help"></small></span></label>
+        <label><input type="radio" name="slow" value="keep"><span><b data-t="slow_keep"></b><small data-t="keep_help"></small></span></label>
+      </fieldset>
+      <section id="p-other">
+        <label class="switch"><input id="r-clip" type="checkbox"><span><b data-t="clip"></b><small data-t="clip_help"></small></span></label>
+        <label id="r-swap-box" class="switch" hidden><input id="r-swap" type="checkbox"><span><b data-t="swap"></b><small data-t="swap_help"></small></span></label>
+        <label class="switch"><input id="p-awake" type="checkbox"><span><b data-t="awake"></b><small id="p-awake-help" data-t="awake_help"></small></span></label>
+        <p id="p-home" class="muted" data-t="add_home" hidden></p>
+      </section>
+      <details id="p-help"><summary data-t="help"></summary>
+        <p id="p-help-touch" data-t="t_help"></p>
+        <p id="p-help-words" data-t="t_help_words"></p>
+        <p id="p-help-keys"></p>
+      </details>
+      <details id="p-details"><summary data-t="details"></summary>
+        <dl id="p-list"></dl>
+        <button id="p-copy-details" type="button" data-t="copy_details"></button>
+      </details>
+    </div>
+    <div id="p-foot">
+      <div class="row">
+        <button id="p-leave" type="button" class="main" data-t="disconnect"></button>
+        <button id="p-lock" type="button" data-t="leave_lock"></button>
+      </div>
+      <small id="p-lock-help" class="muted"></small>
+    </div>
+  </dialog>
+
+  <dialog id="paste" class="box" data-label="paste_text">
+    <label><b data-t="paste_text"></b>
+      <textarea id="paste-text" rows="5" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" data-hint="paste_hint"></textarea></label>
+    <p id="paste-why" class="muted" role="status"></p>
+    <div class="row wrap">
+      <button id="paste-there" type="button" class="main" data-t="paste_remote"></button>
+      <button id="paste-type" type="button" data-t="type_remote"></button>
+      <span class="grow"></span>
+      <button id="paste-close" type="button" data-t="cancel"></button>
+    </div>
+  </dialog>
+
+  <dialog id="files" class="box" data-label="files">
+    <div class="row">
+      <b data-t="files"></b>
+      <span class="grow"></span>
+      <button id="f-close" type="button" data-t="close"></button>
+    </div>
+    <p id="f-note" class="muted" role="status"></p>
+    <ul id="f-queue"></ul>
+    <button id="f-again" type="button" data-t="f_retry_all" hidden></button>
+    <section>
+      <h2 data-t="f_send"></h2>
+      <p id="f-to"></p>
+      <p class="muted" data-t="f_to_where"></p>
+      <ul id="f-chosen"></ul>
+      <input id="f-pick" type="file" multiple hidden>
+      <div class="row wrap">
+        <button id="f-choose" type="button" data-t="f_choose"></button>
+        <button id="f-send" type="button" class="main" hidden></button>
+      </div>
+    </section>
+    <section id="f-get" hidden>
+      <h2 data-t="f_get"></h2>
+      <p id="f-from"></p>
+      <p class="muted" data-t="f_from_where"></p>
+      <ul id="f-list"></ul>
+      <p id="f-list-note" class="muted"></p>
+      <div class="row wrap">
+        <button id="f-refresh" type="button" data-t="refresh"></button>
+        <button id="f-folder" type="button" data-t="f_folder"></button>
+      </div>
+    </section>
+    <p class="muted" data-t="f_stay"></p>
+  </dialog>
+
+  <dialog id="ask" class="box" aria-labelledby="ask-text">
+    <p id="ask-text" role="alert"></p>
+    <div id="ask-buttons" class="row wrap"></div>
+  </dialog>
+</section>
+</body>
+</html>

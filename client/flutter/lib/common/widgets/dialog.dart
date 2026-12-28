@@ -577,8 +577,11 @@ class Dialog2FaField extends ValidationField {
     this.errorText,
     this.readyCallback,
     this.onChanged,
+    this.recovery = false,
   }) : super(key: key);
 
+  /// Takes a recovery code of the account as well: `XXXX-XXXX-XXXX-XXXX`.
+  final bool recovery;
   final TextEditingController controller;
   final bool autoFocus;
   final bool reRequestFocus;
@@ -600,24 +603,33 @@ class Dialog2FaField extends ValidationField {
       hintText: hintText,
       readyCallback: readyCallback,
       onChanged: _onChanged,
-      keyboardType: TextInputType.number,
+      keyboardType: recovery ? TextInputType.text : TextInputType.number,
       inputFormatters: [
-        FilteringTextInputFormatter.allow(RegExp(r'[0-9]')),
+        FilteringTextInputFormatter.allow(
+            RegExp(recovery ? r'[0-9A-Za-z\- ]' : r'[0-9]')),
       ],
     );
   }
 
   String get text => controller.text;
+  bool get isRecoveryCode =>
+      recovery && text.replaceAll(RegExp(r'[\- ]'), '').length == 16;
   bool get isAllDigits => text.codeUnits.every((e) => e >= 48 && e <= 57);
 
   @override
-  bool get isReady => text.length == 6 && isAllDigits;
+  bool get isReady => (text.length == 6 && isAllDigits) || isRecoveryCode;
 
   @override
   String? validate() => isReady ? null : errMsg;
 
   _onChanged(StateSetter setState, SimpleWrapper<String?> errText) {
     onChanged?.call();
+
+    // Not sent by itself like the other: it is used up at once.
+    if (recovery && (text.length > 6 || !isAllDigits)) {
+      if (errText.value != null) setState(() => errText.value = null);
+      return;
+    }
 
     if (text.length > 6) {
       setState(() => errText.value = errMsg);
@@ -892,7 +904,7 @@ void wrongPasswordDialog(SessionID sessionId,
   dialogManager.show((setState, close, context) {
     cancel() {
       close();
-      closeConnection();
+      dialogManager.qrdCloseConnection();
     }
 
     submit() {
@@ -990,7 +1002,7 @@ _connectDialog(
   dialogManager.show((setState, close, context) {
     cancel() {
       close();
-      closeConnection();
+      dialogManager.qrdCloseConnection();
     }
 
     submit() {
@@ -1020,7 +1032,7 @@ _connectDialog(
       );
       close();
       dialogManager.showLoading(translate('Logging in...'),
-          onCancel: closeConnection);
+          onCancel: dialogManager.qrdCloseConnection);
     }
 
     descWidget(String text) {
@@ -1767,6 +1779,69 @@ showSetOSPassword(
   });
 }
 
+/// What to say about an OS password (doc 70 item 1): `tip` briefly, or `ask` before typing it all the
+/// same. Both null: nothing. `result` is a name from `qrd_os_password_result_name` in client.rs, or
+/// `old_host` for a remote device that cannot check by itself.
+///
+/// 系统密码的结果怎么告诉用户（文档 70 第 1 项）：`tip` 是短提示，`ask` 是“仍然输入”之前的询问，都为空则不提示。
+/// `result` 取自 client.rs 的 `qrd_os_password_result_name`；`old_host` 表示对方版本较旧，自己不会核对。
+({String? tip, String? ask}) qrdOsPasswordNotice(String result, bool byHand) {
+  if (!byHand) {
+    return switch (result) {
+      'login_screen' || 'unknown' => (tip: 'qrd_os_pw_auto_tip', ask: null),
+      'old_host' => (tip: 'qrd_os_pw_auto_old_tip', ask: null),
+      _ => (tip: null, ask: null),
+    };
+  }
+  return switch (result) {
+    'not_locked' => (tip: null, ask: 'qrd_os_pw_not_locked_tip'),
+    'login_screen' => (tip: null, ask: 'qrd_os_pw_login_screen_tip'),
+    'unknown' || 'old_host' => (tip: null, ask: 'qrd_os_pw_unknown_tip'),
+    'secure_prompt' => (tip: 'qrd_os_pw_secure_prompt_tip', ask: null),
+    'not_allowed' => (tip: 'qrd_os_pw_not_allowed_tip', ask: null),
+    'busy' => (tip: 'qrd_os_pw_busy_tip', ask: null),
+    _ => (tip: null, ask: null),
+  };
+}
+
+/// The event `qrd_os_password_result`. The password itself never comes here: after "Type it anyway"
+/// the core takes the saved one.
+///
+/// 处理事件 `qrd_os_password_result`。密码本身不经过这里：点“仍然输入”后，由核心取用已保存的那一个。
+void handleQrdOsPasswordResult(SessionID sessionId,
+    OverlayDialogManager dialogManager, Map<String, dynamic> evt) {
+  final notice =
+      qrdOsPasswordNotice(evt['result'] ?? '', evt['by_hand'] == 'true');
+  final tip = notice.tip;
+  if (tip != null) {
+    showToast(translate(tip), timeout: const Duration(seconds: 5));
+  }
+  final ask = notice.ask;
+  if (ask == null) return;
+  dialogManager.show((setState, close, context) {
+    return CustomAlertDialog(
+      title: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(Icons.password_rounded, color: MyTheme.accent),
+          Text(translate('OS Password')).paddingOnly(left: 10),
+        ],
+      ),
+      content: Text(translate(ask)),
+      actions: [
+        dialogButton('Cancel', onPressed: close),
+        dialogButton('Type it anyway', isOutline: true, onPressed: () {
+          close();
+          bind.sessionQrdOsPasswordAnyway(sessionId: sessionId);
+        }),
+      ],
+      // Return must not mean "anyway": it may still be meant for the remote device.
+      onSubmit: close,
+      onCancel: close,
+    );
+  }, tag: '$sessionId-qrd-os-password');
+}
+
 showSetOSAccount(
   SessionID sessionId,
   OverlayDialogManager dialogManager,
@@ -2317,14 +2392,14 @@ void enter2FaDialog(
   dialogManager.show((setState, close, context) {
     cancel() {
       close();
-      closeConnection();
+      dialogManager.qrdCloseConnection();
     }
 
     submit() {
       gFFI.send2FA(sessionId, controller.text.trim(), trustThisDevice.value);
       close();
       dialogManager.showLoading(translate('Logging in...'),
-          onCancel: closeConnection);
+          onCancel: dialogManager.qrdCloseConnection);
     }
 
     late Dialog2FaField codeField;
@@ -2913,7 +2988,7 @@ Widget trustedDevicesTable(
 /// its FileVault pre-boot screen. Ask for the password once and unlock it; the
 /// Rust side sends it to that SSH connection only and wipes it. [onOnline]
 /// runs when the device shows up online again.
-void showQrdFvUnlockDialog(String id, String addr, String user,
+Future<void> showQrdFvUnlockDialog(String id, String addr, String user,
     OverlayDialogManager dialogManager, void Function() onOnline) {
   final userCtl = TextEditingController(text: user);
   final pwCtl = TextEditingController();
@@ -2924,7 +2999,7 @@ void showQrdFvUnlockDialog(String id, String addr, String user,
   // 'unreachable' | 'key_mismatch' | 'online_timeout' | 'error'
   var phase = '';
   Timer? poll;
-  dialogManager.show((setState, close, context) {
+  return dialogManager.show((setState, close, context) {
     closeDialog() {
       poll?.cancel();
       pwCtl.clear();

@@ -328,13 +328,16 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
           return false;
         }
         final currentTab = tabController.state.value.selectedTabInfo;
-        assert(call.arguments is String,
-            "Expected String arguments for kWindowEventActiveSession, got ${call.arguments.runtimeType}");
+        final args = jsonDecode(call.arguments);
+        final String peerId = args['id'];
         // Use lastIndexOf to handle peerIds containing underscores
         final lastUnderscore = currentTab.key.lastIndexOf('_');
         if (lastUnderscore > 0 &&
-            currentTab.key.substring(0, lastUnderscore) == call.arguments) {
+            currentTab.key.substring(0, lastUnderscore) == peerId) {
           windowOnTop(windowId());
+          TerminalConnectionManager.getExistingConnection(peerId)
+              ?.ffiModel
+              .qrdConnectAgainHere(args);
           return true;
         }
         return false;

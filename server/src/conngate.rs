@@ -57,11 +57,24 @@ pub fn ws_config_relay() -> tungstenite::protocol::WebSocketConfig {
     ws_config(RELAY_PAIRED_MAX_FRAME)
 }
 
-/// WebSocket limits with both message and frame size capped at `max`.
-fn ws_config(max: usize) -> tungstenite::protocol::WebSocketConfig {
+/// Room in the write buffer beyond one message of the largest size. More than
+/// tungstenite's `write_buffer_size` (128 KiB), as it demands.
+const WS_WRITE_SLACK: usize = 256 * 1024;
+
+/// WebSocket limits with both message and frame size capped at `max`, and the
+/// write buffer at one such message and a little more. That buffer has no limit
+/// by default, and every ping is answered into it: a client that sends pings and
+/// reads nothing would fill the server's memory, without signing in. Once it is
+/// full, only the newest pong is kept, which RFC 6455 (5.5.3) allows.
+///
+/// WebSocket 上限：消息和帧不超过 `max`，写缓冲不超过一条这样的消息再加少许。写缓冲默认没有上限，
+/// 而每个 Ping 的应答都先放进去：只发 Ping 不读的客户端不用登录就能占满服务器内存。缓冲满后只保留
+/// 最新一个 Pong，这是 RFC 6455（5.5.3）允许的。
+pub(crate) fn ws_config(max: usize) -> tungstenite::protocol::WebSocketConfig {
     tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(max))
         .max_frame_size(Some(max))
+        .max_write_buffer_size(max + WS_WRITE_SLACK)
 }
 
 /// Time a client has to finish the WebSocket handshake (doc 43 SC-01).

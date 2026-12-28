@@ -191,6 +191,7 @@ extern "C" {
     pub fn CGDisplayIsMain(display: u32) -> i32;
     pub fn CGDisplayIsActive(display: u32) -> i32;
     pub fn CGDisplayIsOnline(display: u32) -> i32;
+    pub fn CGDisplayIsAsleep(display: u32) -> i32;
 
     pub fn CGDisplayBounds(display: u32) -> CGRect;
     pub fn BackingScaleFactor(display: u32) -> f32;

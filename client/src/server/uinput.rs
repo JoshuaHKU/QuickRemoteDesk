@@ -442,7 +442,7 @@ pub mod service {
                         if keyboard.emit(&[shift_down]).is_ok() {
                             shift_pressed = true;
                         } else {
-                            log::warn!("input_text_wayland: failed to press Shift for '{}'", c);
+                            log::warn!("input_text_wayland: failed to press Shift");
                         }
                     }
                     let key_down = InputEvent::new(EventType::KEY, evdev_key.code(), 1);
@@ -492,7 +492,10 @@ pub mod service {
                         let shift_down =
                             InputEvent::new(EventType::KEY, evdev::Key::KEY_LEFTSHIFT.code(), 1);
                         if let Err(e) = keyboard.emit(&[shift_down]) {
-                            log::warn!("input_char_wayland_key_event: failed to press Shift for '{}': {:?}", chr, e);
+                            log::warn!(
+                                "input_char_wayland_key_event: failed to press Shift: {:?}",
+                                e
+                            );
                         }
                     }
                     let key_down = InputEvent::new(EventType::KEY, evdev_key.code(), 1);
@@ -505,7 +508,10 @@ pub mod service {
                         let shift_up =
                             InputEvent::new(EventType::KEY, evdev::Key::KEY_LEFTSHIFT.code(), 0);
                         if let Err(e) = keyboard.emit(&[shift_up]) {
-                            log::warn!("input_char_wayland_key_event: failed to release Shift for '{}': {:?}", chr, e);
+                            log::warn!(
+                                "input_char_wayland_key_event: failed to release Shift: {:?}",
+                                e
+                            );
                         }
                     }
                 }

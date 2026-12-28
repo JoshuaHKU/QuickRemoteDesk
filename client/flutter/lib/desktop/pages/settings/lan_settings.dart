@@ -39,17 +39,27 @@ class _QrdLanListenTile extends StatefulWidget {
 }
 
 class _QrdLanListenTileState extends State<_QrdLanListenTile> {
-  final _port = TextEditingController();
-  final _dirty = false.obs;
+  final _port = QrdOptionText(bind.mainGetOptionSync(key: kOptQrdLanPort));
   String _fp = '';
 
   @override
   void initState() {
     super.initState();
-    _port.text = bind.mainGetOptionSync(key: kOptQrdLanPort);
     bind.mainGetFingerprint().then((v) {
       if (mounted) setState(() => _fp = v);
     });
+  }
+
+  @override
+  void didUpdateWidget(_QrdLanListenTile old) {
+    super.didUpdateWidget(old);
+    _port.follow(bind.mainGetOptionSync(key: kOptQrdLanPort));
+  }
+
+  @override
+  void dispose() {
+    _port.dispose();
+    super.dispose();
   }
 
   bool _on() {
@@ -90,9 +100,9 @@ class _QrdLanListenTileState extends State<_QrdLanListenTile> {
           SizedBox(
             width: 95,
             child: TextField(
-              controller: _port,
+              controller: _port.controller,
               enabled: enabled,
-              onChanged: (_) => _dirty.value = true,
+              onChanged: (_) => _port.edited.value = true,
               inputFormatters: [FilteringTextInputFormatter.digitsOnly],
               decoration: InputDecoration(
                 hintText: '$kQrdLanDefaultPort',
@@ -102,12 +112,9 @@ class _QrdLanListenTileState extends State<_QrdLanListenTile> {
             ).workaroundFreezeLinuxMint().marginOnly(right: 15),
           ),
           Obx(() => ElevatedButton(
-                onPressed: _dirty.value && enabled
-                    ? () async {
-                        _dirty.value = false;
-                        await bind.mainSetOption(
-                            key: kOptQrdLanPort, value: _port.text.trim());
-                      }
+                onPressed: _port.edited.value && enabled
+                    ? () => _port.save((v) => bind.mainSetOption(
+                        key: kOptQrdLanPort, value: v.trim()))
                     : null,
                 child: Text(translate('Apply')),
               )),

@@ -28,6 +28,8 @@ use hbb_common::{
 
 use crate::{
     check_port,
+    qrd_reg_client::{self, Next, Sent},
+    qrd_web_host::{self, WebOrigin},
     server::{check_zombie, new as new_server, ConnectionMeta, ServerPtr},
 };
 
@@ -92,6 +94,7 @@ async fn connection_meta(
         qrd_routed_peer: None,
         qrd_lan_bind: None,
         qrd_broker_resume: false,
+        qrd_web: None,
     }
 }
 
@@ -128,6 +131,8 @@ lazy_static::lazy_static! {
 }
 static SHOULD_EXIT: AtomicBool = AtomicBool::new(false);
 static MANUAL_RESTARTED: AtomicBool = AtomicBool::new(false);
+/// Wakes `start_all` from its rest, see `qrd_rest`.
+static RESTART: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static NOT_CONFIGURED_LOGGED: AtomicBool = AtomicBool::new(false);
 static SENT_REGISTER_PK: AtomicBool = AtomicBool::new(false);
 pub(crate) static NEEDS_DEPLOY: AtomicBool = AtomicBool::new(false);
@@ -183,8 +188,8 @@ pub struct RendezvousMediator {
     host: String,
     host_prefix: String,
     keep_alive: i32,
-    /// Nonce of the RegisterPk still to be answered; empty when there is none.
-    pk_nonce: Vec<u8>,
+    /// The RegisterPk still to be answered.
+    pk_sent: Option<Sent>,
     /// This server returns the nonce (doc 43 CC-08).
     nonce_echoed: bool,
 }
@@ -247,10 +252,31 @@ fn qrd_since_reg() -> String {
         .map_or("-".to_owned(), |t| t.elapsed().as_millis().to_string())
 }
 
+/// How often to look whether the device takes sessions again, in ms, if nobody says so.
+const QRD_LOOK_AGAIN: u64 = 1_000;
+
+/// The time between two rounds of `start_all`: `left`, or until somebody restarts it. One that was
+/// asked for already starts at once, after the short pause of upstream.
+///
+/// `start_all` 两轮之间的间隔：等满 `left`，或直到有人要求重启；已经要求过的，只停上游的那一小段就开始。
+async fn qrd_rest(restarted: &AtomicBool, wake: &tokio::sync::Notify, left: Duration) {
+    if !restarted.load(Ordering::SeqCst) {
+        select! {
+            _ = tokio::time::sleep(left) => {}
+            _ = wake.notified() => {}
+        }
+    }
+    if restarted.load(Ordering::SeqCst) {
+        // https://github.com/rustdesk/rustdesk/issues/12233
+        sleep(0.033).await;
+    }
+}
+
 impl RendezvousMediator {
     pub fn restart() {
         SHOULD_EXIT.store(true, Ordering::SeqCst);
         MANUAL_RESTARTED.store(true, Ordering::SeqCst);
+        RESTART.notify_one();
         log::info!("server restart");
     }
 
@@ -274,7 +300,6 @@ impl RendezvousMediator {
         } else {
             new_server()
         };
-        crate::server::qrd_register_host_server(&server);
         if config::option2bool("stop-service", &Config::get_option("stop-service")) {
             crate::test_rendezvous_server();
         }
@@ -309,10 +334,14 @@ impl RendezvousMediator {
         loop {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
             let conn_start_time = Instant::now();
+            // Before the options are read, so that no change made meanwhile is missed; and also
+            // when the service is off, or the loop would never rest again (doc 86 F1).
+            // 在读取选项之前清除，期间的改动才不会漏掉；服务关着时也要清，否则循环再也不会休息。
+            SHOULD_EXIT.store(false, Ordering::SeqCst);
+            MANUAL_RESTARTED.store(false, Ordering::SeqCst);
             *SOLVING_PK_MISMATCH.lock().await = "".to_owned();
-            if !config::option2bool("stop-service", &Config::get_option("stop-service"))
-                && !crate::platform::installing_service()
-            {
+            let stopped = config::option2bool("stop-service", &Config::get_option("stop-service"));
+            if !stopped && !crate::platform::installing_service() {
                 let mut futs = Vec::new();
                 let servers = Config::get_rendezvous_servers();
                 if servers.is_empty() && !NOT_CONFIGURED_LOGGED.swap(true, Ordering::SeqCst) {
@@ -321,8 +350,6 @@ impl RendezvousMediator {
                 } else if !servers.is_empty() {
                     NOT_CONFIGURED_LOGGED.store(false, Ordering::SeqCst);
                 }
-                SHOULD_EXIT.store(false, Ordering::SeqCst);
-                MANUAL_RESTARTED.store(false, Ordering::SeqCst);
                 // QRDesk S6b (doc 17 §3.3): with backup ID servers each
                 // registration retries on its own, so one server going down
                 // does not take the others with it. A single server keeps the
@@ -355,19 +382,13 @@ impl RendezvousMediator {
                 }
                 join_all(futs).await;
             } else {
-                server.write().unwrap().close_connections();
+                crate::server::qrd_service_is_off(&server, stopped);
+                *timeout.write().unwrap() = QRD_LOOK_AGAIN;
             }
             Config::reset_online();
             let timeout = *timeout.read().unwrap();
-            if !MANUAL_RESTARTED.load(Ordering::SeqCst) {
-                let elapsed = conn_start_time.elapsed().as_millis() as u64;
-                if elapsed < timeout {
-                    sleep(((timeout - elapsed) / 1000) as _).await;
-                }
-            } else {
-                // https://github.com/rustdesk/rustdesk/issues/12233
-                sleep(0.033).await;
-            }
+            let left = Duration::from_millis(timeout).saturating_sub(conn_start_time.elapsed());
+            qrd_rest(&MANUAL_RESTARTED, &RESTART, left).await;
         }
     }
 
@@ -423,7 +444,7 @@ impl RendezvousMediator {
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
-            pk_nonce: Vec::new(),
+            pk_sent: None,
             nonce_echoed: false,
         };
 
@@ -440,8 +461,9 @@ impl RendezvousMediator {
         let mut last_dns_check = Instant::now();
         let mut old_latency = 0;
         let mut ema_latency = 0;
+        qrd_reg_client::with(&host, |h| h.new_connection());
         loop {
-            let mut update_latency = || {
+            let mut update_latency = |online: bool| {
                 last_register_resp = Some(Instant::now());
                 if let Ok(mut t) = QRD_LAST_REG_RESP.lock() {
                     *t = last_register_resp;
@@ -452,6 +474,11 @@ impl RendezvousMediator {
                     .map(|x| x.elapsed().as_micros() as i64)
                     .unwrap_or(0);
                 last_register_sent = None;
+                if !online {
+                    Config::update_latency(&host, -1);
+                    old_latency = 0;
+                    return;
+                }
                 if latency < 0 || latency > 1_000_000 {
                     return;
                 }
@@ -500,6 +527,10 @@ impl RendezvousMediator {
                     if deploy_register_throttled().await {
                         continue;
                     }
+                    // Doc 72 §1: the same while an administrator has to allow this device's key.
+                    if qrd_reg_client::held(&rz.host) {
+                        continue;
+                    }
                     let now = Some(Instant::now());
                     let expired = last_register_resp.map(|x| x.elapsed().as_millis() as i64 >= QRD_UDP_REG_INTERVAL).unwrap_or(true);
                     let timeout = last_register_sent.map(|x| x.elapsed().as_millis() as i64 >= reg_timeout).unwrap_or(false);
@@ -521,6 +552,7 @@ impl RendezvousMediator {
                                     // old UDP socket not work any more after network recover
                                     if let Some((s, new_addr)) = socket_client::rebind_udp_for(&rz.host).await? {
                                         socket = s;
+                                        qrd_reg_client::with(&rz.host, |h| h.new_connection());
                                         rz.addr = new_addr.clone();
                                         addr = new_addr;
                                     }
@@ -547,7 +579,7 @@ impl RendezvousMediator {
         sink: Sink<'_>,
         from_server: bool,
         server: &ServerPtr,
-        update_latency: &mut impl FnMut(),
+        update_latency: &mut impl FnMut(bool),
     ) -> ResultType<()> {
         // Doc 36 A.17: this host process told its connections it is restarting and is about
         // to exit. A controller reconnecting at once must reach the next one, not log in here
@@ -567,39 +599,69 @@ impl RendezvousMediator {
         }
         match msg {
             Some(rendezvous_message::Union::RegisterPeerResponse(rpr)) => {
-                update_latency();
+                update_latency(true);
+                if from_server {
+                    qrd_reg_client::with(&self.host, |h| {
+                        h.take_challenge(&rpr.qrd_challenge, &Config::get_id(), Instant::now())
+                    });
+                }
                 if rpr.request_pk {
                     log::info!("request_pk received from {}", self.host);
                     self.register_pk(sink).await?;
+                } else {
+                    if from_server {
+                        let now = Instant::now();
+                        self.pk_sent = self.pk_sent.take().filter(|s| !s.answer_lost(now));
+                    }
+                    self.show_proof(sink).await?;
                 }
             }
             Some(rendezvous_message::Union::RegisterPkResponse(rpr)) => {
-                if !qrd_pk_answer_valid(
-                    &self.pk_nonce,
+                let answer = rpr.result.enum_value();
+                let valid = qrd_pk_answer_valid(
+                    self.pk_sent.as_ref().map_or(&[], |s| &s.nonce),
                     &rpr.qrd_nonce,
                     self.nonce_echoed,
                     from_server,
-                    rpr.result.enum_value() == Ok(register_pk_response::Result::OK),
-                ) {
+                    answer == Ok(register_pk_response::Result::OK),
+                );
+                let sent = if valid { self.pk_sent.take() } else { None };
+                let Some(sent) = sent else {
                     log::debug!("RegisterPkResponse ignored: not the answer to our request");
                     return Ok(());
-                }
+                };
                 self.nonce_echoed |= !rpr.qrd_nonce.is_empty();
-                self.pk_nonce.clear();
-                update_latency();
-                match rpr.result.enum_value() {
-                    Ok(register_pk_response::Result::OK) => {
+                let next = answer.map(|answer| {
+                    let no_room = rpr.qrd_key_no_room;
+                    qrd_reg_client::answered(&self.host, &sent, answer, no_room, &rpr.qrd_challenge)
+                });
+                update_latency(!qrd_reg_client::with(&self.host, |h| h.is_pending()));
+                match next {
+                    Ok(Next::Registered) => {
                         Config::set_key_confirmed(true);
                         Config::set_host_key_confirmed(&self.host_prefix, true);
+                        qrd_reg_client::on_registered(&self.host);
                         *SOLVING_PK_MISMATCH.lock().await = "".to_owned();
                         NEEDS_DEPLOY.store(false, Ordering::SeqCst);
                         #[cfg(target_os = "android")]
                         reset_needs_deploy_notification();
                     }
-                    Ok(register_pk_response::Result::UUID_MISMATCH) => {
+                    Ok(Next::Outdated) => {
+                        log::info!("registered with an ID or key changed since: registering again");
+                        Config::set_host_key_confirmed(&self.host_prefix, false);
+                    }
+                    Ok(Next::Again) => {
+                        self.send_register_pk(sink, sent.show).await?;
+                    }
+                    Ok(Next::TakeNewId) => {
                         self.handle_uuid_mismatch(sink).await?;
                     }
-                    Ok(register_pk_response::Result::NOT_DEPLOYED) => {
+                    Ok(Next::Pending) => {
+                        Config::set_host_key_confirmed(&self.host_prefix, false);
+                        qrd_reg_client::on_pending(&self.host);
+                    }
+                    Ok(Next::Wait) => {}
+                    Ok(Next::Other(register_pk_response::Result::NOT_DEPLOYED)) => {
                         if !NEEDS_DEPLOY.load(Ordering::SeqCst) {
                             log::warn!("Server requires deployment. Run `rustdesk --deploy --token <api_token>` on this device.");
                         }
@@ -612,14 +674,49 @@ impl RendezvousMediator {
                         #[cfg(target_os = "android")]
                         notify_android_needs_deploy();
                     }
-                    _ => {
-                        log::error!("unknown RegisterPkResponse");
+                    Ok(Next::Other(register_pk_response::Result::NOT_SUPPORT)) => {
+                        // Doc 76: a QRDeskServer before TCP registration. The device stays
+                        // offline while the proxy / "Disable UDP" / WebSocket setting is on.
+                        // 文档 76：服务端版本早于 TCP 注册。开着代理、“禁用 UDP”或 WebSocket 时，
+                        // 本机会一直离线。
+                        log::warn!(
+                            "{} does not take registrations over TCP/WebSocket: this device \
+                             stays offline until the server is upgraded or the proxy, \
+                             disable-udp and WebSocket settings are off",
+                            self.host
+                        );
+                    }
+                    Ok(Next::Other(other)) => {
+                        log::error!("{} did not register this device: {other:?}", self.host);
+                    }
+                    Err(n) => {
+                        log::error!("unknown RegisterPkResponse {n}");
                     }
                 }
                 if rpr.keep_alive > 0 {
                     self.keep_alive = rpr.keep_alive * 1000;
                     log::info!("keep_alive: {}ms", self.keep_alive);
                 }
+            }
+            // Doc 63 §3.6: a browser. Checked first, so that nothing below ever sees such a
+            // request: not the address in it, and not the same-account flag either.
+            // 浏览器的请求。放在最前面，后面的代码见不到它：既见不到其中的假地址，也见不到同账号
+            // 标志。
+            Some(rendezvous_message::Union::PunchHole(ph)) if !ph.qrd_web_ticket.is_empty() => {
+                let rz = self.clone();
+                let server = server.clone();
+                tokio::spawn(async move {
+                    allow_err!(rz.handle_web_request(ph, server).await);
+                });
+            }
+            // Such an address without a ticket: no way to know who that is.
+            // 带这种地址却没有票据：无从知道对方是谁。
+            Some(rendezvous_message::Union::PunchHole(PunchHole { socket_addr, .. }))
+            | Some(rendezvous_message::Union::RequestRelay(RequestRelay { socket_addr, .. }))
+            | Some(rendezvous_message::Union::FetchLocalAddr(FetchLocalAddr {
+                socket_addr, ..
+            })) if qrd_web_host::is_label(&AddrMangle::decode(&socket_addr)) => {
+                log::warn!("connection request from a browser without a ticket ignored");
             }
             Some(rendezvous_message::Union::PunchHole(ph)) => {
                 // When the request arrived, relative to the last registration (debug only).
@@ -688,7 +785,7 @@ impl RendezvousMediator {
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
-            pk_nonce: Vec::new(),
+            pk_sent: None,
             nonce_echoed: false,
         };
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
@@ -696,8 +793,13 @@ impl RendezvousMediator {
         let mut last_recv_msg = Instant::now();
         // we won't support connecting to multiple rendzvous servers any more, so we can use a global variable here.
         Config::set_host_key_confirmed(&rz.host_prefix, false);
+        qrd_reg_client::with(&host, |h| h.new_connection());
         loop {
-            let mut update_latency = || {
+            let mut update_latency = |online: bool| {
+                if !online {
+                    Config::update_latency(&host, -1);
+                    return;
+                }
                 let latency = last_register_sent
                     .map(|x| x.elapsed().as_micros() as i64)
                     .unwrap_or(0);
@@ -725,11 +827,16 @@ impl RendezvousMediator {
                     if last_recv_msg.elapsed().as_millis() as u64 > rz.keep_alive as u64 * 3 / 2 {
                         bail!("Rendezvous connection is timeout");
                     }
+                    if qrd_reg_client::held(&rz.host) {
+                        continue;
+                    }
                     if (!Config::get_key_confirmed() ||
                         !Config::get_host_key_confirmed(&rz.host_prefix)) &&
                         last_register_sent.map(|x| x.elapsed().as_millis() as i64).unwrap_or(REG_INTERVAL) >= REG_INTERVAL {
                         rz.register_pk(Sink::Stream(&mut conn)).await?;
                         last_register_sent = Some(Instant::now());
+                    } else {
+                        rz.show_proof(Sink::Stream(&mut conn)).await?;
                     }
                 }
             }
@@ -782,6 +889,70 @@ impl RendezvousMediator {
         .await
     }
 
+    /// Doc 63 §3.6: a browser wants to connect. Everything about the request is checked before
+    /// the relay is contacted; a refusal is answered, so that the page need not wait. Always
+    /// over the relay, and to one from the server's list if it named one: the page may go
+    /// nowhere else, so a relay set on this device only would lead to nothing.
+    ///
+    /// 浏览器要连接。联系中继之前先核对请求；拒绝也要应答，网页不必干等。总是走中继，服务器给了中
+    /// 继就用它给的：网页只能去名单里的中继，用本机自设的可能根本连不上。
+    async fn handle_web_request(&self, ph: PunchHole, server: ServerPtr) -> ResultType<()> {
+        let ticket = qrd_web_host::admit(
+            qrd_web_host::allowed(),
+            &crate::get_key(true).await,
+            &ph.qrd_web_ticket,
+            &Config::get_id(),
+            hbb_common::get_time() / 1000,
+        );
+        let ticket = match ticket {
+            Ok(t) => t,
+            Err(reason) => {
+                log::warn!("browser connection refused: {reason}");
+                let mut msg = Message::new();
+                msg.set_relay_response(RelayResponse {
+                    socket_addr: ph.socket_addr,
+                    version: crate::VERSION.to_owned(),
+                    refuse_reason: reason.to_owned(),
+                    union: Some(relay_response::Union::Id(Config::get_id())),
+                    ..Default::default()
+                });
+                let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+                return socket.send(&msg).await;
+            }
+        };
+        // Held until the session has ended: `create_relay` returns only then.
+        let Some(_in_progress) = qrd_web_host::begin(&ticket) else {
+            log::debug!("browser connection: repeated request ignored");
+            return Ok(());
+        };
+        log::info!(
+            "browser connection: session {}, from {}",
+            ticket.session,
+            ticket.ip
+        );
+        let relay_server = if ph.relay_server.is_empty() {
+            self.get_relay_server(String::new())
+        } else {
+            ph.relay_server
+        };
+        let meta = ConnectionMeta {
+            controlled_context: ph.controlled_context.into_option(),
+            qrd_web: Some(WebOrigin::new(ticket)),
+            ..Default::default()
+        };
+        self.create_relay(
+            ph.socket_addr.into(),
+            relay_server,
+            Uuid::new_v4().to_string(),
+            server,
+            true,
+            true,
+            Default::default(),
+            meta,
+        )
+        .await
+    }
+
     async fn create_relay(
         &self,
         socket_addr: Vec<u8>,
@@ -793,7 +964,10 @@ impl RendezvousMediator {
         socket_addr_v6: bytes::Bytes,
         meta: ConnectionMeta,
     ) -> ResultType<()> {
-        let peer_addr = AddrMangle::decode(&socket_addr);
+        let peer_addr = match meta.qrd_web.as_ref() {
+            Some(web) => web.addr(),
+            None => AddrMangle::decode(&socket_addr),
+        };
         log::info!(
             "create_relay requested, relay_server: {}, uuid: {}, secure: {}",
             relay_server,
@@ -828,14 +1002,24 @@ impl RendezvousMediator {
         // side registered from its LAN, the other not) without any punching, yet
         // the two may still reach each other privately (VPN): offer candidates
         // here too, and let the controller race them against the relay.
-        if let Some(o) = crate::qrd_candidates::offer(
-            server.clone(),
-            meta.clone(),
-            peer_addr.ip(),
-            CONNECT_TIMEOUT,
-        )
-        .await
-        {
+        // Also if the controller asks for the relay only: up to b81 it does so for every WebSocket
+        // or proxy user too, who may well use them. A newer one leaves them alone if need be.
+        // Not to a browser: it cannot use them, and need not know our addresses.
+        // 控制端要求只走中继时也照给：b81 及以前，凡是用 WebSocket 或代理的都会这样要求，而他们可以用这些
+        // 地址。更新的控制端需要时会自己弃用。
+        let offer = match meta.qrd_web {
+            Some(_) => None,
+            None => {
+                crate::qrd_candidates::offer(
+                    server.clone(),
+                    meta.clone(),
+                    peer_addr.ip(),
+                    CONNECT_TIMEOUT,
+                )
+                .await
+            }
+        };
+        if let Some(o) = offer {
             rr.qrd_candidates = o.candidates;
             rr.qrd_candidate_secret = o.secret;
         }
@@ -1090,6 +1274,39 @@ impl RendezvousMediator {
     ///
     /// 向服务端登记本机 ID 和公钥，随机数保留到收到应答。此消息不签名，因此绝不携带账号令牌。
     async fn register_pk(&mut self, socket: Sink<'_>) -> ResultType<()> {
+        self.send_register_pk(socket, false).await
+    }
+
+    /// Doc 72 §1: registers once more although the server has this device, when that is due
+    /// (`Host::wants_show`). Not while a needed registration is under way.
+    ///
+    /// 文档 72 §1：服务器已有本设备，但到了该再登记一次的时候。必须的登记还没有应答时不做。
+    async fn show_proof(&mut self, socket: Sink<'_>) -> ResultType<()> {
+        if self.pk_sent.as_ref().is_some_and(|s| !s.show)
+            || !Config::get_key_confirmed()
+            || !Config::get_host_key_confirmed(&self.host_prefix)
+        {
+            return Ok(());
+        }
+        let (id, pk) = (Config::get_id(), Config::get_key_pair().1);
+        let unknown = qrd_reg_client::unknown();
+        if qrd_reg_client::with(&self.host, |h| {
+            h.wants_show(unknown, &id, &pk, Instant::now())
+        }) {
+            self.send_register_pk(socket, true).await?;
+        }
+        Ok(())
+    }
+
+    async fn server_pk() -> Option<hbb_common::sodiumoxide::crypto::sign::PublicKey> {
+        #[cfg(test)]
+        if let Some(pk) = qrd_register_tests::SERVER_PK.with(|k| *k.borrow()) {
+            return Some(pk);
+        }
+        crate::common::get_rs_pk(&crate::get_key(true).await)
+    }
+
+    async fn send_register_pk(&mut self, socket: Sink<'_>, show: bool) -> ResultType<()> {
         // Throttle register_pk when the device is awaiting deployment: server
         // already told us we're not in its db; sending more often than every
         // DEPLOY_RETRY_INTERVAL ms is wasted traffic until the operator runs
@@ -1106,17 +1323,14 @@ impl RendezvousMediator {
             *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
         }
         let mut msg_out = Message::new();
-        let pk = Config::get_key_pair().1;
+        let keys = Config::get_key_pair();
         let uuid = hbb_common::get_uuid();
         let id = Config::get_id();
-        // Kept until answered: a slow answer to the previous attempt counts.
-        if self.pk_nonce.is_empty() {
-            self.pk_nonce = hbb_common::sodiumoxide::randombytes::randombytes(16);
-        }
-        msg_out.set_register_pk(RegisterPk {
+        let server_pk = Self::server_pk().await;
+        let mut rk = RegisterPk {
             id,
             uuid: uuid.into(),
-            pk: pk.into(),
+            pk: keys.1.clone().into(),
             no_register_device: Config::no_register_device(),
             // LOCAL FORK: let the server label this machine in the device list.
             // Sent here rather than on the RegisterPeer heartbeat because it never
@@ -1126,9 +1340,21 @@ impl RendezvousMediator {
             // legacy 1.8: left empty on purpose. Account binding moved to the
             // device-signed heartbeat and `/api/qrd/bind`; this message is unsigned.
             account_token: String::new(),
-            qrd_nonce: self.pk_nonce.clone().into(),
             ..Default::default()
-        });
+        };
+        let before = self.pk_sent.take();
+        self.pk_sent = Some(qrd_reg_client::with(&self.host, |h| {
+            h.fill(
+                &mut rk,
+                before,
+                show,
+                &keys,
+                qrd_reg_client::old_key(),
+                server_pk.as_ref().map(|k| &k.0[..]),
+                Instant::now(),
+            )
+        }));
+        msg_out.set_register_pk(rk);
         socket.send(&msg_out).await?;
         SENT_REGISTER_PK.store(true, Ordering::SeqCst);
         Ok(())
@@ -1349,7 +1575,7 @@ async fn udp_nat_listen(
     let func = async {
         socket.connect(peer_addr).await?;
         let res = crate::punch_udp(socket.clone(), true).await?;
-        let stream = crate::kcp_stream::KcpStream::accept(
+        let (kcp, stream) = crate::kcp_stream::KcpStream::accept(
             socket,
             Duration::from_millis(CONNECT_TIMEOUT as _),
             res,
@@ -1357,8 +1583,11 @@ async fn udp_nat_listen(
         .await?;
         log::info!("IPv6: KCP connection after {:?}", tm.elapsed());
         log::debug!("IPv6: KCP connection from {}", peer_addr);
-        crate::server::create_tcp_connection(server, stream.1, peer_addr_v4, true, meta).await?;
-        Ok(())
+        let _waiting = crate::server::Waiting::new();
+        let res =
+            crate::server::create_tcp_connection(server, stream, peer_addr_v4, true, meta).await;
+        kcp.finish().await;
+        res
     };
     func.await.map_err(|e: anyhow::Error| {
         anyhow::anyhow!(
@@ -1377,18 +1606,24 @@ async fn udp_nat_listen(
 // This only corrects PK registration for the current ID. If root uses a non-default mac-generated ID,
 // this does not resolve the multi-ID issue by itself.
 pub struct CheckIfResendPk {
-    pk: Option<Vec<u8>>,
+    keys: Option<(Vec<u8>, Vec<u8>)>,
 }
 impl CheckIfResendPk {
     pub fn new() -> Self {
         Self {
-            pk: Config::get_cached_pk(),
+            keys: Config::qrd_cached_key_pair(),
         }
     }
 }
 impl Drop for CheckIfResendPk {
     fn drop(&mut self) {
-        if SENT_REGISTER_PK.load(Ordering::SeqCst) && Config::get_cached_pk() != self.pk {
+        let before = self.keys.take();
+        if SENT_REGISTER_PK.load(Ordering::SeqCst)
+            && Config::get_cached_pk() != before.as_ref().map(|k| k.1.clone())
+        {
+            if let Some(before) = before {
+                qrd_reg_client::key_replaced(before);
+            }
             Config::set_key_confirmed(false);
             log::info!("Set key_confirmed to false due to pk changed, will resend register_pk");
         }
@@ -1432,6 +1667,52 @@ mod qrd_pk_answer_tests {
 }
 
 #[cfg(test)]
+mod qrd_rest_tests {
+    use super::*;
+
+    /// As `start_all` goes round while the service is off: it was restarted to turn it off.
+    #[tokio::test]
+    async fn qrd_the_loop_rests_and_wakes_at_once() {
+        let (restarted, wake) = (AtomicBool::new(true), tokio::sync::Notify::new());
+        wake.notify_one();
+        let rounds = std::sync::atomic::AtomicUsize::new(0);
+        let all = async {
+            loop {
+                restarted.store(false, Ordering::SeqCst);
+                rounds.fetch_add(1, Ordering::SeqCst);
+                qrd_rest(&restarted, &wake, Duration::from_secs(60)).await;
+            }
+        };
+        let look = async {
+            sleep(0.5).await;
+            // The first, and one for what woke it before that.
+            assert_eq!(rounds.load(Ordering::SeqCst), 2);
+            for n in 3..6 {
+                restarted.store(true, Ordering::SeqCst);
+                wake.notify_one();
+                sleep(0.5).await;
+                let now = rounds.load(Ordering::SeqCst);
+                assert!((n..=n + 1).contains(&now), "{now}");
+                rounds.store(n, Ordering::SeqCst);
+            }
+        };
+        select! { _ = all => {}, _ = look => {} }
+    }
+
+    /// Asked for while a round was still at work.
+    #[tokio::test]
+    async fn qrd_a_restart_meanwhile_is_not_missed() {
+        let (restarted, wake) = (AtomicBool::new(true), tokio::sync::Notify::new());
+        let rest = qrd_rest(&restarted, &wake, Duration::from_secs(60));
+        assert!(hbb_common::timeout(5_000, rest).await.is_ok());
+        restarted.store(false, Ordering::SeqCst);
+        let t = Instant::now();
+        qrd_rest(&restarted, &wake, Duration::from_millis(200)).await;
+        assert!(t.elapsed() >= Duration::from_millis(200));
+    }
+}
+
+#[cfg(test)]
 mod qrd_grant_tests {
     use super::*;
     use hbb_common::sodiumoxide::crypto::sign;
@@ -1467,5 +1748,312 @@ mod qrd_grant_tests {
         // No key configured, or no requester named (legacy p1 grant).
         assert!(ok("", &g, "222222222", "111111111", &rpk.0).is_err());
         assert!(ok(&key, &g, "222222222", "", &[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod qrd_register_tests {
+    use super::*;
+    use hbb_common::{
+        qrd_reg_proof::{RegText, CHALLENGE_LEN, PROOF_V},
+        sodiumoxide::crypto::sign,
+    };
+
+    thread_local! {
+        pub static SERVER_PK: std::cell::RefCell<Option<sign::PublicKey>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    type Answer = register_pk_response::Result;
+
+    /// The mediator at one end of a connection, the server's hands at the other.
+    struct Line {
+        rz: RendezvousMediator,
+        near: Stream,
+        far: Stream,
+        server: ServerPtr,
+        online: Vec<bool>,
+    }
+
+    impl Line {
+        async fn new(host: &str) -> Self {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            let near = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (far, _) = l.accept().await.unwrap();
+            qrd_reg_client::with(host, |h| h.new_connection());
+            Self {
+                rz: RendezvousMediator {
+                    addr: addr.into_target_addr().unwrap(),
+                    host: host.to_owned(),
+                    host_prefix: host.to_owned(),
+                    keep_alive: 0,
+                    pk_sent: None,
+                    nonce_echoed: false,
+                },
+                near: Stream::from(near, addr),
+                far: Stream::from(far, addr),
+                server: crate::server::new_empty(),
+                online: Vec::new(),
+            }
+        }
+
+        async fn asked(&mut self) -> RegisterPk {
+            let b = self.far.next_timeout(3000).await.unwrap().unwrap();
+            match Message::parse_from_bytes(&b).unwrap().union {
+                Some(rendezvous_message::Union::RegisterPk(rk)) => rk,
+                m => panic!("{m:?}"),
+            }
+        }
+
+        async fn quiet(&mut self) -> bool {
+            self.far.next_timeout(100).await.is_none()
+        }
+
+        async fn hear(&mut self, msg: rendezvous_message::Union) {
+            let online = &mut self.online;
+            let mut latency = |on: bool| online.push(on);
+            let sink = Sink::Stream(&mut self.near);
+            self.rz
+                .handle_resp(Some(msg), sink, true, &self.server, &mut latency)
+                .await
+                .unwrap();
+        }
+
+        async fn answer(&mut self, rk: &RegisterPk, result: Answer, challenge: &[u8]) {
+            self.answer_with(rk, result, challenge, false).await
+        }
+
+        async fn answer_with(
+            &mut self,
+            rk: &RegisterPk,
+            result: Answer,
+            challenge: &[u8],
+            no_room: bool,
+        ) {
+            self.hear(rendezvous_message::Union::RegisterPkResponse(
+                RegisterPkResponse {
+                    result: result.into(),
+                    qrd_nonce: rk.qrd_nonce.clone(),
+                    qrd_challenge: challenge.to_vec().into(),
+                    qrd_key_no_room: no_room,
+                    ..Default::default()
+                },
+            ))
+            .await;
+        }
+    }
+
+    const C: [u8; CHALLENGE_LEN] = [7; CHALLENGE_LEN];
+
+    fn holds(rk: &RegisterPk, server_pk: &sign::PublicKey) -> bool {
+        let text = RegText {
+            id: &rk.id,
+            uuid: &rk.uuid,
+            pk: &rk.pk,
+            old_pk: &rk.qrd_old_pk,
+            challenge: &C,
+            server_pk: &server_pk.0,
+        };
+        rk.qrd_challenge[..] == C && text.verify_new(&rk.qrd_sig)
+    }
+
+    /// Doc 72 with doc 76: over TCP the challenge only comes with the answer, and is good only on
+    /// that connection.
+    #[tokio::test]
+    async fn over_tcp_the_proof_follows_on_the_same_connection() {
+        let pk = sign::gen_keypair().0;
+        SERVER_PK.with(|k| *k.borrow_mut() = Some(pk));
+        let mut l = Line::new("proof.example.test").await;
+        l.rz.register_pk(Sink::Stream(&mut l.near)).await.unwrap();
+        let first = l.asked().await;
+        assert!(first.qrd_proof_v == PROOF_V && first.qrd_challenge.is_empty());
+        l.answer(&first, Answer::NEED_PROOF, &C).await;
+        let rk = l.asked().await;
+        assert!(holds(&rk, &pk));
+        // The first answer once more: nothing.
+        l.answer(&first, Answer::NEED_PROOF, &C).await;
+        assert!(l.quiet().await);
+        l.answer(&rk, Answer::OK, &[]).await;
+        assert!(l.quiet().await);
+    }
+
+    /// The server closes the connection after some refusals: the count goes on on the next.
+    #[tokio::test]
+    async fn refusals_are_counted_over_connections() {
+        SERVER_PK.with(|k| *k.borrow_mut() = Some(sign::gen_keypair().0));
+        for want in [PROOF_V, PROOF_V, PROOF_V, 0] {
+            let mut l = Line::new("refuse.example.test").await;
+            l.rz.register_pk(Sink::Stream(&mut l.near)).await.unwrap();
+            let rk = l.asked().await;
+            assert_eq!(rk.qrd_proof_v, want);
+            // Refused, and closed before the next request gets anywhere.
+            let last = want == 0;
+            let result = if last { Answer::OK } else { Answer::NEED_PROOF };
+            l.answer(&rk, result, &C).await;
+            assert_eq!(l.quiet().await, last);
+        }
+    }
+
+    /// Waiting for the administrator: shown as offline, and nothing is sent for a minute.
+    #[tokio::test]
+    async fn a_pending_key_is_offline() {
+        let host = "pending.example.test";
+        let mut l = Line::new(host).await;
+        l.rz.register_pk(Sink::Stream(&mut l.near)).await.unwrap();
+        let rk = l.asked().await;
+        let id = Config::get_id();
+        l.answer(&rk, Answer::KEY_PENDING, &C).await;
+        assert_eq!(l.online, [false]);
+        assert!(qrd_reg_client::held(host) && l.quiet().await);
+        assert!(!Config::get_host_key_confirmed(host));
+        // Not the first server in the settings: it does not decide about the ID.
+        assert!(qrd_reg_client::pending_state().is_empty());
+        assert_eq!(Config::get_id(), id);
+    }
+
+    /// The server could not even keep the request: waits the same way. Without that word, "too
+    /// frequent" is what it always was.
+    #[tokio::test]
+    async fn a_key_without_room_is_pending_too() {
+        for (host, no_room) in [("room.example.test", true), ("busy.example.test", false)] {
+            let mut l = Line::new(host).await;
+            l.rz.register_pk(Sink::Stream(&mut l.near)).await.unwrap();
+            let rk = l.asked().await;
+            l.answer_with(&rk, Answer::TOO_FREQUENT, &C, no_room).await;
+            assert_eq!(l.online, [!no_room]);
+            assert_eq!(qrd_reg_client::held(host), no_room);
+        }
+    }
+
+    /// An older server sends no challenge: nothing beyond what it asks for.
+    #[tokio::test]
+    async fn an_older_server_is_not_asked_more() {
+        SERVER_PK.with(|k| *k.borrow_mut() = Some(sign::gen_keypair().0));
+        let mut l = Line::new("older.example.test").await;
+        let alive = |request_pk| {
+            rendezvous_message::Union::RegisterPeerResponse(RegisterPeerResponse {
+                request_pk,
+                ..Default::default()
+            })
+        };
+        l.hear(alive(true)).await;
+        let rk = l.asked().await;
+        l.answer(&rk, Answer::OK, &[]).await;
+        for _ in 0..3 {
+            l.hear(alive(false)).await;
+        }
+        assert!(l.quiet().await);
+    }
+
+    fn alive(challenge: &[u8]) -> rendezvous_message::Union {
+        rendezvous_message::Union::RegisterPeerResponse(RegisterPeerResponse {
+            qrd_challenge: challenge.to_vec().into(),
+            ..Default::default()
+        })
+    }
+
+    /// The OK to a needed registration is lost, and the server asks for no other: the proof is still
+    /// shown later.
+    #[tokio::test]
+    async fn a_lost_answer_does_not_block_later_registrations() {
+        let pk = sign::gen_keypair().0;
+        SERVER_PK.with(|k| *k.borrow_mut() = Some(pk));
+        let host = "lost.example.test";
+        let mut l = Line::new(host).await;
+        l.rz.register_pk(Sink::Stream(&mut l.near)).await.unwrap();
+        l.asked().await;
+        // The answer may still be on its way.
+        l.hear(alive(&C)).await;
+        assert!(l.quiet().await && l.rz.pk_sent.is_some());
+        l.rz.pk_sent.as_mut().unwrap().sent_long_ago();
+        // "Confirmed" belongs to the process: another test may take it back in between, and then
+        // nothing is shown until it is set again.
+        // “已确认”是整个进程共用的：别的测试可能在中途把它清掉，那时要等它重新置位才会出示。
+        let mut rk = None;
+        for _ in 0..100 {
+            Config::set_key_confirmed(true);
+            Config::set_host_key_confirmed(host, true);
+            l.hear(alive(&C)).await;
+            if let Some(b) = l.far.next_timeout(50).await {
+                rk = RendezvousMessage::parse_from_bytes(&b.unwrap())
+                    .unwrap()
+                    .union;
+                break;
+            }
+        }
+        let Some(rendezvous_message::Union::RegisterPk(rk)) = rk else {
+            panic!("{rk:?}");
+        };
+        assert!(holds(&rk, &pk));
+        assert!(l.rz.pk_sent.as_ref().unwrap().show);
+    }
+
+    /// Doc 72 §1: neither the timer nor an answer that allows the key changes the ID, however long
+    /// ago the last "pending" was.
+    #[tokio::test]
+    async fn an_allowed_key_keeps_the_id() {
+        let host = "allowed.example.test";
+        let mut l = Line::new(host).await;
+        let id = Config::get_id();
+        l.rz.register_pk(Sink::Stream(&mut l.near)).await.unwrap();
+        let rk = l.asked().await;
+        l.answer(&rk, Answer::KEY_PENDING, &C).await;
+        qrd_reg_client::with(host, |h| h.pending_long_ago());
+        assert!(!qrd_reg_client::held(host));
+        assert_eq!(Config::get_id(), id);
+        l.rz.register_pk(Sink::Stream(&mut l.near)).await.unwrap();
+        let rk = l.asked().await;
+        assert_eq!(rk.id, id);
+        l.answer(&rk, Answer::OK, &[]).await;
+        assert_eq!(Config::get_id(), id);
+        assert!(!qrd_reg_client::with(host, |h| h.is_pending()));
+    }
+}
+
+#[cfg(test)]
+mod qrd_relay_offer_tests {
+    use super::*;
+
+    /// What the device answers to `ph`, with or without private addresses.
+    async fn offers(n: u16, force_relay: bool) -> bool {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let rz = RendezvousMediator {
+            addr: addr.into_target_addr().unwrap(),
+            host: addr.to_string(),
+            host_prefix: String::new(),
+            keep_alive: 0,
+            pk_sent: None,
+            nonce_echoed: false,
+        };
+        let ph = PunchHole {
+            // Another one each time: repeated requests are dropped.
+            socket_addr: AddrMangle::encode(SocketAddr::from(([192, 0, 2, 1], n))).into(),
+            // Nobody is there.
+            relay_server: "127.0.0.1:9".to_owned(),
+            force_relay,
+            nat_type: NatType::SYMMETRIC.into(),
+            ..Default::default()
+        };
+        let server = crate::server::new_empty();
+        let device = tokio::spawn(async move { rz.handle_punch_hole(ph, server).await });
+        let (s, a) = l.accept().await.unwrap();
+        let b = Stream::from(s, a).next_timeout(5_000).await;
+        let m = Message::parse_from_bytes(&b.unwrap().unwrap()).unwrap();
+        device.abort();
+        !m.relay_response().qrd_candidates.is_empty()
+    }
+
+    /// A controller up to b81 asks for the relay also when it only uses a WebSocket or a proxy, and
+    /// has always been given our private addresses.
+    #[tokio::test]
+    async fn qrd_addresses_come_with_the_relay_as_ever() {
+        if crate::qrd_candidates::local_private_v4().is_empty() {
+            eprintln!("skipped: no private IPv4 address here");
+            return;
+        }
+        assert!(offers(1, true).await);
+        assert!(offers(2, false).await);
     }
 }

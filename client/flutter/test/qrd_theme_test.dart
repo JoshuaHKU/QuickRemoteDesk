@@ -32,4 +32,19 @@ void main() {
     expect(MyTheme.tint(c), MyTheme.accentTintDarkBg);
     expect(MyTheme.tintText(c), MyTheme.accentDark);
   });
+
+  // Doc 75b §3: text on the "view only" mark is readable on both themes.
+  testWidgets('the "view only" mark has enough contrast', (tester) async {
+    for (final b in Brightness.values) {
+      final c = await _context(tester, b);
+      final l = [QrdTokens.watchBg(c), QrdTokens.watchText(c)]
+          .map((x) => x.computeLuminance())
+          .toList()
+        ..sort();
+      expect((l[1] + 0.05) / (l[0] + 0.05), greaterThan(4.5), reason: '$b');
+    }
+    // White on the button that ends the session.
+    expect(
+        1.05 / (QrdTokens.danger.computeLuminance() + 0.05), greaterThan(4.5));
+  });
 }

@@ -9,7 +9,8 @@
 # copies the three binaries (keeping a .prev copy of any it replaces), installs
 # the systemd units with your domain and ports, the logrotate rule and the
 # backup units (the timer is enabled once data/backup-recipients.txt exists),
-# then starts both services. Safe to run again for an upgrade: data/, tls/ and
+# then starts both services. To upgrade, use upgrade.sh: it checks the new version
+# and goes back by itself. This one is safe to run again too: data/, tls/ and
 # any drop-ins are never overwritten, and a running relay is only restarted
 # with --restart-relay (that drops every relayed session: check first).
 #
@@ -22,7 +23,7 @@ DOMAIN="" PORT=21116 BIN="target/release" CERT="" KEY="" START=1 DRY=0 RELAY=0
 ROOT=/home/QRDServer USER_NAME=qrdesk
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
-usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --host|--domain) DOMAIN="$2"; shift 2 ;;

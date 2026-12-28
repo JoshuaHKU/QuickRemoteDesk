@@ -1,6 +1,8 @@
 use crate::{
     codec::{base_bitrate, codec_thread_num, enable_hwcodec_option, EncoderApi, EncoderCfg},
     convert::*,
+    qrd_hwcodec_check::CheckScope,
+    still::{self, StillCost},
     CodecFormat, EncodeInput, ImageFormat, ImageRgb, Pixfmt, HW_STRIDE_ALIGN,
 };
 use hbb_common::{
@@ -24,6 +26,21 @@ use hwcodec::{
         ffmpeg_linesize_offset_length, CodecInfo,
     },
 };
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::qrd_hwcodec_check::{self, CheckEnd, CheckRuns, CHECK_ARG, CHECK_LIMIT};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
+
+/// How many results this process was given. A run counts as delivered when this changed while
+/// it ran, whoever sent it.
+///
+/// 本进程收到过几个结果。一次检测期间它变了，就算这次交付了结果。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static RESULTS: AtomicUsize = AtomicUsize::new(0);
 
 const DEFAULT_PIXFMT: AVPixelFormat = AVPixelFormat::AV_PIX_FMT_NV12;
 pub const DEFAULT_FPS: i32 = 30;
@@ -206,6 +223,11 @@ impl EncoderApi for HwRamEncoder {
 
     fn disable(&self) {
         HwCodecConfig::clear(false, true);
+    }
+
+    fn still_cost(&self) -> Option<StillCost> {
+        let (w, h) = (self.config.width, self.config.height);
+        still::of_ram(&self.config.name, self.format == DataFormat::H265, w, h)
     }
 }
 
@@ -531,6 +553,7 @@ impl HwCodecConfig {
         );
         *CONFIG.lock().unwrap() = Some(config);
         *CONFIG_SET_BY_IPC.lock().unwrap() = true;
+        RESULTS.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn get() -> HwCodecConfig {
@@ -674,9 +697,36 @@ impl HwCodecConfig {
     }
 }
 
+/// One part of the check, with a line in the log before and after it: when a driver crashes or hangs, the
+/// last line shows where. The single items (which codec, which driver) are logged by hwcodec itself, at
+/// the debug level, which `init_log` turns on for the check process.
+///
+/// 检测的一个阶段，前后各写一行日志：驱动崩溃或卡住时，最后一行就是出事的地方。每一项（哪种编解码、哪个驱动）
+/// 由 hwcodec 自己按 debug 级别写，`init_log` 只在检测进程里打开这一级别。
+fn check_part<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    log::info!("hwcodec check: {name} ...");
+    let start = std::time::Instant::now();
+    let r = f();
+    log::info!("hwcodec check: {name} done in {:?}", start.elapsed());
+    r
+}
+
 pub fn check_available_hwcodec() -> String {
+    check_available_hwcodec_in(CheckScope::Full)
+}
+
+/// What `scope` leaves out is empty in the result, as if the computer did not have it.
+/// 不在 `scope` 里的部分，结果里为空，等于这台电脑没有。
+pub fn check_available_hwcodec_in(scope: CheckScope) -> String {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     hwcodec::common::setup_parent_death_signal();
+    log::info!("hwcodec check: {scope:?}");
+    #[cfg(windows)]
+    check_part("graphics cards", || {
+        for a in crate::dxgi::adapters() {
+            log::info!("hwcodec check: {a}");
+        }
+    });
     let ctx = EncodeContext {
         name: String::from(""),
         mc_name: None,
@@ -693,83 +743,100 @@ pub fn check_available_hwcodec() -> String {
         thread_count: 4,
     };
     #[cfg(feature = "vram")]
-    let vram = crate::vram::check_available_vram();
+    let vram_encode = if scope == CheckScope::Full {
+        check_part("texture encoders", crate::vram::check_encoders)
+    } else {
+        vec![]
+    };
     #[cfg(feature = "vram")]
-    let vram_string = vram.2;
-    #[cfg(not(feature = "vram"))]
-    let vram_string = "".to_owned();
-    #[allow(unused_mut)]
-    let mut ram_encode = Encoder::available_encoders(ctx.clone(), Some(vram_string));
-    // QRDesk (doc 36 §6.3): hwcodec leaves hevc_vaapi out; try it on Intel/AMD.
-    #[cfg(target_os = "linux")]
-    if !ram_encode.iter().any(|c| c.format == DataFormat::H265) {
-        if let Some(c) = qrd_linux::probe_hevc_vaapi(&ctx) {
-            ram_encode.push(c);
-        }
-    }
+    let vram_decode = if scope != CheckScope::RamDecoders {
+        check_part("texture decoders", crate::vram::check_decoders)
+    } else {
+        vec![]
+    };
+    let ram_encode = if scope == CheckScope::Full {
+        #[cfg(feature = "vram")]
+        let vram_string = crate::vram::available_string(&vram_encode, &vram_decode);
+        #[cfg(not(feature = "vram"))]
+        let vram_string = "".to_owned();
+        check_part("encoders", || {
+            #[allow(unused_mut)]
+            let mut ram_encode = Encoder::available_encoders(ctx.clone(), Some(vram_string));
+            // QRDesk (doc 36 §6.3): hwcodec leaves hevc_vaapi out; try it on Intel/AMD.
+            #[cfg(target_os = "linux")]
+            if !ram_encode.iter().any(|c| c.format == DataFormat::H265) {
+                if let Some(c) = qrd_linux::probe_hevc_vaapi(&ctx) {
+                    ram_encode.push(c);
+                }
+            }
+            ram_encode
+        })
+    } else {
+        vec![]
+    };
     let c = HwCodecConfig {
         ram_encode,
-        ram_decode: Decoder::available_decoders(),
+        ram_decode: check_part("decoders", Decoder::available_decoders),
         #[cfg(feature = "vram")]
-        vram_encode: vram.0,
+        vram_encode,
         #[cfg(feature = "vram")]
-        vram_decode: vram.1,
+        vram_decode,
         signature: gpu_signature(),
     };
     log::debug!("{c:?}");
     serde_json::to_string(&c).unwrap_or_default()
 }
 
+/// Starts the check unless it is running, there is a result, or it was tried often enough. Returns at
+/// once; the result comes by IPC (`HwCodecConfig::set`).
+///
+/// 开始检测；正在检测、已有结果或试够次数时不做。立即返回，结果经 IPC 送来（`HwCodecConfig::set`）。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn start_check_process() {
     if !enable_hwcodec_option() || HwCodecConfig::already_set() {
         return;
     }
-    use hbb_common::allow_err;
-    use std::sync::Once;
-    let f = || {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(_) = exe.file_name().to_owned() {
-                let arg = "--check-hwcodec-config";
-                if let Ok(mut child) = std::process::Command::new(exe).arg(arg).spawn() {
-                    #[cfg(windows)]
-                    hwcodec::common::child_exit_when_parent_exit(child.id());
-                    // wait up to 30 seconds, it maybe slow on windows startup for poorly performing machines
-                    for _ in 0..30 {
-                        std::thread::sleep(std::time::Duration::from_secs(1));
-                        if let Ok(Some(_)) = child.try_wait() {
-                            break;
-                        }
-                    }
-                    allow_err!(child.kill());
-                    std::thread::sleep(std::time::Duration::from_millis(30));
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            log::info!("Check hwcodec config, exit with: {status}")
-                        }
-                        Ok(None) => {
-                            log::info!(
-                                "Check hwcodec config, status not ready yet, let's really wait"
-                            );
-                            let res = child.wait();
-                            log::info!("Check hwcodec config, wait result: {res:?}");
-                        }
-                        Err(e) => {
-                            log::error!("Check hwcodec config, error attempting to wait: {e}")
-                        }
-                    }
-                }
-            }
-        };
-    };
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        std::thread::spawn(f);
+    static RUNS: Mutex<CheckRuns> = Mutex::new(CheckRuns::new());
+    std::thread::spawn(|| {
+        qrd_hwcodec_check::check(
+            &RUNS,
+            run_check,
+            std::thread::sleep,
+            enable_hwcodec_option,
+            || RESULTS.load(Ordering::SeqCst),
+        );
     });
 }
 
-/// The signature the cached probe result is checked against.
+/// One run in a process of its own, so that a driver that crashes or hangs takes only that one
+/// with it.
+///
+/// 在单独的进程里跑一次检测：驱动崩溃或卡住，只连累那个进程。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn run_check(scope: CheckScope) -> CheckEnd {
+    let results = RESULTS.load(Ordering::SeqCst);
+    let child = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .arg(CHECK_ARG)
+            .args(scope.arg())
+            .spawn()
+    });
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) => {
+            log::error!("hwcodec check ({scope:?}): cannot start the process: {e}");
+            return CheckEnd::NotStarted;
+        }
+    };
+    #[cfg(windows)]
+    hwcodec::common::child_exit_when_parent_exit(child.id());
+    qrd_hwcodec_check::watch(&mut child, scope, CHECK_LIMIT, || {
+        RESULTS.load(Ordering::SeqCst) != results
+    })
+}
+
+/// The signature the cached probe result is checked against.
+// Compiled wherever its caller (check_available_hwcodec) is, Android included.
 fn gpu_signature() -> u64 {
     #[cfg(target_os = "linux")]
     {
@@ -927,6 +994,63 @@ pub(crate) mod qrd_linux {
             let a = gpu_signature();
             assert_ne!(a, 0);
             assert_eq!(a, gpu_signature());
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+mod qrd_nvenc_tests {
+    use super::*;
+    use crate::{
+        codec::Encoder,
+        common::still_page::{text, Test, BEYOND, QUALITY},
+    };
+
+    /// Doc 89d H1, by hand before each release: `cargo test -p scrap --lib --features hwcodec --
+    /// --ignored --nocapture qrd_real_nvenc_ram`. It fails without NVENC.
+    #[test]
+    #[ignore = "needs an NVIDIA card"]
+    fn qrd_real_nvenc_ram_makes_a_still_picture_clearer() {
+        let (w, h) = (1920, 1080);
+        let page = text(w, h + BEYOND, 20);
+        for (name, tops) in [
+            ("scrolled", (0..75).map(|n| n * 20).collect()),
+            ("still from the beginning", vec![300]),
+        ] {
+            let config = HwRamEncoderConfig {
+                name: "hevc_nvenc".to_owned(),
+                mc_name: None,
+                width: w,
+                height: h,
+                quality: QUALITY,
+                keyframe_interval: None,
+            };
+            let mut enc = Encoder::new(EncoderCfg::HWRAM(config), false).expect("no NVENC here");
+            let fmt = enc.yuvfmt();
+            let mut yuv = vec![128u8; fmt.u + fmt.stride[1] * h];
+            let mut ms = 0;
+            let test = Test {
+                name,
+                page: &page,
+                size: (w, h),
+                cost: enc.still_cost().unwrap(),
+                tops,
+            };
+            test.run(&mut |top| {
+                let Some(top) = top else {
+                    ms += 100;
+                    enc.set_quality(QUALITY * 2.0).unwrap();
+                    let vf = enc.encode_extra(EncodeInput::YUV(&yuv), ms).unwrap();
+                    enc.set_quality(QUALITY).unwrap();
+                    return vf;
+                };
+                ms += 33;
+                for l in 0..h {
+                    yuv[l * fmt.stride[0]..][..w].copy_from_slice(&page[(top + l) * w..][..w]);
+                }
+                enc.encode_to_message(EncodeInput::YUV(&yuv), ms).unwrap()
+            })
+            .check();
         }
     }
 }

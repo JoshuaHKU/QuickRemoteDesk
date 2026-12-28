@@ -156,6 +156,12 @@ pub struct Client {
     ///
     /// 对方设备名称，旧控制端为空。
     pub peer_device_name: String,
+    /// 0: a native controller, 1: a browser.
+    pub source: u8,
+    /// A browser's session that may also move files (doc 71 §6.3).
+    pub web_files: bool,
+    /// It was let in with that: what was taken away can be given back.
+    pub web_files_offered: bool,
     /// For the window: when it was let in, in Unix ms.
     #[serde(rename = "connected_ms", serialize_with = "unix_ms")]
     pub authorized_at: Option<std::time::Instant>,
@@ -185,6 +191,10 @@ struct IpcTaskRunner<T: InvokeUiCM> {
     file_transfer_enabled_peer: bool,
     /// Read jobs for CM-side file reading (server to client transfers)
     read_jobs: Vec<fs::TransferJob>,
+    /// The service has enough of them for now.
+    read_paused: bool,
+    /// Of a browser's file connection. Here and not in `run`, which returns after the login.
+    web_files: Option<crate::qrd_web_files::Keeper>,
 }
 
 lazy_static::lazy_static! {
@@ -223,6 +233,9 @@ pub trait InvokeUiCM: Send + Clone + 'static + Sized {
 
     /// Show the window on this connection (0: any), on the screen with the point `_at`.
     fn qrd_show(&self, _id: i32, _at: Option<(i32, i32)>) {}
+
+    /// The computer is about to restart or shut down (`qrd_power::notice`), "": not any more.
+    fn qrd_power(&self, _notice: &str) {}
 }
 
 impl<T: InvokeUiCM> Deref for ConnectionManager<T> {
@@ -262,6 +275,8 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
         from_switch: bool,
         auth_kind: String,
         peer_device_name: String,
+        source: u8,
+        web_files: bool,
         #[cfg(not(any(target_os = "ios")))] tx: mpsc::UnboundedSender<Data>,
     ) {
         let client = Client {
@@ -290,6 +305,9 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             incoming_voice_call: false,
             auth_kind,
             peer_device_name,
+            source,
+            web_files,
+            web_files_offered: web_files,
             authorized_at: authorized.then(std::time::Instant::now),
         };
         CLIENTS
@@ -469,6 +487,7 @@ impl Client {
             "recording" => &mut self.recording,
             "block_input" => &mut self.block_input,
             "privacy_mode" => &mut self.privacy_mode,
+            "web_files" => &mut self.web_files,
             _ => return None,
         })
     }
@@ -503,6 +522,7 @@ fn tray_state() -> crate::qrd_cm_tray::State {
                 authorized: c.authorized,
                 secs: c.authorized_at.map_or(0, |t| t.elapsed().as_secs()),
                 auth_kind: c.auth_kind.clone(),
+                source: c.source,
                 activity: activity(c.id),
             }
         })
@@ -714,9 +734,9 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         }
                         Ok(Some(data)) => {
                             match data {
-                                Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, auth_kind, peer_device_name} => {
+                                Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, auth_kind, peer_device_name, source, web_files} => {
                                     log::debug!("conn_id: {}", id);
-                                    self.cm.add_connection(id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, auth_kind, peer_device_name, self.tx.clone());
+                                    self.cm.add_connection(id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, auth_kind, peer_device_name, source, web_files, self.tx.clone());
                                     self.conn_id = id;
                                     #[cfg(target_os = "windows")]
                                     {
@@ -737,6 +757,13 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 Data::PrivacyModeState((_id, _, _)) => {
                                     #[cfg(windows)]
                                     cm_inner_send(_id, data);
+                                }
+                                // Doc 72 §7.5. Its channel is nobody's connection.
+                                // 这条通道不属于任何一条连接。
+                                Data::QrdPowerNotice(n) if self.conn_id == 0 => {
+                                    let n = n.map(|n| (n, self.tx.clone()));
+                                    let json = crate::qrd_power::notice::set(n);
+                                    self.cm.ui_handler.qrd_power(&json);
                                 }
                                 Data::QrdShowCm { id, x, y } => {
                                     self.cm.ui_handler.qrd_show(id, Some((x, y)));
@@ -767,21 +794,25 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     self.cm.new_message(self.conn_id, text);
                                 }
                                 Data::SwitchPermission { name, enabled } => {
-                                    // Keep this branch scoped to privacy mode rollback.
+                                    // Doc 71 §6.3: a browser's files, taken away because its file
+                                    // connection was ended, or not given back.
+                                    // Keep this branch scoped to that and privacy mode rollback.
                                     // Other CM permission toggles are updated optimistically by the UI itself.
                                     // The backend currently sends SwitchPermission back to CM only when
                                     // privacy-mode turn-off fails and the UI state must be restored.
-                                    if name == "privacy_mode" {
+                                    if name == "privacy_mode" || name == "web_files" {
                                         let client = {
                                             let mut clients = CLIENTS.write().unwrap();
                                             clients.get_mut(&self.conn_id).map(|c| {
-                                                c.privacy_mode = enabled;
+                                                if let Some(p) = c.permission(&name) {
+                                                    *p = enabled;
+                                                }
                                                 c.clone()
                                             })
                                         };
                                         if let Some(client) = client {
                                             // This reuses add_connection(), and cm.tis only selectively updates
-                                            // existing rows (authorized/privacy_mode) for this fallback path.
+                                            // existing rows (authorized/privacy_mode/web_files) for this fallback path.
                                             self.cm.ui_handler.add_connection(&client);
                                         }
                                     }
@@ -792,17 +823,30 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                             fs = ipc::FS::WriteBlock{id, file_num, data:bytes.into(), compressed};
                                             handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, Some(&tx_log), self.conn_id).await;
                                         }
+                                    } else if let ipc::FS::PauseRead { paused } = fs {
+                                        self.read_paused = paused;
                                     } else {
                                         handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, Some(&tx_log), self.conn_id).await;
                                     }
                                     // Activate fast timer immediately when read jobs exist.
                                     // This ensures new jobs start processing without waiting for the slow 30s timer.
                                     // Deactivation (back to 30s) happens in tick handler when jobs are exhausted.
-                                    if !self.read_jobs.is_empty() {
+                                    if !self.read_jobs.is_empty() && !self.read_paused {
                                         file_timer = crate::rustdesk_interval(time::interval(MILLI5));
                                     }
                                     let log = fs::serialize_transfer_jobs(&write_jobs);
                                     self.cm.ui_handler.file_transfer_log("transfer", &log);
+                                }
+                                // Doc 71 §6.6.
+                                Data::QrdWebFs { head, raw, .. } => {
+                                    let data = match raw {
+                                        true => match self.stream.next_raw().await {
+                                            Ok(b) => b.into(),
+                                            Err(_) => break,
+                                        },
+                                        false => bytes::Bytes::new(),
+                                    };
+                                    self.web_file(&head, data);
                                 }
                                 Data::FileTransferLog((action, log)) => {
                                     self.cm.ui_handler.file_transfer_log(&action, &log);
@@ -928,6 +972,14 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         }
                         continue;
                     }
+                    if let Data::QrdWebFs { .. } = data {
+                        let sent = crate::qrd_web_files::send_ipc(&mut self.stream, data).await;
+                        if let Err(e) = sent {
+                            log::error!("error sending a browser's file message: {}", e);
+                            break;
+                        }
+                        continue;
+                    }
                     if let Err(e) = self.stream.send(&data).await {
                         log::error!("error encountered in IPC task, quitting: {}", e);
                         break;
@@ -979,7 +1031,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     self.cm.ui_handler.file_transfer_log("transfer", &job_log);
                 }
                 _ = file_timer.tick() => {
-                    if !self.read_jobs.is_empty() {
+                    if !self.read_jobs.is_empty() && !self.read_paused {
                         let conn_id = self.conn_id;
                         if let Err(e) = handle_read_jobs_tick(&mut self.read_jobs, &self.tx, conn_id).await {
                             log::error!("Error processing read jobs: {}", e);
@@ -991,6 +1043,50 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     }
                 }
             }
+        }
+    }
+
+    /// From a browser's connections: the file connection's go to the disk, and the session with the screen
+    /// can have the folder opened here. The service has checked the rights; the names, sizes and the
+    /// folder are checked in [`crate::qrd_web_files`].
+    ///
+    /// 来自浏览器的连接：文件连接的交给磁盘一侧处理；画面会话只能请本机打开文件夹。权限已由服务进程核对，文件名、
+    /// 大小和文件夹在 [`crate::qrd_web_files`] 里核对。
+    fn web_file(&mut self, head: &[u8], data: bytes::Bytes) {
+        use hbb_common::message_proto::qrd_web_file::Union;
+        let Some(m) = crate::qrd_web_files::from_ipc(head, data) else {
+            return;
+        };
+        let (is_browser, is_files) = CLIENTS
+            .read()
+            .unwrap()
+            .get(&self.conn_id)
+            .map_or((false, false), |c| {
+                (c.source == 1 && c.authorized, c.is_file_transfer)
+            });
+        if !is_browser {
+            log::error!("a browser's file message on another connection; ignored");
+            return;
+        }
+        if let Some(Union::OpenFolder(f)) = &m.union {
+            if !is_files {
+                crate::qrd_web_files::open_folder(f.which.enum_value_or_default());
+            }
+            return;
+        }
+        if !is_files {
+            return;
+        }
+        let (id, tx, ui) = (self.conn_id, &self.tx, &self.cm.ui_handler);
+        let keeper = self.web_files.get_or_insert_with(|| {
+            let ui = ui.clone();
+            crate::qrd_web_files::Keeper::new(id, tx.clone(), move |jobs| {
+                ui.file_transfer_log("transfer", &jobs)
+            })
+        });
+        if !keeper.take(m) {
+            log::error!("the disk is too slow for a browser's file, or its thread is gone");
+            self.web_files = None;
         }
     }
 
@@ -1010,10 +1106,20 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             #[cfg(target_os = "windows")]
             file_transfer_enabled_peer: false,
             read_jobs: Vec::new(),
+            read_paused: false,
+            web_files: None,
         };
 
         while task_runner.running {
             task_runner.run().await;
+        }
+        // First: without connections this process may be ended, and an unfinished file would stay.
+        // 先做这一步：没有连接之后本进程随时可能结束，未完成的文件就会留下。
+        if let Some(files) = task_runner.web_files.take() {
+            files.stop().await;
+        }
+        if crate::qrd_power::notice::gone(&task_runner.tx) {
+            task_runner.cm.ui_handler.qrd_power("");
         }
         if task_runner.conn_id > 0 {
             task_runner
@@ -1092,6 +1198,8 @@ pub async fn start_listen<T: InvokeUiCM>(
                 from_switch,
                 auth_kind,
                 peer_device_name,
+                source,
+                web_files,
                 ..
             }) => {
                 current_id = id;
@@ -1116,6 +1224,8 @@ pub async fn start_listen<T: InvokeUiCM>(
                     from_switch,
                     auth_kind,
                     peer_device_name,
+                    source,
+                    web_files,
                     tx.clone(),
                 );
             }
@@ -1157,7 +1267,7 @@ pub async fn start_listen<T: InvokeUiCM>(
 }
 
 #[cfg(not(any(target_os = "ios")))]
-async fn handle_fs(
+pub(crate) async fn handle_fs(
     fs: ipc::FS,
     write_jobs: &mut Vec<fs::TransferJob>,
     read_jobs: &mut Vec<fs::TransferJob>,
@@ -1175,8 +1285,13 @@ async fn handle_fs(
         ipc::FS::ReadDir {
             dir,
             include_hidden,
+            qrd_downloads,
         } => {
-            read_dir(&dir, include_hidden, tx).await;
+            if qrd_downloads {
+                read_downloads(downloads_dir(), include_hidden, tx).await;
+            } else {
+                read_dir(&dir, include_hidden, tx).await;
+            }
         }
         ipc::FS::RemoveDir {
             path,
@@ -1199,6 +1314,7 @@ async fn handle_fs(
             overwrite_detection,
             total_size,
             conn_id,
+            qrd_keep,
         } => {
             // Convert files to FileEntry
             let file_entries: Vec<FileEntry> = files
@@ -1227,12 +1343,22 @@ async fn handle_fs(
                 send_raw(fs::new_error(id, e, file_num), tx);
                 return;
             }
+            if let Some(failure) = job.check_targets() {
+                send_raw(
+                    fs::new_error(id, fs::write_refused_text(&failure), file_num),
+                    tx,
+                );
+                return;
+            }
             job.total_size = total_size;
             job.conn_id = conn_id;
+            if !qrd_keep.is_empty() {
+                job.qrd_keep_existing(qrd_keep);
+            }
             write_jobs.push(job);
         }
         ipc::FS::CancelWrite { id } => {
-            if let Some(job) = fs::remove_job(id, write_jobs) {
+            if let Some(mut job) = end_write_job(id, write_jobs) {
                 job.remove_download_file();
                 if let Some(tx) = tx_log {
                     if let Err(e) = tx.send(serialize_transfer_job(&job, false, true, "")) {
@@ -1242,14 +1368,32 @@ async fn handle_fs(
             }
         }
         ipc::FS::WriteDone { id, file_num } => {
-            if let Some(job) = fs::remove_job(id, write_jobs) {
-                job.modify_time();
-                send_raw(fs::new_done(id, file_num), tx);
-                tx_log.map(|tx| tx.send(serialize_transfer_job(&job, true, false, "")));
+            if let Some(mut job) = end_write_job(id, write_jobs) {
+                let all = job.finish().await;
+                tell_renamed(&mut job, tx);
+                if all {
+                    send_raw(fs::new_done(id, file_num), tx);
+                    tx_log.map(|tx| tx.send(serialize_transfer_job(&job, true, false, "")));
+                } else {
+                    write_failed(&job, file_num, tx, tx_log);
+                }
             }
         }
         ipc::FS::WriteError { id, file_num, err } => {
-            if let Some(job) = fs::remove_job(id, write_jobs) {
+            // One file of a dropped folder cannot be read over there: the others still come.
+            if let Some(job) = fs::get_job(id, write_jobs) {
+                if job.qrd_keeps() && job.files().len() > 1 {
+                    job.fail_by_peer(&err).await;
+                    tell_renamed(job, tx);
+                    return;
+                }
+            }
+            if let Some(mut job) = end_write_job(id, write_jobs) {
+                if job.qrd_keeps() {
+                    // "Retry" sends a dropped file as a new job, which cannot go on with this part.
+                    // 拖放的“重试”是一个新任务，用不上这个半成品。
+                    job.remove_download_file();
+                }
                 tx_log.map(|tx| tx.send(serialize_transfer_job(&job, false, false, &err)));
                 send_raw(fs::new_error(job.id(), err, file_num), tx);
             }
@@ -1261,7 +1405,7 @@ async fn handle_fs(
             compressed,
         } => {
             if let Some(job) = fs::get_job(id, write_jobs) {
-                if let Err(err) = job
+                let written = job
                     .write(FileTransferBlock {
                         id,
                         file_num,
@@ -1269,9 +1413,16 @@ async fn handle_fs(
                         compressed,
                         ..Default::default()
                     })
-                    .await
-                {
-                    send_raw(fs::new_error(id, err, file_num), &tx);
+                    .await;
+                tell_renamed(job, tx);
+                // Every version of the other side ends the job at the first error. So it is told
+                // at the end what is missing, and at once only if the rest cannot be written
+                // either. It must not get a "done" after that, for what is still on its way.
+                if written.is_err() && job.must_stop() {
+                    if let Some(mut job) = end_write_job(id, write_jobs) {
+                        job.remove_download_file();
+                        write_failed(&job, file_num, tx, tx_log);
+                    }
                 }
             }
         }
@@ -1300,7 +1451,13 @@ async fn handle_fs(
                 if let Some(file) = job.files().get(file_num as usize) {
                     if let fs::DataSource::FilePath(p) = &job.data_source {
                         let path = get_string(&fs::TransferJob::join(p, &file.name));
-                        match is_write_need_confirmation(is_resume, &path, &digest) {
+                        let there = if job.qrd_keeps() {
+                            job.qrd_ask(is_resume, &digest).await
+                        } else {
+                            is_write_need_confirmation(is_resume, &path, &digest)
+                        };
+                        tell_renamed(job, tx);
+                        match there {
                             Ok(digest_result) => {
                                 job.set_digest(file_size, last_modified);
                                 match digest_result {
@@ -1325,7 +1482,7 @@ async fn handle_fs(
                                 }
                             }
                             Err(err) => {
-                                send_raw(fs::new_error(id, err, file_num), &tx);
+                                digest_failed(id, file_num, &err, write_jobs, tx, tx_log).await;
                             }
                         }
                     }
@@ -1339,6 +1496,7 @@ async fn handle_fs(
                 }
             }
         }
+        ipc::FS::PauseRead { .. } => {} // `IpcTaskRunner::run`
         ipc::FS::Rename { id, path, new_name } => {
             rename_file(path, new_name, id, tx).await;
         }
@@ -1412,6 +1570,74 @@ async fn handle_fs(
         }
         _ => {}
     }
+}
+
+/// Takes a job that is over out of the list, whether it ended well, failed or was cancelled. Every end
+/// goes through here; jobs that are left when the connection is lost do not, they may come back.
+///
+/// 把已经结束的任务移出列表，不论成功、失败还是取消。所有结束都走这里；断线时剩下的任务不走，它们可能还会回来。
+#[cfg(not(any(target_os = "ios")))]
+fn end_write_job(id: i32, write_jobs: &mut Vec<fs::TransferJob>) -> Option<fs::TransferJob> {
+    let mut job = fs::remove_job(id, write_jobs)?;
+    job.qrd_keep_end();
+    Some(job)
+}
+
+/// File `file_num` cannot be examined. The other side waits for an answer: leave the file out.
+#[cfg(not(any(target_os = "ios")))]
+async fn digest_failed(
+    id: i32,
+    file_num: i32,
+    err: &hbb_common::anyhow::Error,
+    write_jobs: &mut Vec<fs::TransferJob>,
+    tx: &UnboundedSender<Data>,
+    tx_log: Option<&UnboundedSender<String>>,
+) {
+    let Some(job) = fs::get_job(id, write_jobs) else {
+        return;
+    };
+    job.fail_file(file_num, err).await;
+    if !job.must_stop() {
+        let skip = file_transfer_send_confirm_request::Union::Skip(true);
+        send_raw(
+            new_send_confirm(FileTransferSendConfirmRequest {
+                id,
+                file_num,
+                union: Some(skip),
+                ..Default::default()
+            }),
+            tx,
+        );
+    } else if let Some(job) = end_write_job(id, write_jobs) {
+        write_failed(&job, file_num, tx, tx_log);
+    }
+}
+
+/// Doc 89e §2.2: the names that dropped files got instead of their own.
+#[cfg(not(any(target_os = "ios")))]
+fn tell_renamed(job: &mut fs::TransferJob, tx: &UnboundedSender<Data>) {
+    for (file_num, name) in job.qrd_take_renamed() {
+        let mut msg = Message::new();
+        msg.mut_file_response().set_qrd_renamed(FileRenamed {
+            id: job.id(),
+            file_num,
+            name,
+            ..Default::default()
+        });
+        send_raw(msg, tx);
+    }
+}
+
+#[cfg(not(any(target_os = "ios")))]
+fn write_failed(
+    job: &fs::TransferJob,
+    file_num: i32,
+    tx: &UnboundedSender<Data>,
+    tx_log: Option<&UnboundedSender<String>>,
+) {
+    let err = job.failure_text().unwrap_or_default();
+    tx_log.map(|tx| tx.send(serialize_transfer_job(job, false, false, &err)));
+    send_raw(fs::new_error(job.id(), err, file_num), tx);
 }
 
 /// Start a read job in CM for file transfer from server to client (Windows only).
@@ -1735,12 +1961,74 @@ async fn read_dir(dir: &str, include_hidden: bool, tx: &UnboundedSender<Data>) {
         }
     };
     if let Ok(Ok(fd)) = spawn_blocking(move || fs::read_dir(&path, include_hidden)).await {
-        let mut msg_out = Message::new();
-        let mut file_response = FileResponse::new();
-        file_response.set_dir(fd);
-        msg_out.set_file_response(file_response);
-        send_raw(msg_out, tx);
+        send_dir(fd, tx);
     }
+}
+
+#[cfg(not(any(target_os = "ios")))]
+fn send_dir(fd: FileDirectory, tx: &UnboundedSender<Data>) {
+    let mut msg_out = Message::new();
+    let mut file_response = FileResponse::new();
+    file_response.set_dir(fd);
+    msg_out.set_file_response(file_response);
+    send_raw(msg_out, tx);
+}
+
+/// The Downloads folder of the user, wherever it was moved to and whatever it is called.
+#[cfg(not(any(target_os = "ios")))]
+fn downloads_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    return None;
+    #[cfg(not(target_os = "android"))]
+    {
+        let dirs = hbb_common::directories_next::UserDirs::new()?;
+        Some(downloads_or(dirs.download_dir(), dirs.home_dir()))
+    }
+}
+
+/// Linux knows the folder only from a file that a desktop writes, and there may be none.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn downloads_or(known: Option<&std::path::Path>, home: &std::path::Path) -> PathBuf {
+    known.map_or_else(|| home.join("Downloads"), |d| d.to_owned())
+}
+
+/// Doc 89e §2.2: always answers, as the controller waits for it. The home directory only if there
+/// is no such folder; one that may not be read is an error, as the user expects the files there.
+///
+/// 一定会回答，因为控制端在等。只有没有“下载”文件夹时才改用主目录；读不了就回答错误，因为用户以为
+/// 文件会在那里。
+#[cfg(not(any(target_os = "ios")))]
+async fn read_downloads(
+    downloads: Option<PathBuf>,
+    include_hidden: bool,
+    tx: &UnboundedSender<Data>,
+) {
+    use std::io::ErrorKind;
+    let read = spawn_blocking(move || {
+        let missing =
+            |d: &PathBuf| matches!(std::fs::metadata(d), Err(e) if e.kind() == ErrorKind::NotFound);
+        let path = downloads
+            .filter(|d| !missing(d))
+            .unwrap_or_else(Config::get_home);
+        let mut fd = fs::read_dir(&path, include_hidden).unwrap_or_else(|e| {
+            log::warn!("cannot read the folder for dropped files: {e}");
+            FileDirectory {
+                path: fs::get_string(&path),
+                qrd_error: e.to_string(),
+                ..Default::default()
+            }
+        });
+        fd.qrd_downloads = true;
+        fd
+    });
+    send_dir(
+        read.await.unwrap_or_else(|e| FileDirectory {
+            qrd_downloads: true,
+            qrd_error: e.to_string(),
+            ..Default::default()
+        }),
+        tx,
+    );
 }
 
 #[cfg(not(any(target_os = "ios")))]
@@ -1777,7 +2065,10 @@ async fn remove_file(path: String, id: i32, file_num: i32, tx: &UnboundedSender<
 #[cfg(not(any(target_os = "ios")))]
 async fn create_dir(path: String, id: i32, tx: &UnboundedSender<Data>) {
     handle_result(
-        spawn_blocking(move || fs::create_dir(&path)).await,
+        spawn_blocking(move || {
+            fs::create_dir(&path).map_err(|err| fs::folder_failed_text(&path, &err))
+        })
+        .await,
         id,
         0,
         tx,
@@ -1905,6 +2196,12 @@ pub fn quit_cm() {
     // the window and Flutter drawing it.
     #[cfg(all(target_os = "linux", feature = "flutter"))]
     crate::platform::exit_gui(0);
+    // The same for the window alone on macOS. It serves no connection and has nothing to save,
+    // and Dart may have asked for the end at the same moment.
+    #[cfg(all(target_os = "macos", feature = "flutter"))]
+    if crate::qrd_cm_split::is_window() {
+        crate::platform::exit_gui(0);
+    }
     #[cfg(not(all(target_os = "linux", feature = "flutter")))]
     crate::platform::quit_gui();
 }
@@ -1974,6 +2271,71 @@ mod tests {
         });
     }
 
+    /// Doc 89e T6: an older `--server` or `--cm` does not write or know the field.
+    #[test]
+    fn qrd_a_folder_request_without_the_new_field_is_the_old_one() {
+        let old = r#"{"t":"ReadDir","c":{"dir":"/x","include_hidden":true}}"#;
+        match serde_json::from_str(old).unwrap() {
+            crate::ipc::FS::ReadDir {
+                dir,
+                include_hidden,
+                qrd_downloads,
+            } => assert_eq!((&*dir, include_hidden, qrd_downloads), ("/x", true, false)),
+            _ => panic!("not a folder request"),
+        }
+    }
+
+    /// Doc 89e T6: the answer to [`ipc::FS::ReadDir`] with `qrd_downloads`.
+    async fn downloads_answer(dir: Option<std::path::PathBuf>) -> FileDirectory {
+        let (tx, mut rx) = unbounded_channel();
+        super::read_downloads(dir, true, &tx).await;
+        match rx.try_recv() {
+            Ok(Data::RawMessage(bytes)) => Message::parse_from_bytes(&bytes)
+                .unwrap()
+                .file_response()
+                .dir()
+                .clone(),
+            _ => panic!("no answer"),
+        }
+    }
+
+    /// Review S1: without `user-dirs.dirs` the folder is not known, though it may be there.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn qrd_the_downloads_folder_is_looked_for_by_name() {
+        let home = std::path::Path::new("/home/x");
+        let at = |known: Option<&str>| super::downloads_or(known.map(|k| k.as_ref()), home);
+        assert_eq!(at(None), home.join("Downloads"));
+        assert_eq!(at(Some("/data/下载")), std::path::Path::new("/data/下载"));
+    }
+
+    #[tokio::test]
+    async fn qrd_dropped_files_ask_for_the_downloads_folder() {
+        let base = std::env::temp_dir().join(format!("qrd-downloads-{}", std::process::id()));
+        let dir = base.join("下载");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".hidden"), b"x").unwrap();
+        let got = downloads_answer(Some(dir.clone())).await;
+        assert!(got.qrd_downloads);
+        assert_eq!(got.path, dir.to_str().unwrap());
+        assert_eq!(got.entries[0].name, ".hidden");
+        assert_eq!(got.qrd_error, "");
+        // Not there: the home directory, which is also said.
+        for missing in [None, Some(base.join("gone"))] {
+            let got = downloads_answer(missing).await;
+            assert!(got.qrd_downloads);
+            assert_eq!(got.path, super::Config::get_home().to_str().unwrap());
+        }
+        // There, but not to be read: an answer all the same, and no other place.
+        let file = dir.join(".hidden");
+        let got = downloads_answer(Some(file.clone())).await;
+        assert!(got.qrd_downloads);
+        assert_eq!(got.path, file.to_str().unwrap());
+        assert!(!got.qrd_error.is_empty());
+        assert!(got.entries.is_empty());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     /// Tests that symlink creation works on this platform.
     /// This is a helper to verify the test environment supports symlinks.
     #[test]
@@ -2014,5 +2376,144 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base_dir);
+    }
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+mod qrd_receive_tests {
+    use super::*;
+    use hbb_common::rand;
+
+    /// An upload to a new folder, as the other side starts it.
+    struct Upload {
+        dir: PathBuf,
+        jobs: Vec<fs::TransferJob>,
+        tx: UnboundedSender<Data>,
+        rx: hbb_common::tokio::sync::mpsc::UnboundedReceiver<Data>,
+    }
+
+    impl Upload {
+        async fn new(names: &[&str]) -> Self {
+            let name = format!("qrd-cm-receive-{}", rand::random::<u64>());
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (tx, rx) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+            let mut upload = Self {
+                dir,
+                jobs: vec![],
+                tx,
+                rx,
+            };
+            let path = upload.dir.to_string_lossy().into_owned();
+            let new = ipc::FS::NewWrite {
+                path,
+                id: 1,
+                file_num: 0,
+                files: names.iter().map(|n| (n.to_string(), 0)).collect(),
+                overwrite_detection: true,
+                total_size: 0,
+                conn_id: 1,
+                qrd_keep: Default::default(),
+            };
+            assert!(upload.handle(new).await.is_none());
+            upload
+        }
+
+        /// The answer to the other side.
+        async fn handle(&mut self, fs: ipc::FS) -> Option<FileResponse> {
+            handle_fs(fs, &mut self.jobs, &mut vec![], &self.tx, None, 1).await;
+            self.answer().map(|m| m.file_response().clone())
+        }
+
+        fn answer(&mut self) -> Option<Message> {
+            match self.rx.try_recv() {
+                Ok(Data::RawMessage(bytes)) => Some(Message::parse_from_bytes(&bytes).unwrap()),
+                _ => None,
+            }
+        }
+
+        async fn block(&mut self, file_num: i32, data: &'static [u8]) -> Option<FileResponse> {
+            self.handle(ipc::FS::WriteBlock {
+                id: 1,
+                file_num,
+                data: data.into(),
+                compressed: false,
+            })
+            .await
+        }
+
+        async fn done(&mut self) -> Option<FileResponse> {
+            self.handle(ipc::FS::WriteDone { id: 1, file_num: 0 }).await
+        }
+    }
+
+    impl Drop for Upload {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn qrd_an_upload_goes_on_after_a_file_that_cannot_be_written() {
+        let mut up = Upload::new(&["a", "b", "c", "d"]).await;
+        // Its name is taken by a folder.
+        std::fs::create_dir_all(up.dir.join("b/x")).unwrap();
+        for i in 0..4 {
+            assert!(up.block(i, b"data").await.is_none());
+        }
+        let e = up.done().await.unwrap().error().error.clone();
+        assert!(e.contains(r#""end":"partial""#), "{e}");
+        assert!(e.contains(r#""failed":1"#) && e.contains(r#""written":3"#));
+        for name in ["a", "c", "d"] {
+            assert_eq!(std::fs::read(up.dir.join(name)).unwrap(), b"data");
+        }
+        assert!(!up.dir.join("b.download").exists());
+
+        let mut up = Upload::new(&["a"]).await;
+        up.block(0, b"data").await;
+        assert!(up.done().await.unwrap().has_done());
+        assert_eq!(std::fs::read(up.dir.join("a")).unwrap(), b"data");
+    }
+
+    #[tokio::test]
+    async fn qrd_an_upload_without_its_folder_ends_at_once() {
+        let mut up = Upload::new(&["a", "b", "c"]).await;
+        up.block(0, b"data").await;
+        up.block(0, b"").await;
+        // Complete `a`, then put a file where the folder was.
+        fs::get_job(1, &mut up.jobs).unwrap().finish().await;
+        std::fs::remove_dir_all(&up.dir).unwrap();
+        std::fs::write(&up.dir, "x").unwrap();
+        let e = up.block(1, b"data").await.unwrap().error().error.clone();
+        std::fs::remove_file(&up.dir).unwrap();
+        assert!(e.contains(r#""end":"stopped""#), "{e}");
+        assert!(e.contains(r#""written":1"#), "{e}");
+        // What is still on its way gets no answer, above all no "done".
+        assert!(up.block(2, b"data").await.is_none());
+        assert!(up.done().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn qrd_a_file_of_an_upload_that_cannot_be_examined_is_left_out() {
+        let err = hbb_common::anyhow::anyhow!("cannot look at it");
+        let mut up = Upload::new(&["a", "b", "c"]).await;
+        up.block(0, b"data").await;
+        digest_failed(1, 1, &err, &mut up.jobs, &up.tx, None).await;
+        let answer = up.answer().unwrap();
+        let confirm = answer.file_action().send_confirm();
+        assert!(confirm.skip() && (confirm.id, confirm.file_num) == (1, 1));
+        // The one before it is complete, the one after it still comes.
+        assert_eq!(std::fs::read(up.dir.join("a")).unwrap(), b"data");
+        up.block(2, b"data").await;
+        let e = up.done().await.unwrap().error().error.clone();
+        assert!(e.contains("cannot look at it") && e.contains(r#""written":2"#));
+
+        // Nothing comes after the last one.
+        let mut up = Upload::new(&["a"]).await;
+        digest_failed(1, 0, &err, &mut up.jobs, &up.tx, None).await;
+        let answer = up.answer().unwrap();
+        let e = &answer.file_response().error().error;
+        assert!(e.contains("cannot look at it"), "{e}");
+        assert!(up.done().await.is_none());
     }
 }

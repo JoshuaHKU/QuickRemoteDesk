@@ -72,6 +72,9 @@ pub struct Caps {
     pub relays: Vec<crate::qrd_relay_probe::RelayInfo>,
     /// S6b: the backup ID servers (doc 17 §3.3).
     pub id_servers: Vec<hbb_common::config::QrdIdServer>,
+    /// The server keeps `relays` and `id_servers` from whoever it does not know: an empty list
+    /// says nothing then.
+    pub partial: bool,
 }
 
 impl Caps {
@@ -84,6 +87,9 @@ impl Caps {
 lazy_static::lazy_static! {
     /// (base url, probe result, when). `None` result = not a QRDeskServer >= 1.6.
     static ref CAPS: Mutex<Option<(String, Option<Caps>, Instant)>> = Default::default();
+    /// (base url, relays) of the last answer that was not `partial`.
+    static ref LISTED_RELAYS: Mutex<Option<(String, Vec<crate::qrd_relay_probe::RelayInfo>)>> =
+        Default::default();
     /// Wake commands this device ran as a proxy, reported on the next heartbeat.
     static ref WAKE_RESULTS: Mutex<Vec<Value>> = Default::default();
     static ref WAKE_SEEN: Mutex<HashMap<String, Instant>> = Default::default();
@@ -200,7 +206,7 @@ pub async fn caps_for(base: &str) -> Option<Caps> {
     {
         let c = CAPS.lock().unwrap();
         if let Some((b, caps, at)) = c.as_ref() {
-            let ttl = if caps.is_some() {
+            let ttl = if caps.as_ref().is_some_and(|c| !c.partial) {
                 CAPS_OK_TTL
             } else {
                 CAPS_FAIL_TTL
@@ -210,7 +216,7 @@ pub async fn caps_for(base: &str) -> Option<Caps> {
             }
         }
     }
-    let caps = probe(base).await;
+    let mut caps = probe(base).await;
     if let Some(c) = &caps {
         note_rdv_proof(
             c.features.iter().any(|f| f == "p1"),
@@ -218,9 +224,12 @@ pub async fn caps_for(base: &str) -> Option<Caps> {
         );
     }
     note_p2p(caps.as_ref());
-    if let Some(c) = &caps {
-        // S6b: signed by the server key, so the list is trusted as is.
-        crate::qrd_id_servers::note_caps(&c.id_servers);
+    if let Some(c) = caps.as_mut() {
+        keep_listed_relays(&mut LISTED_RELAYS.lock().unwrap(), base, c);
+        if !c.partial {
+            // S6b: signed by the server key, so the list is trusted as is.
+            crate::qrd_id_servers::note_caps(&c.id_servers);
+        }
     }
     match &caps {
         Some(c) => log::info!(
@@ -234,8 +243,30 @@ pub async fn caps_for(base: &str) -> Option<Caps> {
     caps
 }
 
+/// A `partial` answer is not a list without relays: the ones known stay. A full one replaces
+/// them, also with nothing.
+fn keep_listed_relays(
+    listed: &mut Option<(String, Vec<crate::qrd_relay_probe::RelayInfo>)>,
+    base: &str,
+    caps: &mut Caps,
+) {
+    if !caps.partial {
+        *listed = Some((base.to_owned(), caps.relays.clone()));
+    } else if let Some((_, relays)) = listed.as_ref().filter(|(b, _)| b == base) {
+        caps.relays = relays.clone();
+    }
+}
+
+/// The server may know this device now (signed in, bound): ask again if it held something back.
+pub fn retry_partial_caps() {
+    let mut c = CAPS.lock().unwrap();
+    if matches!(c.as_ref(), Some((_, Some(caps), _)) if caps.partial) {
+        *c = None;
+    }
+}
+
 /// The proof format to send: p2 (names this device) when the server takes
-/// it, else p1, else none (raw token).
+/// it, else p1, else none.
 fn rdv_proof_mode(p1: bool, p2: bool, has_rdv: bool) -> &'static str {
     match (has_rdv, p2, p1) {
         (false, _, _) => "",
@@ -247,10 +278,10 @@ fn rdv_proof_mode(p1: bool, p2: bool, has_rdv: bool) -> &'static str {
 
 /// Split signalling credential, step 2: follow the server's signed caps. Sessions signed in before the
 /// server took proofs switch to them here; a server without `p1` (rolled back)
-/// gets the raw rdv token again rather than proofs it cannot read.
+/// gets none, and no token instead (`rdv_credential`).
 ///
-/// 按服务端签名的能力表选用证明格式；服务端不支持 `p1`（回退了版本）时重新发 rdv 令牌原文，而不
-/// 是它读不懂的证明。
+/// 按服务端签名的能力表选用证明格式；服务端不支持 `p1`（回退了版本）时什么都不发，也不改发令牌
+/// （见 `rdv_credential`）。
 fn note_rdv_proof(p1: bool, p2: bool) {
     use super::qrd_auth::{OPT_RDV_CAPS, OPT_RDV_PROOF, OPT_RDV_TOKEN};
     let caps = super::qrd_auth::proof_caps_value(p1, p2);
@@ -324,7 +355,12 @@ pub fn forget_caps() {
 }
 
 /// Fetches `/api/qrd/caps` from `base`; None unless the answer is a success
-/// with a valid server signature.
+/// with a valid server signature. Signed by this device, because the server may tell its
+/// relays and backup servers only to devices bound to an account; the ID and the signature go
+/// in headers, never in the URL.
+///
+/// 取 `base` 的能力表；没有有效的服务端签名就返回 None。请求带本设备签名：服务端可能只把中继和备用
+/// 服务器告诉已绑定账号的设备。ID 和签名只放在请求头里，不进 URL。
 async fn probe(base: &str) -> Option<Caps> {
     let url = format!("{base}/api/qrd/caps");
     let client = match super::create_api_client_async(&url) {
@@ -334,8 +370,8 @@ async fn probe(base: &str) -> Option<Caps> {
             return None;
         }
     };
-    let resp = client
-        .get(&url)
+    let signed = sign_caps_request();
+    let resp = with_signature(client.get(&url), signed.as_ref())
         .timeout(Duration::from_secs(8))
         .send()
         .await
@@ -348,14 +384,52 @@ async fn probe(base: &str) -> Option<Caps> {
         return None;
     }
     let (rts, rsig) = sig_headers(resp.headers());
+    let v2 = is_sig_v2(resp.headers());
     let body = resp.bytes().await.ok()?;
-    parse_caps(&rts, &rsig, &body, verify_server)
+    parse_caps(&rts, &rsig, &body, |path, ts, sig, body| {
+        match signed.as_ref().filter(|_| v2) {
+            Some(s) => verify_server_v2(path, ts, &s.id, &s.nonce, sig, body),
+            None => verify_server(path, ts, sig, body),
+        }
+    })
 }
 
-/// 1.8 (anti-downgrade): caps count only when signed (QRD1R) by the configured server key,
-/// so a forged answer cannot claim or deny QRDeskServer features.
+/// This device's signature under a caps request, with a nonce of its own each time. None
+/// without a key to check the answer with: such a server is not told who asks.
+pub fn sign_caps_request() -> Option<RequestSig> {
+    if Config::get_option("key").is_empty() {
+        return None;
+    }
+    sign_request_v2("GET", "/api/qrd/caps", b"")
+        .map_err(|e| log::warn!("qrd_api: caps request not signed: {e}"))
+        .ok()
+        .filter(|s| !s.id.is_empty())
+}
+
+/// Adds the signature headers to a request.
+pub fn with_signature(
+    rb: reqwest::RequestBuilder,
+    s: Option<&RequestSig>,
+) -> reqwest::RequestBuilder {
+    match s {
+        Some(s) => rb
+            .header("X-Qrd-Id", &s.id)
+            .header("X-Qrd-Ts", &s.ts)
+            .header("X-Qrd-Sig2", &s.sig2)
+            .header("X-Qrd-Nonce", &s.nonce),
+        None => rb,
+    }
+}
+
+/// Whether an answer says that its signature is of the kind bound to the request (QRD2R).
+pub fn is_sig_v2(h: &reqwest::header::HeaderMap) -> bool {
+    h.get("x-qrd-sig-v").is_some_and(|v| v.as_bytes() == b"2")
+}
+
+/// 1.8 (anti-downgrade): caps count only when signed by the configured server key (QRD2R when
+/// the server knows this device, else QRD1R), so a forged answer cannot claim or deny QRDeskServer features.
 ///
-/// 能力列表只有用配置的服务器密钥签名（QRD1R）才算数，伪造的应答既不能谎称也不能否认某项功能，
+/// 能力列表只有用配置的服务器密钥签名才算数（服务端认识本设备时是 QRD2R，否则 QRD1R），伪造的应答既不能谎称也不能否认某项功能，
 /// 从而防止被诱导降级。
 fn parse_caps(
     ts: &str,
@@ -378,6 +452,7 @@ fn parse_caps(
     Some(Caps {
         api,
         version: v["version"].as_str().unwrap_or("").to_owned(),
+        partial: v["partial"].as_bool().unwrap_or(false),
         relays: crate::qrd_relay_probe::parse_relays(&v["relays"]),
         id_servers: crate::qrd_id_servers::parse_caps(&v["id_servers"]),
         features: v["features"]
@@ -540,16 +615,10 @@ pub async fn post_signed(url: &str, body: String) -> ResultType<SignedResponse> 
         crate::qrd_id_servers::note_api_failure(url);
     }
     let (rts, rsig) = sig_headers(resp.headers());
-    let sig_v = resp
-        .headers()
-        .get("x-qrd-sig-v")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
+    let sig_v2 = is_sig_v2(resp.headers());
     let body = resp.text().await?;
     // 1.8 (signed caps): only an answer bound to this request (QRD2R) is trusted.
-    let verified =
-        sig_v == "2" && verify_server_v2(&path, &rts, &id, &nonce, &rsig, body.as_bytes());
+    let verified = sig_v2 && verify_server_v2(&path, &rts, &id, &nonce, &rsig, body.as_bytes());
     Ok(SignedResponse {
         status,
         body,
@@ -1273,7 +1342,9 @@ fn clear_pending_if_acked(stored: u64) {
 
 /// `bind_seq_stored` from a signed heartbeat answer or a bind response.
 pub fn note_bind_stored(stored: u64) {
-    BIND_ACKED.fetch_max(stored, std::sync::atomic::Ordering::SeqCst);
+    if BIND_ACKED.fetch_max(stored, std::sync::atomic::Ordering::SeqCst) < stored {
+        retry_partial_caps();
+    }
     // Single process: the heartbeat runs where the LocalConfig is owned. On
     // desktop, `--server` must not write the UI's file (it would store its own
     // stale copy over it); the UI clears it from the QrdBind answer.
@@ -1400,6 +1471,152 @@ pub async fn bind(action: &str, token: &str, seq: u64) -> ResultType<(bool, u64)
             Ok((v["bound"].as_bool().unwrap_or(false), stored))
         }
         s => hbb_common::bail!("bind refused: HTTP {s}"),
+    }
+}
+
+/// The bytes the new key signs to release itself (doc 72 §6.4; `rekey::self_release_message` on the
+/// server). Tied to the sign-in, of which only the hash goes in.
+///
+/// 新密钥为自行放行所签的内容（设计 72 §6.4；服务端是 `rekey::self_release_message`）。和这次登录绑在
+/// 一起，只放令牌的散列。
+fn rekey_message(id: &str, pk_b64: &str, uuid_b64: &str, ts: i64, token: &str) -> Vec<u8> {
+    let hash = hex(&sha256::hash(token.as_bytes()).0);
+    format!("QRDK1\n{id}\n{pk_b64}\n{uuid_b64}\n{ts}\n{hash}").into_bytes()
+}
+
+/// What the server said to a release: `Ok`, or a code of [`REKEY_CODES`].
+fn rekey_answer(status: u16, body: &str) -> Result<(), &'static str> {
+    let v: Value = serde_json::from_str(body).unwrap_or_default();
+    match status {
+        200 if v["ok"] == true => Ok(()),
+        200 => {
+            let code = v["error"].as_str().unwrap_or("");
+            Err(REKEY_CODES
+                .iter()
+                .find(|c| **c == code)
+                .copied()
+                .unwrap_or("not_available"))
+        }
+        401 => Err("sign_in_again"),
+        // An older server.
+        404 | 405 => Err("not_available"),
+        _ => Err("offline"),
+    }
+}
+
+/// What the page has words for (`qrd_key_release_<code>`).
+const REKEY_CODES: &[&str] = &[
+    "not_available",
+    "admin_only",
+    "sign_in_again",
+    "expired",
+    "bad_signature",
+    "offline",
+];
+
+/// Doc 72 §6.4: this device has a new key that waits for a release; the account the ID belonged to,
+/// signed in with `token` a moment ago, releases it. In the process holding the device key. Only
+/// when the server has said that it waits.
+///
+/// 设计 72 §6.4：本机换了新密钥，正在等放行；该编号原来所属的账号刚用 `token` 登录，由它自行放行。在持有
+/// 设备密钥的进程里执行，并且只在服务器说过在等放行时才发。
+pub async fn rekey(token: &str) -> Result<(), &'static str> {
+    if crate::qrd_reg_client::pending_state().is_empty() {
+        return Err("not_available");
+    }
+    if token.is_empty() {
+        return Err("sign_in_again");
+    }
+    let url = format!("{}/api/qrd/rekey", base_url());
+    if !super::api_url_is_secure(&url) {
+        // The account token only goes over HTTPS.
+        return Err("not_available");
+    }
+    let (sk, pk) = Config::get_key_pair();
+    let Some(sk) = sign::SecretKey::from_slice(&sk) else {
+        return Err("bad_signature");
+    };
+    let id = Config::get_id();
+    // The uuid as it registers: the server keeps the request even if strangers left no room.
+    let uuid = crate::encode64(hbb_common::get_uuid());
+    let (pk, ts) = (crate::encode64(pk), now_secs());
+    let sig = sign::sign_detached(&rekey_message(&id, &pk, &uuid, ts, token), &sk);
+    let sig = crate::encode64(sig.to_bytes());
+    let body = json!({"id": id, "pk": pk, "uuid": uuid, "ts": ts, "sig": sig});
+    let sent = match super::create_api_client_async(&url) {
+        Ok(c) => {
+            c.post(&url)
+                .header("Content-Type", "application/json")
+                .header("Authorization", format!("Bearer {token}"))
+                .timeout(Duration::from_secs(15))
+                .body(body.to_string())
+                .send()
+                .await
+        }
+        Err(e) => {
+            log::warn!("releasing this device's key: {e}");
+            return Err("offline");
+        }
+    };
+    match sent {
+        Ok(r) => {
+            let status = r.status().as_u16();
+            rekey_answer(status, &r.text().await.unwrap_or_default())?;
+            log::info!("this device's new key was released with the account");
+            crate::qrd_reg_client::released();
+            Ok(())
+        }
+        Err(e) => {
+            log::warn!("releasing this device's key: {e}");
+            Err("offline")
+        }
+    }
+}
+
+/// Desktop UI: [`rekey`] through `--server`, which holds the device key. Answers `ok` or a code.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[hbb_common::tokio::main(flavor = "current_thread")]
+pub async fn gui_rekey() -> String {
+    let token = LocalConfig::get_option("access_token");
+    let r: ResultType<String> = async {
+        let mut c = crate::ipc::connect(1000, "").await?;
+        c.send_secret(&crate::ipc::Data::QrdBind {
+            action: "rekey".to_owned(),
+            token: crate::ipc::Secret(token),
+            seq: 0,
+        })
+        .await?;
+        match c.next_timeout(20_000).await? {
+            Some(crate::ipc::Data::QrdBindResult { ok: true, .. }) => Ok("ok".to_owned()),
+            Some(crate::ipc::Data::QrdBindResult { error, .. }) => Ok(error),
+            _ => hbb_common::bail!("no answer"),
+        }
+    }
+    .await;
+    match r {
+        Ok(code) if code == "ok" || REKEY_CODES.contains(&code.as_str()) => code,
+        r => {
+            log::warn!("releasing this device's key: {r:?}");
+            "not_available".to_owned()
+        }
+    }
+}
+
+/// Android UI: [`rekey`] directly, since the host that holds the device key runs in this process
+/// (doc 85 A9). Answers `ok` or a code, like the desktop version.
+/// 安卓界面：持有设备密钥的被控端就在本进程里，直接调用 [`rekey`]（文档 85 A9）。
+/// 与桌面版一样，返回 `ok` 或错误码。
+#[cfg(target_os = "android")]
+#[hbb_common::tokio::main(flavor = "current_thread")]
+pub async fn gui_rekey() -> String {
+    let token = zeroize::Zeroizing::new(LocalConfig::get_option("access_token"));
+    match rekey(&token).await {
+        Ok(()) => "ok".to_owned(),
+        Err(code) if REKEY_CODES.contains(&code) => code.to_owned(),
+        Err(e) => {
+            log::warn!("releasing this device's key: {e}");
+            "not_available".to_owned()
+        }
     }
 }
 
@@ -1566,6 +1783,45 @@ mod tests {
         assert!(bind_may_send("http://rs.example:41114", ""));
     }
 
+    /// Doc 72 §6.4. The server's test has the same bytes.
+    #[test]
+    fn key_release_message_and_answers() {
+        assert_eq!(
+            String::from_utf8(rekey_message(
+                "310000001",
+                "cGs=",
+                "dXU=",
+                1_700_000_000,
+                "abc"
+            ))
+            .unwrap(),
+            "QRDK1\n310000001\ncGs=\ndXU=\n1700000000\n\
+             ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(rekey_answer(200, r#"{"ok":true}"#), Ok(()));
+        for code in REKEY_CODES {
+            let body = json!({ "error": code }).to_string();
+            assert_eq!(rekey_answer(200, &body), Err(*code));
+        }
+        for (status, body, want) in [
+            (200, "", "not_available"),
+            (200, r#"{"ok":"true"}"#, "not_available"),
+            (200, r#"{"error":"something new"}"#, "not_available"),
+            (401, r#"{"ok":true}"#, "sign_in_again"),
+            (404, "", "not_available"),
+            (429, "", "offline"),
+            (500, r#"{"ok":true}"#, "offline"),
+        ] {
+            assert_eq!(rekey_answer(status, body), Err(want), "{status} {body}");
+        }
+    }
+
+    /// Without a server that waits for a release nothing is sent, not even the token.
+    #[tokio::test]
+    async fn key_release_only_when_pending() {
+        assert_eq!(rekey("token").await, Err("not_available"));
+    }
+
     #[test]
     fn signature_roundtrip_matches_server_format() {
         hbb_common::sodiumoxide::init().ok();
@@ -1684,6 +1940,34 @@ mod tests {
         let (_, sk2) = sign::gen_keypair();
         let sig2 = signed(&sk2, &response_message("/api/qrd/caps", ts, body));
         assert!(parse_caps(ts, &sig2, body, verify).is_none());
+    }
+
+    #[test]
+    fn qrd_partial_caps_clear_nothing() {
+        let relay = |id: i64| json!([{"id": id, "name": "", "addr": "relay.example:41117"}]);
+        let caps = |v: Value| {
+            let mut body = json!({"server": "QRDeskServer", "api": 4, "features": ["udp"]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(v.as_object().unwrap().clone());
+            parse_caps("1", "s", body.to_string().as_bytes(), |_, _, _, _| true).unwrap()
+        };
+        let mut listed = None;
+        let mut ids = |base: &str, mut c: Caps| {
+            keep_listed_relays(&mut listed, base, &mut c);
+            c.relays.into_iter().map(|r| r.id).collect::<Vec<_>>()
+        };
+        let partial = || caps(json!({"partial": true}));
+        assert!(partial().partial && partial().has("udp"));
+        assert!(ids("a", partial()).is_empty());
+        assert_eq!(ids("a", caps(json!({"relays": relay(1)}))), [1]);
+        assert_eq!(ids("a", partial()), [1]);
+        // Another server's relays are not this one's.
+        assert!(ids("b", partial()).is_empty());
+        assert_eq!(ids("a", partial()), [1]);
+        // A full answer counts also when it lists none.
+        assert!(ids("a", caps(json!({}))).is_empty());
+        assert!(ids("a", partial()).is_empty());
     }
 
     #[test]

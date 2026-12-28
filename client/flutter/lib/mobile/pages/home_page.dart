@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/widgets/qrd_server_setup.dart';
 import 'package:flutter_hbb/mobile/pages/server_page.dart';
 import 'package:flutter_hbb/mobile/pages/settings_page.dart';
 import 'package:flutter_hbb/web/settings_page.dart';
@@ -43,6 +44,13 @@ class HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     initPages();
+    // QRD (doc 85 A9): no built-in server, so ask for one on first start, as on the desktop.
+    // Pasting a shared configuration also avoids typing the key on a phone.
+    // QRD（文档 85 A9）：没有内置服务器，首次启动时和桌面端一样弹出设置向导；
+    // 粘贴管理员分享的配置，也免得在手机上输入 Key。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      maybeShowQrdFirstRunWizard();
+    });
   }
 
   void initPages() {

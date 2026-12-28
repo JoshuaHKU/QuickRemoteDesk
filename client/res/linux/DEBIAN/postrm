@@ -11,6 +11,8 @@ fi
 case "$1" in
 	remove|purge)
 		rm -f /usr/bin/qrdesk /usr/lib/systemd/system/qrdesk.service
+		# Doc 72 §7.3: a new installation starts with the switch off.
+		rm -f /var/lib/qrdesk/power.json
 		if [ -d /run/systemd/system ]; then
 			systemctl daemon-reload || true
 		fi

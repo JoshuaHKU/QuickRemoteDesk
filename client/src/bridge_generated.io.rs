@@ -48,6 +48,7 @@ pub extern "C" fn wire_session_add_sync(
     password: *mut wire_uint_8_list,
     is_shared_password: bool,
     conn_token: *mut wire_uint_8_list,
+    qrd_drop: bool,
 ) -> support::WireSyncReturn {
     wire_session_add_sync_impl(
         session_id,
@@ -62,6 +63,7 @@ pub extern "C" fn wire_session_add_sync(
         password,
         is_shared_password,
         conn_token,
+        qrd_drop,
     )
 }
 
@@ -82,6 +84,14 @@ pub extern "C" fn wire_session_start_with_displays(
     displays: *mut wire_int_32_list,
 ) {
     wire_session_start_with_displays_impl(port_, session_id, id, displays)
+}
+
+#[no_mangle]
+pub extern "C" fn wire_session_set_visible(
+    session_id: *mut wire_uint_8_list,
+    visible: bool,
+) -> support::WireSyncReturn {
+    wire_session_set_visible_impl(session_id, visible)
 }
 
 #[no_mangle]
@@ -625,6 +635,14 @@ pub extern "C" fn wire_session_input_os_password(
     value: *mut wire_uint_8_list,
 ) {
     wire_session_input_os_password_impl(port_, session_id, value)
+}
+
+#[no_mangle]
+pub extern "C" fn wire_session_qrd_os_password_anyway(
+    port_: i64,
+    session_id: *mut wire_uint_8_list,
+) {
+    wire_session_qrd_os_password_anyway_impl(port_, session_id)
 }
 
 #[no_mangle]

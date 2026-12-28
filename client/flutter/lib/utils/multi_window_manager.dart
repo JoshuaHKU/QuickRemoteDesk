@@ -247,6 +247,7 @@ class RustDeskMultiWindowManager {
     bool? isRDP,
     bool? isSharedPassword,
     String? connToken,
+    bool viewOnly = false,
   }) async {
     // QRDesk: connecting to this machine's own ID makes the session
     // capture the window that shows it and keeps opening windows. Every
@@ -276,6 +277,8 @@ class RustDeskMultiWindowManager {
     if (connToken != null) {
       params['connToken'] = connToken;
     }
+    // Not saved, and not found by ID: the session has to know it before it logs in.
+    if (viewOnly) params['viewOnly'] = true;
     final msg = jsonEncode(params);
 
     // separate window for file transfer is not supported
@@ -285,7 +288,7 @@ class RustDeskMultiWindowManager {
     if (windows.length > 1 || !openInTabs) {
       for (final windowId in windows) {
         if (await DesktopMultiWindow.invokeMethod(
-            windowId, kWindowEventActiveSession, remoteId)) {
+            windowId, kWindowEventActiveSession, msg)) {
           return MultiWindowCallResult(windowId, null);
         }
       }
@@ -294,12 +297,24 @@ class RustDeskMultiWindowManager {
     return _newSession(openInTabs, type, methodName, remoteId, windows, msg);
   }
 
+  /// Brings an open session of [remoteId] to the front; opens nothing.
+  Future<bool> showRemoteDesktop(String remoteId) async {
+    for (final windowId in List.of(_remoteDesktopWindows)) {
+      if (await DesktopMultiWindow.invokeMethod(
+          windowId, kWindowEventActiveSession, jsonEncode({'id': remoteId}))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Future<MultiWindowCallResult> newRemoteDesktop(
     String remoteId, {
     String? password,
     bool? isSharedPassword,
     String? switchUuid,
     bool? forceRelay,
+    bool viewOnly = false,
   }) async {
     return await newSession(
       WindowType.RemoteDesktop,
@@ -310,6 +325,7 @@ class RustDeskMultiWindowManager {
       forceRelay: forceRelay,
       switchUuid: switchUuid,
       isSharedPassword: isSharedPassword,
+      viewOnly: viewOnly,
     );
   }
 
@@ -381,19 +397,6 @@ class RustDeskMultiWindowManager {
     bool? forceRelay,
     String? connToken,
   }) async {
-    // Iterate through terminal windows in reverse order to prioritize
-    // the most recently added or used windows, as they are more likely
-    // to have an active session.
-    for (final windowId in _terminalWindows.reversed) {
-      if (await DesktopMultiWindow.invokeMethod(
-          windowId, kWindowEventActiveSession, remoteId)) {
-        return MultiWindowCallResult(windowId, null);
-      }
-    }
-
-    // Terminal windows should always create new windows, not reuse
-    // This avoids the MissingPluginException when trying to invoke
-    // new_terminal on an inactive window
     var params = {
       "type": WindowType.Terminal.index,
       "id": remoteId,
@@ -403,7 +406,19 @@ class RustDeskMultiWindowManager {
       "connToken": connToken,
     };
     final msg = jsonEncode(params);
+    // Iterate through terminal windows in reverse order to prioritize
+    // the most recently added or used windows, as they are more likely
+    // to have an active session.
+    for (final windowId in _terminalWindows.reversed) {
+      if (await DesktopMultiWindow.invokeMethod(
+          windowId, kWindowEventActiveSession, msg)) {
+        return MultiWindowCallResult(windowId, null);
+      }
+    }
 
+    // Terminal windows should always create new windows, not reuse
+    // This avoids the MissingPluginException when trying to invoke
+    // new_terminal on an inactive window
     // Always create a new window for terminal
     final windowId = await newSessionWindow(
         WindowType.Terminal, remoteId, msg, _terminalWindows, false);

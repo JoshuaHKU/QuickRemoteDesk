@@ -1,4 +1,6 @@
 <resources>
-    <string name="app_name">RustDesk</string>
-    <string name="accessibility_service_description">Allow other devices to control your phone using virtual touch, when RustDesk screen sharing is established</string>
+    <string name="app_name">QRDesk</string>
+    <string name="accessibility_service_description">Allow other devices to control your phone using virtual touch, when QRDesk screen sharing is established</string>
+    <!-- Shown when the core library, which holds all other texts, cannot be loaded. -->
+    <string name="qrd_core_unavailable">The installation package of QRDesk is damaged. Please install QRDesk again.</string>
 </resources>

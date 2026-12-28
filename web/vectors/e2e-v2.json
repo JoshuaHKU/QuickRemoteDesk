@@ -1,0 +1,228 @@
+{
+  "about": "QRDesk session encryption v2 (doc 44) and web ticket (design 63 §3.6). Made with libsodium from fixed test keys by web/native. All values hex unless noted.",
+  "c2s": [
+    {
+      "counter": 1,
+      "frame": "c86e99ef6a9af81c69ccd541aa4b0549",
+      "plain": "",
+      "plain_len": 0,
+      "sha256": "6b611c58dfd644eaecdb70c7d2d7f21b17ce9e9024e5ce2a4864a6ef371dd464"
+    },
+    {
+      "counter": 2,
+      "frame": "a9b1de8b86e153f938a163fecc72aa8e79",
+      "plain": "00",
+      "plain_len": 1,
+      "sha256": "184a605a1e03b9d28ede05c30a61d5ee8f9b73c251690209911bf551f562d634"
+    },
+    {
+      "counter": 3,
+      "frame": "e7f139013dfea636771aa29f474252fd3b64",
+      "plain": "6869",
+      "plain_len": 2,
+      "sha256": "eef49c86098649ec0a51dae17f68a17f63b5fa08bf720abf7336af707175c2f6"
+    },
+    {
+      "counter": 4,
+      "frame": "0c604870dd2a34b7e49168b7459a92d1e7acef230f30099835866a657d121f13a86ae72a764c4d68cf4c6edce48865abea8b4d862dd404b44d492ddae532e7c41fd1aea1875681c94dae4bbda273812652cfab2f57dc8b60f72b7b57904de5ec11f396b250f5a7f75bdfe9ee27ec518d7790ac543953e8bd5179d5afbf32ad7652ff00cceee618ee1331b4622c2d3af000ed0baa646e066b682d70fd06394280cb3b49c5c6c8124596d569950807db536a680a363de9277dcce489eed0422aba6397c0b54978279a897cd073f4a65651f89599900b6754882a670d93728347b31f7d91f48b939771d1e5de88667b398602eb3d610d7eedf4c87357a84fb49ec71a1c2e04c8836b6b812a49d6b8ba3e65",
+      "plain": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "plain_len": 256,
+      "sha256": "0453f3f5e7880c8ee423130fe04d1211e4118c4c03fcc2433394dcb20f853c3d"
+    },
+    {
+      "counter": 5,
+      "frame": "e7f621a4faad5207eb9a5a4aeec60fbff9a53c3dfcf98a211d2c0691d77d7121b7dccc89a41b220379815ab8321be749d61c61713a012de7841a4af0d26dbc579beb6a27918ffe336f15984a5caad0cc442d7530b8b82c7db2b8b00858a109c099e67e84fe5cad0192f520fffacfc7662e9d45cc4025f52eb46f497ac108698fa61d307aaf804fc4e005cb8aff87e6f2e17af1de81c140ec0f9e9915fb020e28b53cd570fc195ba5c3f0df24efb0c20d3e89f3bd555955b5c8ed3b2d7477fd926bbe5e9a10a5ba2d8d0d581205ef994ec7b4cb768544d4b990b9517e93c6bc92e630eeceeba6faa9ceb6082f06250d098a3ab6ade40d733019499599aca3d15be1bbb7a47e236198337a280dc99f9833febd5c4582250cdaade5d4e1cf42b1b3b282adbe39d85597a3b7983d1b323d86b12a47c4ab0ad57392c9b57b4754e0e3019c8ad93fa432e473218f19931612bcb86760e985bfe575dadd1a2d4c6b62d8fb0dcd57c8f225cac7cc6ef6b13e85964732a72bfa01bfb4a40fe76d71d846e1d3d94d71bd5ff4f83e6e869fe1df9e8d0275428e18dcf613ca4860fa3a6fb834ec07bd14e4e565eecaa12542641c712586787c2f62d2db2d22eed6459cd27792d7bc744e601bf8170546b5ee47325684580d383746ebd85abc90a6865dcfe9307218d19755a9a2726d8b4283a66fc5e48dce47576fe8b9e85bd017504c2a8626f89ccf68481d9d6995dbf5a6ababe27ff32f94c0021fbd13c05cdac5242bb7e7cfee12646d75dd1ee9af33008625ce979ec10110a1feed9e725687c8ff3f81663684575364b82437e2d7a8ace88ab10869570246b2464d8615fd913eade9977a5f42b88245e3a7858bc4a8f78436ae7008b6c69372e01b4a4efdfb6d825b0a2e10c6e104a4618a0fe3c3205edbe498dcfbe68548621fd98067d773fadf074b078ec1ecff98d5c10edb0e88b183e4310f1e26ce26fb3246272ee2ab15746d44658c3eb34b53bc12dcb34e5c8f41d3b49d70096bb17a0c8f126aac0ba7ebbd37439ef678be40928983a0a0639650926a63c9394467d846fa94486beeadd155897cca522ae2a90f22a73c23bf0de76ad1294f7c058be5104d22b803ec66731d8d8cde4fb5c393e2a84e814ed7b8f0f99129c1172ca198b80192f19e125d74d36e815dc4a3cee3dd9d59da2709ec1761ce9659b262b857fb7734a40c17768e39619cb848d69ad1cc1cfb1bb5cee7d6032f053940764ec0d31e6e766fa6511c3e9fb3bba7fc10f2e739497f45e20f1b8b72db8eaf92dabf0d627a34c8f89d11386d447cf2209ad35d28d96305c5dcff618ba495f5c07a6f648664413cdefce45d14878616b1f3c326f4230fc4144f7657315ea4cffb257da1b109d69329402a4fb8c82b3cab58b3d2b9dc251f7fcccc09ea0df9ff4ef487f4de1d",
+      "plain": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+      "plain_len": 1000,
+      "sha256": "cf18d3ae4a3626116d3612a50a6cbbf69762aba4b105e8259c1bc18ff72c9d2b"
+    },
+    {
+      "counter": 6,
+      "plain_len": 70000,
+      "plain_rule": "byte i = i mod 251",
+      "sha256": "4d7a2fb3060236e515434922bdf167a14f075bfef194193543b4c5d645292be1"
+    }
+  ],
+  "controller_receives": [
+    {
+      "frames": [
+        "80e3d698b624dcf04975ab356f6f70bf57e424"
+      ],
+      "ok": [
+        false
+      ],
+      "why": "tampered tag"
+    },
+    {
+      "frames": [
+        "81e3d698b624dcf04975ab356f6f70bf57e425"
+      ],
+      "ok": [
+        false
+      ],
+      "why": "tampered body"
+    },
+    {
+      "frames": [
+        "81e3d698b624dcf04975ab356f6f70bf57e424",
+        "81e3d698b624dcf04975ab356f6f70bf57e424"
+      ],
+      "ok": [
+        true,
+        false
+      ],
+      "why": "replayed"
+    },
+    {
+      "frames": [
+        "c72c3329ffd6983505829a0fc6664d24902774",
+        "81e3d698b624dcf04975ab356f6f70bf57e424"
+      ],
+      "ok": [
+        false,
+        false
+      ],
+      "why": "out of order"
+    },
+    {
+      "frames": [
+        "81e3d698b624dcf04975ab356f6f70bf57e424",
+        "e92065c49da14b20d8df626f294befeac1c4b8ff49"
+      ],
+      "ok": [
+        true,
+        false
+      ],
+      "why": "one missing"
+    },
+    {
+      "frames": [
+        "97dea7df2b54d43f8bb5bb14cda2adbe2c09f1"
+      ],
+      "ok": [
+        false
+      ],
+      "why": "own direction"
+    },
+    {
+      "frames": [
+        "00"
+      ],
+      "ok": [
+        false
+      ],
+      "why": "1 byte"
+    },
+    {
+      "frames": [
+        "000000000000000000000000000000"
+      ],
+      "ok": [
+        false
+      ],
+      "why": "15 bytes"
+    },
+    {
+      "frames": [
+        "",
+        "81e3d698b624dcf04975ab356f6f70bf57e424",
+        "",
+        "c72c3329ffd6983505829a0fc6664d24902774"
+      ],
+      "ok": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "why": "keep-alives are not counted"
+    }
+  ],
+  "cursor_zstd": {
+    "height": 32,
+    "rgba_sha256": "f9676d1cdef19c19f1881aa8bc216a95711eec1b230a024712a6ed54781f8825",
+    "width": 32,
+    "zstd": "28b52ffd0058250300140400000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f409410f00700272449922449922489244992244992249124499224499224926229"
+  },
+  "handshake": {
+    "asymmetric_value": "38ab664bd86f77d7e66bdd9ae0792913a94fd8b33a1260027e4b46c1f4884c67",
+    "controller_eph_sk": "5555555555555555555555555555555555555555555555555555555555555555",
+    "device_box_pk": "ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b",
+    "device_box_sk": "4444444444444444444444444444444444444444444444444444444444444444",
+    "device_pk": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+    "device_seed": "2222222222222222222222222222222222222222222222222222222222222222",
+    "id": "123456789",
+    "relay_pk": "30b41e6a7dbd7f601fa209a162747ba142ddba1ad2fade0d4bbac8f1aeaa2ac19997ce95d073eb8e30e77b2c55368a6cf92aaa54e79fd4e3e1e9e2467ecf39040a093132333435363738391220a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+    "server_pk": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+    "server_seed": "1111111111111111111111111111111111111111111111111111111111111111",
+    "session_key": "6666666666666666666666666666666666666666666666666666666666666666",
+    "signed_id": "cbb3ffb2504dd1ae310e3b8cb31003ba52b56230360d7f40120439291e6be12643cbe9c84b6b76d7f962104ca0574266ebe3de73ec61ab30ca8574cd330113040a093132333435363738391220ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6bc83e02",
+    "signed_id_v1_only": "5f8fe04ae065675680db9476b0af8fc90b9c898256839a5f77ed48bc47e19be191122dc66d329eba8f80294f514e29dfa5c3241196babcb59395690b262afd070a093132333435363738391220ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b",
+    "symmetric_value": "0097c1a62a7d0ee34e6cb4f7c93cf4666069e70e88a9daf0afb94c6413d0fd60f826f0e371834c1c8956b353cc8edd7e",
+    "transcript": "33f2aff7f44702c3c2f8e2f96ea9d50da1604850b92242f8d41fc531e47c132b"
+  },
+  "password": {
+    "challenge": "abcdef",
+    "password": "Pa55-测试",
+    "proof": "30798628966c1dac4f14abdbedb4a8efbc4f67d2d60a880d9d7283ff6636eed5",
+    "salt": "salt01"
+  },
+  "s2c": [
+    {
+      "counter": 1,
+      "frame": "a9990659bfb84c67d6ef6b6f7a9b87f0",
+      "plain": "",
+      "plain_len": 0,
+      "sha256": "c768b958ccfaf37bcdb94e8fb8458447b354009c71175cae8b60e35e8fcc0a6a"
+    },
+    {
+      "counter": 2,
+      "frame": "21220f03da3f5fa099afec5099509393e4",
+      "plain": "00",
+      "plain_len": 1,
+      "sha256": "69e137e8d6cc3eea3c1e580ae0a0f1b0f2832f26f77219a1e77b88f45fa28c12"
+    },
+    {
+      "counter": 3,
+      "frame": "e42e30c4a9f63062adfccf38e7a7735eddc5",
+      "plain": "6869",
+      "plain_len": 2,
+      "sha256": "8210541603539bc9e331f56dbee34074e7f08217829b3a45f92b60b7799b82e6"
+    },
+    {
+      "counter": 4,
+      "frame": "ec62a19c07fef4592a92cef6419fca883382df1a1781037b3f19defb93172e7657ac72b35c8e9178429eeed211a6768310f8a9f2255b29cd185b36c84487dcc0cfb6ae8d033f9f28248c09fc311d7d73a949d4937b1f9c702003ab84ea37e9e2a557e6c28f32df9aded542d76cc28fb48c02531bf3991c9487a4ae3ab0cd5a26aa371005cb57ba7bd377285bb59f1460ff8bdb9270697e61c3c03079895cd44defa2480693c10f4cde74dd095ddb594da3ddd50ef2aa8340a5c83b441148883f2e6dcdf76401fcd1ecaae28d99bbd7277762e99aa1fde67c1396b9668a78fddcf6451c04b7cf64ce6f003b43de4a4b0bbddb38ea5c270df83945d24bdfec2be2ee03b2957e3b9c462593d1efa315d1d6",
+      "plain": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "plain_len": 256,
+      "sha256": "94e2d8c7f753c5d543e97f8651cc089850485afdae84912c4cb3514729f517ab"
+    },
+    {
+      "counter": 5,
+      "frame": "b4ba1cf3af49ce3d0d379e3942cc062c17bdc55f8ba86c55e3bdcdb12cb5b24b318dda4168e969cc92a2a3be11c51c965fd0644f2a1b1f26285ae626a2f8db5c42ffd0fb7fad4763522c9290bd7853f67055981cf91107f6867a4fbb5740d4b7794813b49c9a41079385ecbad54ff24680902539d73fe40a81359f0c768249c52fa120f6ffe77a8fa30aa5024fd2290b4122361f64f6bde767c104579169f8c4be19f1ca0ab0f4b8dea2fd26517704050e515ee9d7361b53e7d96a28c499141fe39f9f643b7cdb29913b171cb7fc0db9e2dc67c7b082f41c52e2139357b7c3f31c9f6c98f4195a45bcffd7895a99fc9d096cb7123f6db5a368925c30e3f66417c7cea3de1eb06afe271a5fe66d81cf6720f79d2cb956eb7ce350b6195d16a518ade713c90ffccbf7333d062ff7f7a2b52e7960440ed7793e3c0a8d9c968529db8a106bdfcf1eb0cf41d84a52116b8363e2a653e334c82ff56f75aac6b4225eb3d87d76fb0b8dae4dc5a7dd64fbb525d19747af83c789e2df6f5e32bcf62fc550069b8e0ac7875956f02e20bc9f999f7b575cbc1e875ba3ee8bc5cc945f186921de0b1a7ce7a4e208d214dabd4e6194d36b8e28a91af5287be70a78b6825ba0563a9ccfc69aeb1488839820b4171c8793463d923ae370b9774955f4c82a81084449175aee20ce270d909ad463a271244cd233d9eb60634bf879c4cf3524ea959fa279956ff2de76a7ac5a42da063ad5514d750e9bdd05e6f3c10f1709ef74e46626e5a8c46d70aa087e97da4979f80af63d9cecbac2ebd315b018213bfd09e5fca6ba452b9e52e10fdd78168508f77d48239f54d37331486f7715cad10d87fb22a316c603981ba436eacf82d263a6d652bce688fe351e924e0880a36f4c5bf3b0d836d79f2f4f67e0ae10eed790f0d86dcf10eaa3e5e4d2921634ce41be32e2200e6e2bdb702a8e0dc25fad1ec81524205199fc651314722e140471181e42d8c7dfd74bd438d10bc89ce9d0b33b76a24b78bb4ec619f3609b90acec0dabff1f5da7e6322a627cb8fe3b0e1cc1fac1d7192d702229eba855a0129b8eb033ecd1cbfa08ef81b0416cf2f266e78a24f63477351cb038381a90e01f897c9be5100684d0ad2b3ada66502d6628c824eefadbf34887f12ab4e04ea32f28a5ba55f8908724774670727464b756ddad9e9d9b3e41ac6c7dc16e62015da9b94b250936a20fe171bd9ec458073b52e87d3adbac874c6c6c9ef9cdce2b79059898610ebf7a9f6247c41d13c564dc921c54bb53f8dc24d739d219a803140d459e31561b5a1707b97bc45971a8f332658f197e98d1135d00181d335bef9ebcb43b7ee72ed8f05d3ea2bdd177670dc1eca8629450a83381eec0b0e8387a283a476a11f362385471cd74efb9a4c9568a5212eb4675fe3feea89a4c2a9325c1cc",
+      "plain": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+      "plain_len": 1000,
+      "sha256": "9e04712e6159207f2882a1cd6b34931c1062599d1471303c0138185871c419ae"
+    },
+    {
+      "counter": 6,
+      "plain_len": 70000,
+      "plain_rule": "byte i = i mod 251",
+      "sha256": "5bac2f9d51900fb35ddef93aedd47393bc2dbc0457ba7059bdf1f0765d4ee00c"
+    }
+  ],
+  "ticket": {
+    "account": "测试用户",
+    "body": "QRDB1\n123456789\ns0-session\n5rWL6K+V55So5oi3\nF8t5+ytBIPKx7GXkGY1uCLKOgT/rAeSkAIObheGAgM4=\nd3d3d3d3d3d3d3d3d3d3dw==\n203.0.113.7\n1800000120",
+    "challenge": "abcdef",
+    "exp": 1800000120,
+    "ip": "203.0.113.7",
+    "login_sig": "89c7da26ebafc833433a133f3c0d1b903155511231c4b45ae7db8cc20c228cfdf6e371f271556a0afdd4454b1b97cb25ba99881b95c7bd240d5521a30b15f904",
+    "login_text": "QRDB1L\n123456789\nabcdef\n33f2aff7f44702c3c2f8e2f96ea9d50da1604850b92242f8d41fc531e47c132b\nd3d3d3d3d3d3d3d3d3d3dw==",
+    "nonce": "77777777777777777777777777777777",
+    "page_pk": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+    "page_seed": "3333333333333333333333333333333333333333333333333333333333333333",
+    "session": "s0-session",
+    "target": "123456789",
+    "wire": "01008851524442310a3132333435363738390a73302d73657373696f6e0a3572574c364b2b563535536f356f69330a463874352b79744249504b783747586b47593175434c4b4f67542f724165536b41494f6268654741674d343d0a643364336433643364336433643364336433643364773d3d0a3230332e302e3131332e370a3138303030303031323018ff67fd24542eacc94bf2c507ad6d062bb8fad1959137c90854d5a72f3b54b89e1124a36fc12114a0789ab7f1eceee499b8aacc6024b64640527f32baa83800"
+  }
+}

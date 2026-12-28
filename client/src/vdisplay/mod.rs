@@ -108,6 +108,10 @@ pub struct SlotConfig {
     pub h: u32,
     #[serde(default = "default_true")]
     pub hidpi: bool,
+    /// HiDPI is wanted but off because twice this size is over `PIXEL_CAP`.
+    /// It comes back as soon as a size fits again (doc 63 item 21).
+    #[serde(default)]
+    pub hidpi_held: bool,
     #[serde(default = "default_refresh")]
     pub refresh: u32,
     #[serde(default)]
@@ -126,11 +130,33 @@ impl SlotConfig {
             w,
             h,
             hidpi,
+            hidpi_held: false,
             refresh: 60,
             persistent: false,
             follow: false,
             serial: new_serial(),
         }
+    }
+
+    /// A display of the size `resolve_target` chose. Not HiDPI although the
+    /// option is on means the size did not allow it.
+    fn for_target(slot: u8, (w, h, hidpi): (u32, u32, bool)) -> Self {
+        let mut c = Self::new(slot, w, h, hidpi);
+        c.hidpi_held = !hidpi && opt_bool(OPT_HIDPI, true);
+        c
+    }
+
+    /// Set a size, with HiDPI if it is wanted and fits.
+    fn resize(&mut self, w: u32, h: u32, want_hidpi: bool) {
+        self.w = w & !1;
+        self.h = h & !1;
+        self.hidpi = want_hidpi && self.w * 2 <= PIXEL_CAP.0 && self.h * 2 <= PIXEL_CAP.1;
+        self.hidpi_held = want_hidpi && !self.hidpi;
+    }
+
+    /// The HiDPI choice, whether or not the present size allows it.
+    fn wants_hidpi(&self) -> bool {
+        self.hidpi || self.hidpi_held
     }
 
     /// Pixel size of the target mode.
@@ -712,9 +738,7 @@ fn on_login_in(m: &mut Manager, conn_id: i32, cdi: Option<&ClientDisplayInfo>) -
         let told = cdi.map(|c| c.width > 0 && c.height > 0).unwrap_or(false);
         if sole && told && p.follow && (p.w, p.h, p.hidpi) != (tw, th, thidpi) {
             log::info!("vdisplay: slot {} follows controller {}x{}", p.slot, tw, th);
-            p.w = tw;
-            p.h = th;
-            p.hidpi = thidpi;
+            p.resize(tw, th, opt_bool(OPT_HIDPI, true));
             let slot = p.slot;
             save_configs(&configs);
             m.reconcile();
@@ -727,7 +751,7 @@ fn on_login_in(m: &mut Manager, conn_id: i32, cdi: Option<&ClientDisplayInfo>) -
     if is_headless() && opt_bool(OPT_HEADLESS, true) {
         let slot = Manager::first_free_slot(&configs).unwrap_or(1);
         configs.retain(|c| c.slot != slot);
-        let mut c = SlotConfig::new(slot, tw, th, thidpi);
+        let mut c = SlotConfig::for_target(slot, (tw, th, thidpi));
         c.persistent = true;
         c.follow = true;
         log::info!(
@@ -797,7 +821,7 @@ fn second_screen_login(
     };
     let (w, h, hidpi) = target;
     configs.retain(|c| c.slot != slot);
-    let mut c = SlotConfig::new(slot, w, h, hidpi);
+    let mut c = SlotConfig::for_target(slot, (w, h, hidpi));
     c.name = SECOND_SCREEN_NAME.to_owned();
     log::info!(
         "vdisplay: conn {} second screen, slot {} {} placement {}",
@@ -896,7 +920,7 @@ fn toggle_in(m: &mut Manager, conn_id: i32, slot: i32, on: bool) -> Result<(), S
                 .get(&conn_id)
                 .cloned()
                 .unwrap_or_else(|| resolve_target(None, opt_bool(OPT_HIDPI, true)));
-            configs.push(SlotConfig::new(slot, w, h, hidpi));
+            configs.push(SlotConfig::for_target(slot, (w, h, hidpi)));
             configs.sort_by_key(|c| c.slot);
             save_configs(&configs);
         }
@@ -959,9 +983,7 @@ fn set_resolution_in(
     let Some(c) = configs.iter_mut().find(|c| c.slot == slot) else {
         return Some(Err("slot has no config".to_owned()));
     };
-    c.w = w & !1;
-    c.h = h & !1;
-    c.hidpi = c.hidpi && c.w * 2 <= PIXEL_CAP.0 && c.h * 2 <= PIXEL_CAP.1;
+    c.resize(w, h, c.wants_hidpi());
     c.follow = false; // an explicit choice wins over following the controller
     save_configs(&configs);
     m.reconcile();
@@ -1084,7 +1106,7 @@ fn command_in(m: &mut Manager, c: Cmd) -> Result<String, String> {
             let s = slot_num(&c.slot).ok_or("slot required")?;
             if !configs.iter().any(|x| x.slot == s) {
                 let (w, h, hidpi) = resolve_target(None, opt_bool(OPT_HIDPI, true));
-                configs.push(SlotConfig::new(s, w, h, hidpi));
+                configs.push(SlotConfig::for_target(s, (w, h, hidpi)));
                 configs.sort_by_key(|x| x.slot);
                 save_configs(&configs);
             }
@@ -1125,8 +1147,10 @@ fn command_in(m: &mut Manager, c: Cmd) -> Result<String, String> {
             let s = Manager::first_free_slot(&configs).ok_or("all slots are in use")?;
             let w = c.w.unwrap_or(DEFAULT_LOGICAL.0);
             let h = c.h.unwrap_or(DEFAULT_LOGICAL.1);
-            let hidpi = validate_size(w, h, c.hidpi.unwrap_or(true))?;
+            let want = c.hidpi.unwrap_or(true);
+            let hidpi = validate_size(w, h, want)?;
             let mut n = SlotConfig::new(s, w & !1, h & !1, hidpi);
+            n.hidpi_held = want && !hidpi;
             if let Some(name) = c.name.filter(|x| !x.trim().is_empty()) {
                 n.name = name;
             }
@@ -1157,10 +1181,9 @@ fn command_in(m: &mut Manager, c: Cmd) -> Result<String, String> {
             }
             let w = c.w.unwrap_or(x.w);
             let h = c.h.unwrap_or(x.h);
-            let hidpi = validate_size(w, h, c.hidpi.unwrap_or(x.hidpi))?;
-            x.w = w & !1;
-            x.h = h & !1;
-            x.hidpi = hidpi;
+            let want = c.hidpi.unwrap_or(x.wants_hidpi());
+            validate_size(w, h, want)?;
+            x.resize(w, h, want);
             if let Some(r) = c.refresh {
                 x.refresh = if r == 30 { 30 } else { 60 };
             }
@@ -1255,19 +1278,24 @@ mod tests {
     #[test]
     fn post_does_not_wait_and_jobs_run_in_order() {
         let e = exec();
-        let t = Instant::now();
-        e.post(|p| {
-            std::thread::sleep(Duration::from_millis(300));
+        let (go, wait) = mpsc::channel();
+        let (done, seen) = mpsc::channel();
+        e.post(move |p| {
+            // Without the signal there is nothing sent below.
+            if wait.recv_timeout(Duration::from_secs(20)).is_ok() {
+                done.send(()).ok();
+            }
             p.jobs.push(1);
         });
         e.post(|p| p.jobs.push(2));
-        assert!(t.elapsed() < Duration::from_millis(100), "post waited");
+        // Both came back although the first job cannot end before this.
+        go.send(()).expect("post waited");
+        seen.recv().expect("post waited");
         let order = e.call(|p| {
             p.jobs.push(3);
             p.jobs.clone()
         });
         assert_eq!(order.unwrap(), vec![1, 2, 3]);
-        assert!(t.elapsed() >= Duration::from_millis(300));
     }
 
     #[test]
@@ -1387,6 +1415,29 @@ mod tests {
         // huge: scaled into the cap keeping the aspect
         let (w, h, hi) = resolve_target(Some(&cdi(7680, 4320)), true);
         assert!(!hi && w <= PIXEL_CAP.0 && h <= PIXEL_CAP.1, "{w}x{h}");
+    }
+
+    #[test]
+    fn hidpi_choice_survives_a_size_that_is_too_big() {
+        let mut c = SlotConfig::new(1, 1920, 1080, true);
+        // 100% of a 4K screen: twice that is over the cap, so 1x.
+        c.resize(3840, 2160, c.wants_hidpi());
+        assert_eq!((c.w, c.h, c.hidpi), (3840, 2160, false));
+        // It survives a restart of the service in between.
+        let json = serde_json::to_string(&c).unwrap();
+        let mut c: SlotConfig = serde_json::from_str(&json).unwrap();
+        c.resize(1920, 1080, c.wants_hidpi());
+        assert_eq!((c.w, c.h, c.hidpi, c.hidpi_held), (1920, 1080, true, false));
+
+        // Turned off by the user: stays off at every size.
+        let mut c = SlotConfig::new(1, 1920, 1080, false);
+        c.resize(3840, 2160, c.wants_hidpi());
+        c.resize(1920, 1080, c.wants_hidpi());
+        assert!(!c.hidpi && !c.hidpi_held);
+        // A file written by an older version says nothing about it.
+        let c: SlotConfig =
+            serde_json::from_str(r#"{"slot":1,"w":3840,"h":2160,"hidpi":false}"#).unwrap();
+        assert!(!c.wants_hidpi());
     }
 
     #[test]

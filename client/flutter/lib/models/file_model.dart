@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/qrd/qrd_write_failed.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/utils/event_loop.dart';
 import 'package:get/get.dart';
@@ -13,6 +14,7 @@ import 'package:flutter_hbb/web/dummy.dart'
 import '../consts.dart';
 import 'model.dart';
 import 'platform_model.dart';
+import 'qrd_drop_rules.dart';
 
 enum SortBy {
   name,
@@ -582,14 +584,7 @@ class FileController {
       return;
     }
 
-    // alias
-    final isRemoteToLocal = !isLocal;
-
-    final destPath = toPath ?? otherSideData.directory.path;
     final isWindows = otherSideData.options.isWindows;
-    final showHidden = otherSideData.options.showHidden;
-    final transferJobs = <(Entry, int)>[];
-    final transferJobIds = <int>[];
     // The names come from the other side's listing and choose the local path.
     final refused = items.items
         .where((e) => !PathUtil.isSingleName(e.name, isWindows))
@@ -603,25 +598,42 @@ class FileController {
       }
       return;
     }
-    for (var from in items.items) {
-      final jobID = jobController.addTransferJob(from, isRemoteToLocal);
-      transferJobs.add((from, jobID));
-      transferJobIds.add(jobID);
-    }
-    jobController.registerTransferConflictBatch(transferJobIds);
-    for (final (from, jobID) in transferJobs) {
+    await sendTo(items.items, toPath ?? otherSideData.directory.path,
+        isWindows: isWindows, includeHidden: otherSideData.options.showHidden);
+  }
+
+  /// Sends [items] of this side into the folder [destPath] of the other side,
+  /// which has the path style [isWindows]. Those in [names] get that name there;
+  /// all names have been checked before. [onJobs] gets the job of each item.
+  ///
+  /// 把本端的 [items] 送进对端的文件夹 [destPath]（其路径风格由 [isWindows] 决定）。
+  /// 列在 [names] 里的条目在对端用那个名字；所有名字事先都已检查过。
+  /// 每个条目的任务号交给 [onJobs]。
+  Future<void> sendTo(List<Entry> items, String destPath,
+      {required bool isWindows,
+      required bool includeHidden,
+      Map<Entry, String> names = const {},
+      void Function(Map<Entry, int> jobs)? onJobs}) async {
+    final isRemoteToLocal = !isLocal;
+    final isLocalWindows = options.value.isWindows;
+    final transferJobs = {
+      for (final from in items)
+        from: jobController.addTransferJob(from, isRemoteToLocal)
+    };
+    jobController.registerTransferConflictBatch(transferJobs.values);
+    onJobs?.call(transferJobs);
+    transferJobs.forEach((from, jobID) {
+      final to = PathUtil.join(destPath, names[from] ?? from.name, isWindows);
       bind.sessionSendFiles(
           sessionId: sessionId,
           actId: jobID,
           path: from.path,
-          to: PathUtil.join(destPath, from.name, isWindows),
+          to: to,
           fileNum: 0,
-          includeHidden: showHidden,
+          includeHidden: includeHidden,
           isRemote: isRemoteToLocal,
           isDir: from.isDirectory);
-      debugPrint(
-          "path: ${from.path}, toPath: $destPath, to: ${PathUtil.join(destPath, from.name, isWindows)}");
-    }
+    });
 
     if (isWeb ||
         (!isLocal &&
@@ -629,40 +641,39 @@ class FileController {
       return;
     }
 
-    final List<Entry> entrys = items.items.toList();
-    var isRemote = isLocal == true ? true : false;
+    for (final MapEntry(key: item, value: jobID) in transferJobs.entries) {
+      if (!item.isDirectory) continue;
+      await qrdSendEmptyDirs(item, jobID, destPath, names[item] ?? item.name,
+          isWindows: isWindows,
+          isLocalWindows: isLocalWindows,
+          includeHidden: includeHidden);
+    }
+  }
 
-    await Future.forEach(entrys, (Entry item) async {
-      if (!item.isDirectory) {
-        return;
+  /// The empty folders in [item], which the transfer [jobID] does not take along.
+  Future<void> qrdSendEmptyDirs(
+      Entry item, int jobID, String destPath, String newName,
+      {required bool isWindows,
+      required bool isLocalWindows,
+      required bool includeHidden}) async {
+    final emptyDirs =
+        await fileFetcher.readEmptyDirs(item.path, isLocal, includeHidden);
+    for (final empty in emptyDirs) {
+      // Counted from the folder that is sent, wherever it lies: one that was
+      // dropped is not below the directory that this pane shows.
+      final dir = qrdEmptyDirTarget(
+          item: item.path,
+          newName: newName,
+          emptyDir: empty.path,
+          destPath: destPath,
+          isWindows: isLocalWindows,
+          isOtherWindows: isWindows);
+      if (dir == null) {
+        debugPrint('empty directory outside the selected one, ignored');
+        continue;
       }
-
-      final List<String> paths = [];
-
-      final emptyDirs =
-          await fileFetcher.readEmptyDirs(item.path, isLocal, showHidden);
-
-      if (emptyDirs.isEmpty) {
-        return;
-      } else {
-        for (var dir in emptyDirs) {
-          paths.add(dir.path);
-        }
-      }
-
-      for (var path in paths) {
-        // destPath, not otherSideData's directory: empty subdirectories have to
-        // be recreated under the same destination the files went to, or a drop
-        // onto a folder row would scatter them into the pane's open directory.
-        final dir = PathUtil.getOtherSidePath(directory.value.path, path,
-            options.value.isWindows, destPath, isWindows);
-        if (dir == null) {
-          debugPrint('empty directory outside the selected one, ignored');
-          continue;
-        }
-        createDirWithRemote(dir, isRemote);
-      }
-    });
+      createDirWithRemote(dir, isLocal, transferJob: jobID);
+    }
   }
 
   bool _removeCheckboxRemember = false;
@@ -869,12 +880,16 @@ class FileController {
         sessionId: sessionId, actId: actId, path: path, isRemote: !isLocal);
   }
 
-  Future<void> createDirWithRemote(String path, bool isRemote) async {
+  /// [transferJob]: the transfer the empty folder belongs to; it is not
+  /// finished if the folder cannot be created.
+  Future<void> createDirWithRemote(String path, bool isRemote,
+      {int? transferJob}) async {
+    final actId = JobController.jobID.next();
+    if (transferJob != null) {
+      jobController.addFolderOfTransfer(actId, transferJob);
+    }
     bind.sessionCreateDir(
-        sessionId: sessionId,
-        actId: JobController.jobID.next(),
-        path: path,
-        isRemote: isRemote);
+        sessionId: sessionId, actId: actId, path: path, isRemote: isRemote);
   }
 
   Future<void> createDir(String path) async {
@@ -955,12 +970,32 @@ class FileController {
 
 const _kOneWayFileTransferError = 'one-way-file-transfer-tip';
 
+/// The id under which this window lists the job already, after a reconnect;
+/// null: it needs a new one.
+int? qrdKeptJobId(Map<String, dynamic> job) {
+  final id = job['id'];
+  final kept = job['auto_start'] == true || job['stay_paused'] == true;
+  return kept && id is int && id >= 0 ? id : null;
+}
+
+/// Lists a paused job, in its old place if it was listed before.
+void qrdListPausedJob(List<JobProgress> table, JobProgress job) {
+  final i = table.indexWhere((e) => e.id == job.id);
+  if (i < 0) {
+    table.add(job);
+  } else {
+    table[i] = job;
+  }
+}
+
 class JobController {
   static final JobID jobID = JobID();
   final jobTable = List<JobProgress>.empty(growable: true).obs;
   final jobResultListener = JobResultListener<Map<String, dynamic>>();
   int _nextTransferConflictBatchId = 1;
   final Map<int, int> _transferConflictJobToBatch = {};
+  // Creation of an empty folder -> the transfer it belongs to.
+  final Map<int, int> _foldersOfTransfers = {};
   int? _transferConflictRememberBatchId;
   bool? _transferConflictRememberOverrideConfirm;
   final GetSessionID getSessionID;
@@ -1023,6 +1058,23 @@ class JobController {
         _transferConflictRememberBatchId = null;
         _transferConflictRememberOverrideConfirm = null;
       }
+    }
+  }
+
+  void addFolderOfTransfer(int actId, int transferJob) {
+    _foldersOfTransfers[actId] = transferJob;
+  }
+
+  void _folderOfTransferFailed(int transferJob, String err) {
+    final jobIndex = getJob(transferJob);
+    if (jobIndex < 0) return;
+    final job = jobTable[jobIndex];
+    if (job.state == JobState.done && job.err.isEmpty) {
+      job.state = JobState.error;
+      job.err = err;
+      jobTable.refresh();
+    } else if (job.folderErr.isEmpty) {
+      job.folderErr = err;
     }
   }
 
@@ -1096,12 +1148,17 @@ class JobController {
     try {
       id = int.parse(evt['id']);
     } catch (_) {}
+    _foldersOfTransfers.remove(id);
     final jobIndex = getJob(id);
     if (jobIndex == -1) {
       unregisterTransferConflictJob(id);
       return true;
     }
     final job = jobTable[jobIndex];
+    if (job.type == JobType.transfer && job.state == JobState.error) {
+      // An older peer reports the end even after an error.
+      return true;
+    }
     job.recvJobRes = true;
     if (job.type == JobType.deleteFile) {
       job.state = JobState.done;
@@ -1124,6 +1181,10 @@ class JobController {
       if (fileNum != null) job.fileNum = fileNum;
       if (speed != null) job.speed = speed;
       job.state = JobState.done;
+      if (job.folderErr.isNotEmpty) {
+        job.state = JobState.error;
+        job.err = job.folderErr;
+      }
     }
     jobTable.refresh();
     if (job.state == JobState.done || job.state == JobState.error) {
@@ -1142,6 +1203,10 @@ class JobController {
     if (id == null) {
       debugPrint("Ignore job error with invalid id: $evt");
       return;
+    }
+    final transferJob = _foldersOfTransfers.remove(id);
+    if (transferJob != null) {
+      _folderOfTransferFailed(transferJob, err);
     }
     int jobIndex = getJob(id);
     if (jobIndex != -1) {
@@ -1178,7 +1243,8 @@ class JobController {
     if (err == _kOneWayFileTransferError) {
       if (DateTime.now().millisecondsSinceEpoch - _lastTimeShowMsgbox > 3000) {
         final dm = alogManager;
-        if (dm != null) {
+        // A guest shows the error at the transfer.
+        if (dm != null && dm.qrdGuest == null) {
           _lastTimeShowMsgbox = DateTime.now().millisecondsSinceEpoch;
           msgBox(sessionId, 'custom-nocancel', 'Error', err, '', dm);
         }
@@ -1254,21 +1320,10 @@ class JobController {
     bool showHidden = jobDetail['show_hidden'];
     int fileNum = jobDetail['file_num'];
     bool isRemote = jobDetail['is_remote'];
-    bool isAutoStart = jobDetail['auto_start'] == true;
-    int currJobId = -1;
-    if (isAutoStart) {
-      // Ensure jobDetail['id'] exists and is an int
-      if (jobDetail.containsKey('id') &&
-          jobDetail['id'] != null &&
-          jobDetail['id'] is int) {
-        currJobId = jobDetail['id'];
-      }
-    }
-    if (currJobId < 0) {
-      // If id is missing or invalid, disable auto-start and assign a new job id
-      isAutoStart = false;
-      currJobId = JobController.jobID.next();
-    }
+    // If id is missing or invalid, disable auto-start and assign a new job id
+    final keptId = qrdKeptJobId(jobDetail);
+    final bool isAutoStart = keptId != null && jobDetail['auto_start'] == true;
+    final int currJobId = keptId ?? JobController.jobID.next();
 
     if (!isAutoStart) {
       if (!(isDesktop || isWebDesktop)) {
@@ -1290,7 +1345,7 @@ class JobController {
         ..to = to
         ..showHidden = showHidden
         ..state = JobState.paused;
-      jobTable.add(jobProgress);
+      qrdListPausedJob(jobTable, jobProgress);
     }
     registerTransferConflictBatch([currJobId]);
     await bind.sessionAddJob(
@@ -1338,9 +1393,19 @@ class JobController {
     debugPrint("update folder files: $info");
   }
 
+  void qrdFilesSkipped(Map<String, dynamic> evt) {
+    final i = getJob(int.tryParse('${evt['id']}') ?? -1);
+    if (i < 0) return;
+    jobTable[i].skippedLinks = int.tryParse('${evt['links']}') ?? 0;
+    jobTable[i].skippedSpecials = int.tryParse('${evt['specials']}') ?? 0;
+    jobTable[i].skippedUnreadable = int.tryParse('${evt['unreadable']}') ?? 0;
+    jobTable.refresh();
+  }
+
   void clear() {
     jobTable.clear();
     _transferConflictJobToBatch.clear();
+    _foldersOfTransfers.clear();
     _transferConflictRememberBatchId = null;
     _transferConflictRememberOverrideConfirm = null;
     jobResultListener.clear();
@@ -1661,7 +1726,13 @@ class JobProgress {
   var to = "";
   var showHidden = false;
   var err = "";
+  // Why an empty folder of this transfer is missing, until the transfer ends.
+  var folderErr = "";
   int lastTransferredSize = 0;
+  // Links, and pipes, sockets or devices, in the folder that is sent.
+  var skippedLinks = 0;
+  var skippedSpecials = 0;
+  var skippedUnreadable = 0;
 
   double get percent =>
       totalSize > 0 ? (finishedSize.toDouble() / totalSize) : 0.0;
@@ -1681,9 +1752,39 @@ class JobProgress {
     remote = "";
     to = "";
     err = "";
+    folderErr = "";
+    skippedLinks = 0;
+    skippedSpecials = 0;
+    skippedUnreadable = 0;
+  }
+
+  /// What was not sent; empty: nothing.
+  String get skippedText => [
+        if (skippedLinks + skippedSpecials > 0)
+          translate('qrd_drop_skipped')
+              .replaceAll('{n}', '$skippedLinks')
+              .replaceAll('{m}', '$skippedSpecials'),
+        if (skippedUnreadable > 0)
+          translate('qrd_drop_left_out').replaceAll('{n}', '$skippedUnreadable')
+      ].join('\n');
+
+  QrdWriteFailed? get _writeFailed =>
+      type == JobType.transfer && state == JobState.error
+          ? QrdWriteFailed.parse(err)
+          : null;
+
+  /// What the user should know about the error of a transfer.
+  String errorCause() {
+    if (type != JobType.transfer || state != JobState.error) return "";
+    return _writeFailed?.cause(translate) ??
+        (err.isEmpty ? "" : translate(err));
   }
 
   String display() {
+    final failed = _writeFailed;
+    if (failed != null) {
+      return failed.title(translate);
+    }
     if (type == JobType.transfer) {
       if (state == JobState.done && err == "cancel") {
         return translate("Cancel");
@@ -1701,6 +1802,20 @@ class JobProgress {
   }
 
   String getStatus() {
+    return [_status(), errorCause(), skippedText]
+        .where((s) => s.isNotEmpty)
+        .join("\n");
+  }
+
+  String _status() {
+    final failed = _writeFailed;
+    if (failed != null && failed.end != 'folder') {
+      // Only what is really there.
+      return failed.end == 'refused' || fileCount == 0
+          ? display()
+          : "${display()}, ${failed.written}/$fileCount files, "
+              "${readableFileSize(failed.size.toDouble())}";
+    }
     int handledFileCount = recvJobRes ? fileNum + 1 : fileNum;
     if (handledFileCount >= fileCount) {
       handledFileCount = fileCount;

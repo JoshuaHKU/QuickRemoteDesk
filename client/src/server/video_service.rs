@@ -18,7 +18,16 @@
 // to-do:
 // https://slhck.info/video/2017/03/01/rate-control.html
 
-use super::{display_service::check_display_changed, service::ServiceTmpl, video_qos::VideoQoS, *};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use super::qrd_static_refine::{self, StaticRefine};
+use super::{
+    display_service::check_display_changed,
+    qrd_capture_rate::CaptureRate,
+    qrd_keyframe::{self, Dropped, KeyframeGate},
+    service::ServiceTmpl,
+    video_qos::VideoQoS,
+    *,
+};
 #[cfg(target_os = "linux")]
 use crate::common::SimpleCallOnReturn;
 #[cfg(target_os = "linux")]
@@ -58,6 +67,11 @@ use std::{
     io::ErrorKind::WouldBlock,
     ops::{Deref, DerefMut},
     time::{self, Duration, Instant},
+};
+#[cfg(target_os = "macos")]
+use {
+    super::{qrd_capture_health, qrd_h264_size},
+    scrap::vtenc::held::HeldSurface,
 };
 
 pub const OPTION_REFRESH: &'static str = "refresh";
@@ -112,6 +126,24 @@ fn all_users_ack() -> bool {
     !ids.is_empty() && ids.iter().all(|id| acks.contains(id))
 }
 
+/// Whether an earlier picture may go out again on Wayland. A locked Mutter screen sends nothing: do
+/// not show what was there before.
+///
+/// Wayland 上能不能把之前的画面再发一次。Mutter 锁屏后不再送画面，不能把锁屏前的画面发给别人。
+#[cfg(target_os = "linux")]
+fn mutter_live(source: VideoSource) -> bool {
+    is_x11()
+        || !source.is_monitor()
+        || matches!(
+            scrap::wayland::pipewire::mutter_session_state(),
+            scrap::wayland::mutter::SessionState::Alive
+        )
+}
+
+/// What `handle_one_frame` returns if the encoder failed on an extra picture of a still screen.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const EXTRA_FAILED: &str = "the encoder failed on an extra picture";
+
 /// LOCAL FORK (fast.6): frames an acknowledging connection may have in flight.
 /// 1 reproduces upstream's stop-and-wait; 2 (default) lets the next frame use
 /// the round trip the previous one is spending, which on a 235 ms link is the
@@ -157,13 +189,25 @@ pub fn notify_video_frame_fetched_by_conn_id(conn_id: i32, frame_tm: Option<Inst
     }
 }
 
+struct InFlight {
+    sent: Instant,
+    bytes: usize,
+    /// Whether its ack says something about the link. Not so for the extra pictures of a still
+    /// screen (`qrd_static_refine`), nor for one that left behind such a picture and had to wait
+    /// for it: they would pass for congestion, and the next movement would start held back.
+    counts: bool,
+    /// An extra picture itself. Only this one may keep a later frame from counting: if a frame
+    /// that waited did so too, none would count until the queue is empty once.
+    extra: bool,
+}
+
 struct VideoFrameController {
     display_idx: usize,
     cur: Instant,
     send_conn_ids: HashSet<i32>,
     // LOCAL FORK (fast.6): per connection, frames sent and not yet fetched or
-    // acknowledged: (sent at, encoded bytes).
-    inflight: HashMap<i32, std::collections::VecDeque<(Instant, usize)>>,
+    // acknowledged.
+    inflight: HashMap<i32, std::collections::VecDeque<InFlight>>,
     // Per acknowledging connection: when its last ack arrived. For capacity
     // samples, see on_fetched and VideoQoS.
     last_ack: HashMap<i32, Instant>,
@@ -174,11 +218,15 @@ struct VideoFrameController {
     pace_factor: f32,
     paced: Duration,
     paced_logged: Instant,
+    /// The longest that an extra picture took to arrive since this was last read.
+    extra_took: Option<Duration>,
 }
 
 /// LOCAL FORK (1.9 congestion response): window and longest single wait of the send budget.
 const PACE_WINDOW: Duration = Duration::from_secs(1);
 const PACE_MAX_WAIT: Duration = Duration::from_millis(250);
+/// A wait for acks longer than this is told to `VideoQoS` while it lasts.
+const TELL_AFTER: Duration = Duration::from_millis(200);
 
 /// `qrd-video-pace` = budget as a multiple of the target bitrate over one
 /// second (default 1.5, 0 = off, else 1.0..=4.0).
@@ -188,6 +236,16 @@ fn video_pace_factor() -> f32 {
         Ok(v) => v.clamp(1.0, 4.0),
         Err(_) => 1.5,
     }
+}
+
+/// Connection `id` has received an extra picture, or will not say so any more. How much longer that
+/// took than a small frame takes.
+fn extra_took(_id: i32, sent: Instant, now: Instant) -> Option<Duration> {
+    let floor = VIDEO_QOS.lock().unwrap().link_floor();
+    let took = now.duration_since(sent).saturating_sub(floor);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    qrd_static_refine::took(_id, took, now);
+    Some(took)
 }
 
 impl VideoFrameController {
@@ -203,6 +261,7 @@ impl VideoFrameController {
             pace_factor: video_pace_factor(),
             paced: Duration::ZERO,
             paced_logged: Instant::now(),
+            extra_took: None,
         }
     }
 
@@ -231,19 +290,13 @@ impl VideoFrameController {
         if target == 0 {
             return;
         }
-        let budget_bits = target as f64 * 1000.0 * self.pace_factor as f64;
         let begin = Instant::now();
         loop {
-            let now = Instant::now();
-            while matches!(self.sent_window.front(), Some((t, _)) if now.duration_since(*t) > PACE_WINDOW)
-            {
-                self.sent_window.pop_front();
-            }
-            let bits: f64 = self.sent_window.iter().map(|x| x.1 as f64 * 8.0).sum();
-            if bits <= budget_bits || now.duration_since(begin) >= PACE_MAX_WAIT {
+            let wait = self.pace_wait(target, begin, Instant::now());
+            if wait.is_zero() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(wait);
         }
         self.paced += begin.elapsed();
         if self.paced_logged.elapsed() >= Duration::from_secs(10) {
@@ -261,24 +314,69 @@ impl VideoFrameController {
         }
     }
 
+    /// How long to sleep before the budget is looked at again, held since `begin`; zero: no longer.
+    ///
+    /// 发送限速下的单次等待时长：按 `PACE_WINDOW` 滑窗统计已发字节，超出 `target_kbps * pace_factor` 预算时
+    /// 返回 5 毫秒让调用者睡后再看，预算内或本次连续已等待满 `PACE_MAX_WAIT`（自 `begin` 起算）时返回 0 放行。
+    /// 防止把码率预算变成对采集线程的无限阻塞；调用者保证 `target_kbps` 非 0、`begin` 为本次等待起点。
+    fn pace_wait(&mut self, target_kbps: u32, begin: Instant, now: Instant) -> Duration {
+        let budget_bits = target_kbps as f64 * 1000.0 * self.pace_factor as f64;
+        while matches!(self.sent_window.front(), Some((t, _)) if now.duration_since(*t) > PACE_WINDOW)
+        {
+            self.sent_window.pop_front();
+        }
+        let bits: f64 = self.sent_window.iter().map(|x| x.1 as f64 * 8.0).sum();
+        if bits <= budget_bits || now.duration_since(begin) >= PACE_MAX_WAIT {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(5)
+        }
+    }
+
     fn reset(&mut self) {
         self.send_conn_ids.clear();
     }
 
     /// Record a frame of `bytes` sent to `conn_ids` at `tm`.
     fn set_send(&mut self, tm: Instant, conn_ids: HashSet<i32>, bytes: usize) {
+        self.record_send(tm, conn_ids, bytes, false)
+    }
+
+    /// An extra picture of a still screen. It takes a place in flight, but the link is not judged
+    /// by it, and it does not hold the next capture.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn set_send_extra(&mut self, tm: Instant, conn_ids: HashSet<i32>, bytes: usize) {
+        self.record_send(tm, conn_ids, bytes, true)
+    }
+
+    fn record_send(&mut self, tm: Instant, conn_ids: HashSet<i32>, bytes: usize, extra: bool) {
         if !conn_ids.is_empty() {
             self.cur = tm;
             // Forget connections that are no longer subscribed.
             self.inflight.retain(|id, _| conn_ids.contains(id));
             self.last_ack.retain(|id, _| conn_ids.contains(id));
             for id in conn_ids.iter() {
-                self.inflight.entry(*id).or_default().push_back((tm, bytes));
+                let q = self.inflight.entry(*id).or_default();
+                let counts = !extra && q.iter().all(|x| !x.extra);
+                q.push_back(InFlight {
+                    sent: tm,
+                    bytes,
+                    counts,
+                    extra,
+                });
             }
-            self.sent_window.push_back((tm, bytes));
+            if !extra {
+                self.sent_window.push_back((tm, bytes));
+            }
             self.send_conn_ids = conn_ids;
             self.publish_conn_ids();
         }
+    }
+
+    /// Whether everything sent has arrived.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn all_acked(&self) -> bool {
+        self.inflight.values().all(|q| q.is_empty())
     }
 
     /// Route acks (which carry no display index) to this display for every
@@ -305,13 +403,26 @@ impl VideoFrameController {
     /// latency sample, and a capacity sample when the frame was back-to-back,
     /// to `VideoQoS::link_ack`.
     fn on_fetched(&mut self, id: i32, ack_conns: &HashSet<i32>) {
-        let Some((sent, bytes)) = self.inflight.get_mut(&id).and_then(|q| q.pop_front()) else {
+        let Some(InFlight {
+            sent,
+            bytes,
+            counts,
+            extra,
+        }) = self.inflight.get_mut(&id).and_then(|q| q.pop_front())
+        else {
             return;
         };
         if !ack_conns.contains(&id) {
             return;
         }
         let now = Instant::now();
+        if extra {
+            self.extra_took = self.extra_took.max(extra_took(id, sent, now));
+        }
+        if !counts {
+            self.last_ack.insert(id, now);
+            return;
+        }
         let latency_ms = now.duration_since(sent).as_millis() as u32;
         // Back-to-back: this frame left before the previous one was acked, so
         // the gap between the two acks is at least this frame's transmit time.
@@ -323,7 +434,10 @@ impl VideoFrameController {
             _ => None,
         };
         self.last_ack.insert(id, now);
-        VIDEO_QOS.lock().unwrap().link_ack(rate, latency_ms, bytes);
+        VIDEO_QOS
+            .lock()
+            .unwrap()
+            .link_ack(id, rate, latency_ms, bytes);
     }
 
     /// In-flight limit for one connection: `qrd-video-inflight` for those
@@ -334,6 +448,26 @@ impl VideoFrameController {
         } else {
             1
         }
+    }
+
+    /// Whether a connection is at its in-flight limit, and if so, whether that says something
+    /// about the link: waiting behind an extra picture does not.
+    fn blocked(&self, ack_conns: &HashSet<i32>) -> Option<bool> {
+        self.inflight
+            .iter()
+            .filter(|(id, q)| q.len() >= self.limit_for(id, ack_conns))
+            .map(|(_, q)| q.iter().all(|x| x.counts))
+            .reduce(|a, b| a || b)
+    }
+
+    /// The connections at their in-flight limit for which that says something about the link.
+    fn blocking(&self, ack_conns: &HashSet<i32>) -> Vec<i32> {
+        self.inflight
+            .iter()
+            .filter(|(id, q)| q.len() >= self.limit_for(id, ack_conns))
+            .filter(|(_, q)| q.iter().all(|x| x.counts))
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// Wait until every connection is below its in-flight limit, or timeout.
@@ -358,16 +492,11 @@ impl VideoFrameController {
         for id in self.drain_fetched(0) {
             self.on_fetched(id, &ack_conns);
         }
-        let mut blocked_since: Option<Instant> = None;
-        loop {
-            let blocked = self
-                .inflight
-                .iter()
-                .any(|(id, q)| q.len() >= self.limit_for(id, &ack_conns));
-            if !blocked {
-                break;
-            }
-            blocked_since.get_or_insert_with(Instant::now);
+        let mut blocked_for = Duration::ZERO;
+        let mut blocked_by: HashMap<i32, Duration> = HashMap::new();
+        let mut told = false;
+        while let Some(counts) = self.blocked(&ack_conns) {
+            let since = Instant::now();
             if begin.elapsed().as_millis() >= timeout_millis as u128 {
                 // Give up on frames that never got fetched/acked, as upstream
                 // did by simply moving on; otherwise one lost ack would block
@@ -380,18 +509,40 @@ impl VideoFrameController {
                 for (id, limit) in limits {
                     if let Some(q) = self.inflight.get_mut(&id) {
                         while q.len() >= limit {
-                            q.pop_front();
+                            if let Some(x) = q.pop_front().filter(|x| x.extra) {
+                                self.extra_took =
+                                    self.extra_took.max(extra_took(id, x.sent, since));
+                            }
                         }
                     }
                 }
                 break;
             }
+            let by = self.blocking(&ack_conns);
+            // Not for the usual short wait between two frames.
+            if since.duration_since(begin) >= TELL_AFTER {
+                told = true;
+                VIDEO_QOS.lock().unwrap().link_waiting(&by, begin);
+            }
             for id in self.drain_fetched(300) {
                 self.on_fetched(id, &ack_conns);
             }
+            if counts {
+                blocked_for += since.elapsed();
+            }
+            for id in by {
+                *blocked_by.entry(id).or_default() += since.elapsed();
+            }
         }
-        if let Some(t) = blocked_since {
-            VIDEO_QOS.lock().unwrap().link_blocked(t.elapsed());
+        if told {
+            VIDEO_QOS.lock().unwrap().link_waiting(&[], begin);
+        }
+        if !blocked_for.is_zero() {
+            let mut qos = VIDEO_QOS.lock().unwrap();
+            qos.link_blocked(blocked_for);
+            for (id, d) in blocked_by {
+                qos.link_blocked_by(id, d);
+            }
         }
         self.inflight_limit = saved_limit;
         self.publish_conn_ids();
@@ -654,6 +805,12 @@ impl DerefMut for CapturerInfo {
     }
 }
 
+/// Whether the resolution must stay as it is, by the host's setting or a viewer's wish.
+#[cfg(target_os = "macos")]
+fn keep_resolution() -> bool {
+    VIDEO_QOS.lock().unwrap().keeps_resolution()
+}
+
 fn get_capturer_monitor(
     current: usize,
     portable_service_running: bool,
@@ -739,6 +896,7 @@ fn get_capturer_monitor(
             .lock()
             .unwrap()
             .capture_scale(width, height, all_ack);
+        let s = qrd_h264_size::limit(s, width, height, keep_resolution());
         if s < 0.99 {
             let even = |v: f32| ((v / 2.0).round() as usize) * 2;
             // QRDesk 1.0 b12: round the longer side, derive the shorter one
@@ -849,6 +1007,10 @@ fn run(vs: VideoService) -> ResultType<()> {
     // But for now, we do not support multi-screen capture on wayland.
     #[cfg(target_os = "linux")]
     super::wayland::wait_restart();
+    #[cfg(target_os = "linux")]
+    if !is_x11() && vs.source.is_monitor() && !super::wayland::wait_for_session(&vs.sp) {
+        return Ok(());
+    }
     // QRDesk (doc 36 A.21): a resize asked for from here on restarts this capture.
     #[cfg(target_os = "linux")]
     let mutter_restarts = scrap::wayland::mutter::restarts();
@@ -882,9 +1044,21 @@ fn run(vs: VideoService) -> ResultType<()> {
     // to GDI there, and tell the viewer if no picture comes.
     #[cfg(windows)]
     let qrd_remote_session = vs.source.is_monitor() && qrd_capture::in_remote_session();
+    #[cfg(target_os = "macos")]
+    if vs.source.is_monitor() {
+        qrd_capture_health::wait(&sp, display_idx);
+        if !sp.ok() {
+            qrd_capture_health::forget(display_idx);
+            return Ok(());
+        }
+    }
     let mut c = match get_capturer(vs.source, display_idx, last_portable_service_running) {
         Ok(c) => c,
         Err(e) => {
+            #[cfg(target_os = "macos")]
+            if vs.source.is_monitor() {
+                qrd_capture_health::tell(&sp, display_idx, None);
+            }
             #[cfg(windows)]
             if vs.source.is_monitor() {
                 qrd_capture::check(&sp, qrd_remote_session, Some(&e.to_string()));
@@ -949,7 +1123,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     c.set_output_texture(encoder.input_texture());
     #[cfg(target_os = "android")]
     if vs.source.is_monitor() {
-        if let Err(e) = check_change_scale(encoder.is_hardware()) {
+        if let Err(e) = check_change_scale(&sp, encoder.is_hardware()) {
             try_broadcast_display_changed(&sp, display_idx, &c, true).ok();
             bail!(e);
         }
@@ -973,7 +1147,19 @@ fn run(vs: VideoService) -> ResultType<()> {
             })?;
         }
     }
-    VIDEO_QOS.lock().unwrap().store_bitrate(encoder.bitrate());
+    {
+        // Design 63, item 10: the first picture, a key frame, already keeps to what this link
+        // took last time.
+        let mut qos = VIDEO_QOS.lock().unwrap();
+        let start = qos.start_profile(encoder.bitrate());
+        if start < quality && encoder.support_changing_quality() {
+            log::info!("start at quality {start}, not {quality}, for this link");
+            if encoder.set_quality(start).is_ok() {
+                quality = start;
+            }
+        }
+        qos.store_bitrate(encoder.bitrate());
+    }
     VIDEO_QOS
         .lock()
         .unwrap()
@@ -1005,6 +1191,37 @@ fn run(vs: VideoService) -> ResultType<()> {
     let repeat_encode_max = 10;
     let mut encode_fail_counter = 0;
     let mut first_frame = true;
+    let mut gate = KeyframeGate::default();
+    let mut capture_rate = CaptureRate::default();
+    let mut last_capture: Option<Instant> = None;
+    // Without a first picture: since when one could have come, and whether somebody asked for it.
+    #[cfg(target_os = "macos")]
+    let (mut awake_since, mut asked) = (Instant::now(), false);
+    // The last picture, for a key frame while the screen is still; `yuv` serves the encoders that
+    // do not take a surface. Privacy mode changes, display changes and changed excluded windows all
+    // end this run, and the picture goes with it: never keep it anywhere that outlives `run`.
+    // 最近一帧，画面静止时用来编关键帧；不收 surface 的编码器用 `yuv`。隐私模式、显示器、排除窗口
+    // 一有变化本次运行就结束，画面随之扔掉：不要把它存到比 `run` 活得更久的地方。
+    #[cfg(target_os = "macos")]
+    let mut held: Option<HeldSurface> = None;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let mut refine = {
+        #[cfg(target_os = "macos")]
+        let videotoolbox = encoder.input_surface();
+        #[cfg(not(target_os = "macos"))]
+        let videotoolbox = false;
+        let cost = qrd_static_refine::chosen(
+            encoder.still_cost().filter(|_| vs.source.is_monitor()),
+            videotoolbox,
+            &Config::get_option("qrd-still"),
+        );
+        let name = format!("{} {codec_format:?}", sp.name());
+        StaticRefine::new(name, cost, (c.enc_width(), c.enc_height()))
+    };
+    #[cfg(feature = "vram")]
+    c.keep_texture(encoder.input_texture() && refine.used());
+    #[cfg(target_os = "macos")]
+    let mut wake_watch = qrd_capture_health::WakeWatch::default();
     let capture_width = c.enc_width();
     let capture_height = c.enc_height();
     // LOCAL FORK (fast.6): the capture scale this capturer was built with; when
@@ -1029,6 +1246,19 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut second_instant,
             &sp.name(),
         )?;
+        // Design 63, item 1. Not before the first frame: that one should come soon.
+        if !first_frame {
+            let want = {
+                let q = VIDEO_QOS.lock().unwrap();
+                (q.capture_fps(), q.target_fps())
+            };
+            if capture_rate.due(want, Instant::now()) {
+                let (capture, target) = want;
+                let ok = c.set_max_fps(capture);
+                encoder.set_framerate(target);
+                capture_rate.done(want, ok, Instant::now());
+            }
+        }
         // Host-reported quality events: tell the controllers why the stream changed.
         for ev in VIDEO_QOS.lock().unwrap().take_quality_events() {
             let mut misc = Misc::new();
@@ -1054,11 +1284,31 @@ fn run(vs: VideoService) -> ResultType<()> {
             bail!("SWITCH");
         }
         if sp.is_option_true(OPTION_REFRESH) {
-            if vs.source.is_monitor() {
-                let _ = try_broadcast_display_changed(&sp, display_idx, &c, true);
+            // Cleared first: a refresh that comes in from here on is a new one.
+            sp.set_option_bool(OPTION_REFRESH, false);
+            #[cfg(target_os = "macos")]
+            {
+                asked = true;
             }
-            log::info!("switch to refresh");
-            bail!("SWITCH");
+            if vs.source.is_monitor() {
+                // An error means the display changed, which takes a restart.
+                try_broadcast_display_changed(&sp, display_idx, &c, true)?;
+            }
+            // A screenshot needs a new capture, and a still screen gives none without a restart.
+            let screenshot = SCREENSHOTS
+                .lock()
+                .unwrap()
+                .contains_key(&(vs.source, display_idx));
+            let key_frames = encoder.can_request_keyframe();
+            let stuck = key_frames && !gate.refresh(Instant::now(), last_capture);
+            if refresh_restarts(screenshot, stuck, key_frames) {
+                if screenshot || stuck {
+                    c.discard();
+                }
+                log::info!("switch to refresh");
+                bail!("SWITCH");
+            }
+            log::debug!("refresh: key frame of {}", sp.name());
         }
         // LOCAL FORK (fast.6): downscaled capture. Rebuild the capture pipeline when the
         // link wants another capture scale. The display size the client sees
@@ -1073,6 +1323,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 .lock()
                 .unwrap()
                 .capture_scale(c.width, c.height, all_ack);
+            let want = qrd_h264_size::limit(want, c.width, c.height, keep_resolution());
             if (want - built_scale).abs() > 0.01 {
                 log::info!("switch due to capture scale {} -> {}", built_scale, want);
                 // 1.9 b106: tell the client first. The display info is the same,
@@ -1139,20 +1390,20 @@ fn run(vs: VideoService) -> ResultType<()> {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
+                    #[cfg(target_os = "macos")]
+                    if last_capture.is_none() && vs.source.is_monitor() {
+                        qrd_capture_health::with(display_idx, |h| h.first_picture());
+                    }
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
                         let restore_vram = screenshot.restore_vram;
                         let (msg, w, h, data) = match &frame {
-                            scrap::Frame::PixelBuffer(f) => match get_rgba_from_pixelbuf(f) {
+                            scrap::Frame::PixelBuffer(f) => match scrap::to_rgba(f) {
                                 Ok(rgba) => ("".to_owned(), f.width(), f.height(), rgba),
                                 Err(e) => {
-                                    let serr = e.to_string();
-                                    log::error!(
-                                        "Failed to convert the pix format into rgba, {}",
-                                        &serr
-                                    );
-                                    (format!("Convert pixfmt: {}", serr), 0, 0, vec![])
+                                    log::error!("No screenshot of this picture: {e}");
+                                    (SCREENSHOT_FAILED.to_owned(), 0, 0, vec![])
                                 }
                             },
                             scrap::Frame::Texture(_) => {
@@ -1199,6 +1450,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                     #[cfg(not(target_os = "macos"))]
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
                     let conv = conv_start.elapsed();
+                    last_capture = Some(now);
+                    #[cfg(target_os = "macos")]
+                    if let EncodeInput::Surface(s) = &frame {
+                        held = Some(HeldSurface::new(s));
+                    }
                     let send_conn_ids = handle_one_frame(
                         display_idx,
                         &sp,
@@ -1210,7 +1466,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                         &mut first_frame,
                         capture_width,
                         capture_height,
+                        &mut gate,
+                        None,
                     )?;
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    refine.changed(send_conn_ids.1, qrd_static_refine::last_input(), now);
                     frame_controller.set_send(now, send_conn_ids.0, send_conn_ids.1);
                     send_counter += 1;
                     qrd_encode_time::record_capture(
@@ -1269,10 +1529,18 @@ fn run(vs: VideoService) -> ResultType<()> {
                             }
                             // Doc 45, section 6: the local user wants nobody to see the screen.
                             SessionState::StoppedByUser => {
-                                let n = crate::server::qrd_close_stopped_locally();
-                                log::info!(
-                                    "the desktop's stop button was pressed, closing {n} connection(s)"
-                                );
+                                if scrap::wayland::mutter::take_user_stop() {
+                                    let n = crate::server::qrd_close_stopped_locally();
+                                    log::info!(
+                                        "the desktop's stop button was pressed, closing {n} connection(s)"
+                                    );
+                                }
+                                crate::server::qrd_drop_ended(&sp);
+                                // Whoever is left came afterwards.
+                                // 剩下的都是停止之后才连入的。
+                                if !sp.subscriber_ids().is_empty() {
+                                    scrap::wayland::mutter::restart_ended_session();
+                                }
                             }
                         }
                     }
@@ -1287,6 +1555,39 @@ fn run(vs: VideoService) -> ResultType<()> {
                             // super::wayland::clear();
                             // bail!("Wayland capturer none 100 times, try restart capture");
                         }
+                    }
+                }
+                // Nothing since the capture started. A still screen gives one picture for a new or
+                // a taken over stream, and no other; if that one got lost, so would every viewer.
+                #[cfg(target_os = "macos")]
+                if last_capture.is_none() && vs.source.is_monitor() {
+                    let asleep = c.asleep();
+                    if asleep {
+                        awake_since = Instant::now();
+                    }
+                    let waited = awake_since.elapsed();
+                    qrd_capture_health::tell_paused(&sp, display_idx, waited);
+                    let viewers = sp.subscriber_ids();
+                    if qrd_capture_health::with(display_idx, |h| {
+                        let hurry = asked || h.newcomer(&viewers);
+                        let overdue = h.overdue(waited, asleep, hurry);
+                        if overdue {
+                            h.no_first_picture();
+                        }
+                        overdue
+                    }) {
+                        qrd_capture_health::tell(&sp, display_idx, None);
+                        c.discard();
+                        log::warn!("switch: no picture for {waited:?}");
+                        bail!("SWITCH");
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(last) = last_capture.filter(|_| vs.source.is_monitor()) {
+                    if wake_watch.overdue(|| c.asleep(), last, now, std::time::SystemTime::now()) {
+                        c.discard();
+                        log::warn!("switch: no new picture since the screen woke up");
+                        bail!("SWITCH");
                     }
                 }
                 if !encoder.latency_free() && yuv.len() > 0 {
@@ -1304,24 +1605,218 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut first_frame,
                             capture_width,
                             capture_height,
+                            &mut gate,
+                            None,
                         )?;
                         frame_controller.set_send(now, send_conn_ids.0, send_conn_ids.1);
                         send_counter += 1;
                     }
                 }
+                // Design 63, item 4: a key frame is wanted and the screen is still, so encode the
+                // last picture again.
+                // 设计 63 第 4 项：需要关键帧而画面静止，就把最近一帧再编一次。
+                if c.take_blanked() {
+                    yuv.clear();
+                    #[cfg(feature = "vram")]
+                    c.keep_texture(encoder.input_texture() && refine.used());
+                    #[cfg(target_os = "macos")]
+                    {
+                        held = None;
+                    }
+                }
+                // Also a picture that the encoder left out, or failed on: nothing else would bring
+                // it.
+                // 编码器丢掉或编码出错的那一帧也在这里补，否则不会再有别的机会。
+                if last_capture.is_some() && encoder.can_request_keyframe() {
+                    if sp.has_waiting() {
+                        gate.request(now);
+                    }
+                    let key_wanted = gate.due(now);
+                    if key_wanted || gate.missing(now) {
+                        // `frame` may have waited for a while. Everything kept belongs to this run,
+                        // so leaving it here throws the old picture away.
+                        // `frame` 可能等了一阵，所以发旧画面之前再核对一次隐私模式；一旦变化就
+                        // 退出本次运行，留住的画面随之扔掉。
+                        if vs.source.is_monitor() {
+                            check_privacy_mode_changed(&sp, display_idx, &c)?;
+                        }
+                        #[cfg(target_os = "linux")]
+                        if !mutter_live(vs.source) {
+                            log::info!(
+                                "switch: a key frame is wanted, but the session is not live"
+                            );
+                            bail!("SWITCH");
+                        }
+                        #[cfg(target_os = "macos")]
+                        let kept = if encoder.input_surface() {
+                            held.as_ref().map(|h| EncodeInput::Surface(h.surface()))
+                        } else {
+                            Some(&yuv)
+                                .filter(|y| !y.is_empty())
+                                .map(|y| EncodeInput::YUV(y))
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let kept = Some(&yuv)
+                            .filter(|y| !y.is_empty())
+                            .map(|y| EncodeInput::YUV(y));
+                        if let Some(kept) = kept {
+                            let send_conn_ids = handle_one_frame(
+                                display_idx,
+                                &sp,
+                                kept,
+                                ms,
+                                &mut encoder,
+                                recorder.clone(),
+                                &mut encode_fail_counter,
+                                &mut first_frame,
+                                capture_width,
+                                capture_height,
+                                &mut gate,
+                                None,
+                            )?;
+                            // A key frame is less clear than what was there: begin anew.
+                            // 关键帧比原来的画面糊，所以重新开始变清晰。
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            if key_wanted {
+                                let input = qrd_static_refine::last_input();
+                                refine.changed(send_conn_ids.1, input, now);
+                            }
+                            frame_controller.set_send(now, send_conn_ids.0, send_conn_ids.1);
+                            send_counter += 1;
+                        } else if gate.no_picture(now) {
+                            c.discard();
+                            log::info!("switch: a key frame is wanted, but there is no picture");
+                            bail!("SWITCH");
+                        }
+                    }
+                }
+                // Design 63, item 9, and doc 89d. `send_counter` and `last_capture` stay as they
+                // are: this is not a moving screen.
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if let Some(boosted) = StaticRefine::ratio(quality).filter(|_| refine.used()) {
+                    #[cfg(target_os = "macos")]
+                    let surface = encoder.input_surface();
+                    #[cfg(not(target_os = "macos"))]
+                    let surface = false;
+                    let kept = Some(&yuv)
+                        .filter(|y| !y.is_empty())
+                        .map(|y| EncodeInput::YUV(y));
+                    #[cfg(target_os = "macos")]
+                    let kept = if surface {
+                        held.as_ref().map(|h| EncodeInput::Surface(h.surface()))
+                    } else {
+                        kept
+                    };
+                    #[cfg(feature = "vram")]
+                    let kept = if encoder.input_texture() {
+                        c.kept_texture().map(|t| EncodeInput::Texture((t, 0)))
+                    } else {
+                        kept
+                    };
+                    let (room, kbps, target_kbps) = {
+                        let q = VIDEO_QOS.lock().unwrap();
+                        (q.link_has_room(), q.link_seen_kbps(), q.bitrate())
+                    };
+                    let subscribers = sp.subscriber_ids();
+                    let state = qrd_static_refine::Now {
+                        screen: vs.source.is_monitor(),
+                        started: !first_frame,
+                        kept: kept.is_some(),
+                        viewers: !subscribers.is_empty(),
+                        acks: surface
+                            || qrd_static_refine::all_say(
+                                &subscribers,
+                                &VIDEO_ACK_CONNS.lock().unwrap(),
+                            ),
+                        arrived: frame_controller.all_acked(),
+                        room,
+                        // A viewer who waits needs a key frame, and that one goes first.
+                        waiting: sp.has_waiting(),
+                        owed: encoder.can_request_keyframe() && gate.wants_any(),
+                    };
+                    let viewers: Vec<i32> = frame_controller.inflight.keys().copied().collect();
+                    let link = qrd_static_refine::Link {
+                        kbps,
+                        target_kbps,
+                        viewers: &viewers,
+                    };
+                    refine.arrived(frame_controller.extra_took.take(), state.arrived);
+                    let input = qrd_static_refine::last_input();
+                    if let Some(kept) = kept.filter(|_| refine.wants(&state, &link, input, now)) {
+                        let mut key = false;
+                        let sent = qrd_static_refine::encode_again(
+                            &mut encoder,
+                            (boosted, quality),
+                            // As above: never send the old picture after a privacy mode change.
+                            || check_privacy_mode_changed(&sp, display_idx, &c),
+                            #[cfg(target_os = "linux")]
+                            || mutter_live(vs.source),
+                            #[cfg(not(target_os = "linux"))]
+                            || true,
+                            |encoder| {
+                                refine.on_round(now);
+                                handle_one_frame(
+                                    display_idx,
+                                    &sp,
+                                    kept,
+                                    ms,
+                                    encoder,
+                                    recorder.clone(),
+                                    &mut encode_fail_counter,
+                                    &mut first_frame,
+                                    capture_width,
+                                    capture_height,
+                                    // If this one is dropped nobody misses it.
+                                    &mut Default::default(),
+                                    Some(&mut key),
+                                )
+                            },
+                        );
+                        match sent {
+                            Ok(Some(((ids, bytes), time))) => {
+                                refine.sent(bytes, key, time, now);
+                                frame_controller.set_send_extra(now, ids, bytes);
+                            }
+                            Ok(None) => refine.end("the desktop session is not live"),
+                            Err(e) if e.to_string() == EXTRA_FAILED => refine.end(EXTRA_FAILED),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
             }
             Err(err) => {
+                c.discard();
                 // This check may be redundant, but it is better to be safe.
                 // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
                 if vs.source.is_monitor() {
                     try_broadcast_display_changed(&sp, display_idx, &c, true)?;
                 }
+                // Not for a changed display, above: that one should be back at once.
+                #[cfg(target_os = "macos")]
+                if let Some(why) = c.stop_reason().filter(|_| vs.source.is_monitor()) {
+                    let why = qrd_capture_health::why_stopped(why, || c.stop_reason());
+                    log::warn!("the system ended the capture ({why:?})");
+                    if why == scrap::sck::StopReason::User {
+                        // All connections are being closed, see `server::new`.
+                        crate::server::qrd_drop_ended(&sp);
+                        qrd_capture_health::forget(display_idx);
+                    } else {
+                        qrd_capture_health::with(display_idx, |h| {
+                            h.stopped(start.elapsed(), Instant::now())
+                        });
+                        qrd_capture_health::tell(&sp, display_idx, Some(why));
+                    }
+                }
 
                 #[cfg(windows)]
                 if !c.is_gdi() {
-                    c.set_gdi();
                     log::info!("dxgi error, fall back to gdi: {:?}", err);
-                    continue;
+                    if c.set_gdi() {
+                        continue;
+                    }
+                    // Going on would ask the same again at once, without end: begin anew.
+                    // 继续只会立刻再出同样的错，没完没了：改为重建采集。
+                    log::warn!("gdi cannot be used either");
                 }
                 #[cfg(windows)]
                 if vs.source.is_monitor() {
@@ -1353,6 +1848,10 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    if vs.source.is_monitor() {
+        qrd_capture_health::forget(display_idx);
+    }
     Ok(())
 }
 
@@ -1451,13 +1950,13 @@ fn get_encoder_config(
                     keyframe_interval,
                 });
             }
-            // LOCAL FORK (macOS): prefer the zero-copy VideoToolbox encoder for
-            // H265. It takes the captured IOSurface directly, so the frame never
+            // LOCAL FORK (macOS): prefer the zero-copy VideoToolbox encoder.
+            // It takes the captured IOSurface directly, so the frame never
             // makes the two full-frame trips the hwcodec path needs (out of the
             // surface, then into an AVFrame).
             //
-            // Only for H265: there is no h264_videotoolbox on Apple Silicon, and
-            // the software fallback needs the RAM path anyway.
+            // H264 only if this Mac's encoder does it and the picture is not
+            // too large (design 63, item 20); else VP9 below.
             //
             // RUSTDESK_VT_ZEROCOPY=0 forces the old path without a rebuild.
             //
@@ -1466,13 +1965,18 @@ fn get_encoder_config(
             // silently compiles the branch out -- which is exactly what happened
             // the first time.
             #[cfg(target_os = "macos")]
-            if negotiated_codec == CodecFormat::H265
-                && std::env::var("RUSTDESK_VT_ZEROCOPY")
-                    .map(|v| v != "0")
-                    .unwrap_or(true)
-            {
-                log::info!("using zero-copy VideoToolbox encoder for H265");
+            if let Some(codec) = {
+                use scrap::vtenc::{self, encoder::CodecKind};
+                if negotiated_codec == CodecFormat::H265 {
+                    vtenc::rest::h265_usable().then_some(CodecKind::H265)
+                } else {
+                    (vtenc::h264::usable() && vtenc::h264::fits(c.enc_width(), c.enc_height()))
+                        .then_some(CodecKind::H264)
+                }
+            } {
+                log::info!("using zero-copy VideoToolbox encoder for {codec:?}");
                 return EncoderCfg::VTENC(scrap::vtenc::encoder::VtEncoderConfig {
+                    codec,
                     width: c.enc_width(),
                     height: c.enc_height(),
                     quality,
@@ -1561,10 +2065,34 @@ fn get_recorder(
 }
 
 #[cfg(target_os = "android")]
-fn check_change_scale(hardware: bool) -> ResultType<()> {
+fn tell_capture_stopped(sp: &GenericService) {
+    lazy_static::lazy_static! {
+        static ref TOLD: Mutex<std::collections::HashSet<i32>> = Default::default();
+    }
+    let mut mb = MessageBox::new();
+    mb.msgtype = "custom-nocancel-nook-hasclose".to_owned();
+    mb.title = "Share screen".to_owned();
+    mb.text = "qrd_android_capture_stopped".to_owned();
+    let mut msg = Message::new();
+    msg.set_message_box(mb);
+    let n = sp.send_once_per_conn(msg, &mut TOLD.lock().unwrap());
+    if n > 0 {
+        log::info!("told {n} viewer(s) that the screen capture has stopped");
+    }
+}
+
+#[cfg(target_os = "android")]
+fn check_change_scale(sp: &GenericService, hardware: bool) -> ResultType<()> {
     use hbb_common::config::keys::OPTION_ENABLE_ANDROID_SOFTWARE_ENCODING_HALF_SCALE as SCALE_SOFT;
 
     // isStart flag is set at the end of startCapture() in Android, wait it to be set.
+    // QRD: ask for the capture ourselves, so it comes back once the person at the device has
+    // allowed screen recording again; MainService only starts it when a client is authorized.
+    // QRD：主动要求开始采集。MainService 只在控制端通过验证时才开始采集，
+    // 设备前的人重新允许录屏后，要靠这里重新开始。
+    if scrap::is_start() != Some(true) {
+        scrap::android::call_main_service_set_by_name("start_capture", None, None).ok();
+    }
     let n = 60; // 3s
     for i in 0..n {
         if scrap::is_start() == Some(true) {
@@ -1576,6 +2104,14 @@ fn check_change_scale(hardware: bool) -> ResultType<()> {
         if i == n - 1 {
             log::error!("wait for start timeout");
         }
+    }
+    if scrap::is_start() != Some(true) {
+        // QRD: the screen-recording consent is gone (doc 85 K10). Say so to each viewer once,
+        // instead of leaving it at "waiting for the picture" forever; the service retries.
+        // QRD：录屏授权已经失效（文档 85 K10）。给每个控制端说一次，
+        // 不要让它一直停在“等待画面传输”；视频服务会继续重试。
+        tell_capture_stopped(sp);
+        bail!("android: screen capture is not started");
     }
     let screen_size = scrap::screen_size();
     let scale_soft = hbb_common::config::option2bool(SCALE_SOFT, &Config::get_option(SCALE_SOFT));
@@ -1810,6 +2346,12 @@ mod qrd_encode_time {
     }
 }
 
+/// Whether a refresh takes a new capture and encoder, and not only a key frame. For an encoder that
+/// gives none on request it does (doc 89d §3.5).
+fn refresh_restarts(screenshot: bool, capture_stuck: bool, key_frames: bool) -> bool {
+    screenshot || capture_stuck || !key_frames
+}
+
 #[inline]
 fn handle_one_frame(
     display: usize,
@@ -1822,25 +2364,73 @@ fn handle_one_frame(
     first_frame: &mut bool,
     width: usize,
     height: usize,
+    gate: &mut KeyframeGate,
+    // An extra picture of a still screen (doc 89d). If the encoder fails on it nobody misses
+    // anything, so that says nothing about the encoder.
+    // It is set to whether a key frame came out.
+    // 静止画面补的（文档 89d）。编码失败时谁也没有少看到什么，所以不拿它判断编码器好坏。
+    extra: Option<&mut bool>,
 ) -> ResultType<(HashSet<i32>, usize)> {
-    sp.snapshot(|sps| {
-        // so that new sub and old sub share the same encoder after switch
-        if sps.has_subscribes() {
-            log::info!("switch due to new subscriber");
-            bail!("SWITCH");
+    if *first_frame {
+        // A new encoder starts with a key frame, which serves everybody.
+        sp.snapshot(|_| Ok(()))?;
+    } else if encoder.can_request_keyframe() {
+        // New viewers wait in the service until a key frame came out (below).
+        if sp.has_waiting() {
+            gate.request(Instant::now());
         }
-        Ok(())
-    })?;
+    } else {
+        // An extra picture takes this road on purpose too (doc 89d T10): an encoder that cannot
+        // ask for a key frame serves a new subscriber only by being made anew, whatever picture it
+        // is encoding.
+        // 补编的一张也有意走这条路（文档 89d T10）：不能按需出关键帧的编码器，无论正在编哪张画面，
+        // 都只有重建才能让新订阅者得到画面。
+        sp.snapshot(|sps| {
+            // so that new sub and old sub share the same encoder after switch
+            if sps.has_subscribes() {
+                log::info!("switch due to new subscriber");
+                bail!("SWITCH");
+            }
+            Ok(())
+        })?;
+    }
+    let forced = gate.due(Instant::now()) && encoder.request_keyframe();
 
     let mut send_conn_ids: HashSet<i32> = Default::default();
     let mut bytes = 0usize;
     let first = *first_frame;
-    *first_frame = false;
     let encode_start = time::Instant::now();
-    match encoder.encode_to_message(frame, ms) {
+    let encoded = if extra.is_some() {
+        encoder.encode_extra(frame, ms)
+    } else {
+        encoder.encode_to_message(frame, ms)
+    };
+    match encoded {
         Ok(mut vf) => {
             let encoded = encode_start.elapsed();
-            *encode_fail_counter = 0;
+            #[cfg(target_os = "macos")]
+            if encoder.input_surface() && vf.has_h264s() {
+                qrd_h264_size::on_encoded(encoded, width, height, Instant::now());
+            }
+            if extra.is_none() {
+                *encode_fail_counter = 0;
+            }
+            *first_frame = false;
+            let key = has_keyframe(&vf);
+            if let Some(extra) = extra {
+                *extra = key;
+            }
+            if forced && !key {
+                log::warn!("switch: the encoder ignored the key frame request");
+                bail!("SWITCH");
+            }
+            gate.on_encoded(key, Instant::now());
+            if gate.has_worked(Instant::now()) {
+                qrd_keyframe::remember(Encoder::negotiated_codec());
+            }
+            if key && !first {
+                sp.snapshot(|_| Ok(()))?;
+            }
             vf.display = display as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
@@ -1867,8 +2457,42 @@ fn handle_one_frame(
                 );
             }
         }
+        // Not an error: the encoder still works.
+        Err(e) if e.to_string() == scrap::codec::ENCODE_DROPPED => {
+            log::debug!("monitor{display}: {e}");
+            match gate.on_dropped(forced || first, Instant::now()) {
+                Dropped::GoOn => {}
+                Dropped::Restart => {
+                    log::warn!("switch: the encoder drops every frame");
+                    bail!("SWITCH");
+                }
+                Dropped::GiveUp if qrd_keyframe::forget(Encoder::negotiated_codec()) => {
+                    log::warn!(
+                        "switch: the encoder drops every frame, though it has worked before"
+                    );
+                    bail!("SWITCH");
+                }
+                Dropped::GiveUp => {
+                    encoder.disable();
+                    log::error!("switch: this encoder never gets going, taking another one");
+                    bail!("SWITCH");
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Err(e) if extra.is_some() => {
+            log::debug!("monitor{display}: extra picture: {e:?}");
+            // Of a software encoder this is mostly its rate control, which has left the picture
+            // out; the next one may come out.
+            // 软件编码器多半是码率控制丢掉了这一张，下一张可能就有了。
+            if encoder.is_hardware() {
+                bail!(EXTRA_FAILED);
+            }
+        }
         Err(e) => {
             *encode_fail_counter += 1;
+            // The screen may stand still now, then there is no next picture to make up for this.
+            gate.on_failed(Instant::now());
             // Encoding errors are not frequent except on Android
             if !cfg!(target_os = "android") {
                 log::error!("encode fail: {e:?}, times: {}", *encode_fail_counter,);
@@ -1896,9 +2520,23 @@ fn handle_one_frame(
                 }
                 _ => {}
             }
+            // A hardware encoder is tried again until it counts as broken, above: one that is made
+            // anew each time would never get there.
+            if forced && !encoder.is_hardware() {
+                log::info!("switch: the forced key frame failed");
+                bail!("SWITCH");
+            }
         }
     }
     Ok((send_conn_ids, bytes))
+}
+
+fn has_keyframe(vf: &VideoFrame) -> bool {
+    use video_frame::Union::*;
+    match &vf.union {
+        Some(Vp9s(f) | Vp8s(f) | Av1s(f) | H264s(f) | H265s(f)) => f.frames.iter().any(|f| f.key),
+        _ => false,
+    }
 }
 
 #[inline]
@@ -2066,38 +2704,14 @@ pub fn set_take_screenshot(source: VideoSource, display_idx: usize, sid: String,
     );
 }
 
-// We need to this function, because the `stride` may be larger than `width * 4`.
-fn get_rgba_from_pixelbuf<'a>(pixbuf: &scrap::PixelBuffer<'a>) -> ResultType<Vec<u8>> {
-    let w = pixbuf.width();
-    let h = pixbuf.height();
-    let stride = pixbuf.stride();
-    let Some(s) = stride.get(0) else {
-        bail!("Invalid pixel buf stride.")
-    };
-
-    if *s == w * 4 {
-        let mut rgba = vec![];
-        scrap::convert(pixbuf, scrap::Pixfmt::RGBA, &mut rgba)?;
-        Ok(rgba)
-    } else {
-        let bgra = pixbuf.data();
-        let mut bit_flipped = Vec::with_capacity(w * h * 4);
-        for y in 0..h {
-            for x in 0..w {
-                let i = s * y + 4 * x;
-                bit_flipped.extend_from_slice(&[bgra[i + 2], bgra[i + 1], bgra[i], bgra[i + 3]]);
-            }
-        }
-        Ok(bit_flipped)
-    }
-}
+const SCREENSHOT_FAILED: &str = "Failed to take screenshot, please try again later.";
 
 fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, data: Vec<u8>) {
     let mut response = ScreenshotResponse::new();
     response.sid = screenshot.sid;
     if msg.is_empty() {
         if data.is_empty() {
-            response.msg = "Failed to take screenshot, please try again later.".to_owned();
+            response.msg = SCREENSHOT_FAILED.to_owned();
         } else {
             fn encode_png(width: usize, height: usize, rgba: Vec<u8>) -> ResultType<Vec<u8>> {
                 let mut png = Vec::new();
@@ -2134,30 +2748,109 @@ mod qrd_pace_tests {
     use super::*;
 
     // Named qrd_* so release/run-tests.sh picks it up.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn qrd_extra_pictures_take_a_place_but_do_not_judge_the_link() {
+        let mut c = VideoFrameController::new(0);
+        let now = Instant::now();
+        let ids = HashSet::from([1]);
+        c.set_send(now, ids.clone(), 1000);
+        c.set_send_extra(now, ids.clone(), 200_000);
+        c.set_send(now, ids, 2000);
+        let counts = |c: &VideoFrameController| -> Vec<bool> {
+            c.inflight[&1].iter().map(|x| x.counts).collect()
+        };
+        // The third had to wait behind the second.
+        assert_eq!(counts(&c), [true, false, false]);
+        // The next capture is not held for the extra one.
+        assert_eq!(c.sent_window.iter().map(|x| x.1).sum::<usize>(), 3000);
+    }
+
+    /// The round trip takes longer than a frame, so the queue is never empty while the screen
+    /// moves: only the frames that waited for the extra picture may stay out of the judgement.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn qrd_after_an_extra_picture_the_link_is_judged_again_at_once() {
+        for in_flight in 1..4 {
+            let mut c = VideoFrameController::new(0);
+            let ids = HashSet::from([1]);
+            c.set_send_extra(Instant::now(), ids.clone(), 20_000);
+            for _ in 1..in_flight {
+                c.set_send(Instant::now(), ids.clone(), 1000);
+            }
+            let mut counted = vec![];
+            for _ in 0..100 {
+                c.set_send(Instant::now(), ids.clone(), 1000);
+                counted.push(c.inflight[&1].back().unwrap().counts);
+                c.on_fetched(1, &ids);
+                assert_eq!(c.inflight[&1].len(), in_flight);
+            }
+            // The first of them left before the extra one had arrived.
+            assert!(!counted[0]);
+            assert!(counted[1..].iter().all(|x| *x), "{in_flight}: {counted:?}");
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn qrd_waiting_behind_an_extra_picture_is_not_a_blocked_link() {
+        let mut c = VideoFrameController::new(0);
+        c.inflight_limit = 2;
+        let ids = HashSet::from([1]);
+        c.set_send_extra(Instant::now(), ids.clone(), 200_000);
+        assert_eq!(c.blocked(&ids), None);
+        c.set_send(Instant::now(), ids.clone(), 1000);
+        assert_eq!(c.blocked(&ids), Some(false));
+        c.on_fetched(1, &ids);
+        assert_eq!(c.blocked(&ids), None);
+        c.set_send(Instant::now(), ids.clone(), 1000);
+        // Still behind the one that waited.
+        assert_eq!(c.blocked(&ids), Some(false));
+        c.on_fetched(1, &ids);
+        c.set_send(Instant::now(), ids.clone(), 1000);
+        assert_eq!(c.blocked(&ids), Some(true));
+    }
+
     #[test]
     fn qrd_pace_holds_over_budget_and_not_under() {
-        VIDEO_QOS.lock().unwrap().store_bitrate(1000);
+        const TARGET: u32 = 1000;
+        VIDEO_QOS.lock().unwrap().store_bitrate(TARGET);
         let mut c = VideoFrameController::new(99);
         c.pace_factor = 1.5;
+        // How long it is held from `begin` on, by a clock that only the waits move.
+        let held = |c: &mut VideoFrameController, begin: Instant| {
+            let mut now = begin;
+            loop {
+                match c.pace_wait(TARGET, begin, now) {
+                    Duration::ZERO => return now - begin,
+                    wait => now += wait,
+                }
+            }
+        };
+        let t = Instant::now();
         // 0.75 Mbit in the last second: under the 1.5 Mbit budget.
-        c.sent_window.push_back((Instant::now(), 93_750));
-        let t = Instant::now();
-        c.pace();
-        assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
+        c.sent_window.push_back((t, 93_750));
+        assert_eq!(held(&mut c, t), Duration::ZERO);
         // 2.4 Mbit more: over budget, held up to PACE_MAX_WAIT.
-        c.sent_window.push_back((Instant::now(), 300_000));
+        c.sent_window.push_back((t, 300_000));
+        assert_eq!(held(&mut c, t), PACE_MAX_WAIT);
+        // Only until enough of it is a second ago.
+        let short = held(&mut c, t + PACE_WINDOW - Duration::from_millis(100));
+        assert_eq!(short, Duration::from_millis(105));
+        assert!(c.sent_window.is_empty());
+        // The capture itself is held: a sleep is never shorter than asked for. The frame lies ahead, so
+        // that it does not get too old if this computer pauses.
+        let ahead = Instant::now() + Duration::from_secs(600);
+        c.sent_window.push_back((ahead, 300_000));
         let t = Instant::now();
         c.pace();
-        assert!(
-            t.elapsed() >= Duration::from_millis(200),
-            "{:?}",
-            t.elapsed()
-        );
-        // Off.
+        assert!(t.elapsed() >= PACE_MAX_WAIT, "{:?}", t.elapsed());
+        // Off: nothing is even looked at.
+        c.sent_window.push_front((t - PACE_WINDOW * 2, 1));
+        let paced = c.paced;
         c.pace_factor = 0.0;
-        let t = Instant::now();
         c.pace();
-        assert!(t.elapsed() < Duration::from_millis(5));
+        assert_eq!((c.paced, c.sent_window.len()), (paced, 2));
     }
 }
 
@@ -2229,5 +2922,312 @@ mod qrd_capture {
         if HEALTH.lock().unwrap().remove(name).is_some() {
             SENT.lock().unwrap().remove(name);
         }
+    }
+}
+
+#[cfg(test)]
+mod qrd_join_tests {
+    use super::*;
+    use hbb_common::tokio::sync::mpsc::unbounded_channel;
+
+    type Rx = UnboundedReceiver<(hbb_common::tokio::time::Instant, Arc<Message>)>;
+
+    fn viewer(id: i32) -> (ConnInner, Rx) {
+        let (tx, rx) = unbounded_channel();
+        (ConnInner::new(id, None, Some(tx)), rx)
+    }
+
+    fn keys(rx: &mut Rx) -> Vec<bool> {
+        let mut v = vec![];
+        while let Ok((_, m)) = rx.try_recv() {
+            if let Some(message::Union::VideoFrame(vf)) = &m.union {
+                v.push(has_keyframe(vf));
+            }
+        }
+        v
+    }
+
+    /// Design 63, item 4: a second viewer starts with a key frame, and the first one keeps getting
+    /// every frame of the same encoder.
+    #[test]
+    fn qrd_second_viewer_starts_with_a_key_frame_without_a_restart() {
+        let sp = GenericService::new("qrd-test".to_owned(), true);
+        let mut encoder = Encoder::new(
+            EncoderCfg::VPX(VpxEncoderConfig {
+                width: 320,
+                height: 240,
+                quality: 1.0,
+                codec: VpxVideoCodecId::VP9,
+                keyframe_interval: None,
+            }),
+            false,
+        )
+        .unwrap();
+        let yuv = vec![128u8; 512 * 512 * 2];
+        let mut gate = KeyframeGate::default();
+        let (mut fails, mut first, mut ms) = (0, true, 0);
+        let mut encode = |gate: &mut KeyframeGate| {
+            ms += 33;
+            let recorder = Default::default();
+            handle_one_frame(
+                0,
+                &sp,
+                EncodeInput::YUV(&yuv),
+                ms,
+                &mut encoder,
+                recorder,
+                &mut fails,
+                &mut first,
+                320,
+                240,
+                gate,
+                None,
+            )
+            .unwrap()
+            .0
+        };
+
+        let (a, mut rx_a) = viewer(1);
+        sp.on_subscribe(a);
+        encode(&mut gate);
+        encode(&mut gate);
+        assert_eq!(keys(&mut rx_a), [true, false]);
+
+        // Too soon after the last key frame: the new viewer gets nothing yet, the first one goes on.
+        let (b, mut rx_b) = viewer(2);
+        sp.on_subscribe(b);
+        assert_eq!(encode(&mut gate), HashSet::from([1]));
+        assert!(keys(&mut rx_b).is_empty());
+
+        std::thread::sleep(Duration::from_millis(550));
+        assert_eq!(encode(&mut gate), HashSet::from([1, 2]));
+        encode(&mut gate);
+        assert_eq!(keys(&mut rx_a), [false, true, false]);
+        assert_eq!(keys(&mut rx_b), [true, false]);
+        assert!(!sp.has_waiting());
+    }
+
+    /// A hardware encoder: no key frame on request, and one that can be made to fail.
+    struct Hardware {
+        fails: bool,
+        given_up: Arc<Mutex<bool>>,
+        /// Those it was set to.
+        qualities: Arc<Mutex<Vec<f32>>>,
+        keys: bool,
+    }
+
+    impl scrap::codec::EncoderApi for Hardware {
+        fn new(_cfg: EncoderCfg, _i444: bool) -> ResultType<Self> {
+            bail!("not used")
+        }
+        fn encode_to_message(&mut self, _: EncodeInput, _: i64) -> ResultType<VideoFrame> {
+            if self.fails {
+                bail!("no valid frame");
+            }
+            let mut vf = VideoFrame::new();
+            vf.set_h265s(EncodedVideoFrames {
+                frames: vec![EncodedVideoFrame {
+                    key: self.keys,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            Ok(vf)
+        }
+        fn yuvfmt(&self) -> scrap::EncodeYuvFormat {
+            unreachable!()
+        }
+        #[cfg(feature = "vram")]
+        fn input_texture(&self) -> bool {
+            false
+        }
+        fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
+            self.qualities.lock().unwrap().push(ratio);
+            Ok(())
+        }
+        fn bitrate(&self) -> u32 {
+            0
+        }
+        fn support_changing_quality(&self) -> bool {
+            true
+        }
+        fn latency_free(&self) -> bool {
+            true
+        }
+        fn is_hardware(&self) -> bool {
+            true
+        }
+        fn disable(&self) {
+            *self.given_up.lock().unwrap() = true;
+        }
+    }
+
+    /// Encodes a picture; the state of a running video service.
+    struct Running {
+        sp: GenericService,
+        encoder: Encoder,
+        fails: usize,
+        first: bool,
+        gate: KeyframeGate,
+    }
+
+    impl Running {
+        fn hardware(fails: bool) -> (Self, Arc<Mutex<bool>>) {
+            let given_up = Arc::new(Mutex::new(false));
+            let encoder = Self::encoder(Hardware {
+                fails,
+                given_up: given_up.clone(),
+                qualities: Default::default(),
+                keys: false,
+            });
+            let running = Self {
+                sp: GenericService::new("qrd-test".to_owned(), true),
+                encoder,
+                fails: 0,
+                first: false,
+                gate: Default::default(),
+            };
+            (running, given_up)
+        }
+
+        fn encoder(codec: Hardware) -> Encoder {
+            Encoder {
+                codec: Box::new(codec),
+            }
+        }
+
+        fn encode(&mut self, extra: bool) -> ResultType<(HashSet<i32>, usize)> {
+            self.encode_key(extra.then_some(&mut false))
+        }
+
+        fn encode_key(&mut self, extra: Option<&mut bool>) -> ResultType<(HashSet<i32>, usize)> {
+            handle_one_frame(
+                0,
+                &self.sp,
+                EncodeInput::YUV(&[]),
+                0,
+                &mut self.encoder,
+                Default::default(),
+                &mut self.fails,
+                &mut self.first,
+                320,
+                240,
+                &mut self.gate,
+                extra,
+            )
+        }
+    }
+
+    /// Doc 89d T8: nothing depends on an extra picture, so its failures do not count.
+    #[test]
+    fn qrd_a_failed_extra_picture_does_not_give_up_the_encoder() {
+        let (mut r, given_up) = Running::hardware(true);
+        assert!(r.encode(false).is_ok());
+        for _ in 0..10 {
+            assert_eq!(r.encode(true).unwrap_err().to_string(), EXTRA_FAILED);
+        }
+        assert_eq!(r.fails, 1);
+        // Nor does one that works make good for the other failures.
+        let (worked, _) = Running::hardware(false);
+        let failing = std::mem::replace(&mut r.encoder, worked.encoder);
+        assert!(r.encode(true).is_ok());
+        assert_eq!(r.fails, 1);
+        r.encoder = failing;
+        assert!(!*given_up.lock().unwrap());
+        assert!(r.encode(false).is_ok());
+        assert_eq!(r.encode(false).unwrap_err().to_string(), "SWITCH");
+        assert!(*given_up.lock().unwrap());
+    }
+
+    /// Doc 89d T10: a hardware encoder gives no key frame on request, so whoever joins or refreshes
+    /// gets a new one, extra pictures or not. That is also how a capture gets from GDI back to DXGI.
+    #[test]
+    fn qrd_a_hardware_encoder_is_made_anew_for_a_viewer_or_a_refresh() {
+        for extra in [false, true] {
+            let (mut r, given_up) = Running::hardware(false);
+            let (a, _rx_a) = viewer(1);
+            r.first = true;
+            r.sp.on_subscribe(a);
+            assert_eq!(r.encode(false).unwrap().0, HashSet::from([1]));
+            assert_eq!(r.encode(extra).unwrap().0, HashSet::from([1]));
+            let (b, _rx_b) = viewer(2);
+            r.sp.on_subscribe(b);
+            assert_eq!(r.encode(extra).unwrap_err().to_string(), "SWITCH");
+            assert!(!*given_up.lock().unwrap());
+        }
+        assert!(refresh_restarts(false, false, false));
+        assert!(!refresh_restarts(false, false, true));
+        assert!(refresh_restarts(true, false, true) && refresh_restarts(false, true, true));
+    }
+
+    #[test]
+    fn qrd_an_extra_key_frame_is_noticed() {
+        for keys in [false, true] {
+            let (mut r, given_up) = Running::hardware(false);
+            r.encoder = Running::encoder(Hardware {
+                fails: false,
+                given_up,
+                qualities: Default::default(),
+                keys,
+            });
+            let mut key = !keys;
+            r.encode_key(Some(&mut key)).unwrap();
+            assert_eq!(key, keys);
+        }
+    }
+
+    /// Doc 89d §3.4: privacy mode and the session first, and the quality is always put back.
+    #[test]
+    fn qrd_an_extra_picture_leaves_the_quality_as_it_was() {
+        let again = |privacy: bool, live: bool, encode: ResultType<usize>| {
+            let qualities = Arc::new(Mutex::new(vec![]));
+            let mut encoder = Running::encoder(Hardware {
+                fails: false,
+                given_up: Default::default(),
+                qualities: qualities.clone(),
+                keys: false,
+            });
+            let seen = std::cell::RefCell::new(vec![]);
+            let res = qrd_static_refine::encode_again(
+                &mut encoder,
+                (1.34, 0.67),
+                || {
+                    seen.borrow_mut().push("privacy");
+                    if privacy {
+                        Ok(())
+                    } else {
+                        bail!("SWITCH")
+                    }
+                },
+                || {
+                    seen.borrow_mut().push("live");
+                    live
+                },
+                |_| {
+                    seen.borrow_mut().push("encode");
+                    assert_eq!(*qualities.lock().unwrap(), [1.34]);
+                    encode
+                },
+            );
+            let res = res.map(|x| x.map(|x| x.0)).map_err(|e| e.to_string());
+            let qualities = qualities.lock().unwrap().clone();
+            (res, seen.into_inner(), qualities)
+        };
+        let all = vec!["privacy", "live", "encode"];
+        // One that went out, one that the encoder left out, and a failure.
+        for bytes in [1000, 0] {
+            let want = (Ok(Some(bytes)), all.clone(), vec![1.34, 0.67]);
+            assert_eq!(again(true, true, Ok(bytes)), want);
+        }
+        let failed = again(true, true, Err(anyhow!(EXTRA_FAILED)));
+        assert_eq!(
+            failed,
+            (Err(EXTRA_FAILED.to_owned()), all, vec![1.34, 0.67])
+        );
+        // Nothing is encoded.
+        let changed = again(false, true, Ok(1));
+        assert_eq!(changed, (Err("SWITCH".to_owned()), vec!["privacy"], vec![]));
+        let locked = again(true, false, Ok(1));
+        assert_eq!(locked, (Ok(None), vec!["privacy", "live"], vec![]));
     }
 }

@@ -13,6 +13,23 @@ use qrdeskserver::{common::*, *};
 
 const RMEM: usize = 0;
 
+/// Before a setting is read: reading them counts a start that failed after a change of settings
+/// (`svcconfig`), and a second server must not. After `--version` and `--help`.
+///
+/// 在读任何设置之前：读设置时会给“改设置后启动失败”计数（`svcconfig`），第二个服务端不能算进去。
+/// `--version` 和 `--help` 在此之前就已处理。
+fn before() {
+    if !only_server_in(std::path::Path::new(".")) {
+        // Not only the log, which is written later by a thread of its own.
+        eprintln!(
+            "Another QRDeskServer already runs in this directory ({LOCK_FILE} is locked). This one ends."
+        );
+        eprintln!("这个目录里已经有一个 QRDeskServer 在运行（{LOCK_FILE} 已锁定），本进程退出。");
+        std::process::exit(1);
+    }
+    svcconfig::note_service_env();
+}
+
 fn main() -> ResultType<()> {
     let _logger = Logger::try_with_env_or_str("info")?
         .log_to_stdout()
@@ -36,7 +53,7 @@ fn main() -> ResultType<()> {
     );
     // b51 (doc 33 §9.4): service file > console settings > .env > default.
     let _ = ARG_HOOKS.set(ArgHooks {
-        before: svcconfig::note_service_env,
+        before,
         env_file: svcconfig::note_env_file,
         service: svcconfig::note_service,
         after: svcconfig::apply_at_startup,

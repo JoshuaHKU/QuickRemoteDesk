@@ -142,6 +142,33 @@ bool qrdUpdateOffered(Map s) {
   return true;
 }
 
+/// The build whose update was undone, when the state [s] has one: the window says so, not only
+/// that there is a new version.
+int? qrdUpdateRolledBack(Map s) {
+  final b = s['rolled_back'];
+  // Not while the next attempt is on its way.
+  if (b is! num ||
+      ['downloading', 'waiting', 'installing'].contains(s['phase'])) {
+    return null;
+  }
+  return b.toInt();
+}
+
+/// The last update failed, and not even the old files are all back. Not while the next attempt is
+/// on its way.
+bool qrdUpdateNotRestored(Map s) =>
+    s['not_restored'] == true &&
+    !['downloading', 'waiting', 'installing'].contains(s['phase']);
+
+/// Which disk has too little room for the update, and how many MB it needs and has.
+({String disk, int need, int free})? qrdUpdateNoRoom(Map s) {
+  final r = s['no_room'];
+  if (s['phase'] != 'failed' || r is! Map) return null;
+  final need = r['need_mb'], free = r['free_mb'];
+  if (need is! num || free is! num) return null;
+  return (disk: '${r['volume']}', need: need.toInt(), free: free.toInt());
+}
+
 /// `/api/qrd/update/device` says a newer build can be pushed to that device.
 bool qrdCanPushUpdate(Map info) {
   final latest = info['latest'];

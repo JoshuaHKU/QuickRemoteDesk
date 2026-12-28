@@ -13,6 +13,7 @@ It is built for low-bandwidth environments and heavily optimized for controlling
 5. **macOS virtual display and privacy screen:** a Mac mini or other small Mac with no monitor attached can be controlled remotely in high definition.
 6. **Linux (Ubuntu, GNOME on Wayland):** control the Wayland desktop of Ubuntu 24.04 / 26.04 without a screen-sharing prompt, including the login screen and machines with no monitor.
 7. **Optimized for IPv6 direct connections:** even with only a public IPv6 address you can self-host the server and manage your devices. IPv6 direct connections use UDP (KCP); direct connections over a LAN or VPN support both TCP and UDP.
+8. **Control from a browser (optional, off by default):** on a computer without QRDesk, sign in on your own server's web page and control your devices from the browser.
 
 QRDesk has **no built-in public server**: deploy your own before using it. The server side has three programs:
 
@@ -31,7 +32,7 @@ QRDesk has **no built-in public server**: deploy your own before using it. The s
 | Detecting whether the screen changed | Compares the whole screen byte by byte every frame | ScreenCaptureKit reports it; unchanged frames are dropped in the capture callback |
 | Video frame delivery acknowledgement | Native clients don't send one. The host treats "handed to the local network stack" as "delivered", so on poor links frames queue for seconds | Every frame is acknowledged; bitrate follows real goodput and queueing delay |
 | Bitrate control | Average bitrate only; VideoToolbox was measured overshooting by about 2.5× | Hard bitrate ceiling, plus send pacing |
-| When bandwidth runs short | Picture quality is lowered | Frame rate drops first (30→20→15→10→5); resolution drops only at the last rung; optional "keep resolution" |
+| When bandwidth runs short | Picture quality is lowered | Frame rate drops first (30→20→15→10→5 by default); resolution drops only at the last rung; optional "keep resolution" |
 | Encoded size | The host screen's native size | No larger than the pixels the viewer's window actually shows |
 | Relay | TCP | TCP and UDP (KCP), optional XOR FEC |
 | Connection path | Hole punching, falling back to the relay; one path for the whole session | Adds direct IPv6 and direct private (VPN / LAN) paths; searches for a better path in the background and switches mid-session without interruption |
@@ -57,6 +58,7 @@ QRDesk has **no built-in public server**: deploy your own before using it. The s
   - a Mac left at the FileVault startup screen by an unplanned restart (power cut, crash) is recognised by a controller on the same local network when it connects: type the password once to unlock it remotely and the session connects by itself (Remote Login must be on for that Mac; the SSH host key is checked before the password is sent, and the password is never stored);
   - when you are connected at the login window and someone logs in, the controller moves on to the user's desktop by itself, without asking for the password again;
   - remote log-out;
+  - from macOS 13 on, the other side hears what the Mac is playing, with no virtual sound card to install;
   - the first launch walks you through granting Screen Recording and Accessibility permissions.
 - **Windows hosts:** run as a system service, so the lock screen, the sign-in screen and UAC prompts can all be controlled.
 - **Linux host** (Ubuntu 24.04 / 26.04, GNOME on Wayland):
@@ -68,6 +70,10 @@ QRDesk has **no built-in public server**: deploy your own before using it. The s
   - there is always something visible during a connection, the tray icon or the window, for same-account connections too;
   - after authorization the window steps aside; the tray menu shows who is connected, reopens the window and disconnects everyone; permissions and chat are in the window;
   - shows the remote account, the device name, the authentication method and the input types in use (keyboard, mouse, clipboard, files).
+- **Stop sharing:** the stop button of the system's own sharing indicator, in the macOS menu bar or the Ubuntu top bar, ends every connection, and the other side does not reconnect by itself.
+- **Files:**
+  - drag files or folders from your computer straight into the remote picture and they land in the other side's Downloads folder: nothing is overwritten (a taken name becomes "name (1)"), a lost connection resumes by itself, and the progress is shown in a corner of the picture;
+  - files copied on a Mac or Linux computer can be pasted on Windows (between Windows computers both ways); pasting on a Mac or Linux computer is not supported yet.
 
 ## 2. macOS host: CPU cut to one fifth of upstream
 
@@ -79,9 +85,11 @@ When RustDesk is controlled on a Mac, most of the CPU goes into moving pixels ar
 | Zero-copy IOSurface into VideoToolbox | The captured GPU surface goes straight to the hardware encoder; the CPU no longer reads or writes pixels. This step alone takes CPU from 15.6% to 9.0% |
 | No more full-screen byte comparison | To see whether the screen changed, upstream compared 59 MB and copied another 59 MB every frame. ScreenCaptureKit now reports unchanged frames, and the callback drops them |
 | Capture buffers are no longer pre-zeroed | Removes one needless full-frame write |
-| Capture capped at 30 fps | Matches the session's frame-rate ceiling instead of capturing 60 fps for nothing |
+| Capture follows the session's frame rate | Captures as many frames as the session asks for, 30 fps by default, instead of 60 fps for nothing; higher settings are followed too |
 
 - **Result:** A/B on the same binary, CPU goes from 45.6% to 9.0%, about one fifth. The controlled Mac's fans stay quiet, and laptops use less power.
+- **Codecs:** hardware encoding in H.265 and H.264. An H.264 picture is at most 4096 pixels on its longest side; larger ones are scaled down first.
+- **Sharper when still:** once the picture stops moving and the bandwidth allows it, the controlled Mac sends a sharper version of it, which helps with text. Windows and Linux hosts do the same when they encode on an NVIDIA card (H.265 up to 4K, H.264 up to 1920×1200) or when VP9 is chosen by hand (up to 1920×1200).
 - **Fallback switches:** if you hit a compatibility problem, an environment variable reverts the change without reinstalling:
   - `RUSTDESK_VT_ZEROCOPY=0` returns to the ordinary hardware-encoding path;
   - `RUSTDESK_SCK_BGRA=1` returns to BGRA capture.
@@ -110,7 +118,7 @@ QRDesk addresses this in five ways.
 
 ### 3. Frame rate first, sharpness last
 
-- **Frame-rate ladder:** when bandwidth runs short, the frame rate steps down: 30 → 20 → 15 → 10 → 5. Fewer frames means more bits per frame, so text stays sharp.
+- **Frame-rate ladder:** when bandwidth runs short, the frame rate steps down: 30 → 20 → 15 → 10 → 5 (from a higher setting, 60 and 45 come first). Fewer frames means more bits per frame, so text stays sharp.
 - **Resolution last:** only if the lowest rung is still too much does the capture shrink to 2/3, then 1/2. Stepping back up needs measured bandwidth as evidence, so it does not flap.
 - **Keep resolution (optional):** lower only the frame rate and never the capture resolution. Good for reading documents and code.
 - **Encode at the viewer's window size:** when the viewer's window shows the remote screen scaled down, the host encodes at the window's actual pixel size instead of sending resolution nobody sees.
@@ -220,6 +228,17 @@ An AI program that supports MCP can see and operate remote sessions you have alr
 - The AI yields while you use the mouse or keyboard yourself.
 - The controlled side shows a mark, and can refuse AI operation.
 
+## 9. Control from a browser
+
+Control the devices of your account from a browser, on a computer without QRDesk. The entrance on the server and the switch on each device are both **off by default**.
+
+- The administrator opens the entrance on the server; it has a host name, a port and a certificate of its own. On the device to be controlled, turn on Settings › Incoming access › "Allow control of this device from a browser".
+- Signing in takes the account, the password and a 6-digit code from an authenticator app; the first time, the authenticator is set up with a setup code from the administrator.
+- Picture, keyboard, mouse and clipboard text are end-to-end encrypted and go through your own relay; the server does not see them. The page itself does come from the server, so turn this on only if you trust that server.
+- No file transfer, sound, terminal or tunnels. A device can ask for its own password as well.
+- Needs a current version of Chrome, Edge or Safari.
+- Server settings: "Browser controller" in [server/docs/environment-variables.md](server/docs/environment-variables.md).
+
 ## Supported platforms
 
 | Platform | Status |
@@ -227,7 +246,8 @@ An AI program that supports MCP can see and operate remote sessions you have alr
 | Windows 10/11 x64 | Supported, tested |
 | macOS 12.3+ (Apple Silicon) | Supported, tested; Intel Macs untested |
 | Ubuntu 24.04 / 26.04 x86_64, GNOME on Wayland | Supported and tested. No privacy screen or managed virtual displays yet; other distributions, desktops and X11 sessions are untested |
-| Android, iOS | **Not supported.** The upstream code is still in the repository, but whether it builds or works has not been checked, and this project's new features were not implemented for these platforms. Feel free to try, but please don't file issues about them |
+| Android 5.1+ (arm64) | Supported (APK from v1.1.0): controls other computers and can be controlled (needs the screen-recording and accessibility permissions). Tested on few devices; some desktop features (privacy screen, virtual displays, dropping files, …) are not on the phone |
+| iOS | **Not supported.** The upstream code is still in the repository, but whether it builds or works has not been checked. Please don't file issues about it |
 | Server | Linux x86_64 + systemd (tested on Ubuntu 22.04 / 24.04) |
 
 ## Quick start
@@ -241,7 +261,8 @@ An AI program that supports MCP can see and operate remote sessions you have alr
 | Path | Contents |
 |---|---|
 | `client/` | Client (Rust + Flutter) |
-| `server/` | Server (Rust): QRDeskServer, QRDeskRelay, QRDesk-utils, plus the systemd units and the install script `install.sh` |
+| `server/` | Server (Rust): QRDeskServer, QRDeskRelay, QRDesk-utils, plus the systemd units, the install script `install.sh` and the upgrade script `upgrade.sh` |
+| `web/` | The browser page (Rust compiled to WebAssembly, plus JavaScript); the generated files are in `server/src/web/page/` |
 | `release-tools/` | Release signing tool `qrd-sign.py` (for automatic updates) |
 | `docs/` | Documentation, see below |
 
@@ -254,7 +275,7 @@ An AI program that supports MCP can see and operate remote sessions you have alr
 | [docs/install-client.en.md](docs/install-client.en.md) | Client installation: Windows, macOS, Linux, first-run wizard, installers with a preset server |
 | [docs/operations.en.md](docs/operations.en.md) | Operations: accounts, devices, access records, alerts, release distribution, backup and restore, upgrades, version compatibility, logs and troubleshooting |
 | [docs/build.en.md](docs/build.en.md) | Building the client and server from source |
-| [docs/manual/en/user-manual.html](docs/manual/en/user-manual.html) | User manual (illustrated): installation, connecting, remote control, file transfer, settings, AI assistant (MCP), troubleshooting |
+| [docs/manual/en/user-manual.html](docs/manual/en/user-manual.html) | User manual (illustrated): installation, connecting, remote control, control from a browser, file transfer, settings, AI assistant (MCP), troubleshooting |
 | [docs/manual/en/install-guide.html](docs/manual/en/install-guide.html) | Installation and maintenance guide (illustrated): server deployment, ports and certificates, client distribution, admin console, publishing releases, backup and troubleshooting |
 | [server/docs/environment-variables.md](server/docs/environment-variables.md) | Every server option and environment variable |
 

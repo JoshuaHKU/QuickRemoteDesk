@@ -122,6 +122,8 @@ pub enum Cmd {
     Click {
         id: i32,
     },
+    /// Stops the restart or shutdown that is counting down.
+    PowerStop,
     /// The window is open, or only a bar / minimised.
     State {
         open: bool,
@@ -155,6 +157,8 @@ pub enum Reason {
     Voice,
     /// Somebody waits to be let in.
     Answer,
+    /// The computer is about to restart or shut down (doc 72 §7.5).
+    Power,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,6 +356,7 @@ impl History {
             "elevation": elevation,
             "chats": chats,
             "files": files,
+            "power": crate::qrd_power::notice::json(),
         })
     }
 }
@@ -398,6 +403,9 @@ fn wanted(name: &str, f: &Map<String, Value>, known: &mut HashMap<i32, bool>) ->
         "show_elevation" => (text(f, "show") == "true" && cm::can_elevate())
             .then_some(())
             .and_then(|_| start(Reason::Notice, 0)),
+        "qrd_power_notice" => (!text(f, "notice").is_empty())
+            .then_some(())
+            .and_then(|_| start(Reason::Power, 0)),
         "qrd_cm_show" => Some(Start {
             reason: Reason::Show,
             id: number(f, "id"),
@@ -752,6 +760,7 @@ impl Backend {
             Cmd::VoiceAnswer { id, accept } => cm::handle_incoming_voice_call(id, accept),
             Cmd::VoiceClose { id } => cm::close_voice_call(id),
             Cmd::Click { id } => cm::check_click_time(id),
+            Cmd::PowerStop => crate::qrd_power::notice::stop(),
             Cmd::State { open } => OPEN.store(open, Ordering::SeqCst),
             Cmd::Bye => self.closed(),
         }
@@ -1025,6 +1034,18 @@ pub fn click_time() -> Option<i64> {
 
 pub fn tray_status() -> Option<String> {
     is_window().then(|| MIRROR.lock().unwrap().tray.clone())
+}
+
+/// The countdown the window was started with (doc 72 §7.5). It is asked for before anything is
+/// drawn: with no connection to show, the window would quit at once.
+///
+/// 窗口启动时已有的倒计时（文档 72 §7.5）。在画出任何内容之前就要问：没有连接可显示时窗口会立即退出。
+pub fn start_power() -> Option<String> {
+    is_window().then(|| {
+        let m = MIRROR.lock().unwrap();
+        let power = m.start.as_ref().and_then(|v| v["power"].as_str());
+        power.unwrap_or_default().to_owned()
+    })
 }
 
 /// What Dart restores the window from; the events that came since follow on the stream.

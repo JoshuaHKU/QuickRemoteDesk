@@ -14,7 +14,8 @@ class _Host extends StatefulWidget {
   State<_Host> createState() => _HostState();
 }
 
-class _HostState extends State<_Host> with AutomaticKeepAliveClientMixin {
+class _HostState extends State<_Host>
+    with AutomaticKeepAliveClientMixin, _FollowsOptions {
   @override
   bool get wantKeepAlive => true;
   bool locked = bind.mainIsInstalled();
@@ -37,6 +38,7 @@ class _HostState extends State<_Host> with AutomaticKeepAliveClientMixin {
                 password(context),
                 permissions(context),
                 qrdSecurity(context),
+                qrdBrowser(context),
                 privacyModeImpl(context),
                 sessionMedia(context),
                 if (isMacOS) const _MacVirtualDisplays(),
@@ -174,8 +176,6 @@ class _HostState extends State<_Host> with AutomaticKeepAliveClientMixin {
   /// session end and the privacy-screen notice text).
   Widget qrdSecurity(BuildContext context) {
     final enabled = !locked;
-    final notice = TextEditingController(
-        text: bind.mainGetOptionSync(key: 'qrd-privacy-notice'));
     return _Card(title: 'qrd_security_extras', children: [
       _OptionCheckBox(context, 'qrd_opt_wake_proxy', 'qrd-wake-proxy',
           enabled: enabled),
@@ -193,22 +193,46 @@ class _HostState extends State<_Host> with AutomaticKeepAliveClientMixin {
       if (isMacOS || isWindows)
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-          child: TextField(
-            enabled: enabled,
-            controller: notice,
-            maxLines: 2,
-            decoration: InputDecoration(
-              isDense: true,
-              labelText: translate('qrd_opt_notice_text'),
-              hintText: translate('qrd_opt_notice_hint'),
-            ),
-            onSubmitted: (v) =>
-                bind.mainSetOption(key: 'qrd-privacy-notice', value: v.trim()),
-            onTapOutside: (_) => bind.mainSetOption(
-                key: 'qrd-privacy-notice', value: notice.text.trim()),
-          ),
+          child: _QrdNoticeField(enabled: enabled),
         ),
     ]);
+  }
+
+  /// Doc 63 §3.6: control from a browser, with what it means for this device.
+  Widget qrdBrowser(BuildContext context) {
+    return _Card(title: 'qrd_cm_from_browser', children: [
+      _OptionCheckBox(context, 'qrd_opt_allow_browser', kOptQrdBrowser,
+          enabled: !locked, update: (_) => setState(() {})),
+      Text(
+        translate('qrd_opt_allow_browser_tip'),
+        style: TextStyle(
+            fontSize: 12, color: Theme.of(context).textTheme.bodySmall?.color),
+      ).marginOnly(left: _kContentHMargin, right: 12, bottom: 4),
+      _OptionCheckBox(
+          context, 'qrd_opt_browser_ask_password', kOptQrdBrowserAskPassword,
+          enabled: !locked && mainGetBoolOptionSync(kOptQrdBrowser)),
+      ...qrdBrowserFiles(context),
+    ]);
+  }
+
+  /// Doc 71 §6.3, §6.6: files from a browser. Works only while "Enable file transfer" is on as well; the
+  /// text says so.
+  List<Widget> qrdBrowserFiles(BuildContext context) {
+    final style = TextStyle(
+        fontSize: 12, color: Theme.of(context).textTheme.bodySmall?.color);
+    return [
+      _OptionCheckBox(context, 'qrd_opt_browser_files', kOptQrdBrowserFiles,
+          enabled: !locked && mainGetBoolOptionSync(kOptQrdBrowser)),
+      Text(translate('qrd_opt_browser_files_tip'), style: style)
+          .marginOnly(left: _kContentHMargin, right: 12, bottom: 4),
+      Row(children: [
+        TextButton(
+            onPressed: () =>
+                bind.mainSetCommon(key: 'qrd-web-folder', value: 'received'),
+            child: Text(translate('qrd_open_named_folder')
+                .replaceAll('{}', 'QRDesk-Web/Received'))),
+      ]).marginOnly(left: _kContentHMargin, right: 12, bottom: 4),
+    ];
   }
 
   Widget changeId() {
@@ -500,6 +524,8 @@ class _HostState extends State<_Host> with AutomaticKeepAliveClientMixin {
       _OptionCheckBox(context, 'keep-awake-during-incoming-sessions-label',
           kOptionKeepAwakeDuringIncomingSessions,
           reverse: false, enabled: enabled),
+      if (!isWeb && !bind.isOutgoingOnly()) _QrdStayAwakeTile(enabled: enabled),
+      if (!isWeb && !bind.isOutgoingOnly()) _QrdPowerTile(enabled: enabled),
       if (bind.mainIsInstalled())
         _OptionCheckBox(context, 'allow-only-conn-window-open-tip',
             'allow-only-conn-window-open',
@@ -535,72 +561,21 @@ class _HostState extends State<_Host> with AutomaticKeepAliveClientMixin {
   }
 
   List<Widget> directIp(BuildContext context) {
-    TextEditingController controller = TextEditingController();
-    update(bool v) => setState(() {});
-    RxBool applyEnabled = false.obs;
+    final on = option2bool(
+        kOptionDirectServer, bind.mainGetOptionSync(key: kOptionDirectServer));
     return [
       _OptionCheckBox(context, 'Enable direct IP access', kOptionDirectServer,
-          update: update, enabled: !locked),
+          update: (_) => setState(() {}), enabled: !locked),
       // QRD (doc 29c C-1): direct IP sessions are not encrypted.
       Text(translate('qrd_direct_ip_plaintext_subtitle'),
               style: const TextStyle(fontSize: 12, color: Colors.grey))
           .marginOnly(left: _kCheckBoxLeftMargin + 45),
-      () {
-        // Simple temp wrapper for PR check
-        tmpWrapper() {
-          bool enabled = option2bool(kOptionDirectServer,
-              bind.mainGetOptionSync(key: kOptionDirectServer));
-          if (!enabled) applyEnabled.value = false;
-          controller.text =
-              bind.mainGetOptionSync(key: kOptionDirectAccessPort);
-          final isOptFixed = isOptionFixed(kOptionDirectAccessPort);
-          return Offstage(
-            offstage: !enabled,
-            child: _SubLabeledWidget(
-              context,
-              'Port',
-              Row(children: [
-                SizedBox(
-                  width: 95,
-                  child: TextField(
-                    controller: controller,
-                    enabled: enabled && !locked && !isOptFixed,
-                    onChanged: (_) => applyEnabled.value = true,
-                    inputFormatters: [
-                      FilteringTextInputFormatter.allow(RegExp(
-                          r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
-                    ],
-                    decoration: const InputDecoration(
-                      hintText: '21118',
-                      contentPadding:
-                          EdgeInsets.symmetric(vertical: 12, horizontal: 12),
-                    ),
-                  ).workaroundFreezeLinuxMint().marginOnly(right: 15),
-                ),
-                Obx(() => ElevatedButton(
-                      onPressed: applyEnabled.value &&
-                              enabled &&
-                              !locked &&
-                              !isOptFixed
-                          ? () async {
-                              applyEnabled.value = false;
-                              await bind.mainSetOption(
-                                  key: kOptionDirectAccessPort,
-                                  value: controller.text);
-                            }
-                          : null,
-                      child: Text(
-                        translate('Apply'),
-                      ),
-                    ))
-              ]),
-              enabled: enabled && !locked && !isOptFixed,
-            ),
-          );
-        }
-
-        return tmpWrapper();
-      }(),
+      _QrdNumberField(
+          label: 'Port',
+          hint: '21118',
+          optionKey: kOptionDirectAccessPort,
+          on: on,
+          locked: locked),
     ];
   }
 
@@ -743,64 +718,147 @@ class _HostState extends State<_Host> with AutomaticKeepAliveClientMixin {
   }
 
   List<Widget> autoDisconnect(BuildContext context) {
-    TextEditingController controller = TextEditingController();
-    update(bool v) => setState(() {});
-    RxBool applyEnabled = false.obs;
+    final on = option2bool(kOptionAllowAutoDisconnect,
+        bind.mainGetOptionSync(key: kOptionAllowAutoDisconnect));
     return [
       _OptionCheckBox(
           context, 'auto_disconnect_option_tip', kOptionAllowAutoDisconnect,
-          update: update, enabled: !locked),
-      () {
-        bool enabled = option2bool(kOptionAllowAutoDisconnect,
-            bind.mainGetOptionSync(key: kOptionAllowAutoDisconnect));
-        if (!enabled) applyEnabled.value = false;
-        controller.text =
-            bind.mainGetOptionSync(key: kOptionAutoDisconnectTimeout);
-        final isOptFixed = isOptionFixed(kOptionAutoDisconnectTimeout);
-        return Offstage(
-          offstage: !enabled,
-          child: _SubLabeledWidget(
-            context,
-            'Timeout in minutes',
-            Row(children: [
-              SizedBox(
-                width: 95,
-                child: TextField(
-                  controller: controller,
-                  enabled: enabled && !locked && !isOptFixed,
-                  onChanged: (_) => applyEnabled.value = true,
-                  inputFormatters: [
-                    FilteringTextInputFormatter.allow(RegExp(
-                        r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
-                  ],
-                  decoration: const InputDecoration(
-                    hintText: '10',
-                    contentPadding:
-                        EdgeInsets.symmetric(vertical: 12, horizontal: 12),
-                  ),
-                ).workaroundFreezeLinuxMint().marginOnly(right: 15),
-              ),
-              Obx(() => ElevatedButton(
-                    onPressed:
-                        applyEnabled.value && enabled && !locked && !isOptFixed
-                            ? () async {
-                                applyEnabled.value = false;
-                                await bind.mainSetOption(
-                                    key: kOptionAutoDisconnectTimeout,
-                                    value: controller.text);
-                              }
-                            : null,
-                    child: Text(
-                      translate('Apply'),
-                    ),
-                  ))
-            ]),
-            enabled: enabled && !locked && !isOptFixed,
-          ),
-        );
-      }(),
+          update: (_) => setState(() {}), enabled: !locked),
+      _QrdNumberField(
+          label: 'Timeout in minutes',
+          hint: '10',
+          optionKey: kOptionAutoDisconnectTimeout,
+          on: on,
+          locked: locked),
     ];
   }
+}
+
+/// A number that belongs to a checkbox, saved with "Apply".
+class _QrdNumberField extends StatefulWidget {
+  final String label;
+  final String hint;
+  final String optionKey;
+
+  /// The checkbox.
+  final bool on;
+  final bool locked;
+  const _QrdNumberField(
+      {required this.label,
+      required this.hint,
+      required this.optionKey,
+      required this.on,
+      required this.locked});
+
+  @override
+  State<_QrdNumberField> createState() => _QrdNumberFieldState();
+}
+
+class _QrdNumberFieldState extends State<_QrdNumberField> {
+  String _read() => bind.mainGetOptionSync(key: widget.optionKey);
+  late final _text = QrdOptionText(_read());
+
+  @override
+  void didUpdateWidget(_QrdNumberField old) {
+    super.didUpdateWidget(old);
+    if (!widget.on) _text.edited.value = false;
+    _text.follow(_read());
+  }
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled =
+        widget.on && !widget.locked && !isOptionFixed(widget.optionKey);
+    return Offstage(
+      offstage: !widget.on,
+      child: _SubLabeledWidget(
+        context,
+        widget.label,
+        Row(children: [
+          SizedBox(
+            width: 95,
+            child: TextField(
+              controller: _text.controller,
+              enabled: enabled,
+              onChanged: (_) => _text.edited.value = true,
+              inputFormatters: [
+                FilteringTextInputFormatter.allow(RegExp(
+                    r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
+              ],
+              decoration: InputDecoration(
+                hintText: widget.hint,
+                contentPadding:
+                    const EdgeInsets.symmetric(vertical: 12, horizontal: 12),
+              ),
+            ).workaroundFreezeLinuxMint().marginOnly(right: 15),
+          ),
+          Obx(() {
+            final apply = _text.edited.value && enabled;
+            return ElevatedButton(
+              onPressed: apply
+                  ? () => _text.save((v) =>
+                      bind.mainSetOption(key: widget.optionKey, value: v))
+                  : null,
+              child: Text(translate('Apply')),
+            );
+          }),
+        ]),
+        enabled: enabled,
+      ),
+    );
+  }
+}
+
+/// The text of the privacy screen. Saved by Enter or a click elsewhere.
+class _QrdNoticeField extends StatefulWidget {
+  final bool enabled;
+  const _QrdNoticeField({required this.enabled});
+
+  @override
+  State<_QrdNoticeField> createState() => _QrdNoticeFieldState();
+}
+
+class _QrdNoticeFieldState extends State<_QrdNoticeField> {
+  static const _key = 'qrd-privacy-notice';
+  final _text = QrdOptionText(bind.mainGetOptionSync(key: _key));
+
+  @override
+  void didUpdateWidget(_QrdNoticeField old) {
+    super.didUpdateWidget(old);
+    _text.follow(bind.mainGetOptionSync(key: _key));
+  }
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    if (!_text.edited.value) return;
+    _text.save((v) => bind.mainSetOption(key: _key, value: v.trim()));
+  }
+
+  @override
+  Widget build(BuildContext context) => TextField(
+        enabled: widget.enabled,
+        controller: _text.controller,
+        maxLines: 2,
+        decoration: InputDecoration(
+          isDense: true,
+          labelText: translate('qrd_opt_notice_text'),
+          hintText: translate('qrd_opt_notice_hint'),
+        ),
+        onChanged: (_) => _text.edited.value = true,
+        onSubmitted: (_) => _save(),
+        onTapOutside: (_) => _save(),
+      );
 }
 
 class _Printer extends StatefulWidget {
@@ -813,13 +871,21 @@ class _Printer extends StatefulWidget {
 class __PrinterState extends State<_Printer> {
   @override
   Widget build(BuildContext context) {
+    final driverBundled = isPrinterDriverBundled();
+    // `is-printer-installed` may fail, but it's rare case.
+    // Add additional error message here if it's really needed.
+    final isPrinterInstalled =
+        bind.mainGetCommonSync(key: 'is-printer-installed') == 'true';
     return Column(children: [
-      outgoing(context),
+      if (showOutgoingPrintJobs(
+          driverBundled: driverBundled, printerInstalled: isPrinterInstalled))
+        outgoing(context, driverBundled, isPrinterInstalled),
       incoming(context),
     ]);
   }
 
-  Widget outgoing(BuildContext context) {
+  Widget outgoing(
+      BuildContext context, bool driverBundled, bool isPrinterInstalled) {
     final isSupportPrinterDriver =
         bind.mainGetCommonSync(key: 'is-support-printer-driver') == 'true';
 
@@ -884,11 +950,6 @@ class __PrinterState extends State<_Printer> {
     }
 
     final installed = bind.mainIsInstalled();
-    // `is-printer-installed` may fail, but it's rare case.
-    // Add additional error message here if it's really needed.
-    final isPrinterInstalled =
-        bind.mainGetCommonSync(key: 'is-printer-installed') == 'true';
-
     final List<Widget> children = [];
     if (!isSupportPrinterDriver) {
       children.add(tipOsNotSupported());

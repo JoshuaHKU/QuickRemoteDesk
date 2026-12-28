@@ -1,6 +1,6 @@
 //! Encrypted backups.
 //!
-//! Since legacy server 1.8.0 (before 1.0); current as of 1.0 b71.
+//! Since legacy server 1.8.0 (before 1.0); current as of 1.0 b77.
 //!
 //! `QRDesk-utils backup` (run as `qrdesk`, daily from a systemd timer):
 //!
@@ -12,8 +12,7 @@
 //!    re-publish them from there);
 //! 3. `tar czf - | age -R <recipients>`: only the age *public* key is on the
 //!    server, the identity stays offline (with the operator), so a stolen
-//!    backup is useless without it. Since the signalling credential was split off, the database holds only hashes of
-//!    API tokens;
+//!    backup is useless without it. The database holds only hashes of API tokens;
 //! 4. keeps the newest `keep` files.
 //!
 //! Plaintext only ever exists in a 0700 staging directory that is removed on
@@ -185,6 +184,7 @@ async fn counts(db: &Database) -> Vec<(String, i64)> {
         "audit_conn",
         "audit_file",
         "audit_alarm",
+        "qrd_totp",
     ] {
         let q = format!("select count(*) from {t}");
         let n = db

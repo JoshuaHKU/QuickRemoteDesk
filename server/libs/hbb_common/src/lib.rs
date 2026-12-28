@@ -72,6 +72,8 @@ pub mod verifier;
 pub mod qrd_tlspin;
 // QRDesk doc 29 P0-1: the same-account grant signed by the ID server.
 pub mod qrd_grant;
+pub mod qrd_reg_proof;
+pub mod qrd_web_ticket;
 pub use async_recursion;
 pub use libloading;
 #[cfg(target_os = "linux")]

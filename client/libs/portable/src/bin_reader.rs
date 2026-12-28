@@ -1,6 +1,6 @@
 use std::{
     fs::{self},
-    io::{Cursor, Read},
+    io::{Cursor, Error, ErrorKind, Read, Result},
     path::Path,
 };
 
@@ -34,20 +34,27 @@ impl Default for BinaryReader {
 }
 
 impl BinaryData {
-    fn decompress(&self) -> Vec<u8> {
+    fn decompress(&self) -> Result<Vec<u8>> {
         let cursor = Cursor::new(self.raw);
         let mut decoder = brotli::Decompressor::new(cursor, BUF_SIZE);
         let mut buf = Vec::new();
-        decoder.read_to_end(&mut buf).ok();
-        buf
+        let read = decoder.read_to_end(&mut buf);
+        if format!("{:x}", md5::compute(&buf)).as_bytes() != self.md5_code {
+            return Err(read
+                .err()
+                .unwrap_or_else(|| Error::new(ErrorKind::InvalidData, "damaged")));
+        }
+        Ok(buf)
     }
 
-    pub fn write_to_file(&self, prefix: &Path) {
+    /// `Ok` only when the file is there with its whole content: what is started or installed from
+    /// `prefix` afterwards must not be a mix of two versions.
+    ///
+    /// 只有文件内容完整写好才返回 `Ok`：之后要从这里启动或安装，不能是新旧两版混在一起。
+    pub fn write_to_file(&self, prefix: &Path) -> Result<()> {
         let p = prefix.join(&self.path);
         if let Some(parent) = p.parent() {
-            if !parent.exists() {
-                let _ = fs::create_dir_all(parent);
-            }
+            fs::create_dir_all(parent)?;
         }
         if p.exists() {
             // check md5
@@ -57,13 +64,13 @@ impl BinaryData {
             if digest == md5_record {
                 // same, skip this file
                 println!("skip {}", &self.path);
-                return;
+                return Ok(());
             } else {
                 println!("writing {}", p.display());
                 println!("{} -> {}", md5_record, digest)
             }
         }
-        let _ = fs::write(p, self.decompress());
+        fs::write(p, self.decompress()?)
     }
 }
 
@@ -135,5 +142,52 @@ impl BinaryReader {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::io::Write;
+
+    pub(crate) fn file(path: &str, content: &[u8]) -> BinaryData {
+        let mut raw = Vec::new();
+        brotli::CompressorWriter::new(&mut raw, BUF_SIZE, 5, 20)
+            .write_all(content)
+            .unwrap();
+        let md5_code = format!("{:x}", md5::compute(content));
+        BinaryData {
+            md5_code: Box::leak(md5_code.into_bytes().into_boxed_slice()),
+            raw: Box::leak(raw.into_boxed_slice()),
+            path: path.to_owned(),
+        }
+    }
+
+    #[test]
+    fn qrd_unpack_says_when_a_file_was_not_written() {
+        let d = std::env::temp_dir().join(format!("qrd-unpack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let f = file("data/a.bin", b"new");
+        f.write_to_file(&d).unwrap();
+        assert_eq!(fs::read(d.join("data/a.bin")).unwrap(), b"new");
+        // An old file is replaced, the same one is left.
+        fs::write(d.join("data/a.bin"), b"old").unwrap();
+        f.write_to_file(&d).unwrap();
+        f.write_to_file(&d).unwrap();
+        assert_eq!(fs::read(d.join("data/a.bin")).unwrap(), b"new");
+        // Something is in the way.
+        fs::create_dir_all(d.join("b.bin")).unwrap();
+        assert!(file("b.bin", b"x").write_to_file(&d).is_err());
+        assert!(file("data/a.bin/c", b"x").write_to_file(&d).is_err());
+        // The package itself is damaged: nothing is written.
+        let mut bad = file("c.bin", b"content");
+        bad.md5_code = b"0123";
+        assert!(bad.write_to_file(&d).is_err());
+        assert!(!d.join("c.bin").exists());
+        let mut cut = file("c.bin", &[7u8; 5000]);
+        cut.raw = &cut.raw[..cut.raw.len() / 2];
+        assert!(cut.write_to_file(&d).is_err());
+        assert!(!d.join("c.bin").exists());
+        fs::remove_dir_all(&d).unwrap();
     }
 }

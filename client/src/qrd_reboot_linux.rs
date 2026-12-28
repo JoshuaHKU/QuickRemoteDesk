@@ -37,9 +37,8 @@ pub fn linux_reboot_as_root() -> Result<(), String> {
     log::info!("qrd_restart: rebooting in 1.5 s (requested by the remote side)");
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(1500));
-        match Command::new("systemctl").arg("reboot").status() {
-            Ok(s) if s.success() => {}
-            r => log::error!("qrd_restart: systemctl reboot: {r:?}"),
+        if let Err(e) = crate::qrd_power::exec::system(true) {
+            log::error!("qrd_restart: {e}");
         }
     });
     Ok(())
@@ -114,13 +113,14 @@ impl SleepBlock {
     }
 }
 
-/// Root side: a logind sleep block inhibit, dropped by the caller when the IPC peer goes.
-pub fn sleep_block_as_root() -> Result<keepawake::AwakeHandle, String> {
+/// Root side: a logind sleep block inhibit until the handle is dropped. `reason` is what
+/// `systemd-inhibit --list` and the desktop show; it never comes from an IPC peer.
+pub fn sleep_block(reason: &str) -> Result<keepawake::AwakeHandle, String> {
     keepawake::Builder::new()
         .display(false)
         .idle(false)
         .sleep(true)
-        .reason("remote session in progress")
+        .reason(reason)
         .app_name(crate::get_app_name())
         .create()
         .map_err(|e| e.to_string())

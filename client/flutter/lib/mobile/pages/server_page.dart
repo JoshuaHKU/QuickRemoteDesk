@@ -13,6 +13,8 @@ import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
 import '../../models/platform_model.dart';
 import '../../models/server_model.dart';
+import '../../models/user_model.dart';
+import '../../common/widgets/qrd_key_pending.dart';
 import 'home_page.dart';
 
 class ServerPage extends StatefulWidget implements PageShape {
@@ -210,6 +212,12 @@ class _ServerPageState extends State<ServerPage> {
                       mainAxisAlignment: MainAxisAlignment.start,
                       children: [
                         buildPresetPasswordWarningMobile(),
+                        // QRD (doc 85 A9): this device's new key waits for its release; until
+                        // then nobody can connect here, so say so where sharing is switched on.
+                        // QRD（文档 85 A9）：本机新密钥在等放行，期间谁也连不进来，
+                        // 所以在开启共享的这一页说明。
+                        const QrdKeyPendingBanner(
+                            onReleased: UserModel.bindAgain),
                         gFFI.serverModel.isStart
                             ? ServerInfo()
                             : ServiceNotRunningNotification(),
@@ -682,11 +690,8 @@ class ConnectionManager extends StatelessWidget {
     return Column(
         children: serverModel.clients
             .map((client) => PaddingCard(
-                title: translate(
-                    client.isFileTransfer ? "Transfer file" : "Share screen"),
-                titleIcon: client.isFileTransfer
-                    ? Icon(Icons.folder_outlined)
-                    : Icon(Icons.mobile_screen_share),
+                title: translate(qrdMobileCardTitle(client.type_())),
+                titleIcon: Icon(qrdMobileCardIcon(client.type_())),
                 child: Column(children: [
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -962,4 +967,32 @@ void showScamWarning(BuildContext context, ServerModel serverModel) {
       return ScamWarningDialog(serverModel: serverModel);
     },
   );
+}
+
+/// Doc 89f 5b′: the title of a connection card on the phone. Port forwarding used to show as
+/// "Share screen", so the person at the device could not tell that someone reached the network
+/// through it.
+///
+/// 文档 89f 5b′：手机上连接卡片的标题。端口转发原来显示成“共享屏幕”，设备前的人看不出有人在
+/// 经它访问网络。
+String qrdMobileCardTitle(ClientType t) {
+  switch (t) {
+    case ClientType.file:
+      return "Transfer file";
+    case ClientType.portForward:
+      return "TCP tunneling";
+    default:
+      return "Share screen";
+  }
+}
+
+IconData qrdMobileCardIcon(ClientType t) {
+  switch (t) {
+    case ClientType.file:
+      return Icons.folder_outlined;
+    case ClientType.portForward:
+      return Icons.swap_horiz;
+    default:
+      return Icons.mobile_screen_share;
+  }
 }

@@ -34,6 +34,13 @@ pub fn signal_receiver() -> broadcast::Receiver<Vec<i32>> {
     SENDER.lock().unwrap().subscribe()
 }
 
+/// The server's page ends these connections.
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn disconnect(conns: Vec<i32>) {
+    crate::server::qrd_ends(crate::server::QrdEnd::Console, |id| conns.contains(&id));
+    SENDER.lock().unwrap().send(conns).ok();
+}
+
 #[cfg(not(any(target_os = "ios")))]
 fn start_hbbs_sync() -> broadcast::Sender<Vec<i32>> {
     let (tx, _rx) = broadcast::channel::<Vec<i32>>(16);
@@ -94,6 +101,8 @@ async fn start_hbbs_sync_async() {
     let mut last_nics = String::new();
     // 110: re-upload as soon as the device name changes in Settings.
     let mut last_name: Option<String> = None;
+    // The browser switch as last reported: a change goes out at once (doc 63 §3.6).
+    let mut last_web: Option<bool> = None;
     loop {
         tokio::select! {
             _ = interval.tick() => {
@@ -227,7 +236,8 @@ async fn start_hbbs_sync_async() {
                         }
                     }
                 }
-                if conns.is_empty() && last_sent.map(|x| x.elapsed() < TIME_HEARTBEAT).unwrap_or(false) {
+                let web_changed = last_web != Some(crate::qrd_web_host::allowed());
+                if conns.is_empty() && !web_changed && last_sent.map(|x| x.elapsed() < TIME_HEARTBEAT).unwrap_or(false) {
                     continue;
                 }
                 last_sent = Some(Instant::now());
@@ -254,6 +264,16 @@ async fn start_hbbs_sync_async() {
                 };
                 v["account_token"] = json!(account_token);
                 v["bind_seq"] = json!(bind_seq);
+                // Doc 63 §3.6: in every heartbeat, or the server takes it as not supported.
+                let web = crate::qrd_web_host::allowed();
+                last_web = Some(web);
+                v["qrd_web"] = crate::qrd_web_host::heartbeat_field(web);
+                // Doc 72 §7.6: when it was started, for the console.
+                #[cfg(not(target_os = "android"))]
+                {
+                    v["boot"] = json!(crate::qrd_power::boot_id_here());
+                    v["uptime"] = json!(crate::qrd_power::facts::uptime());
+                }
                 let answer = {
                     // 1.7.0: our build, so the server can offer a newer one.
                     if super::qrd_api::is_qrd_url(&url, "update").await {
@@ -272,6 +292,7 @@ async fn start_hbbs_sync_async() {
                     match super::qrd_api::post_signed(&url, v.to_string()).await {
                         Ok(r) if r.status == 200 && r.verified => Some(r.body),
                         Ok(r) => {
+                            crate::qrd_reg_client::api_answer(r.status, &r.body);
                             if r.status == 200 {
                                 // Unsigned or forged: no command in it is acted on.
                                 log::warn!("heartbeat answer failed server signature check, ignored");
@@ -305,7 +326,7 @@ async fn start_hbbs_sync_async() {
                         }
                         if let Some(conns)  = rsp.remove("disconnect") {
                                 if let Ok(conns) = serde_json::from_value::<Vec<i32>>(conns) {
-                                    SENDER.lock().unwrap().send(conns).ok();
+                                    disconnect(conns);
                                 }
                         }
                         if let Some(rsp_modified_at) = rsp.remove("modified_at") {

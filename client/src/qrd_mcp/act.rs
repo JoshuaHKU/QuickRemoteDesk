@@ -92,6 +92,17 @@ pub fn clipboard(s: &str) -> Message {
     msg
 }
 
+/// Does nothing over there. The host says when it got to it, and so to all input before it.
+pub fn probe(seq: u32) -> Message {
+    let mut msg = Message::new();
+    msg.set_mouse_event(MouseEvent {
+        mask: MOUSE_TYPE_UP,
+        qrd_seq: seq,
+        ..Default::default()
+    });
+    msg
+}
+
 /// The paste shortcut of the host; on Linux the one that terminals know as well.
 pub fn paste(platform: &str) -> Option<Message> {
     let (name, m) = match platform {
@@ -188,6 +199,9 @@ mod tests {
         assert_eq!((e.mask, e.x, e.y), (2 << 3 | 1, 3, -4));
         let m = wheel(0, 3);
         assert_eq!((m.mouse_event().mask, m.mouse_event().y), (3, -3));
+        // No button: the host injects nothing for it.
+        let m = probe(9);
+        assert_eq!((m.mouse_event().mask >> 3, m.mouse_event().qrd_seq), (0, 9));
         let m = screenshot(2, screenshot_sid(2, 7));
         assert_eq!(m.screenshot_request().display, 2);
         assert!(is_screenshot_sid(&m.screenshot_request().sid));

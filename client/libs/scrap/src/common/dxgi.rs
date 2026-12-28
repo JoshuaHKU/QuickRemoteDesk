@@ -67,6 +67,16 @@ impl TraitCapturer for Capturer {
         self.inner.set_output_texture(texture);
     }
 
+    #[cfg(feature = "vram")]
+    fn keep_texture(&mut self, keep: bool) {
+        self.inner.keep_texture(keep);
+    }
+
+    #[cfg(feature = "vram")]
+    fn kept_texture(&self) -> Option<*mut std::ffi::c_void> {
+        self.inner.kept_texture()
+    }
+
     fn last_frame_at(&self) -> Option<std::time::Instant> {
         self.inner.last_frame_at()
     }

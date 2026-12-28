@@ -350,7 +350,7 @@ fn ui_parent(
                 saved_output = String::default();
                 let buf = String::from_utf8_lossy(&buf[..n]).trim().to_string();
                 let last_line = buf.lines().last().unwrap_or(&buf).trim().to_string();
-                log::info!("read from child: {}", buf);
+                log::info!("read from child: {} bytes", buf.len());
 
                 if last_line.starts_with("sudo:") || last_line.starts_with("su:") {
                     if let Err(e) = tx_to_ui.send(Message::ErrorDialog(last_line)) {
@@ -418,7 +418,7 @@ fn ui_parent(
                 } else {
                     saved_output = buf.clone();
                     if !last_line.is_empty() && initial_password.is_some() {
-                        log::error!("received not empty line: {last_line}, clear initial password");
+                        log::error!("received not empty line, clear initial password");
                         initial_password = None;
                     }
                 }

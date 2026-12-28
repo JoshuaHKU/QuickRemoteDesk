@@ -122,7 +122,7 @@ fn attributes(h: &OwnedHandle) -> ResultType<u32> {
 /// SYSTEM or the built-in Administrators group.
 fn is_trusted_sid(sid: PSID) -> bool {
     // SAFETY: the callers pass a SID inside a security descriptor that is still allocated.
-    // SAFETY：调用方传入的 SID 位于尚未释放的安全描述符内。
+    // 调用方传入的 SID 位于尚未释放的安全描述符内。
     unsafe {
         IsWellKnownSid(sid, WinLocalSystemSid).as_bool()
             || IsWellKnownSid(sid, WinBuiltinAdministratorsSid).as_bool()

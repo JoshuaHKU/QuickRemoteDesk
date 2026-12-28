@@ -141,6 +141,12 @@ class LoginRequest {
   String? tfaCode;
   String? secret;
 
+  /// Doc 72 §6.4: this device's new key waits, and an account with two-step verification may release
+  /// it only after a sign-in with a code. Asks the server to ask for one.
+  ///
+  /// 设计 72 §6.4：本机的新密钥在等待放行，而开了两步验证的账号必须带动态码登录才能放行。请服务器索要动态码。
+  bool qrdCode;
+
   LoginRequest(
       {this.username,
       this.password,
@@ -150,7 +156,8 @@ class LoginRequest {
       this.type,
       this.verificationCode,
       this.tfaCode,
-      this.secret});
+      this.secret,
+      this.qrdCode = false});
 
   Map<String, dynamic> toJson() {
     final Map<String, dynamic> data = <String, dynamic>{};
@@ -165,6 +172,7 @@ class LoginRequest {
     }
     if (tfaCode != null) data['tfaCode'] = tfaCode;
     if (secret != null) data['secret'] = secret;
+    if (qrdCode) data['qrd_code'] = true;
 
     Map<String, dynamic> deviceInfo = {};
     try {

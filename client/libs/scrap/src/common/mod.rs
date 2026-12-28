@@ -43,6 +43,10 @@ cfg_if! {
 
 pub mod codec;
 pub mod frame_time;
+pub mod qrd_hwcodec_check;
+pub mod still;
+#[cfg(test)]
+mod still_page;
 pub mod convert;
 #[cfg(feature = "hwcodec")]
 pub mod hwcodec;
@@ -157,6 +161,51 @@ pub trait TraitCapturer {
     fn backend(&self) -> CaptureBackend {
         CaptureBackend::Unknown
     }
+
+    /// Capture at most this many frames a second from now on, without a restart (design 63, item
+    /// 1). False: it did not work now, try again later. Most backends have nothing to change; the
+    /// caller paces them.
+    fn set_max_fps(&mut self, _fps: u32) -> bool {
+        true
+    }
+
+    /// Whether the display went blank or was suspended since the last call. The caller must then
+    /// not send an earlier picture again.
+    fn take_blanked(&mut self) -> bool {
+        false
+    }
+
+    /// Keep a copy of the last texture from now on, for the extra pictures of a still screen (doc
+    /// 89d); one kept until now is thrown away. Without a copy, for want of memory or otherwise,
+    /// there are no extra pictures, and nothing else changes.
+    ///
+    /// 从现在起留一份最近的纹理，供画面静止后补编（文档 89d）；之前留的扔掉。显存不够等原因留不成时，只是
+    /// 不补，其余照常。
+    #[cfg(feature = "vram")]
+    fn keep_texture(&mut self, _keep: bool) {}
+
+    /// The copy, on the device of `device`; it does not change until the next `frame`.
+    ///
+    /// 留住的那一份，在 `device` 所指的设备上；下一次 `frame` 之前不会变。
+    #[cfg(feature = "vram")]
+    fn kept_texture(&self) -> Option<*mut c_void> {
+        None
+    }
+
+    /// Something may be wrong with this capture: the next one must not continue it.
+    fn discard(&mut self) {}
+
+    /// Set once the system ended the capture.
+    #[cfg(target_os = "macos")]
+    fn stop_reason(&self) -> Option<crate::sck::StopReason> {
+        None
+    }
+
+    /// Whether the display is asleep, when no picture can be expected.
+    #[cfg(target_os = "macos")]
+    fn asleep(&self) -> bool {
+        false
+    }
 }
 
 /// How the screen is captured, for the viewer's diagnostics.
@@ -191,6 +240,11 @@ impl Default for AdapterDevice {
 
 pub trait TraitPixelBuffer {
     fn data(&self) -> &[u8];
+
+    /// Whether there is no picture. macOS answers without copying the pixels.
+    fn is_empty(&self) -> bool {
+        self.data().is_empty()
+    }
 
     fn width(&self) -> usize;
 
@@ -256,7 +310,7 @@ fn nv12_layout_matches(pb: &PixelBuffer, yuvfmt: &EncodeYuvFormat) -> bool {
 impl Frame<'_> {
     pub fn valid<'a>(&'a self) -> bool {
         match self {
-            Frame::PixelBuffer(pixelbuffer) => !pixelbuffer.data().is_empty(),
+            Frame::PixelBuffer(pixelbuffer) => !pixelbuffer.is_empty(),
             Frame::Texture((texture, _)) => !texture.is_null(),
         }
     }

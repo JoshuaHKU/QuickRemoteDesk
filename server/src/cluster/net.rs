@@ -6,6 +6,7 @@ use super::store::{self, Change, Role};
 use super::{Refusal, Status};
 use crate::listener::PeerAddr;
 use crate::qrd::{self, QrdState};
+use crate::switches::RegProofMode;
 use async_trait::async_trait;
 use axum::{
     body::Bytes,
@@ -13,7 +14,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use hbb_common::{log, tokio};
+use hbb_common::{log, tokio, ResultType};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -198,6 +199,7 @@ pub async fn changes(
         &nboot,
         nseq,
         wait,
+        state.peer_map().proofs.mode(),
     )
     .await
     {
@@ -215,6 +217,7 @@ pub async fn answer_changes(
     nboot: &str,
     nseq: u64,
     wait: Duration,
+    mode: RegProofMode,
 ) -> hbb_common::ResultType<Value> {
     let log_id = store::log_id(db).await?;
     let start = Instant::now();
@@ -248,6 +251,9 @@ pub async fn answer_changes(
         "nboot": boot,
         "nseq": last_n,
         "nonces": keys.iter().map(|(k, s)| json!([k, s])).collect::<Vec<_>>(),
+        // Doc 72 §6.5: whether the two servers can switch, and still agree. Older ones ignore it.
+        "schema": crate::database::SCHEMA_VERSION,
+        "reg_proof": mode.as_str(),
     }))
 }
 
@@ -587,7 +593,13 @@ impl Puller {
             return Err("malformed log or nboot in the answer".into());
         }
         let peer_role = v["role"].as_str().unwrap_or("").to_owned();
-        super::with_status(|s| s.peer_role = Some(peer_role.clone()));
+        super::with_status(|s| {
+            s.peer_role = Some(peer_role.clone());
+            s.peer_schema = v["schema"].as_i64();
+            s.peer_reg_proof = v["reg_proof"]
+                .as_str()
+                .map(|m| m.chars().take(16).collect());
+        });
         if peer_role == me.letter() {
             return Err(format!(
                 "the peer has the same role ({}); exactly one server must set QRD_ROLE=backup",
@@ -653,6 +665,7 @@ impl Puller {
         let applied = store::apply(
             &self.state.db,
             me,
+            self.state.peer_map().proofs.mirror_guard(),
             changes,
             Some((
                 CURSOR_KEY.to_owned(),
@@ -695,6 +708,7 @@ impl Puller {
         .await?;
         let log = v["log"].as_str().unwrap_or("").to_owned();
         let seq = v["seq"].as_i64().ok_or("snapshot without seq")?;
+        let before = keys(&self.state.db).await.map_err(|e| e.to_string())?;
         let n = store::apply_snapshot(
             &self.state.db,
             v,
@@ -711,8 +725,22 @@ impl Puller {
         .map_err(|e| e.to_string())?;
         log::warn!("cluster: replaced the account data with the primary's snapshot ({n} rows, log {log} at {seq})");
         crate::relays::reload(&self.state.db).await;
+        crate::templimit::refresh(&self.state.db).await;
         qrd::refresh_device_users(&self.state.db).await;
         self.state.peer_map().reload_from_db(None).await;
+        // A key replaced by a release (doc 72 §6.4) may be learned this way too: the machine with
+        // the old one is not that device any more.
+        // 放行后的新密钥（设计 72 §6.4）也可能随快照而来：持有旧密钥的机器不再是那台设备。
+        match keys(&self.state.db).await {
+            Ok(now) => {
+                for (id, old) in &before {
+                    if now.get(id).is_some_and(|new| new != old) {
+                        self.state.peer_map().rekeyed(id).await;
+                    }
+                }
+            }
+            Err(e) => log::warn!("cluster: reading the devices' keys failed: {e}"),
+        }
         // Doc 49 R-1: the table was replaced; QRD_MAX_PEERS reads the count.
         if let Err(e) = self.state.peer_map().recount().await {
             log::warn!("cluster: counting device rows failed: {e}");
@@ -722,6 +750,15 @@ impl Puller {
     }
 }
 
+/// The key of every device.
+async fn keys(db: &crate::database::Database) -> ResultType<HashMap<String, Vec<u8>>> {
+    use std::ops::DerefMut;
+    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as("select id, pk from peer")
+        .fetch_all(db.conn().await?.deref_mut())
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Reloads what depends on applied rows and raises conflict alarms.
 async fn after_apply(state: &QrdState, a: &store::Applied) {
     if a.tables
@@ -729,6 +766,9 @@ async fn after_apply(state: &QrdState, a: &store::Applied) {
         .any(|t| t == "qrd_relay" || t == "qrd_idsrv")
     {
         crate::relays::reload(&state.db).await;
+    }
+    if a.tables.iter().any(|t| t == "qrd_temp_limit") {
+        crate::templimit::refresh(&state.db).await;
     }
     if a.tables.iter().any(|t| t == "peer" || t == "user") {
         // Device -> account map (blacklist, same-account checks).
@@ -744,6 +784,39 @@ async fn after_apply(state: &QrdState, a: &store::Applied) {
     if !a.peers.is_empty() {
         // Doc 29 cluster audit F14: the rendezvous cache follows the rows.
         state.peer_map().reload_from_db(Some(&a.peers)).await;
+    }
+    for id in &a.released {
+        // The machine with the old key is not that device any more.
+        state.peer_map().rekeyed(id).await;
+    }
+    for store::Refused { id, pk } in &a.refused {
+        // The device changed its key here a moment ago and the backup has not heard of it yet.
+        // 设备刚在这里换过密钥，备用服务器还没收到而已。
+        if state.peer_map().proofs.rekey.is_before(id, pk) {
+            log::info!("cluster: the backup still had the previous key of device {id}");
+            continue;
+        }
+        log::warn!(
+            "cluster: the backup changed the key of device {id} or deleted it; kept, and sent back"
+        );
+        // The backup sends it again with every change of the row there: at most one an hour.
+        // 那边的记录每变一次就会再发一次：每台设备每小时至多告警一次。
+        if !state
+            .peer_map()
+            .proofs
+            .rekey
+            .alarm_due(&format!("backup|{id}"))
+        {
+            continue;
+        }
+        qrd::record_server_alarm(
+            state,
+            qrd::ALARM_BACKUP_KEY,
+            json!({"id": id}),
+            format!("【QRDesk】{}：{id}", qrd::alarm_name(qrd::ALARM_BACKUP_KEY)),
+            format!("cluster|key|{id}"),
+        )
+        .await;
     }
     for id in &a.conflicts {
         super::with_status(|s| s.conflicts += 1);
@@ -930,6 +1003,12 @@ pub fn spawn(state: QrdState, rendezvous_port: i32, tls_cert: &str) {
                 }
                 Ok(_) => {}
                 Err(e) => log::warn!("cluster: purge failed: {e}"),
+            }
+            // `set_origin` does this too. Here for a start where that failed or, the
+            // configuration being broken, was left out.
+            // `set_origin` 里也做；这里补上它失败、或因配置有误而没有执行的情况。
+            if let Err(e) = crate::totp::fill_marks(&db).await {
+                log::error!("two-step verification: accounts not marked: {e}");
             }
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }

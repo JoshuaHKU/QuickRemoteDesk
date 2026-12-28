@@ -101,6 +101,9 @@ class DesktopTabController {
   Function(String)? onSelected;
   Future<void> Function()? onCloseWindow;
 
+  /// Asked before the user closes the tab of a key; null: nothing to ask.
+  Future<bool>? Function(String key)? qrdMayClose;
+
   DesktopTabController(
       {required this.tabType, this.onRemoved, this.onSelected});
 
@@ -202,12 +205,17 @@ class DesktopTabController {
     if (!isDesktop) return;
     assert(onRemoved != null);
     if (key == null) {
-      if (state.value.selected < state.value.tabs.length) {
-        remove(state.value.selected);
-      }
+      if (state.value.selected >= state.value.tabs.length) return;
+      key = state.value.tabs[state.value.selected].key;
+    }
+    removeKey() => remove(state.value.tabs.indexWhere((tab) => tab.key == key));
+    final asked = qrdMayClose?.call(key);
+    if (asked == null) {
+      removeKey();
     } else {
-      final index = state.value.tabs.indexWhere((tab) => tab.key == key);
-      remove(index);
+      asked.then((may) {
+        if (may) removeKey();
+      });
     }
   }
 

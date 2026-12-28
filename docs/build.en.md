@@ -107,8 +107,9 @@ With neither set, you get a generic client that does not check for updates and t
 
 ```bash
 cd client
-(cd libs/hbb_common && cargo test --lib sealed)
+(cd libs/hbb_common && cargo test --lib -- sealed qrd_ key_bound_tests bytes_codec fs::)
 (cd libs/enigo && cargo test --lib qrd_)
+(cd libs/scrap && cargo test --lib qrd_)
 cargo test --lib --features flutter -- qrd_ vdisplay video_qos http_client common::tests fork_translation_tests clipboard_forward
 (cd flutter && flutter test)
 (cd ../server && cargo test)
@@ -120,3 +121,21 @@ Some of the Rust tests read and write local configuration; when running them on 
 
 - The version number is in `client/flutter/pubspec.yaml` (`1.0.0+<build>`); the build number must strictly increase with every release; the version in `Cargo.toml` must match the main version.
 - Before signing, confirm the artifact is the one you just built: on macOS check `CFBundleVersion` in `Info.plist`, on Windows check the file version of `QRDesk.exe`, on Linux check `dpkg-deb -f <package> Version`.
+
+## 3. The browser page
+
+`web/` holds the page that controls a device from a browser: the protocol, the encryption and the key tables are Rust compiled to WebAssembly, with plain JavaScript around them. The generated files are committed in `server/src/web/page/` and compiled into the server, so **building only the server or the client does not need this step**.
+
+Generate them again only after changing something under `web/` or `client/libs/hbb_common/protos/message.proto`, and commit both sides together; the server does not compile when the files and their manifest disagree.
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+cd web
+./build.sh            # generate and replace server/src/web/page/
+./build.sh --quick    # only check that the files come from the current sources
+./test.sh             # tests; needs Node.js
+./test.sh --browser   # also test the page in Chrome; needs ffmpeg and openssl too
+```
+
+More in [web/README.md](../web/README.md).

@@ -12,9 +12,6 @@ use crate::{
     ui_interface::{self, *},
 };
 use flutter_rust_bridge::{StreamSink, SyncReturn};
-#[cfg(feature = "plugin_framework")]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-use hbb_common::allow_err;
 use hbb_common::{
     config::{self, LocalConfig, PeerConfig, PeerInfoSerde},
     fs, lazy_static, log,
@@ -147,6 +144,7 @@ pub fn session_add_sync(
     password: String,
     is_shared_password: bool,
     conn_token: Option<String>,
+    qrd_drop: bool,
 ) -> SyncReturn<String> {
     let add_res = session_add(
         &session_id,
@@ -161,6 +159,7 @@ pub fn session_add_sync(
         password,
         is_shared_password,
         conn_token,
+        qrd_drop,
     );
     // We can't put the remove call together with `std::env::var("IS_TERMINAL_ADMIN")`.
     // Because there are some `bail!` in `session_add()`, we must make sure `IS_TERMINAL_ADMIN` is removed at last.
@@ -192,12 +191,22 @@ pub fn session_start_with_displays(
     session_start_(&session_id, &id, events2ui)?;
 
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.capture_displays(displays.clone(), vec![], vec![]);
-        for display in displays {
-            session.refresh_video(display as _);
+        // Doc 70 §5: `Added`, as the other windows may not know their displays yet.
+        let added = displays.iter().map(|d| *d as usize).collect();
+        let needed = sessions::qrd_update_capture(&session, crate::qrd_pause::Why::Added(added));
+        for display in displays.iter().filter(|d| needed.contains(d)) {
+            session.refresh_video(*display);
         }
     }
     Ok(())
+}
+
+/// Doc 70 §5: whether anybody can see this session window. When in doubt say `true`.
+///
+/// Not asynchronous: a worker pool could take two calls in the other order.
+pub fn session_set_visible(session_id: SessionID, visible: bool) -> SyncReturn<()> {
+    sessions::qrd_set_visible(&session_id, visible);
+    SyncReturn(())
 }
 
 pub fn session_get_remember(session_id: SessionID) -> Option<bool> {
@@ -300,6 +309,9 @@ pub fn session_is_multi_ui_session(session_id: SessionID) -> SyncReturn<bool> {
 
 pub fn session_record_screen(session_id: SessionID, start: bool) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        if start {
+            sessions::qrd_wake_picture(&session);
+        }
         session.record_screen(start);
     }
 }
@@ -711,7 +723,15 @@ pub fn session_get_peer_option(session_id: SessionID, name: String) -> String {
 
 pub fn session_input_os_password(session_id: SessionID, value: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.input_os_password(value, true);
+        session.qrd_input_os_password(value, crate::client::QrdOsPasswordBy::Click);
+    }
+}
+
+/// The user has agreed to type the saved OS password although the host is not known to be locked.
+pub fn session_qrd_os_password_anyway(session_id: SessionID) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        let value = session.get_option("os-password".to_owned());
+        session.qrd_input_os_password(value, crate::client::QrdOsPasswordBy::Confirmed);
     }
 }
 
@@ -795,6 +815,7 @@ pub fn session_remove_all_empty_dirs(
 
 pub fn session_cancel_job(session_id: SessionID, act_id: i32) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.lc.write().unwrap().qrd_note_cancelled(act_id);
         session.cancel_job(act_id);
     }
 }
@@ -1152,7 +1173,7 @@ pub fn main_get_lan_peers() -> String {
 pub fn main_get_connect_status() -> String {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        serde_json::to_string(&get_connect_status()).unwrap_or("".to_string())
+        crate::qrd_ipc_wait::with_why(get_connect_status())
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -2668,21 +2689,13 @@ pub fn send_url_scheme(_url: String) {
     std::thread::spawn(move || crate::handle_url_scheme(_url));
 }
 
+// The upstream plugin framework is gone (doc 74 A7). These names stay for the generated bridge;
+// they do what they did in every build of ours, where the framework was never compiled in.
+// 上游的插件框架已删（文档 74 A7）。这些函数名留给生成的桥接代码用，行为与以前没有编入该框架时相同。
 #[inline]
-pub fn plugin_event(_id: String, _peer: String, _event: Vec<u8>) {
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        allow_err!(crate::plugin::handle_ui_event(&_id, &_peer, &_event));
-    }
-}
+pub fn plugin_event(_id: String, _peer: String, _event: Vec<u8>) {}
 
-pub fn plugin_register_event_stream(_id: String, _event2ui: StreamSink<EventToUI>) {
-    #[cfg(feature = "plugin_framework")]
-    {
-        crate::plugin::native_handlers::session::session_register_event_stream(_id, _event2ui);
-    }
-}
+pub fn plugin_register_event_stream(_id: String, _event2ui: StreamSink<EventToUI>) {}
 
 #[inline]
 pub fn plugin_get_session_option(
@@ -2690,157 +2703,41 @@ pub fn plugin_get_session_option(
     _peer: String,
     _key: String,
 ) -> SyncReturn<Option<String>> {
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        SyncReturn(crate::plugin::PeerConfig::get(&_id, &_peer, &_key))
-    }
-    #[cfg(any(
-        not(feature = "plugin_framework"),
-        target_os = "android",
-        target_os = "ios"
-    ))]
-    {
-        SyncReturn(None)
-    }
+    SyncReturn(None)
 }
 
 #[inline]
-pub fn plugin_set_session_option(_id: String, _peer: String, _key: String, _value: String) {
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        let _res = crate::plugin::PeerConfig::set(&_id, &_peer, &_key, &_value);
-    }
-}
+pub fn plugin_set_session_option(_id: String, _peer: String, _key: String, _value: String) {}
 
 #[inline]
 pub fn plugin_get_shared_option(_id: String, _key: String) -> SyncReturn<Option<String>> {
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        SyncReturn(crate::plugin::ipc::get_config(&_id, &_key).unwrap_or(None))
-    }
-    #[cfg(any(
-        not(feature = "plugin_framework"),
-        target_os = "android",
-        target_os = "ios"
-    ))]
-    {
-        SyncReturn(None)
-    }
+    SyncReturn(None)
 }
 
 #[inline]
-pub fn plugin_set_shared_option(_id: String, _key: String, _value: String) {
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        allow_err!(crate::plugin::ipc::set_config(&_id, &_key, _value));
-    }
-}
+pub fn plugin_set_shared_option(_id: String, _key: String, _value: String) {}
 
 #[inline]
-pub fn plugin_reload(_id: String) {
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        allow_err!(crate::plugin::ipc::reload_plugin(&_id,));
-        allow_err!(crate::plugin::reload_plugin(&_id));
-    }
-}
+pub fn plugin_reload(_id: String) {}
 
 #[inline]
 pub fn plugin_enable(_id: String, _v: bool) -> SyncReturn<()> {
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        allow_err!(crate::plugin::ipc::set_manager_plugin_config(
-            &_id,
-            "enabled",
-            _v.to_string()
-        ));
-        if _v {
-            allow_err!(crate::plugin::load_plugin(&_id));
-        } else {
-            crate::plugin::unload_plugin(&_id);
-        }
-    }
     SyncReturn(())
 }
 
 pub fn plugin_is_enabled(_id: String) -> SyncReturn<bool> {
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        SyncReturn(
-            match crate::plugin::ipc::get_manager_plugin_config(&_id, "enabled") {
-                Ok(Some(enabled)) => bool::from_str(&enabled).unwrap_or(false),
-                _ => false,
-            },
-        )
-    }
-    #[cfg(any(
-        not(feature = "plugin_framework"),
-        target_os = "android",
-        target_os = "ios"
-    ))]
-    {
-        SyncReturn(false)
-    }
+    SyncReturn(false)
 }
 
 pub fn plugin_feature_is_enabled() -> SyncReturn<bool> {
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        #[cfg(debug_assertions)]
-        let enabled = true;
-        #[cfg(not(debug_assertions))]
-        let enabled = is_installed();
-        SyncReturn(enabled)
-    }
-    #[cfg(any(
-        not(feature = "plugin_framework"),
-        target_os = "android",
-        target_os = "ios"
-    ))]
-    {
-        SyncReturn(false)
-    }
+    SyncReturn(false)
 }
 
-pub fn plugin_sync_ui(_sync_to: String) {
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        if plugin_feature_is_enabled().0 {
-            crate::plugin::sync_ui(_sync_to);
-        }
-    }
-}
+pub fn plugin_sync_ui(_sync_to: String) {}
 
-pub fn plugin_list_reload() {
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        crate::plugin::load_plugin_list();
-    }
-}
+pub fn plugin_list_reload() {}
 
-pub fn plugin_install(_id: String, _b: bool) {
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        if _b {
-            if let Err(e) = crate::plugin::install_plugin(&_id) {
-                log::error!("Failed to install plugin '{}': {}", _id, e);
-            }
-        } else {
-            crate::plugin::uninstall_plugin(&_id, true);
-        }
-    }
-}
+pub fn plugin_install(_id: String, _b: bool) {}
 
 pub fn is_support_multi_ui_session(version: String) -> SyncReturn<bool> {
     SyncReturn(crate::common::is_support_multi_ui_session(&version))
@@ -2939,9 +2836,9 @@ pub fn session_request_new_display_init_msgs(session_id: SessionID, display: usi
 pub fn main_audio_support_loopback() -> SyncReturn<bool> {
     #[cfg(target_os = "windows")]
     let is_surpport = true;
-    #[cfg(feature = "screencapturekit")]
-    let is_surpport = crate::audio_service::is_screen_capture_kit_available();
-    #[cfg(not(any(target_os = "windows", feature = "screencapturekit")))]
+    #[cfg(target_os = "macos")]
+    let is_surpport = scrap::sck::audio::SystemAudio::supported();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let is_surpport = false;
     SyncReturn(is_surpport)
 }
@@ -2949,8 +2846,15 @@ pub fn main_audio_support_loopback() -> SyncReturn<bool> {
 pub fn main_get_printer_names() -> SyncReturn<String> {
     #[cfg(target_os = "windows")]
     return SyncReturn(
-        serde_json::to_string(&crate::platform::windows::get_printer_names().unwrap_or_default())
+        // On the thread that draws the window: a print service that hangs must not stop it.
+        serde_json::to_string(
+            &crate::platform::windows::qrd_spooler::printer_names(
+                crate::qrd_update_job::ASK_LIMIT_UI,
+            )
+            .and_then(|r| r.ok())
             .unwrap_or_default(),
+        )
+        .unwrap_or_default(),
     );
     #[cfg(not(target_os = "windows"))]
     return SyncReturn("".to_owned());
@@ -2961,6 +2865,44 @@ pub fn main_get_common(key: String) -> String {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if let Some(id) = key.strip_prefix("qrd-fv-state:") {
         return crate::qrd_fv_unlock::state(id);
+    }
+    // Doc 72 §7: the restarts and shutdowns under way, and the switch of this computer.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if key == "qrd-power-states" {
+        return crate::qrd_power::controller::states();
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(to) = key.strip_prefix("qrd-power-switch") {
+        return crate::qrd_power::switch::from_the_page(to);
+    }
+    // Doc 72 §4: the diagnostic package.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(answer) = crate::qrd_diag_pack::gui_command(&key) {
+        return answer;
+    }
+    // Doc 70 §4: whether "stay awake when nobody is connected" is in effect.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if key == "qrd-stay-awake-state" {
+        return crate::qrd_stay_awake::ask();
+    }
+    // Doc 72 §1: the ID server waits for its administrator to allow this device's new key.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if key == "qrd-key-pending" {
+        let state = crate::ipc::get_config("qrd-key-pending");
+        return state.ok().flatten().unwrap_or_default();
+    }
+    // QRD (doc 85 A9): on Android the host runs in this process, so ask it directly.
+    // QRD（文档 85 A9）：安卓的被控端就在本进程里，直接问。
+    #[cfg(target_os = "android")]
+    if key == "qrd-key-pending" {
+        return crate::qrd_reg_client::pending_state();
+    }
+    // Doc 72 §6.4: the signed-in account releases that key; "ok" or a code.
+    #[cfg(not(target_os = "ios"))]
+    if key == "qrd-key-release" {
+        return std::thread::spawn(crate::hbbs_http::qrd_api::gui_rekey)
+            .join()
+            .unwrap_or_default();
     }
     // QRDesk: macOS virtual displays, owned by the --server process.
     // "vdisplay-status" -> status JSON; "vdisplay-cmd:<json>" -> "OK:..."/"ERR:...".
@@ -2992,6 +2934,11 @@ pub fn main_get_common(key: String) -> String {
     if key == "qrd-cm-split" {
         let split = crate::qrd_cm_split::is_window();
         return if split { "Y" } else { "" }.to_owned();
+    }
+    // Doc 72 §7.5: the countdown before a restart or shutdown, "" when there is none.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if key == "qrd-power-notice" {
+        return crate::qrd_cm_split::start_power().unwrap_or_else(crate::qrd_power::notice::json);
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if key == "qrd-cm-start" {
@@ -3027,11 +2974,21 @@ pub fn main_get_common(key: String) -> String {
     if key == "is-printer-installed" {
         #[cfg(target_os = "windows")]
         {
-            return match remote_printer::is_rd_printer_installed(&get_app_name()) {
-                Ok(r) => r.to_string(),
-                Err(e) => e.to_string(),
-            };
+            return crate::platform::windows::qrd_spooler::is_installed(
+                crate::qrd_update_job::ASK_LIMIT_UI,
+            )
+            .to_string();
         }
+        #[cfg(not(target_os = "windows"))]
+        return false.to_string();
+    } else if key == "is-printer-driver-bundled" {
+        // Doc 74 A2: without the driver in the package there is nothing to install.
+        #[cfg(target_os = "windows")]
+        return std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(remote_printer::is_driver_bundled))
+            .unwrap_or(false)
+            .to_string();
         #[cfg(not(target_os = "windows"))]
         return false.to_string();
     } else if key == "is-support-printer-driver" {
@@ -3067,7 +3024,11 @@ pub fn main_get_common(key: String) -> String {
                 .join()
                 .unwrap_or_default();
         }
-        #[cfg(any(target_os = "ios", target_os = "android"))]
+        // Doc 87: the host runs in this process on Android; ask it directly.
+        // 文档 87：安卓的被控端就在本进程里，直接问它。
+        #[cfg(target_os = "android")]
+        return crate::qrd_update::ipc_command(cmd);
+        #[cfg(target_os = "ios")]
         {
             let _ = cmd;
             return r#"{"enabled":false}"#.to_owned();
@@ -3258,6 +3219,13 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
 }
 
 pub fn main_set_common(_key: String, _value: String) {
+    // QRD (doc 85 A9): Android's host is in this process: "new-id" or "wait" goes straight to it.
+    // QRD（文档 85 A9）：安卓的被控端就在本进程里，“改用新编号 / 继续等待”直接交给它。
+    #[cfg(target_os = "android")]
+    if _key == "qrd-key-pending" {
+        crate::qrd_reg_client::pending_choice(&_value);
+        return;
+    }
     // Doc 54: probe a device that is offline ("qrd-fv-probe", id); unlock it
     // ("qrd-fv-unlock", {"id","user","password"}: the password is wiped after
     // use); forget the UI state ("qrd-fv-clear", id).
@@ -3265,6 +3233,29 @@ pub fn main_set_common(_key: String, _value: String) {
     {
         if _key == "qrd-fv-probe" {
             crate::qrd_fv_unlock::start_probe(&_value);
+            return;
+        }
+        // Doc 72 §7: {"id","cmd", and for an order "force","user","password"}, wiped after use.
+        if _key == "qrd-power" {
+            crate::qrd_power::controller::command(&zeroize::Zeroizing::new(_value));
+            return;
+        }
+        if _key == "qrd-power-tell" {
+            crate::qrd_power::notice::tell(_value);
+            return;
+        }
+        // Doc 72 §1: "new-id" or "wait".
+        if _key == "qrd-key-pending" {
+            if let Err(e) = crate::ipc::set_config("qrd-key-pending", _value) {
+                log::warn!("the choice about the new key was not passed on: {e}");
+            }
+            return;
+        }
+        // Doc 71 §6.6: the folder for files from browsers, from the settings page.
+        if _key == "qrd-web-folder" {
+            crate::qrd_web_files::open_folder(
+                hbb_common::message_proto::qrd_web_folder::Which::RECEIVED,
+            );
             return;
         }
         if _key == "qrd-fv-clear" {
@@ -3319,6 +3310,14 @@ pub fn main_set_common(_key: String, _value: String) {
         }
         return;
     }
+    // Doc 72 §7.5: "Cancel" in the countdown before a restart or shutdown.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if _key == "qrd-power-stop" {
+        if !crate::qrd_cm_split::forward(crate::qrd_cm_split::Cmd::PowerStop) {
+            crate::qrd_power::notice::stop();
+        }
+        return;
+    }
     // Doc 38 V2, A.4: the connection window has nothing left to show.
     #[cfg(target_os = "linux")]
     if _key == "qrd-quit-cm" {
@@ -3328,7 +3327,7 @@ pub fn main_set_common(_key: String, _value: String) {
     #[cfg(target_os = "windows")]
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
         std::thread::spawn(move || {
-            let (success, msg) = match remote_printer::install_update_printer(&get_app_name()) {
+            let (success, msg) = match crate::platform::windows::qrd_spooler::set_up(true) {
                 Ok(_) => (true, "".to_owned()),
                 Err(e) => {
                     let err = e.to_string();
@@ -3459,6 +3458,28 @@ pub fn session_set_common(session_id: SessionID, key: String, value: String) {
             s.continue_insecure_connection(value == "Y");
             return;
         }
+        // Doc 72 §2.
+        if key == "qrd-identity-answer" {
+            s.qrd_answer_identity(crate::client::qrd_identity::Answer::parse(&value));
+            return;
+        }
+        // Doc 75b §4.4: the toolbar's "view only", for this session.
+        if key == "qrd-view-only-once" {
+            s.qrd_set_view_only_once(value == "Y");
+            try_sync_peer_option(&s, &session_id, "view-only", None);
+            #[cfg(not(target_os = "ios"))]
+            crate::flutter::update_text_clipboard_required();
+            #[cfg(feature = "unix-file-copy-paste")]
+            crate::flutter::update_file_clipboard_required();
+            return;
+        }
+        // Doc 75b §4.4: ends the session in every window that shows it.
+        if key == "qrd-disconnect-lock" {
+            if s.qrd_disconnect_and_lock() {
+                s.push_event::<&str>("qrd-closed-by-user", &[], &[]);
+            }
+            return;
+        }
         // Doc 58: the host's connection window.
         if key == "qrd-show-cm" {
             s.qrd_show_cm();
@@ -3506,6 +3527,26 @@ pub fn session_get_common(session_id: SessionID, key: String, param: String) -> 
                 }
                 _ => "".to_owned(),
             }
+        } else if key == "qrd-conn-state" {
+            s.qrd_conn_state().to_owned()
+        } else if key == "qrd-start-watching" {
+            // Doc 75b §4.4: set, not get, so that it is done before the session starts.
+            s.lc.write().unwrap().qrd_start_watching();
+            "".to_owned()
+        } else if key == "qrd-lock-refusal" {
+            s.qrd_lock_refusal().to_owned()
+        } else if key == "qrd-conn-request" {
+            // "Connect" on a tab whose session is over; the reconnect follows.
+            // Never log `param`: it can hold a password.
+            match serde_json::from_str(&param) {
+                Ok(req) => s.lc.write().unwrap().qrd_apply_request(req),
+                Err(_) => log::error!("unreadable connect request"),
+            }
+            // As in `session_add_sync`: the flag counts for one request only.
+            if s.is_terminal() {
+                std::env::remove_var("IS_TERMINAL_ADMIN");
+            }
+            "".to_owned()
         } else if key == "qrd-diag" {
             // Doc 38 A: asked once a second while the diagnostics panel is open.
             let (diag, decode_us) = {
@@ -3608,6 +3649,36 @@ pub mod server_side {
         if closed > 0 {
             log::info!("closed {} outgoing session(s)", closed);
         }
+    }
+
+    /// Screen sharing was stopped from the system, or the system withdrew it: end every incoming
+    /// session, as the desktop's "stop sharing" does (doc 86 M1). Returns how many there were.
+    /// 从系统界面停止了共享，或系统收回了录屏授权：像桌面的“停止共享”一样断开所有连入的会话
+    /// （文档 86 M1）。返回断开的数量。
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_onScreenSharingRevoked(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jni::sys::jint {
+        let n = crate::server::qrd_close_stopped_locally();
+        log::info!("screen sharing withdrawn: ended {n} session(s)");
+        n as _
+    }
+
+    /// PackageInstaller's answer for an update (doc 87). 安装器对更新的答复（文档 87）。
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_onUpdateInstallResult(
+        mut env: JNIEnv,
+        _class: JClass,
+        session: jni::sys::jint,
+        status: jni::sys::jint,
+        message: JString,
+    ) -> jni::sys::jboolean {
+        let message: String = env
+            .get_string(&message)
+            .map(|s| s.into())
+            .unwrap_or_default();
+        crate::qrd_update::android::result(session, status, message) as _
     }
 
     #[no_mangle]

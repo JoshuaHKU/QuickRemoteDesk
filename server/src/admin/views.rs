@@ -231,7 +231,7 @@ pub(super) struct DeviceData {
     pub weak: Vec<Group>,
 }
 
-fn parse_ts(s: &str) -> i64 {
+pub(super) fn parse_ts(s: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(s)
         .map(|t| t.timestamp())
         .or_else(|_| {
@@ -484,6 +484,8 @@ pub(super) async fn device_data(st: &AdminState) -> Result<DeviceData, Response>
             "api_host": s["api_host"],
             "api_at": s["api_at"],
             "created": created,
+            "proven_at": st.qrd.pm.proofs.proven_at(&p.id, &p.pk)
+                .and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|t| iso(t.naive_utc())),
             "uuid_hint": if p.uuid.is_empty() { String::new() } else { crate::peer::uuid_hint(&p.uuid) },
             "conn_30d": conn,
             "daily": daily_v,
@@ -563,6 +565,10 @@ pub(super) async fn devices(
             }
         }
         let flag = get("flag");
+        // Not one of the row's flags: it would mark every device until all are upgraded.
+        if flag == "unproven" {
+            return r["proven_at"].is_null();
+        }
         if !flag.is_empty()
             && !r["flags"]
                 .as_array()
@@ -685,6 +691,19 @@ pub(super) async fn devices(
     accounts.dedup();
     let dup_groups = d.strong.iter().filter(|g| g.members.len() > 1).count()
         + d.weak.iter().filter(|g| g.members.len() > 1).count();
+    // Registration proof (doc 72 §1): when the second number has come up to the first, no
+    // device in use is without it. Per record, as each has a key of its own.
+    // 登记证明（设计 72 §1）：“已证明”追上“30 天内在线”时，在用的设备就都有证明了。按记录计，因为
+    // 每条记录各有密钥。
+    let since = chrono::Utc::now().timestamp() - 30 * 86_400;
+    let recent: Vec<&Value> = d
+        .rows
+        .iter()
+        .filter(|r| b(r, "online") || ts(r) >= since)
+        .collect();
+    let mut proof = st.qrd.pm.proofs.counts();
+    proof["recent"] = json!(recent.len());
+    proof["proven"] = json!(recent.iter().filter(|r| !r["proven_at"].is_null()).count());
     let online = d
         .strong
         .iter()
@@ -699,6 +718,7 @@ pub(super) async fn devices(
         "per_page": per_page,
         "counts": {"machines": d.strong.len(), "records": d.rows.len(), "online": online, "duplicates": dup_groups},
         "facets": {"platforms": platforms, "accounts": accounts},
+        "proof": proof,
     }))
     .into_response()
 }
@@ -759,7 +779,7 @@ pub(super) async fn device_detail(
         .db
         .with_conn(|mut c| async move {
             let marks = vec!["?"; ids2.len()].join(",");
-            let cols = "id, device_id, conn_id, session_id, action, peer_id, peer_name, ip, conn_type, primary_auth, same_account, created_at";
+            let cols = "id, device_id, conn_id, session_id, action, peer_id, peer_name, ip, conn_type, primary_auth, same_account, source, created_at";
             let sql_in = format!(
                 "select {cols} from audit_conn where device_id in ({marks}) order by id desc limit 200"
             );
@@ -837,6 +857,9 @@ pub(super) async fn device_detail(
     }
     dev["conn_30d"] = json!(daily.iter().sum::<i64>());
     dev["daily"] = json!(daily);
+    dev["started"] = json!(crate::uptime::started(&id)
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|t| iso(t.naive_utc())));
     let raw = st.qrd.db.get_peer(&id).await.ok().flatten();
     if let Some(p) = raw {
         let info: Value = serde_json::from_str(&p.info).unwrap_or(json!({}));
@@ -1005,15 +1028,14 @@ pub(super) async fn alarms(
         })
         .collect();
     let (cols, table) = qrd::record_query("alarm");
-    // 2002 (console sign-in) and 2004 (console action) only when asked for
-    // by type: they belong to the sessions and operation-log pages.
+    // Records (sign-ins, console actions) only when asked for by type: they
+    // belong to the sessions and operation-log pages.
     let mut sql = if typ.is_some() {
         format!("select {cols} from {table} where id < ?")
     } else {
         format!(
-            "select {cols} from {table} where id < ? and typ not in ({}, {})",
-            qrd::ALARM_ADMIN_LOGIN_OK,
-            qrd::ALARM_ADMIN_ACTION
+            "select {cols} from {table} where id < ? and typ not in ({})",
+            qrd::RECORD_ONLY_SQL
         )
     };
     match state.as_str() {
@@ -1052,9 +1074,8 @@ pub(super) async fn alarms(
                 .collect();
             let types: Vec<Value> = sqlx::query(&format!(
                 "select typ, count(*) from audit_alarm where handled_at is null
-                 and typ not in ({}, {}) group by typ order by 2 desc",
-                qrd::ALARM_ADMIN_LOGIN_OK,
-                qrd::ALARM_ADMIN_ACTION
+                 and typ not in ({}) group by typ order by 2 desc",
+                qrd::RECORD_ONLY_SQL
             ))
             .fetch_all(c.deref_mut())
             .await?
@@ -1127,6 +1148,25 @@ pub(super) async fn user_detail(
             })
         })
         .collect();
+    let now = qrd::now_secs();
+    let mut totp = match crate::totp::cards(db, Some(&u.guid), now).await {
+        Ok(c) => super::totp::view(
+            &st,
+            &u.guid,
+            &c.get(&u.guid).cloned().unwrap_or_default(),
+            now,
+        ),
+        Err(e) => return db_error(&e),
+    };
+    totp["strict"] = match crate::totp::is_strict(db, &u.guid, now).await {
+        Ok(s) => json!(s),
+        Err(_) => json!(true),
+    };
+    let my_totp = match crate::totp::status(db, &me.guid).await {
+        Ok(t) => t,
+        Err(e) => return db_error(&e),
+    };
+    totp["ask_code"] = json!(my_totp.on);
     let cfg = qrd::load_notify(db, &u.guid).await;
     let channels: Vec<Value> = cfg["channels"]
         .as_array()
@@ -1141,11 +1181,13 @@ pub(super) async fn user_detail(
         "is_admin": u.is_admin,
         "enabled": u.status == 1,
         "is_me": me.guid == u.guid,
+        "totp": totp,
         "devices": devices,
         "logins": logins,
         "channels": channels,
         "notify": {
-            "on_alarm": cfg["on_alarm"], "on_conn": cfg["on_conn"], "on_file": cfg["on_file"],
+            "on_alarm": qrd::notify_on(&cfg, "on_alarm"), "on_auth": qrd::notify_on(&cfg, "on_auth"),
+            "on_close": qrd::notify_on(&cfg, "on_close"), "on_file": qrd::notify_on(&cfg, "on_file"),
         },
     }))
     .into_response()
@@ -1264,9 +1306,8 @@ pub(super) async fn badges(
         .db
         .with_conn(|mut c| async move {
             let alarms: i64 = sqlx::query(&format!(
-                "select count(*) from audit_alarm where handled_at is null and typ not in ({}, {})",
-                qrd::ALARM_ADMIN_LOGIN_OK,
-                qrd::ALARM_ADMIN_ACTION
+                "select count(*) from audit_alarm where handled_at is null and typ not in ({})",
+                qrd::RECORD_ONLY_SQL
             ))
             .fetch_one(c.deref_mut())
             .await?
@@ -1322,9 +1363,8 @@ pub(super) async fn todo(st: &AdminState, certs: &[Value]) -> Vec<Value> {
         .with_conn(|mut c| async move {
             let open: Vec<(i64, i64)> = sqlx::query(&format!(
                 "select typ, count(*) from audit_alarm where handled_at is null
-                 and typ not in ({}, {}) group by typ order by 2 desc",
-                qrd::ALARM_ADMIN_LOGIN_OK,
-                qrd::ALARM_ADMIN_ACTION
+                 and typ not in ({}) group by typ order by 2 desc",
+                qrd::RECORD_ONLY_SQL
             ))
             .fetch_all(c.deref_mut())
             .await?
@@ -1386,7 +1426,7 @@ pub(super) async fn todo(st: &AdminState, certs: &[Value]) -> Vec<Value> {
     }
     if let Some((_, at, _)) = latest_backup(&backup_dir()) {
         let age = at.elapsed().map(|d| d.as_secs()).unwrap_or(0);
-        if age > 2 * 86400 {
+        if backup_too_old(age) {
             out.push(json!({"level": "yellow", "kind": "backup_old", "days": age / 86400, "link": "/admin/backup"}));
         }
     }
@@ -1486,7 +1526,13 @@ pub(super) async fn overview_extra(st: &AdminState) -> Value {
         }
         Err(_) => vec![],
     };
-    json!({"todo": todo, "trend7": trend, "frequent": frequent, "certs": certs})
+    // Doc 66 §3: null with the statistics off and none kept.
+    let paths = crate::pathstat::summary(&st.qrd.db).await;
+    let paths = paths.unwrap_or_else(|e| {
+        log::warn!("admin console: path statistics: {e}");
+        None
+    });
+    json!({"todo": todo, "trend7": trend, "frequent": frequent, "certs": certs, "paths": paths})
 }
 
 #[cfg(test)]

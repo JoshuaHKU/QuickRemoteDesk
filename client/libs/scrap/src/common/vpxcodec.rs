@@ -9,6 +9,7 @@ use hbb_common::message_proto::{Chroma, EncodedVideoFrame, EncodedVideoFrames, V
 use hbb_common::ResultType;
 
 use crate::codec::{base_bitrate, codec_thread_num, EncoderApi};
+use crate::still::{self, StillCost};
 use crate::{EncodeInput, EncodeYuvFormat, GoogleImage, Pixfmt, STRIDE_ALIGN};
 
 use super::vpx::{vp8e_enc_control_id::*, vpx_codec_err_t::*, *};
@@ -39,6 +40,7 @@ pub struct VpxEncoder {
     id: VpxVideoCodecId,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    force_key: bool,
 }
 
 pub struct VpxDecoder {
@@ -165,6 +167,7 @@ impl EncoderApi for VpxEncoder {
                     id: config.codec,
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    force_key: false,
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -228,6 +231,21 @@ impl EncoderApi for VpxEncoder {
     }
 
     fn disable(&self) {}
+
+    fn can_request_keyframe(&self) -> bool {
+        true
+    }
+
+    fn request_keyframe(&mut self) -> bool {
+        self.force_key = true;
+        true
+    }
+
+    fn still_cost(&self) -> Option<StillCost> {
+        (self.id == VpxVideoCodecId::VP9)
+            .then(|| still::of_vp9(self.i444, self.width, self.height))
+            .flatten()
+    }
 }
 
 impl VpxEncoder {
@@ -257,12 +275,17 @@ impl VpxEncoder {
             data.as_ptr() as _,
         ));
 
+        let flags = if std::mem::take(&mut self.force_key) {
+            VPX_EFLAG_FORCE_KF
+        } else {
+            0
+        };
         call_vpx!(vpx_codec_encode(
             &mut self.ctx,
             &image,
             pts as _,
             1, // Duration
-            0, // Flags
+            flags as _,
             VPX_DL_REALTIME as _,
         ));
 
@@ -600,3 +623,156 @@ impl Drop for Image {
 }
 
 unsafe impl Send for vpx_codec_ctx_t {}
+
+#[cfg(test)]
+mod qrd_tests {
+    use crate::{
+        aom::AomEncoderConfig,
+        codec::{Encoder, EncoderApi, EncoderCfg},
+        common::still_page,
+        EncodeInput,
+    };
+    use hbb_common::message_proto::{video_frame::Union, VideoFrame};
+
+    use super::*;
+
+    const W: usize = 640;
+    const H: usize = 360;
+
+    fn is_key(vf: &VideoFrame) -> bool {
+        match &vf.union {
+            Some(Union::Vp8s(f) | Union::Vp9s(f) | Union::Av1s(f)) => f.frames.iter().any(|f| f.key),
+            _ => panic!("no frame"),
+        }
+    }
+
+    /// Asks for a key frame every tenth frame, with a picture that is noise (the rate control is
+    /// then far over its target) or does not change at all.
+    fn check(cfg: EncoderCfg, noise: bool) {
+        let mut enc = Encoder::new(cfg.clone(), false).unwrap();
+        assert!(enc.can_request_keyframe());
+        let fmt = enc.yuvfmt();
+        let mut yuv = vec![128u8; fmt.v + fmt.stride[2] * (fmt.h + 1) / 2 + 64];
+        let mut x = 0x2545f4914f6cdd1du64;
+        for n in 0..60i64 {
+            if noise {
+                for b in yuv.iter_mut() {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    *b = x as u8;
+                }
+            }
+            let ask = n > 0 && n % 10 == 0;
+            if ask {
+                assert!(enc.request_keyframe());
+            }
+            match enc.encode_to_message(EncodeInput::YUV(&yuv), n * 33) {
+                Ok(vf) => assert_eq!(is_key(&vf), ask || n == 0, "{cfg:?} noise={noise} n={n}"),
+                // The rate control may drop a frame, but never the one asked for.
+                Err(e) => assert!(!ask, "{cfg:?} noise={noise} n={n}: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn qrd_a_requested_key_frame_comes_out_once() {
+        for noise in [false, true] {
+            for codec in [VpxVideoCodecId::VP8, VpxVideoCodecId::VP9] {
+                check(
+                    EncoderCfg::VPX(VpxEncoderConfig {
+                        width: W as _,
+                        height: H as _,
+                        quality: 0.5,
+                        codec,
+                        keyframe_interval: None,
+                    }),
+                    noise,
+                );
+            }
+            check(
+                EncoderCfg::AOM(AomEncoderConfig {
+                    width: W as _,
+                    height: H as _,
+                    quality: 0.5,
+                    keyframe_interval: None,
+                }),
+                noise,
+            );
+        }
+    }
+
+    /// Doc 89d T7: a scroll stops, and the last picture is encoded once more.
+    #[test]
+    fn qrd_a_still_picture_of_vp9_gets_clearer() {
+        const QUALITY: f32 = 0.67;
+        let page = still_page::text(W, H * 2, 90);
+        for i444 in [false, true] {
+            // How clear the picture is in the end.
+            let end = |extra: bool| {
+                let cfg = VpxEncoderConfig {
+                    width: W as _,
+                    height: H as _,
+                    quality: QUALITY,
+                    codec: VpxVideoCodecId::VP9,
+                    keyframe_interval: None,
+                };
+                let mut enc = Encoder::new(EncoderCfg::VPX(cfg), i444).unwrap();
+                let mut dec = VpxDecoder::new(VpxDecoderConfig {
+                    codec: VpxVideoCodecId::VP9,
+                })
+                .unwrap();
+                let fmt = enc.yuvfmt();
+                let mut yuv = vec![128u8; fmt.v + fmt.stride[2] * fmt.h + 64];
+                let mut top = 0;
+                let mut paint = |yuv: &mut Vec<u8>, at: usize| {
+                    top = at;
+                    for l in 0..H {
+                        yuv[l * fmt.stride[0]..][..W].copy_from_slice(&page[(at + l) * W..][..W]);
+                    }
+                };
+                let mut picture: Vec<u8> = vec![];
+                let mut ms = 0;
+                let mut encode = |enc: &mut Encoder, yuv: &[u8], picture: &mut Vec<u8>| {
+                    ms += 100;
+                    // The rate control may leave one out.
+                    let Ok(vf) = enc.encode_to_message(EncodeInput::YUV(yuv), ms) else {
+                        return false;
+                    };
+                    let Some(Union::Vp9s(f)) = vf.union else {
+                        panic!("no frame");
+                    };
+                    for f in &f.frames {
+                        for i in dec.decode(&f.data).unwrap() {
+                            let stride = i.stride()[0] as usize;
+                            // SAFETY: a decoded picture has H lines of `stride` bytes.
+                            let y = unsafe { slice::from_raw_parts(i.planes()[0], stride * H) };
+                            *picture = y.chunks(stride).flat_map(|l| &l[..W]).copied().collect();
+                        }
+                    }
+                    true
+                };
+                for n in 0..10 {
+                    paint(&mut yuv, n * 16);
+                    encode(&mut enc, &yuv, &mut picture);
+                }
+                // The screen stands still: its last picture comes out in the end.
+                assert!((0..20).any(|_| encode(&mut enc, &yuv, &mut picture)));
+                let bitrate = enc.bitrate();
+                if extra {
+                    enc.set_quality(QUALITY * 2.0).unwrap();
+                    assert!(enc.bitrate() > bitrate);
+                    let out = (0..5).any(|_| encode(&mut enc, &yuv, &mut picture));
+                    enc.set_quality(QUALITY).unwrap();
+                    assert!(out);
+                }
+                assert_eq!(enc.bitrate(), bitrate);
+                still_page::psnr(&picture, &page[top * W..][..W * H])
+            };
+            let (without, with) = (end(false), end(true));
+            println!("4:4:4 {i444}: {without:.1} dB, once more {with:.1} dB");
+            assert!(without < 35.0, "{}: it was clear already", without);
+            assert!(with >= without + 2.0, "{} -> {}", without, with);
+        }
+    }
+}

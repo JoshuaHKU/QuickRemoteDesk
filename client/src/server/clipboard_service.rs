@@ -6,6 +6,10 @@ pub use crate::clipboard::{ClipboardContext, ClipboardSide};
 pub use crate::clipboard::{CLIPBOARD_INTERVAL as INTERVAL, CLIPBOARD_NAME as NAME};
 #[cfg(windows)]
 use crate::ipc::{self, ClipboardFile, ClipboardNonFile, Data};
+#[cfg(target_os = "linux")]
+use crate::qrd_clip_read::next_of;
+#[cfg(not(target_os = "android"))]
+use crate::qrd_clip_read::{describe, part_of, Retry, Watched};
 #[cfg(feature = "unix-file-copy-paste")]
 pub use crate::{
     clipboard::{check_clipboard_files, FILE_CLIPBOARD_NAME as FILE_NAME},
@@ -19,6 +23,8 @@ use clipboard_master::CallbackResult;
 use hbb_common::config::{keys, option2bool};
 #[cfg(target_os = "android")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "android"))]
+use std::{collections::HashSet, time::Instant};
 use std::{
     io,
     sync::mpsc::{channel, RecvTimeoutError},
@@ -46,12 +52,74 @@ pub fn is_clipboard_service_ok() -> bool {
 
 pub fn new(name: String) -> GenericService {
     let svc = EmptyExtraFieldService::new(name, false);
+    #[cfg(target_os = "android")]
     GenericService::run(&svc.clone(), run);
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut session = Session::default();
+        GenericService::run(&svc.clone(), move |sp| {
+            session.go_on_for(sp.subscriptions());
+            let res = run(sp, &mut session);
+            if res.is_ok() {
+                session = Default::default();
+            }
+            res
+        });
+    }
     svc.sp
 }
 
+/// The id of a connection, and a number that changes when it leaves and comes back: its clipboard
+/// was switched off in between, and what was copied then is not for it.
+///
+/// 连接的编号，以及离开再回来就会变的一个数：其间它的剪贴板是关着的，那时复制的内容与它无关。
 #[cfg(not(target_os = "android"))]
-fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
+type Subscription = (i32, u64);
+
+/// The connections that the clipboard is watched for, also while the listener does not run and
+/// is started again.
+#[cfg(not(target_os = "android"))]
+#[derive(Default)]
+struct Session {
+    watched: Watched,
+    /// Who was there when the listener reported the change, or when it stopped, and may get what
+    /// was copied then. Somebody who has come later may not: that was copied before his session.
+    ///
+    /// 监听报告变化时，或者停下时在场的连接，那时复制的内容可以发给它们。后来的人不行：那是他的会话开始以前复制的。
+    there: HashSet<Subscription>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl Session {
+    /// The next try to run, for the connections `now`: those gone are dropped from `there`, and an
+    /// empty `there` resets the whole session, so nothing waits for a connection that is over.
+    ///
+    /// 下一次运行只为 `now` 里仍在的连接继续：已断开的从 `there` 移除；`there` 变空则整个会话复位
+    /// （含 `Watched` 的待发与 CatchUp 状态），不为已结束的连接保留任何状态。
+    fn go_on_for(&mut self, now: HashSet<Subscription>) {
+        self.there.retain(|s| now.contains(s));
+        if self.there.is_empty() {
+            *self = Default::default();
+        }
+    }
+
+    /// The listener reported a change, with the connections `now`.
+    fn changed(&mut self, now: HashSet<Subscription>) {
+        self.watched.changed();
+        self.there = now;
+    }
+
+    /// The listener stopped, with the connections `now`.
+    fn stopped(&mut self, now: HashSet<Subscription>) {
+        // What was missed before is still missed by the same ones only.
+        if !self.watched.is_catching_up() {
+            self.there = now;
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn run(sp: EmptyExtraFieldService, session: &mut Session) -> ResultType<()> {
     #[cfg(all(feature = "unix-file-copy-paste", target_os = "linux"))]
     let _fuse_call_on_ret = {
         if sp.name() == FILE_NAME {
@@ -68,7 +136,11 @@ fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
 
     let (tx_cb_result, rx_cb_result) = channel();
     let ctx = Some(ClipboardContext::new().map_err(|e| io::Error::new(io::ErrorKind::Other, e))?);
-    clipboard_listener::subscribe(sp.name(), tx_cb_result)?;
+    let service = sp.clone();
+    clipboard_listener::subscribe(sp.name(), move |result| {
+        let there = service.subscriptions();
+        tx_cb_result.send((result, Some(there))).ok();
+    })?;
     let mut handler = Handler {
         ctx,
         #[cfg(target_os = "windows")]
@@ -77,26 +149,50 @@ fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
         rt: None,
     };
 
+    let mut retry = Retry::default();
+    #[cfg(target_os = "linux")]
+    if sp.name() == NAME {
+        session.watched.started();
+        handler.send_clipboard(&sp, &mut retry, session);
+    }
+    #[allow(unused_mut)]
+    let mut put_back = None;
     while sp.ok() {
-        match rx_cb_result.recv_timeout(Duration::from_millis(INTERVAL)) {
-            Ok(CallbackResult::Next) => {
+        let result = match put_back.take() {
+            Some(result) => Ok(result),
+            None => rx_cb_result
+                .recv_timeout(retry.wait(Instant::now(), Duration::from_millis(INTERVAL))),
+        };
+        match result {
+            #[allow(unused_mut)]
+            Ok((CallbackResult::Next, mut there)) => {
                 #[cfg(feature = "unix-file-copy-paste")]
                 if sp.name() == FILE_NAME {
                     handler.check_clipboard_file();
                     continue;
                 }
-                if let Some(msg) = handler.get_clipboard_msg() {
-                    sp.send(msg);
+                // Changes that piled up during the last read: one read is enough for all.
+                #[cfg(target_os = "linux")]
+                {
+                    put_back = next_of(&rx_cb_result, &mut there);
                 }
+                retry.reset();
+                session.changed(there.take().unwrap_or_else(|| sp.subscriptions()));
+                handler.send_clipboard(&sp, &mut retry, session);
             }
-            Ok(CallbackResult::Stop) => {
+            Ok((CallbackResult::Stop, _)) => {
                 log::debug!("Clipboard listener stopped");
                 break;
             }
-            Ok(CallbackResult::StopWithError(err)) => {
+            Ok((CallbackResult::StopWithError(err), there)) => {
+                session.stopped(there.unwrap_or_else(|| sp.subscriptions()));
                 bail!("Clipboard listener stopped with error: {}", err);
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                if retry.is_due(Instant::now()) {
+                    handler.send_clipboard(&sp, &mut retry, session);
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => {
                 log::error!("Clipboard listener disconnected");
                 break;
@@ -175,6 +271,7 @@ impl Handler {
                 if crate::clipboard::is_file_url_set_by_rustdesk(&urls) {
                     return;
                 }
+                crate::clipboard::WRITE_GATE.copied_here();
                 match clipboard::platform::unix::serv_files::sync_files(&urls) {
                     Ok(()) => {
                         // Use `send_data()` here to reuse `handle_file_clip()` in `connection.rs`.
@@ -191,7 +288,76 @@ impl Handler {
         }
     }
 
-    fn get_clipboard_msg(&mut self) -> Option<Message> {
+    /// Reads the clipboard and sends it. On Linux a failed read is tried again, and every step
+    /// that a copied text can get lost at leaves a line in the log.
+    ///
+    /// 读取剪贴板并发给 `session.there` 里的连接。Linux 读取失败时按 `Retry` 的间隔重试，等待中的
+    /// 提前返回不调 `done()`（保留待读状态）；重试耗尽时先取 `is_change` 再调 `failed()`（顺序不能反：
+    /// `failed()` 把 `look` 重置为 `Change`，之后 `is_change` 恒为真），只有确属新变化才把 `PartlyRead`
+    /// 里的部分内容发出去；空内容、非本机复制或经键盘注入的内容不发。每个可能丢失已复制文本的步骤都留一行日志。
+    fn send_clipboard(
+        &mut self,
+        sp: &EmptyExtraFieldService,
+        retry: &mut Retry,
+        session: &mut Session,
+    ) {
+        let msg = match self.get_clipboard_msg(retry.until(Instant::now())) {
+            Ok(msg) => {
+                retry.reset();
+                if !session.watched.may_send(msg.as_ref()) {
+                    if session.watched.is_catching_up() {
+                        log::info!("Clipboard not sent: not known to be all new since the listener stopped");
+                    }
+                    session.watched.done();
+                    return;
+                }
+                msg
+            }
+            Err(e) => {
+                log::error!("Failed to get clipboard content. {}", e);
+                if !cfg!(target_os = "linux") {
+                    return;
+                }
+                if let Some(pause) = retry.failed(Instant::now()) {
+                    log::info!("Reading the clipboard again in {pause:?}");
+                    return;
+                }
+                log::error!("Clipboard not sent, or only a part: it could not be read");
+                // Before `failed()`: that sets `look` back to `Change`, and it would always be true.
+                // 必须在 `failed()` 之前取：它把 `look` 重置为 `Change`，之后取到的恒为真。
+                let is_change = session.watched.is_change();
+                session.watched.failed();
+                part_of(e).filter(|_| is_change)
+            }
+        };
+        session.watched.done();
+        let msg = msg.filter(|msg| !Self::is_typed_for_peer(msg));
+        let Some(msg) = msg else {
+            if cfg!(target_os = "linux") {
+                log::info!("Clipboard not sent: empty, or not copied here");
+            }
+            return;
+        };
+        crate::clipboard::WRITE_GATE.copied_here();
+        let what = describe(&msg);
+        let n = sp.send_to_those(msg, &session.there);
+        if cfg!(target_os = "linux") {
+            log::info!("Clipboard sent to {n} connection(s): {what}");
+        }
+    }
+
+    /// The keyboard of a peer is typed through the clipboard on Wayland.
+    fn is_typed_for_peer(_msg: &Message) -> bool {
+        #[cfg(target_os = "linux")]
+        if should_skip_wayland_clipboard_sync(_msg) {
+            log::info!("Skip clipboard sync for recent Wayland keyboard injection");
+            return true;
+        }
+        false
+    }
+
+    /// `until`: when reading has to end, on Linux.
+    fn get_clipboard_msg(&mut self, until: Instant) -> ResultType<Option<Message>> {
         #[cfg(target_os = "windows")]
         if crate::common::is_server() && crate::platform::is_root() {
             match self.read_clipboard_from_cm_ipc() {
@@ -222,25 +388,16 @@ impl Handler {
                             ..Default::default()
                         };
                         msg.set_multi_clipboards(multi_clipboards);
-                        return Some(msg);
+                        return Ok(Some(msg));
                     }
                 }
             }
         }
 
         #[cfg(target_os = "linux")]
-        {
-            let msg = crate::clipboard::peek_clipboard(&mut self.ctx, ClipboardSide::Host, false)?;
-            if should_skip_wayland_clipboard_sync(&msg) {
-                log::debug!("Skip clipboard sync for recent Wayland keyboard injection");
-                return None;
-            }
-            return Some(msg);
-        }
+        return crate::clipboard::peek_clipboard(&mut self.ctx, ClipboardSide::Host, false, until);
         #[cfg(not(target_os = "linux"))]
-        {
-            crate::clipboard::check_clipboard(&mut self.ctx, ClipboardSide::Host, false)
-        }
+        crate::clipboard::check_clipboard(&mut self.ctx, ClipboardSide::Host, false, until)
     }
 
     // Read clipboard data from cm using ipc.
@@ -381,5 +538,219 @@ mod tests {
             WAYLAND_CLIPBOARD_SKIP_CHECK_MAX_UTF8_BYTES - 1
         );
         assert!(result.chars().all(|c| c == 'a'));
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod qrd_tests {
+    use super::*;
+
+    #[test]
+    fn qrd_only_who_was_there_gets_what_was_missed() {
+        let ids = |ids: &[i32]| ids.iter().map(|id| (*id, 7)).collect::<HashSet<_>>();
+        let mut s = Session::default();
+        s.watched.started();
+        s.watched.changed();
+        s.stopped(ids(&[1, 2]));
+        // 2 left, 3 came; and it stops again before anything was read.
+        s.go_on_for(ids(&[1, 3]));
+        s.watched.started();
+        s.stopped(ids(&[1, 3]));
+        s.go_on_for(ids(&[1, 3]));
+        assert_eq!(s.there, ids(&[1]));
+        // Nobody of them is left: this is another session.
+        s.go_on_for(ids(&[3]));
+        s.watched.started();
+        assert!(!s.watched.is_catching_up());
+    }
+}
+
+/// With an X server of their own, see `qrd_x11_clipboard`.
+#[cfg(all(test, target_os = "linux"))]
+mod qrd_x11_tests {
+    use super::*;
+    use crate::qrd_x11_clipboard::qrd_tests::{
+        alone, copy_elsewhere, hide_display, own_elsewhere, until, use_own_display, Answers,
+        XServer,
+    };
+    use hbb_common::tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+
+    type Got = UnboundedReceiver<(hbb_common::tokio::time::Instant, Arc<Message>)>;
+
+    fn connect(sp: &GenericService, id: i32) -> Got {
+        let (tx, rx) = unbounded_channel();
+        sp.on_subscribe(ConnInner::new(id, Some(tx), None));
+        rx
+    }
+
+    fn texts(rx: &mut Got) -> Vec<String> {
+        let mut all = vec![];
+        while let Ok((_, msg)) = rx.try_recv() {
+            let Some(message::Union::MultiClipboards(m)) = &msg.union else {
+                continue;
+            };
+            let text = m.clipboards.iter().find(|c| {
+                c.format.enum_value() == Ok(hbb_common::message_proto::ClipboardFormat::Text)
+            });
+            let text = text.unwrap();
+            assert!(!text.compress);
+            all.push(String::from_utf8(text.content.to_vec()).unwrap());
+        }
+        all
+    }
+
+    /// Longer than the service needs to start again.
+    fn wait() {
+        std::thread::sleep(Duration::from_secs(5));
+    }
+
+    /// Review M4: the service could not start when the connection came.
+    #[test]
+    fn qrd_host_does_not_send_what_was_copied_before() {
+        alone(
+            "server::clipboard_service::qrd_x11_tests::qrd_host_does_not_send_what_was_copied_before",
+            || {
+                let _x = XServer::start();
+                copy_elsewhere("before");
+                hide_display();
+                let sp = new(NAME.to_owned());
+                let mut one = connect(&sp, 1);
+                std::thread::sleep(Duration::from_millis(500));
+                use_own_display();
+                wait();
+                assert_eq!(texts(&mut one), [""; 0], "sent what was copied before");
+                copy_elsewhere("in the session");
+                wait();
+                assert_eq!(texts(&mut one), ["in the session"]);
+            },
+        );
+    }
+
+    /// Review M4: the listener stops, one connection goes and another one comes.
+    #[test]
+    fn qrd_host_catches_up_for_the_same_connection_only() {
+        alone(
+            "server::clipboard_service::qrd_x11_tests::qrd_host_catches_up_for_the_same_connection_only",
+            || {
+                let mut x = XServer::start();
+                let sp = new(NAME.to_owned());
+                let (mut one, mut two) = (connect(&sp, 1), connect(&sp, 2));
+                std::thread::sleep(Duration::from_secs(1));
+                hide_display();
+                x.stop();
+                std::thread::sleep(Duration::from_millis(300));
+                sp.on_unsubscribe(2);
+                let mut x = XServer::start();
+                hide_display();
+                copy_elsewhere("missed");
+                let mut three = connect(&sp, 3);
+                use_own_display();
+                wait();
+                assert_eq!(texts(&mut three), [""; 0], "sent to one who came later");
+                assert_eq!(texts(&mut one), ["missed"]);
+                assert_eq!(texts(&mut two), [""; 0]);
+
+                // Nobody of them is left.
+                hide_display();
+                x.stop();
+                std::thread::sleep(Duration::from_millis(300));
+                sp.on_unsubscribe(1);
+                sp.on_unsubscribe(3);
+                let _x = XServer::start();
+                hide_display();
+                copy_elsewhere("not for you");
+                let mut four = connect(&sp, 4);
+                use_own_display();
+                wait();
+                assert_eq!(texts(&mut four), [""; 0], "sent to another session");
+            },
+        );
+    }
+
+    /// Review M4 and S1: what was there before the listener stopped is not sent after it.
+    #[test]
+    fn qrd_host_sends_nothing_old_after_a_break() {
+        alone(
+            "server::clipboard_service::qrd_x11_tests::qrd_host_sends_nothing_old_after_a_break",
+            || {
+                let mut x = XServer::start();
+                copy_elsewhere("before");
+                let sp = new(NAME.to_owned());
+                let mut one = connect(&sp, 1);
+                std::thread::sleep(Duration::from_secs(1));
+                hide_display();
+                x.stop();
+                let _x = XServer::start();
+                hide_display();
+                copy_elsewhere("before");
+                use_own_display();
+                wait();
+                assert_eq!(texts(&mut one), [""; 0], "sent what was there before");
+            },
+        );
+    }
+
+    /// Somebody connects while a text from before that is still being read.
+    #[test]
+    fn qrd_host_sends_a_late_text_to_the_connections_of_that_time() {
+        alone(
+            "server::clipboard_service::qrd_x11_tests::qrd_host_sends_a_late_text_to_the_connections_of_that_time",
+            || {
+                let _x = XServer::start();
+                let sp = new(NAME.to_owned());
+                let mut one = connect(&sp, 1);
+                std::thread::sleep(Duration::from_secs(1));
+                own_elsewhere(1, "before", Answers::Late(Duration::from_secs(2)));
+                std::thread::sleep(Duration::from_millis(500));
+                let mut two = connect(&sp, 2);
+                until("the text", || texts(&mut one) == ["before"]);
+                std::thread::sleep(Duration::from_millis(300));
+                assert_eq!(texts(&mut two), [""; 0], "sent to one who came later");
+                copy_elsewhere("for both");
+                for rx in [&mut one, &mut two] {
+                    until("the next text", || texts(rx) == ["for both"]);
+                }
+            },
+        );
+    }
+
+    /// Review N2: the permission is taken away, something is copied, and it is given back. The
+    /// connection keeps its id.
+    #[test]
+    fn qrd_host_never_sends_what_was_copied_while_off() {
+        alone(
+            "server::clipboard_service::qrd_x11_tests::qrd_host_never_sends_what_was_copied_while_off",
+            || {
+                let mut x = XServer::start();
+                let sp = new(NAME.to_owned());
+                let (mut one, _two) = (connect(&sp, 1), connect(&sp, 2));
+                std::thread::sleep(Duration::from_secs(1));
+                hide_display();
+                x.stop();
+                std::thread::sleep(Duration::from_millis(300));
+                let _x = XServer::start();
+                hide_display();
+                sp.on_unsubscribe(2);
+                copy_elsewhere("secret");
+                let mut two = connect(&sp, 2);
+                use_own_display();
+                wait();
+                assert_eq!(texts(&mut two), [""; 0], "sent a secret");
+                assert_eq!(texts(&mut one), ["secret"]);
+                copy_elsewhere("for both");
+                for rx in [&mut one, &mut two] {
+                    until("the next text", || texts(rx) == ["for both"]);
+                }
+
+                // Off and on while a text is still being read.
+                own_elsewhere(1, "late secret", Answers::Late(Duration::from_secs(2)));
+                std::thread::sleep(Duration::from_millis(500));
+                sp.on_unsubscribe(2);
+                let mut two = connect(&sp, 2);
+                until("the text", || texts(&mut one) == ["late secret"]);
+                std::thread::sleep(Duration::from_millis(300));
+                assert_eq!(texts(&mut two), [""; 0], "sent a secret after all");
+            },
+        );
     }
 }

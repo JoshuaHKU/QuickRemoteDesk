@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/qrd_quality.dart';
 import 'package:flutter_hbb/common/widgets/qrd_diag_panel.dart';
+import 'package:flutter_hbb/common/widgets/qrd_picture_hint.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -99,6 +100,24 @@ void main() {
     m = ffi.qualityMonitorModel;
   });
   tearDown(() => m.close());
+
+  test('a stopped picture says nothing about the link', () {
+    final pi = ffi.ffiModel.pi;
+    pi.currentDisplay = 0;
+    Map<String, dynamic> evt(int fps) => {'fps': '{"0":$fps}', 'delay': '20'};
+    m.updateQualityStatus(evt(30));
+    expect((m.data.fps, m.sample().fps), ('30', 30));
+    ffi.ffiModel.qrdPicture.value = kQrdPicturePaused;
+    m.updateQualityStatus(evt(1));
+    // What was shown stays, and is not judged.
+    expect((m.data.fps, m.sample().fps), ('30', null));
+    expect(m.sample().delayMs, 20);
+    ffi.ffiModel.qrdPicture.value = kQrdPictureResuming;
+    expect(m.sample().fps, null);
+    ffi.ffiModel.qrdPicture.value = kQrdPictureLive;
+    m.updateQualityStatus(evt(25));
+    expect(m.sample().fps, 25);
+  });
 
   testWidgets('a click outside closes the popup and still arrives', (t) async {
     await show(t);

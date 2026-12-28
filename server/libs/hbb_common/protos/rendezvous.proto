@@ -15,7 +15,13 @@ enum ConnType {
   TERMINAL = 5;
 }
 
-message RegisterPeerResponse { bool request_pk = 2; }
+message RegisterPeerResponse {
+  bool request_pk = 2;
+  // Doc 72 §1.3: a challenge for the next RegisterPk (17 bytes; the server keeps
+  // nothing). Older devices ignore it.
+  // 下一次 RegisterPk 要签名的挑战（17 字节，服务端不保存）。旧设备忽略。
+  bytes qrd_challenge = 1001;
+}
 
 message PunchHoleRequest { 
   string id = 1; 
@@ -102,6 +108,13 @@ message PunchHole {
   bytes qrd_grant = 1006;
   // QRD b45: other relays to try, best first, if `relay_server` fails.
   repeated string qrd_relay_alts = 1005;
+  // 1008-1011 are kept for the relay tickets of doc 59 (all messages here).
+  // QRDesk doc 63 §3.6: set when the controller is a browser: the server's
+  // one-time ticket (hbb_common::qrd_web_ticket). A target that understands it
+  // must check it and must not fall back to same_account or the password.
+  // 控制端是浏览器时由服务端填写的一次性票据；被控端必须核对，不过就断开，不能退回
+  // same_account 或密码登录。
+  bytes qrd_web_ticket = 1012;
 }
 
 message TestNatRequest {
@@ -156,6 +169,22 @@ message RegisterPk {
   // Doc 43 CC-08: random, returned in the answer, so that a device can tell the
   // server's answer from a packet somebody else sent it.
   bytes qrd_nonce = 1001;
+  // Doc 72 §1.3: proof that the device holds the private key of `pk`. The signed
+  // text is built by qrd_reg_proof.rs, the same file on both sides.
+  // 证明设备持有 `pk` 的私钥。签名文本由 qrd_reg_proof.rs 生成，两端是同一份文件。
+  //
+  // The challenge being answered, from RegisterPeerResponse or RegisterPkResponse.
+  bytes qrd_challenge = 1002;
+  // Ed25519 by the key registered here, 64 bytes, detached.
+  bytes qrd_sig = 1003;
+  // When the key changed and the old one is still at hand: that key, and its signature.
+  // 换了密钥并且手里还有旧密钥时：旧公钥和它的签名。
+  bytes qrd_old_pk = 1004;
+  bytes qrd_old_sig = 1005;
+  // 1: this device can prove; sent even without a challenge at hand. 0: it cannot (b80
+  // and older), and the server treats the request exactly as before.
+  // 1：本机会证明，手里没有挑战时也要填。0：不会（b80 及以前），服务端按原来的规则处理。
+  uint32 qrd_proof_v = 1006;
 }
 
 message RegisterPkResponse {
@@ -168,11 +197,26 @@ message RegisterPkResponse {
     NOT_SUPPORT = 6;
     SERVER_ERROR = 7;
     NOT_DEPLOYED = 8;
+    // Doc 72. 9: the key of a proven device changed; waiting to be let in (second
+    // stage, not sent yet, but devices already have to know it). 10: sign
+    // `qrd_challenge` and send RegisterPk again; only sent to qrd_proof_v >= 1.
+    // 9：已证明过的设备换了密钥，等待放行（第二批才会发出，设备端先要认识）。10：请对
+    // `qrd_challenge` 签名后重发 RegisterPk，只发给 qrd_proof_v >= 1 的设备。
+    KEY_PENDING = 9;
+    NEED_PROOF = 10;
   }
   Result result = 1;
   int32 keep_alive = 2;
   // `RegisterPk.qrd_nonce` of the request; empty from servers before it.
   bytes qrd_nonce = 1001;
+  // Doc 72 §1.3: a fresh challenge, in every answer but OK.
+  // 新的挑战，除 OK 以外的每个应答都带。
+  bytes qrd_challenge = 1002;
+  // Doc 72 §6.4, with TOO_FREQUENT: the new key would have to be let in, but there is no room to
+  // keep the request, so nobody can do that yet. The device says so and does not count the time.
+  // 设计 72 §6.4，与 TOO_FREQUENT 一起：新密钥需要放行，但请求没有名额、没有记下，暂时谁也放行不了。设备要
+  // 告诉用户，但不计时。
+  bool qrd_key_no_room = 1003;
 }
 
 message PunchHoleResponse {

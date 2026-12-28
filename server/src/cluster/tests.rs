@@ -56,6 +56,7 @@ async fn pair() -> (Node, Node) {
 /// signature and signing the answer as the handlers do.
 struct Direct {
     db: Database,
+    mode: crate::switches::RegProofMode,
     role: Role,
     sk: sign::SecretKey,
 }
@@ -95,6 +96,7 @@ impl Transport for Direct {
                 &q["nboot"],
                 q["nseq"].parse().unwrap(),
                 std::time::Duration::ZERO,
+                self.mode,
             )
             .await
             .map_err(|e| e.to_string())?,
@@ -117,6 +119,7 @@ fn puller(to: &Node, from: &Node) -> Puller {
         role: to.role,
         transport: Arc::new(Direct {
             db: from.db.clone(),
+            mode: from.qrd.peer_map().proofs.mode(),
             role: from.role,
             sk,
         }),
@@ -408,7 +411,7 @@ async fn older_remote_row_is_skipped() {
         origin: "B".into(),
         row: Some(row),
     };
-    let r = store::apply(&a.db, Role::Primary, vec![ch], None)
+    let r = store::apply(&a.db, Role::Primary, store::Guard::Off, vec![ch], None)
         .await
         .unwrap();
     assert_eq!(r.skipped, 1);
@@ -451,7 +454,9 @@ async fn malformed_changes_are_skipped_not_fatal() {
         user(serde_json::json!(now + 1), now, "B"),
     ];
     let n = bad.len();
-    let r = store::apply(&a.db, Role::Primary, bad, None).await.unwrap();
+    let r = store::apply(&a.db, Role::Primary, store::Guard::Off, bad, None)
+        .await
+        .unwrap();
     assert_eq!(r.skipped, n);
     assert_eq!(
         a.db.get_user_by_name("mallory")
@@ -470,7 +475,7 @@ async fn malformed_changes_are_skipped_not_fatal() {
         origin: "B".into(),
         row: Some(serde_json::json!({"id": "DEVX", "created_at": 1})),
     };
-    let r = store::apply(&a.db, Role::Primary, vec![peer], None)
+    let r = store::apply(&a.db, Role::Primary, store::Guard::Off, vec![peer], None)
         .await
         .unwrap();
     assert_eq!(r.skipped, 1);
@@ -485,6 +490,7 @@ async fn malformed_changes_are_skipped_not_fatal() {
     let r = store::apply(
         &a.db,
         Role::Primary,
+        store::Guard::Off,
         vec![user(serde_json::json!(now), now, "B")],
         None,
     )
@@ -635,6 +641,45 @@ async fn relay_list_flows_from_the_primary_only() {
     exec(&a.db, "delete from qrd_relay where name='r1'").await;
     pb.pull_once(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(one_i64(&b.db, "select count(*) from qrd_relay").await, 0);
+}
+
+/// Doc 66 §4: limits are set on the primary and hold on both; the backup cannot make any.
+/// How sessions ran is counted by each server for itself (§3.2).
+#[tokio::test]
+async fn limits_flow_from_the_primary_only() {
+    let _l = crate::templimit::TEST.lock().await;
+    let (a, b) = pair().await;
+    let mut pb = puller(&b, &a);
+    pb.pull_once(std::time::Duration::ZERO).await.unwrap();
+    let mut pa = puller(&a, &b);
+    pa.pull_once(std::time::Duration::ZERO).await.unwrap();
+    let ip = "192.0.2.239";
+    let net = crate::templimit::parse_source(ip).unwrap();
+    let now = crate::qrd::now_secs();
+    let target = crate::templimit::Target::Source(net);
+    crate::templimit::set(&a.db, &target, "why", "boss", now, now + 3600)
+        .await
+        .unwrap();
+    exec(
+        &a.db,
+        "insert into qrd_path_stat(day, start, \"end\", bucket, why, n) values('2026-01-01', 'relay', 'relay', 1, '', 1)",
+    )
+    .await;
+    pb.pull_once(std::time::Duration::ZERO).await.unwrap();
+    let sql = "select value || reason from qrd_temp_limit";
+    assert_eq!(one_str(&b.db, sql).await.unwrap(), "192.0.2.239/32why");
+    crate::templimit::clear_for_test();
+    crate::templimit::reload(&b.db).await;
+    assert!(crate::templimit::source(ip.parse().unwrap()).is_some());
+    assert_eq!(
+        one_i64(&b.db, "select count(*) from qrd_path_stat").await,
+        0
+    );
+
+    exec(&b.db, "update qrd_temp_limit set value = '0.0.0.0/0'").await;
+    pa.pull_once(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(one_str(&a.db, sql).await.unwrap(), "192.0.2.239/32why");
+    crate::templimit::clear_for_test();
 }
 
 #[tokio::test]
@@ -1198,4 +1243,735 @@ async fn id_server_list_is_mirrored_and_snapshot_rows_checked() {
         .await
         .unwrap();
     assert!(b.db.get_user_by_name("bad").await.unwrap().is_none());
+}
+
+/// Doc 63 §3.7: browser-controller sessions and two-step data belong to one
+/// server. The sender leaves them out of changes, deletions and snapshots, and
+/// the receiver refuses a session that arrives all the same.
+#[tokio::test]
+async fn browser_sessions_and_two_step_data_stay_local() {
+    let (a, b) = pair().await;
+    let guid = a.db.insert_user("alice", "h1", false).await.unwrap();
+    let web = "select count(*) from user_token where kind = 'webctl'";
+    let mut pb = puller(&b, &a);
+    pb.pull_once(std::time::Duration::ZERO).await.unwrap(); // snapshot
+    let log = "select count(*) from qrd_changelog where tbl <> 'user'";
+    let before = one_i64(&a.db, log).await;
+    a.db.insert_token("w1", TokenKind::WebCtl, "l1", &guid, "", FUTURE)
+        .await
+        .unwrap();
+    crate::totp::issue_bind_code(&a.db, &guid, 1).await.unwrap();
+    exec(
+        &a.db,
+        "insert into qrd_totp(user_guid, secret, state, created_at) select guid, x'00', 'on', 1 from user",
+    )
+    .await;
+    assert!(a.db.delete_webctl_session("w1").await.unwrap());
+    a.db.insert_token("w2", TokenKind::WebCtl, "l2", &guid, "", FUTURE)
+        .await
+        .unwrap();
+    // Neither the inserts nor the delete were logged.
+    assert_eq!(one_i64(&a.db, log).await, before);
+    pb.pull_once(std::time::Duration::ZERO).await.unwrap();
+    let snap = answer_snapshot(&a.db, Role::Primary).await.unwrap();
+    let text = snap.to_string();
+    assert!(!text.contains("webctl") && !text.contains("\"qrd_totp\""));
+    // A row planted by the peer, as a change and in a snapshot.
+    exec(
+        &a.db,
+        "insert into user_token(token, user_guid, expires_at, kind) select 'planted-api', guid, '2099-01-01 00:00:00', 'api' from user",
+    )
+    .await;
+    let snap = answer_snapshot(&a.db, Role::Primary).await.unwrap();
+    let mut row = snap["tables"]["user_token"][0].clone();
+    assert_eq!(row["kind"], "api");
+    row["kind"] = serde_json::json!("webctl");
+    let ch = store::Change {
+        tbl: "user_token".into(),
+        pk: row["token"].as_str().unwrap().to_owned(),
+        op: "U".into(),
+        at: row["updated_at"].as_i64().unwrap(),
+        origin: "P".into(),
+        row: Some(row.clone()),
+    };
+    let r = store::apply(&b.db, Role::Backup, store::Guard::Off, vec![ch], None)
+        .await
+        .unwrap();
+    assert_eq!(r.skipped, 1, "{r:?}");
+    assert_eq!(one_i64(&b.db, web).await, 0);
+    let mut planted = snap;
+    planted["tables"]["user_token"] = serde_json::json!([row]);
+    store::apply_snapshot(&b.db, planted, ("peer_cursor".into(), "x:0".into()))
+        .await
+        .unwrap();
+    assert_eq!(one_i64(&b.db, web).await, 0);
+    assert_eq!(one_i64(&b.db, "select count(*) from qrd_totp").await, 0);
+    // The backup's own session survives a snapshot while its account exists.
+    b.db.insert_token("own", TokenKind::WebCtl, "l3", &guid, "", FUTURE)
+        .await
+        .unwrap();
+    let mut snap = answer_snapshot(&a.db, Role::Primary).await.unwrap();
+    store::apply_snapshot(&b.db, snap.clone(), ("peer_cursor".into(), "x:0".into()))
+        .await
+        .unwrap();
+    assert_eq!(one_i64(&b.db, web).await, 1);
+    snap["tables"]["user"] = serde_json::json!([]);
+    snap["tables"]["user_token"] = serde_json::json!([]);
+    store::apply_snapshot(&b.db, snap, ("peer_cursor".into(), "x:0".into()))
+        .await
+        .unwrap();
+    assert_eq!(one_i64(&b.db, web).await, 0);
+}
+
+/// A change of role ends this server's browser-controller sessions; a restart
+/// in the same role does not, and console sessions are left as they were.
+#[tokio::test]
+async fn a_role_change_ends_browser_sessions() {
+    let (a, _b) = pair().await;
+    let guid = a.db.insert_user("alice", "h1", true).await.unwrap();
+    for (t, k) in [("w1", TokenKind::WebCtl), ("c1", TokenKind::Web)] {
+        a.db.insert_token(t, k, t, &guid, "", FUTURE).await.unwrap();
+    }
+    let n = "select count(*) from user_token where kind = 'webctl'";
+    store::set_origin(&a.db, Role::Primary).await.unwrap();
+    assert_eq!(one_i64(&a.db, n).await, 1);
+    store::set_origin(&a.db, Role::Backup).await.unwrap();
+    assert_eq!(one_i64(&a.db, n).await, 0);
+    let web = "select count(*) from user_token where kind = 'web'";
+    assert_eq!(one_i64(&a.db, web).await, 1);
+}
+
+/// An account made an admin on the primary loses what was bound on this server
+/// before, whether the change arrives by itself or in a snapshot; one that is
+/// an admin already keeps its own.
+#[tokio::test]
+async fn a_mirrored_promotion_clears_two_step_data() {
+    let (a, b) = pair().await;
+    let guid = a.db.insert_user("alice", "h1", false).await.unwrap();
+    a.db.insert_user("boss", "h1", true).await.unwrap();
+    let mut pb = puller(&b, &a);
+    pb.pull_once(std::time::Duration::ZERO).await.unwrap();
+    let bound = "insert into qrd_totp(user_guid, secret, state, created_at) select guid, x'00', 'on', 1 from user";
+    exec(&b.db, bound).await;
+    let n = "select count(*) from qrd_totp";
+    a.db.set_user_admin(&guid, true).await.unwrap();
+    pb.pull_once(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(one_i64(&b.db, n).await, 1);
+    a.db.set_user_admin(&guid, false).await.unwrap();
+    pb.pull_once(std::time::Duration::ZERO).await.unwrap();
+    let demoted = "select count(*) from qrd_admin_demoted";
+    assert_eq!(one_i64(&b.db, demoted).await, 1);
+    // The same in a snapshot.
+    exec(&b.db, "delete from qrd_totp").await;
+    exec(&b.db, bound).await;
+    a.db.set_user_admin(&guid, true).await.unwrap();
+    let snap = answer_snapshot(&a.db, Role::Primary).await.unwrap();
+    store::apply_snapshot(&b.db, snap, ("peer_cursor".into(), "x:0".into()))
+        .await
+        .unwrap();
+    assert_eq!(one_i64(&b.db, n).await, 1);
+    let left =
+        "select count(*) from qrd_totp t join user u on u.guid = t.user_guid where u.name = 'boss'";
+    assert_eq!(one_i64(&b.db, left).await, 1);
+}
+
+const MARKS: &str = "select count(*) from qrd_totp_mark";
+
+/// Turns two-step verification on for `guid`, as it is done by hand.
+async fn bind_totp(db: &Database, guid: &[u8]) {
+    use crate::totp;
+    let now = crate::qrd::now_secs();
+    let code = totp::issue_bind_code(db, guid, now).await.unwrap();
+    let e = totp::begin_bind(db, guid, "x", &code, now).await.unwrap();
+    let mut key = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for b in e.secret.bytes() {
+        let v = if b < b'A' { b - b'2' + 26 } else { b - b'A' };
+        acc = ((acc << 5) | u32::from(v)) & 0xffff;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            key.push((acc >> bits) as u8);
+        }
+    }
+    let c = totp::code_at(&key, totp::step_of(now)).unwrap();
+    totp::confirm_bind(db, guid, &code, &c, now).await.unwrap();
+}
+
+/// Doc 70 §7: that an account has two-step verification reaches the backup, the secret does not;
+/// what is done on the backup never changes it, there or on the primary.
+#[tokio::test]
+async fn the_two_step_mark_flows_from_the_primary_only() {
+    let _e = crate::admin_tests::ENV
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let keys = tempfile::tempdir().unwrap();
+    std::env::set_var("QRD_SECRET_KEY", keys.path().join("secret.key"));
+    let zero = std::time::Duration::ZERO;
+    let (a, b) = pair().await;
+    let boss = a.db.insert_user("boss", "h1", true).await.unwrap();
+    let alice = a.db.insert_user("alice", "h1", false).await.unwrap();
+    let mut pb = puller(&b, &a);
+    let mut pa = puller(&a, &b);
+    pb.pull_once(zero).await.unwrap(); // snapshot
+    pa.pull_once(zero).await.unwrap(); // its start
+    let elsewhere = |g: Vec<u8>| {
+        let db = b.db.clone();
+        async move { crate::totp::status(&db, &g).await.unwrap().elsewhere }
+    };
+    bind_totp(&a.db, &boss).await;
+    pb.pull_once(zero).await.unwrap();
+    assert!(elsewhere(boss.clone()).await && !elsewhere(alice.clone()).await);
+    assert_eq!(one_i64(&b.db, "select count(*) from qrd_totp").await, 0);
+    assert!(!crate::totp::status(&a.db, &boss).await.unwrap().elsewhere);
+    // Bound on the backup, reset there, bound for an account that the primary does not have so.
+    bind_totp(&b.db, &boss).await;
+    assert!(!elsewhere(boss.clone()).await, "bound here now");
+    assert!(crate::totp::reset(&b.db, &boss).await.unwrap());
+    assert!(elsewhere(boss.clone()).await);
+    bind_totp(&b.db, &alice).await;
+    assert_eq!(one_i64(&b.db, MARKS).await, 1);
+    // A mirrored promotion clears what is bound here, not the mark.
+    bind_totp(&a.db, &alice).await;
+    pb.pull_once(zero).await.unwrap();
+    assert_eq!(one_i64(&b.db, MARKS).await, 2);
+    a.db.set_user_admin(&alice, true).await.unwrap();
+    assert_eq!(one_i64(&a.db, MARKS).await, 1, "the primary drops its own");
+    pb.pull_once(zero).await.unwrap();
+    assert_eq!(one_i64(&b.db, MARKS).await, 1);
+    assert_eq!(one_i64(&b.db, "select count(*) from qrd_totp").await, 0);
+    // Nothing planted on the backup reaches the primary.
+    exec(&b.db, "insert into qrd_totp_mark values(x'0102', 1)").await;
+    exec(&b.db, "delete from qrd_totp_mark where enabled_at > 1").await;
+    pa.pull_once(zero).await.unwrap();
+    assert_eq!(one_i64(&a.db, MARKS).await, 1);
+    // Repeated changes and a snapshot leave one row an account.
+    exec(
+        &a.db,
+        "update qrd_totp_mark set enabled_at = enabled_at + 1",
+    )
+    .await;
+    pb.pull_once(zero).await.unwrap();
+    let snap = answer_snapshot(&a.db, Role::Primary).await.unwrap();
+    store::apply_snapshot(&b.db, snap, ("peer_cursor".into(), "x:0".into()))
+        .await
+        .unwrap();
+    assert_eq!(one_i64(&b.db, MARKS).await, 1);
+    assert!(elsewhere(boss.clone()).await);
+    // Reset, and deleted, on the primary.
+    pb.pull_once(zero).await.unwrap();
+    crate::totp::reset(&a.db, &boss).await.unwrap();
+    pb.pull_once(zero).await.unwrap();
+    assert!(!elsewhere(boss.clone()).await);
+    bind_totp(&a.db, &alice).await;
+    a.db.delete_user(&alice).await.unwrap();
+    pb.pull_once(zero).await.unwrap();
+    assert_eq!(one_i64(&a.db, MARKS).await, 0);
+    assert_eq!(one_i64(&b.db, MARKS).await, 0);
+    std::env::remove_var("QRD_SECRET_KEY");
+}
+
+/// Accounts with two-step verification on but no mark get it when the primary starts, and the
+/// backup hears of it: bound on a backup that was promoted, or while an older version ran.
+#[tokio::test]
+async fn missing_marks_are_made_when_the_primary_starts() {
+    let _e = crate::admin_tests::ENV
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let keys = tempfile::tempdir().unwrap();
+    std::env::set_var("QRD_SECRET_KEY", keys.path().join("secret.key"));
+    let zero = std::time::Duration::ZERO;
+    let (a, b) = pair().await;
+    let boss = a.db.insert_user("boss", "h1", true).await.unwrap();
+    a.db.insert_user("carol", "h1", true).await.unwrap();
+    let mut pb = puller(&b, &a);
+    pb.pull_once(zero).await.unwrap();
+    // Bound on the backup only: no mark, and none made while it is the backup.
+    bind_totp(&b.db, &boss).await;
+    store::set_origin(&b.db, Role::Backup).await.unwrap();
+    assert_eq!(one_i64(&b.db, MARKS).await, 0);
+    store::set_origin(&b.db, Role::Primary).await.unwrap();
+    assert_eq!(one_i64(&b.db, MARKS).await, 1);
+    store::set_origin(&b.db, Role::Primary).await.unwrap();
+    assert_eq!(one_i64(&b.db, MARKS).await, 1, "once");
+    // On the primary, by a version that knows no marks; one half-way there does not count.
+    exec(&a.db, "insert into qrd_totp(user_guid, secret, state, created_at) select guid, x'00', case name when 'boss' then 'on' else 'pending' end, 1 from user").await;
+    store::set_origin(&a.db, Role::Primary).await.unwrap();
+    assert_eq!(one_i64(&a.db, MARKS).await, 1);
+    store::set_origin(&b.db, Role::Backup).await.unwrap();
+    exec(&b.db, "delete from qrd_totp_mark").await;
+    pb.pull_once(zero).await.unwrap();
+    assert_eq!(one_i64(&b.db, MARKS).await, 1, "through the change log");
+    std::env::remove_var("QRD_SECRET_KEY");
+}
+
+/// Whichever server is upgraded to v10 first, the backup has the marks once both are.
+#[tokio::test]
+async fn marks_arrive_in_either_order_of_upgrade() {
+    let zero = std::time::Duration::ZERO;
+    let bound = "insert into qrd_totp(user_guid, secret, state, created_at) select guid, x'00', 'on', 1 from user";
+    async fn back_to_v9(n: &Node) {
+        exec(&n.db, "drop table qrd_totp_mark").await;
+        exec(&n.db, "delete from schema_version where version > 9").await;
+    }
+    for backup_first in [true, false] {
+        let (a, b) = pair().await;
+        a.db.insert_user("boss", "h1", true).await.unwrap();
+        let mut pb = puller(&b, &a);
+        let mut pa = puller(&a, &b);
+        pb.pull_once(zero).await.unwrap();
+        pa.pull_once(zero).await.unwrap();
+        // Bound under v9: no mark, no change logged.
+        exec(&a.db, bound).await;
+        if backup_first {
+            back_to_v9(&b).await;
+            b.db.migrate().await.unwrap();
+            // The primary does not know the table yet.
+            pb.pull_once(zero).await.unwrap();
+            pb.pull_once(zero).await.unwrap();
+            assert_eq!(one_i64(&b.db, MARKS).await, 0);
+            back_to_v9(&a).await;
+            a.db.migrate().await.unwrap();
+        } else {
+            back_to_v9(&a).await;
+            a.db.migrate().await.unwrap();
+            // The backup takes the snapshot, but has no such table.
+            pb.pull_once(zero).await.unwrap();
+            back_to_v9(&b).await;
+            b.db.migrate().await.unwrap();
+        }
+        // A change on the backup that the primary has not fetched is not lost by the upgrade.
+        let log = store::log_id(&b.db).await.unwrap();
+        exec(
+            &b.db,
+            "insert into audit_alarm(device_id, typ, info, nonce) values('d', 1, '', 'n1')",
+        )
+        .await;
+        let r = pa.pull_once(zero).await.unwrap();
+        assert!(!r.reset, "backup first: {backup_first}, log {log}");
+        let n = "select count(*) from audit_alarm where nonce = 'n1'";
+        assert_eq!(one_i64(&a.db, n).await, 1);
+        assert!(pb.pull_once(zero).await.unwrap().snapshot);
+        assert_eq!(one_i64(&b.db, MARKS).await, 1, "{backup_first}");
+    }
+}
+
+// ------------------------------------------------------------------ new device keys (doc 72 §6.5)
+
+const OLD: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+const NEW: &str = "0202020202020202020202020202020202020202020202020202020202020202";
+const NOW: std::time::Duration = std::time::Duration::ZERO;
+
+/// The pair on `change`; the primary has the proven device DEV1 of account `alice`, both know it,
+/// and each has read the other's log.
+async fn guarded_pair() -> (Node, Node, Puller, Puller) {
+    let (a, b) = pair().await;
+    for n in [&a, &b] {
+        n.qrd.peer_map().proofs.set_change(true);
+    }
+    let g = a.db.insert_user("alice", "h1", false).await.unwrap();
+    a.db.insert_peer("DEV1", b"uuid-1", &[1; 32], "{}")
+        .await
+        .unwrap();
+    a.db.with_conn(|mut c| async move {
+        sqlx::query("update peer set user = ?")
+            .bind(&g)
+            .execute(c.deref_mut())
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    a.qrd.peer_map().proofs.registered("DEV1", &[1; 32], true);
+    exec(
+        &a.db,
+        &format!("insert into qrd_device_proof(device_id, pk, proven_at, last_at) values('DEV1', x'{OLD}', 1, 1)"),
+    )
+    .await;
+    let (mut pa, mut pb) = (puller(&a, &b), puller(&b, &a));
+    pb.pull_once(NOW).await.unwrap(); // snapshot
+    pa.pull_once(NOW).await.unwrap(); // reset
+    tick().await;
+    (a, b, pa, pb)
+}
+
+async fn tick() {
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+}
+
+/// Key, uuid and account of DEV1 on `n`.
+async fn dev1(n: &Node) -> Option<String> {
+    one_str(
+        &n.db,
+        "select lower(hex(pk)) || ' ' || cast(uuid as text) || ' ' || coalesce(
+           (select name from user where guid = peer.user), '-') from peer where id = 'DEV1'",
+    )
+    .await
+}
+
+fn is(pk: &str, rest: &str) -> Option<String> {
+    Some(format!("{pk} {rest}"))
+}
+
+async fn alarms(n: &Node, typ: i64) -> i64 {
+    one_i64(
+        &n.db,
+        &format!("select count(*) from audit_alarm where typ = {typ}"),
+    )
+    .await
+}
+
+/// What a backup server of an older version accepted: another key, uuid and no account.
+async fn replaced_on(b: &Node) {
+    exec(
+        &b.db,
+        &format!("update peer set pk = x'{NEW}', uuid = cast('uuid-2' as blob), user = null, note = 'mine'"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_primary_keeps_a_proven_key_and_sends_it_back() {
+    let (a, b, mut pa, mut pb) = guarded_pair().await;
+    replaced_on(&b).await;
+    let r = pa.pull_once(NOW).await.unwrap();
+    assert_eq!(r.applied.refused, [refused(Some(2))]);
+    assert_eq!(r.applied.conflicts.len(), 0);
+    assert_eq!(dev1(&a).await, is(OLD, "uuid-1 alice"));
+    // The rest of the row was taken; the device in memory did not change either.
+    let note = "select note from peer where id = 'DEV1'";
+    assert_eq!(one_str(&a.db, note).await.unwrap(), "mine");
+    let mem = a.qrd.peer_map().get("DEV1").await.unwrap();
+    assert_eq!(mem.read().await.pk, vec![1u8; 32]);
+    assert_eq!(alarms(&a, crate::qrd::ALARM_BACKUP_KEY).await, 1);
+    pb.pull_once(NOW).await.unwrap();
+    assert_eq!(dev1(&b).await, is(OLD, "uuid-1 alice"));
+    // And that is the end of it.
+    assert_eq!(pa.pull_once(NOW).await.unwrap().applied.written, 0);
+    assert_eq!(alarms(&a, crate::qrd::ALARM_BACKUP_KEY).await, 1);
+
+    // The key alone, too.
+    tick().await;
+    exec(&b.db, &format!("update peer set pk = x'{NEW}'")).await;
+    assert_eq!(
+        pa.pull_once(NOW).await.unwrap().applied.refused,
+        [refused(Some(2))]
+    );
+    assert_eq!(dev1(&a).await, is(OLD, "uuid-1 alice"));
+    // Refused each time, but one alarm an hour.
+    assert_eq!(alarms(&a, crate::qrd::ALARM_BACKUP_KEY).await, 1);
+    // Other changes of the device pass: here its account.
+    pb.pull_once(NOW).await.unwrap();
+    tick().await;
+    exec(&b.db, "update peer set user = null").await;
+    assert_eq!(pa.pull_once(NOW).await.unwrap().applied.refused.len(), 0);
+    assert_eq!(dev1(&a).await, is(OLD, "uuid-1 -"));
+}
+
+fn refused(pk: Option<u8>) -> store::Refused {
+    store::Refused {
+        id: "DEV1".to_owned(),
+        pk: pk.map_or_else(Vec::new, |b| vec![b; 32]),
+    }
+}
+
+/// The device changed its key on the primary and the backup changes the row before it heard of
+/// that: not taken, and no reason for an alarm.
+#[tokio::test]
+async fn a_key_changed_a_moment_ago_raises_no_alarm() {
+    let (a, b, mut pa, _pb) = guarded_pair().await;
+    exec(&a.db, &format!("update peer set pk = x'{NEW}'")).await;
+    let proofs = &a.qrd.peer_map().proofs;
+    proofs.key_replaced("DEV1", &[1; 32], &[2; 32], &[1; 32]);
+    exec(&a.db, &format!("update qrd_device_proof set pk = x'{NEW}'")).await;
+    tick().await;
+    exec(&b.db, "update peer set note = 'mine'").await;
+    let r = pa.pull_once(NOW).await.unwrap();
+    assert_eq!(r.applied.refused, [refused(Some(1))]);
+    assert_eq!(dev1(&a).await, is(NEW, "uuid-1 alice"));
+    assert_eq!(alarms(&a, crate::qrd::ALARM_BACKUP_KEY).await, 0);
+}
+
+/// A released device can be deleted on the backup server when `QRD_REG_PROOF` is `record`.
+#[tokio::test]
+async fn with_record_a_released_device_can_be_deleted_on_the_backup() {
+    for change in [true, false] {
+        let (a, b, mut pa, mut pb) = guarded_pair().await;
+        released_on(&a).await;
+        tick().await;
+        pb.pull_once(NOW).await.unwrap();
+        a.qrd.peer_map().proofs.set_change(change);
+        tick().await;
+        exec(&b.db, "delete from peer").await;
+        pa.pull_once(NOW).await.unwrap();
+        assert_eq!(dev1(&a).await.is_some(), change);
+    }
+}
+
+/// The backup was away for long and takes a snapshot: the machine with the old key loses its
+/// route all the same.
+#[tokio::test]
+async fn a_release_in_a_snapshot_cuts_the_old_machine() {
+    let (a, b, _pa, mut pb) = guarded_pair().await;
+    let live = b.qrd.peer_map().get("DEV1").await.unwrap();
+    live.write().await.socket_addr = "192.0.2.8:9".parse().unwrap();
+    released_on(&a).await;
+    exec(&a.db, "delete from qrd_changelog").await;
+    store::meta_del(&b.db, &[super::net::CURSOR_KEY])
+        .await
+        .unwrap();
+    pb.pull_once(NOW).await.unwrap();
+    assert_eq!(dev1(&b).await, is(NEW, "uuid-2 -"));
+    assert_eq!(live.read().await.socket_addr.port(), 0);
+    assert!(b.qrd.peer_map().proofs.rekey.is_cut("DEV1"));
+}
+
+#[tokio::test]
+async fn the_primary_keeps_a_proven_device_the_backup_deleted() {
+    let (a, b, mut pa, mut pb) = guarded_pair().await;
+    exec(&b.db, "delete from peer").await;
+    assert_eq!(
+        pa.pull_once(NOW).await.unwrap().applied.refused,
+        [refused(None)]
+    );
+    assert_eq!(dev1(&a).await, is(OLD, "uuid-1 alice"));
+    let marks = "select count(*) from qrd_tombstone where tbl = 'peer'";
+    assert_eq!(one_i64(&a.db, marks).await, 0);
+    pb.pull_once(NOW).await.unwrap();
+    assert_eq!(dev1(&b).await, is(OLD, "uuid-1 alice"));
+}
+
+#[tokio::test]
+async fn without_a_proof_or_with_record_the_backup_may_change_a_key() {
+    for change in [true, false] {
+        let (a, b, mut pa, _pb) = guarded_pair().await;
+        let proofs = &a.qrd.peer_map().proofs;
+        if change {
+            proofs.forget(&["DEV1".to_owned()]);
+            exec(&a.db, "delete from qrd_device_proof").await;
+        } else {
+            proofs.set_change(false);
+        }
+        // The same installation: another one is a conflict, as ever.
+        exec(&b.db, &format!("update peer set pk = x'{NEW}'")).await;
+        assert_eq!(pa.pull_once(NOW).await.unwrap().applied.refused.len(), 0);
+        assert_eq!(dev1(&a).await, is(NEW, "uuid-1 alice"));
+        exec(&b.db, "delete from peer").await;
+        pa.pull_once(NOW).await.unwrap();
+        assert_eq!(dev1(&a).await, None);
+    }
+}
+
+/// The primary cannot tell who has proved a key: then all have.
+#[tokio::test]
+async fn with_unreadable_proofs_the_primary_keeps_every_key() {
+    let (a, b, mut pa, _pb) = guarded_pair().await;
+    exec(&a.db, "delete from qrd_device_proof").await;
+    a.qrd.peer_map().proofs.set_unreadable();
+    replaced_on(&b).await;
+    assert_eq!(
+        pa.pull_once(NOW).await.unwrap().applied.refused,
+        [refused(Some(2))]
+    );
+    assert_eq!(dev1(&a).await, is(OLD, "uuid-1 alice"));
+}
+
+/// The new key asks on the primary and is released there.
+async fn released_on(a: &Node) {
+    let pm = a.qrd.peer_map();
+    pm.proofs.rekey.ask(crate::rekey::Ask {
+        id: "DEV1".to_owned(),
+        pk: [2; 32],
+        uuid: b"uuid-2".to_vec().into(),
+        ip: "192.0.2.9".to_owned(),
+        name: "new".to_owned(),
+        platform: String::new(),
+        at: crate::qrd::now_secs(),
+        n: 1,
+        vouched: false,
+    });
+    crate::rekey::release(pm, "DEV1", &[2; 32], None, "192.0.2.1")
+        .await
+        .unwrap();
+}
+
+/// A release reaches the backup, whichever of the two rows it reads first, and also when the
+/// backup had changed the device meanwhile.
+#[tokio::test]
+async fn a_release_reaches_the_backup_in_either_order() {
+    for (first, touched) in [
+        ("qrd_rekey_ok", false),
+        ("peer", false),
+        ("qrd_rekey_ok", true),
+        ("", false),
+    ] {
+        let (a, b, mut pa, mut pb) = guarded_pair().await;
+        exec(
+            &b.db,
+            "insert or ignore into qrd_device_owner(device_id, user_guid)
+             select id, user from peer",
+        )
+        .await;
+        let live = b.qrd.peer_map().get("DEV1").await.unwrap();
+        live.write().await.socket_addr = "192.0.2.8:9".parse().unwrap();
+        tick().await;
+        released_on(&a).await;
+        if touched {
+            // The machine before it registered here from elsewhere.
+            tick().await;
+            exec(&b.db, "update peer set info = '{\"ip\":\"192.0.2.77\"}'").await;
+        }
+        if !first.is_empty() {
+            // One row by itself, as at the end of a batch.
+            let v = answer_changes(
+                &a.db,
+                Role::Primary,
+                0,
+                &store::log_id(&a.db).await.unwrap(),
+                "",
+                0,
+                NOW,
+                crate::switches::RegProofMode::Change,
+            )
+            .await
+            .unwrap();
+            let ch: Vec<Change> = v["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Change::from_json)
+                .filter(|c| c.tbl == first)
+                .collect();
+            assert!(!ch.is_empty(), "{first}: {v}");
+            store::apply(&b.db, Role::Backup, store::Guard::Off, ch, None)
+                .await
+                .unwrap();
+        }
+        let r = pb.pull_once(NOW).await.unwrap();
+        assert_eq!(dev1(&b).await, is(NEW, "uuid-2 -"), "{first} {touched}");
+        if first.is_empty() {
+            assert_eq!(r.applied.conflicts.len(), 0);
+            assert_eq!(r.applied.released, ["DEV1"]);
+            let l = live.read().await;
+            assert_eq!((&l.pk[..], l.socket_addr.port()), (&[2u8; 32][..], 0));
+        }
+        let owners = "select count(*) from qrd_device_owner";
+        assert_eq!(one_i64(&b.db, owners).await, 0, "{first}");
+        // Whatever the backup did meanwhile does not undo it.
+        pa.pull_once(NOW).await.unwrap();
+        assert_eq!(dev1(&a).await, is(NEW, "uuid-2 -"), "{first} {touched}");
+        pb.pull_once(NOW).await.unwrap();
+        assert_eq!(dev1(&b).await, is(NEW, "uuid-2 -"), "{first} {touched}");
+        // The account comes with the device's own binding.
+        tick().await;
+        exec(&a.db, "update peer set user = (select guid from user)").await;
+        pb.pull_once(NOW).await.unwrap();
+        assert_eq!(dev1(&b).await, is(NEW, "uuid-2 alice"));
+    }
+}
+
+/// The backup still had the key before the release and stored that again: also on `record`.
+#[tokio::test]
+async fn a_release_is_not_undone_by_the_backup() {
+    let (a, b, mut pa, mut pb) = guarded_pair().await;
+    released_on(&a).await;
+    a.qrd.peer_map().proofs.set_change(false);
+    tick().await;
+    exec(&b.db, "update peer set info = '{\"n\":1}'").await;
+    assert_eq!(
+        pa.pull_once(NOW).await.unwrap().applied.refused,
+        [refused(Some(1))]
+    );
+    assert_eq!(dev1(&a).await, is(NEW, "uuid-2 -"));
+    // The backup only had not heard of it yet.
+    assert_eq!(alarms(&a, crate::qrd::ALARM_BACKUP_KEY).await, 0);
+    pb.pull_once(NOW).await.unwrap();
+    assert_eq!(dev1(&b).await, is(NEW, "uuid-2 -"));
+    tick().await;
+    // Nor does a deletion, with `change`.
+    a.qrd.peer_map().proofs.set_change(true);
+    exec(&b.db, "delete from peer").await;
+    pa.pull_once(NOW).await.unwrap();
+    assert_eq!(dev1(&a).await, is(NEW, "uuid-2 -"));
+}
+
+#[tokio::test]
+async fn a_release_comes_with_a_snapshot() {
+    let (a, b) = pair().await;
+    a.db.insert_peer("DEV1", b"uuid-1", &[1; 32], "{}")
+        .await
+        .unwrap();
+    b.db.insert_peer("DEV1", b"uuid-1", &[1; 32], "{}")
+        .await
+        .unwrap();
+    released_on(&a).await;
+    let r = puller(&b, &a).pull_once(NOW).await.unwrap();
+    assert!(r.snapshot);
+    assert_eq!(dev1(&b).await, is(NEW, "uuid-2 -"));
+    let n = "select count(*) from qrd_rekey_ok";
+    assert_eq!(one_i64(&b.db, n).await, 1);
+    // Requests are the primary's own.
+    let n = "select count(*) from qrd_rekey_pending";
+    assert_eq!(one_i64(&b.db, n).await, 0);
+}
+
+/// Each tells the other its schema and mode; and what that means for `change`.
+#[tokio::test]
+async fn change_needs_the_other_server_to_know_the_rules() {
+    use crate::svcconfig::change_blocked;
+    let (a, b, _pa, mut pb) = guarded_pair().await;
+    let answer = |mode| {
+        let db = a.db.clone();
+        async move {
+            answer_changes(&db, Role::Primary, -1, "", "", 0, NOW, mode)
+                .await
+                .unwrap()
+        }
+    };
+    let v = answer(crate::switches::RegProofMode::Change).await;
+    assert_eq!(v["schema"], crate::database::SCHEMA_VERSION);
+    assert_eq!(v["reg_proof"], "change");
+    pb.pull_once(NOW).await.unwrap();
+
+    let peer = |state, schema: Option<i64>, mode: Option<&str>| Status {
+        state,
+        peer_schema: schema,
+        peer_reg_proof: mode.map(str::to_owned),
+        ..Default::default()
+    };
+    let (p, bk) = (Role::Primary, Role::Backup);
+    for (role, st, want) in [
+        (p, None, None),
+        (
+            p,
+            Some(peer("lost", Some(12), Some("change"))),
+            Some("peer_unknown"),
+        ),
+        (p, Some(peer("ok", None, None)), Some("peer_too_old")),
+        (
+            p,
+            Some(peer("ok", Some(11), Some("record"))),
+            Some("peer_too_old"),
+        ),
+        (
+            p,
+            Some(peer("ok", Some(12), Some("record"))),
+            Some("peer_mode_differs"),
+        ),
+        (p, Some(peer("ok", Some(12), Some("change"))), None),
+        // The backup goes first.
+        (bk, Some(peer("ok", Some(12), Some("record"))), None),
+        (bk, Some(peer("ok", None, None)), Some("peer_too_old")),
+    ] {
+        assert_eq!(
+            change_blocked(&a.db, role, st.as_ref()).await,
+            want,
+            "{st:?}"
+        );
+    }
+    // Nobody has proved a key: there is nothing it would protect. The backup never knows.
+    exec(&a.db, "update qrd_device_proof set pk = x'09'").await;
+    assert_eq!(change_blocked(&a.db, p, None).await, Some("none_proven"));
+    let st = peer("ok", Some(12), Some("record"));
+    assert_eq!(change_blocked(&b.db, bk, Some(&st)).await, None);
 }

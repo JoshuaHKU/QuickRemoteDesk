@@ -102,7 +102,13 @@ mod acl;
 // legacy 1.8 (hardened update directory): the SYSTEM updater's directories.
 mod installer_handoff;
 mod installer_shell;
+mod qrd_host;
+pub use qrd_host::*;
+#[cfg(not(test))]
+pub mod qrd_power;
 pub mod qrd_secure_dir;
+pub mod qrd_spooler;
+mod qrd_update_host;
 pub(crate) use acl::current_process_user_sid_string;
 pub use acl::{
     set_path_permission, set_path_permission_for_portable_service_shmem_dir,
@@ -114,6 +120,7 @@ use installer_shell::{
     embedded_shortcut_commands, embedded_tray_shortcut_commands, escape_nested_cmd_ampersands,
     shortcut_bytes, validate_install_value,
 };
+pub use qrd_update_host::{check_installed, update_me};
 
 pub const FLUTTER_RUNNER_WIN32_WINDOW_CLASS: &'static str = "FLUTTER_RUNNER_WIN32_WINDOW"; // main window, install window
 pub const EXPLORER_EXE: &'static str = "explorer.exe";
@@ -154,11 +161,10 @@ pub fn get_focused_display(displays: Vec<DisplayInfo>) -> Option<usize> {
 
 pub fn get_cursor_pos() -> Option<(i32, i32)> {
     unsafe {
-        let mut out = mem::MaybeUninit::<POINT>::uninit();
-        if GetCursorPos(out.as_mut_ptr()) == FALSE {
+        let mut out: POINT = mem::zeroed();
+        if GetCursorPos(&mut out) == FALSE {
             return None;
         }
-        let out = out.assume_init();
         Some((out.x, out.y))
     }
 }
@@ -202,8 +208,7 @@ pub fn reset_input_cache() {}
 
 pub fn get_cursor() -> ResultType<Option<u64>> {
     unsafe {
-        #[allow(invalid_value)]
-        let mut ci: CURSORINFO = mem::MaybeUninit::uninit().assume_init();
+        let mut ci: CURSORINFO = mem::zeroed();
         ci.cbSize = std::mem::size_of::<CURSORINFO>() as _;
         if crate::portable_service::client::get_cursor_info(&mut ci) == FALSE {
             return Err(io::Error::last_os_error().into());
@@ -221,8 +226,7 @@ struct IconInfo(ICONINFO);
 impl IconInfo {
     fn new(icon: HICON) -> ResultType<Self> {
         unsafe {
-            #[allow(invalid_value)]
-            let mut ii = mem::MaybeUninit::uninit().assume_init();
+            let mut ii: ICONINFO = mem::zeroed();
             if GetIconInfo(icon, &mut ii) == FALSE {
                 Err(io::Error::last_os_error().into())
             } else {
@@ -692,6 +696,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
 
     // Tell the system that the service is running now
     status_handle.set_service_status(next_status)?;
+    crate::qrd_stay_awake::start_in_service();
+    crate::qrd_host_exits::service_started();
 
     let mut session_id = unsafe { get_current_session(share_rdp()) };
     log::info!("session id {}", session_id);
@@ -742,6 +748,20 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                             ipc::Data::SAS => {
                                 send_sas();
                             }
+                            ipc::Data::QrdStayAwake(_) => {
+                                let state = crate::qrd_stay_awake::state();
+                                stream
+                                    .send(&ipc::Data::QrdStayAwake(Some(state)))
+                                    .await
+                                    .ok();
+                            }
+                            ipc::Data::QrdHostExits(None) => {
+                                let report = crate::qrd_host_exits::report_json();
+                                stream
+                                    .send(&ipc::Data::QrdHostExits(Some(report)))
+                                    .await
+                                    .ok();
+                            }
                             ipc::Data::UserSid(usid) => {
                                 if let Some(usid) = usid {
                                     if session_id != usid {
@@ -777,6 +797,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                         session_id = tmp;
                         let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
                         if count == 0 {
+                            note_server_stop(h_process);
                             send_close_async("").await.ok();
                             close_sent = true;
                         }
@@ -795,6 +816,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                     if !close_sent && !h_process.is_null() && server_sid != session_id {
                         let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
                         if count == 0 {
+                            note_server_stop(h_process);
                             stale_ticks += 1;
                             if stale_ticks == 1 {
                                 log::info!(
@@ -820,6 +842,12 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                             && exit_code != STILL_ACTIVE
                             && CloseHandle(h_process) == TRUE)
                     {
+                        if !h_process.is_null() {
+                            crate::qrd_host_exits::ended(crate::qrd_host_exits::End {
+                                code: Some(exit_code.into()),
+                                signal: None,
+                            });
+                        }
                         match launch_server(session_id, !close_sent).await {
                             Ok(ptr) => {
                                 h_process = ptr;
@@ -842,7 +870,14 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     }
 
     if !h_process.is_null() {
+        // Doc 74 A6: one that ended by itself just before keeps its own reason. The exit is not
+        // waited for: the service has to stop in time.
+        let end = server_end(h_process);
         send_close_async("").await.ok();
+        if end.is_none() {
+            crate::qrd_host_exits::expect(crate::qrd_host_exits::Kind::Stopped);
+        }
+        crate::qrd_host_exits::ended(end.unwrap_or_default());
         unsafe { CloseHandle(h_process) };
     }
 
@@ -859,6 +894,29 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     Ok(())
 }
 
+/// How `--server` ended, if it has.
+fn server_end(h_process: HANDLE) -> Option<crate::qrd_host_exits::End> {
+    let mut code: DWORD = 0;
+    // SAFETY: `h_process` is null or a process handle that the caller has not closed, and `code`
+    // outlives the call.
+    let ended = !h_process.is_null()
+        && unsafe { GetExitCodeProcess(h_process, &mut code) == TRUE }
+        && code != STILL_ACTIVE;
+    ended.then(|| crate::qrd_host_exits::End {
+        code: Some(code.into()),
+        signal: None,
+    })
+}
+
+/// Doc 74 A6: `--server` is about to be ended on purpose; one that is gone already ended by itself.
+///
+/// 文档 74 A6：即将有意结束 `--server`；已经不在的那个是自己结束的。
+fn note_server_stop(h_process: HANDLE) {
+    if !h_process.is_null() && server_end(h_process).is_none() {
+        crate::qrd_host_exits::expect(crate::qrd_host_exits::Kind::Restarted);
+    }
+}
+
 async fn launch_server(session_id: DWORD, close_first: bool) -> ResultType<HANDLE> {
     if close_first {
         // in case started some elsewhere
@@ -868,7 +926,11 @@ async fn launch_server(session_id: DWORD, close_first: bool) -> ResultType<HANDL
         "\"{}\" --server",
         std::env::current_exe()?.to_str().unwrap_or("")
     );
-    launch_privileged_process(session_id, &cmd)
+    let h_process = launch_privileged_process(session_id, &cmd)?;
+    if !h_process.is_null() {
+        crate::qrd_host_exits::launched();
+    }
+    Ok(h_process)
 }
 
 pub fn launch_privileged_process(session_id: DWORD, cmd: &str) -> ResultType<HANDLE> {
@@ -989,8 +1051,13 @@ async fn send_close_async(postfix: &str) -> ResultType<()> {
     Ok(())
 }
 
+/// Never the real keys in a test (doc 89a).
+#[cfg(test)]
+pub fn send_sas() {}
+
 // https://docs.microsoft.com/en-us/windows/win32/api/sas/nf-sas-sendsas
 // https://www.cnblogs.com/doutu/p/4892726.html
+#[cfg(not(test))]
 pub fn send_sas() {
     #[link(name = "sas")]
     extern "system" {
@@ -1133,6 +1200,21 @@ pub fn get_session_id_of_process(pid: DWORD) -> Option<u32> {
         Some(sid)
     } else {
         None
+    }
+}
+
+/// Whether the login session of this process is in use, at the screen or over Remote Desktop.
+pub fn qrd_session_active() -> Option<bool> {
+    extern "C" {
+        fn qrd_session_active(session_id: DWORD) -> i32;
+    }
+    let session = get_current_process_session_id()?;
+    // SAFETY: it takes a number and frees what it allocates (windows.cc).
+    // SAFETY：只接收一个数字，它分配的内存由它自己释放（windows.cc）。
+    match unsafe { qrd_session_active(session) } {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
     }
 }
 
@@ -1333,12 +1415,15 @@ pub fn is_root() -> bool {
     unsafe { is_local_system() == TRUE }
 }
 
+#[cfg(not(test))]
 pub fn lock_screen() {
     extern "system" {
         pub fn LockWorkStation() -> BOOL;
     }
-    unsafe {
-        LockWorkStation();
+    // SAFETY: takes nothing, and only asks for the lock.
+    // SAFETY：没有参数，只是请求锁屏。
+    if unsafe { LockWorkStation() } == FALSE {
+        log::error!("cannot lock the screen: {}", io::Error::last_os_error());
     }
 }
 
@@ -1846,6 +1931,7 @@ chcp 65001
 md \"{path}\"
 {protect_dir}
 {copy_exe}
+if exist \"{path}\\{upgrading}\" del /f /q \"{path}\\{upgrading}\"
 reg add {subkey} /f
 reg add {subkey} /f /v DisplayIcon /t REG_SZ /d \"{display_icon}\"
 reg add {subkey} /f /v DisplayName /t REG_SZ /d \"{app_name}\"
@@ -1867,6 +1953,7 @@ reg add {subkey} /f /v WindowsInstaller /t REG_DWORD /d 0
 copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
 {dels}
 {import_config}
+\"{src_exe}\" --check-installed
 {after_install}
 {install_remote_printer}
 {sleep}
@@ -1885,10 +1972,25 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
         dels = if debug { "" } else { &dels },
         protect_dir = qrd_protect_install_dir_cmd(&path),
         copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
+        // Copied along when the folder it is installed from was left in the middle of an update.
+        // 如果安装来源的文件夹停在升级中途，这个标记会一起被复制过来。
+        upgrading = crate::qrd_update::UPGRADING_FILE,
         import_config = get_import_config(&exe),
     );
     run_cmds(cmds, debug, "install")?;
-    run_after_run_cmds(silent);
+    // The commands go on when a file could not be copied, so their success says nothing about that
+    // (doc 86 F5). The service is there, so the tray starts all the same; no window to work with.
+    // 有文件没复制成时命令照样继续，所以不能凭它们成功就认为装好了（文档 86 F5）。服务已经装上，托盘仍然启动，
+    // 但不打开主窗口。
+    let copied = qrd_update_host::check_after_install(&cur_exe, &path);
+    run_after_run_cmds(silent || copied.is_err());
+    if let Err(err) = copied {
+        log::error!("The installation is incomplete: {err}");
+        if !silent {
+            qrd_update_host::tell_incomplete(&err);
+        }
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -1978,7 +2080,24 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> String {
 }
 
 pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
-    run_cmds(get_uninstall(kill_self, true), true, "uninstall")
+    // Not in `get_uninstall` either: after an update the controllers are to come back.
+    // 同样不能放进 `get_uninstall`：升级后控制端应当重连。
+    let (_, _, _, exe) = get_install_info();
+    let exe = match validate_install_value(&exe) {
+        Ok(()) => exe,
+        Err(_) => String::new(),
+    };
+    // Doc 72 §7.3: a new installation starts with the switch off. Not in `get_uninstall`, which an
+    // update runs too.
+    // 重新安装后开关应当是关的。不放进 `get_uninstall`，因为升级也会用到它。
+    let cmds = format!(
+        "{}
+    reg delete HKLM\\SOFTWARE\\QRDesk /v AllowPower /f /reg:64
+    ",
+        get_uninstall(kill_self, true)
+    );
+    let cmds = crate::qrd_stop_service::windows_uninstall(&exe, is_cur_exe_the_installed(), &cmds);
+    run_cmds(cmds, true, "uninstall")
 }
 
 fn write_vbs(cmds: String, tip: &str) -> ResultType<PathBuf> {
@@ -3219,6 +3338,73 @@ pub fn is_process_consent_running() -> ResultType<bool> {
     Ok(output.status.success() && !output.stdout.is_empty())
 }
 
+/// What [`qrd_lock_look`] found; `None`: could not be found out.
+pub struct QrdLockLook {
+    /// An elevation prompt (UAC) is open.
+    pub consent: Option<bool>,
+    /// Somebody is logged in.
+    pub user: Option<bool>,
+    pub locked: Option<bool>,
+    /// Input goes to the desktop of the user's own windows.
+    pub normal_desktop: Option<bool>,
+}
+
+/// Looks at the session of this process, for `server::qrd_lock_state` (doc 70 item 1). `is_locked`,
+/// `is_prelogin` and `is_process_consent_running` do not do there: they take a failure for "no", and
+/// the last one starts two processes and looks at all sessions.
+///
+/// 查看本进程所在的会话，供 `server::qrd_lock_state` 使用（文档 70 第 1 项）。那里不能用 `is_locked`、
+/// `is_prelogin`、`is_process_consent_running`：它们把查询失败当作“否”，最后一个还要另起两个进程，而且
+/// 不分会话。
+pub fn qrd_lock_look() -> QrdLockLook {
+    // windows.cc: 1 yes, 0 no, -1 could not be found out.
+    // windows.cc：1 是，0 否，-1 没查到。
+    extern "C" {
+        /// `consent.exe` runs in the session. A list of processes that was cut short, or a consent.exe
+        /// whose session is unknown, is -1.
+        ///
+        /// 该会话里有 `consent.exe` 在运行。进程列表没有读完，或某个 consent.exe 查不到属于哪个会话，返回 -1。
+        fn qrd_consent_in_session(session_id: DWORD) -> i32;
+        /// The session has a user name.
+        ///
+        /// 该会话有登录的用户。
+        fn qrd_user_in_session(session_id: DWORD) -> i32;
+        /// What the system itself says; Windows 7 and Server 2008 R2 report the two values the wrong
+        /// way round, which is undone.
+        ///
+        /// 系统自己报告的锁屏状态；Windows 7 和 Server 2008 R2 的两个值是反的，已换回来。
+        fn qrd_session_locked(session_id: DWORD) -> i32;
+        /// The desktop that gets the input is "Default", not the secure one (lock screen, UAC,
+        /// Ctrl+Alt+Del). One that cannot be opened is -1.
+        ///
+        /// 接收输入的桌面是 “Default”，而不是安全桌面（锁屏、UAC、Ctrl+Alt+Del）。打不开时返回 -1。
+        fn qrd_input_desktop_is_normal() -> i32;
+    }
+    let known = |v: i32| match v {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    };
+    let Some(sid) = get_current_process_session_id() else {
+        return QrdLockLook {
+            consent: None,
+            user: None,
+            locked: None,
+            normal_desktop: None,
+        };
+    };
+    // SAFETY: functions of windows.cc that take a number or nothing, keep nothing and free what they
+    // open.
+    unsafe {
+        QrdLockLook {
+            consent: known(qrd_consent_in_session(sid)),
+            user: known(qrd_user_in_session(sid)),
+            locked: known(qrd_session_locked(sid)),
+            normal_desktop: known(qrd_input_desktop_is_normal()),
+        }
+    }
+}
+
 pub struct WakeLock(u32);
 // Failed to compile keepawake-rs on i686
 impl WakeLock {
@@ -3317,21 +3503,21 @@ pub fn try_lock_tray_single_instance() -> bool {
 
 pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
     log::info!("Uninstalling service...");
-    let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
     Config::set_option("stop-service".into(), "Y".into());
-    let cmds = format!(
-        "
-    chcp 65001
-    sc stop {app_name}
-    sc delete {app_name}
-    if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
-    taskkill /F /IM {broker_exe}
-    taskkill /F /IM {legacy_broker_exe}
-    taskkill /F /IM {app_name}.exe{filter}
-    ",
-        app_name = crate::get_app_name(),
-        broker_exe = WIN_TOPMOST_INJECTED_PROCESS_EXE,
-        legacy_broker_exe = win_topmost_window::LEGACY_INJECTED_PROCESS_EXE,
+    let (_, _, _, exe) = get_install_info();
+    let exe = match validate_install_value(&exe) {
+        Ok(()) => exe,
+        Err(_) => String::new(),
+    };
+    let cmds = crate::qrd_stop_service::windows_commands(
+        &crate::get_app_name(),
+        &exe,
+        is_cur_exe_the_installed(),
+        [
+            WIN_TOPMOST_INJECTED_PROCESS_EXE,
+            win_topmost_window::LEGACY_INJECTED_PROCESS_EXE,
+        ],
+        get_current_pid(),
     );
     if let Err(err) = run_cmds(cmds, false, "uninstall") {
         Config::set_option("stop-service".into(), "".into());
@@ -3400,6 +3586,24 @@ pub fn install_service() -> bool {
 
 /// Calculate the total size of a directory in KB
 /// Does not follow symlinks to prevent directory traversal attacks.
+/// Bytes this process may still write to the disk that holds the directory `dir`.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` ends with a zero and lives until the call returns; `free` is a valid place
+    // for the answer.
+    let r = unsafe {
+        windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            windows::core::PCWSTR(wide.as_ptr()),
+            Some(&mut free),
+            None,
+            None,
+        )
+    };
+    r.is_ok().then_some(free)
+}
+
 fn get_directory_size_kb(path: &str) -> u64 {
     let mut total_size = 0u64;
     let mut stack = vec![PathBuf::from(path)];
@@ -3434,251 +3638,6 @@ fn get_directory_size_kb(path: &str) -> u64 {
     }
 
     total_size / 1024
-}
-
-pub fn update_me(debug: bool) -> ResultType<()> {
-    let app_name = crate::get_app_name();
-    let src_exe = std::env::current_exe()?.to_string_lossy().to_string();
-    let (subkey, path, _, exe) = get_install_info();
-    let is_installed = std::fs::metadata(&exe).is_ok();
-    if !is_installed {
-        bail!("{} is not installed.", &app_name);
-    }
-
-    let app_exe_name = &format!("{}.exe", &app_name);
-    // NOTE: The pids below are matched by command line, which can silently come
-    // back empty even while the processes are running:
-    // - a 32-bit build cannot read the command line of a 64-bit process, so it
-    //   shells out to `wmic` instead (#11638), and `wmic` is no longer installed
-    //   by default since Windows 11 24H2;
-    // - a non-elevated process cannot read the command line of an elevated one.
-    // The `taskkill` in the commands below matches by image name and is not
-    // affected, but `*_sessions` are then empty, so `_restore_session_guard`
-    // silently restores nothing and the update leaves the user without a tray
-    // icon and main window until the app is launched again. Reading the command
-    // line through `NtQueryInformationProcess` instead would fix the queries for
-    // every caller.
-    let main_window_pids =
-        crate::platform::get_pids_of_process_with_args::<_, &str>(&app_exe_name, &[]);
-    let main_window_sessions = main_window_pids
-        .iter()
-        .map(|pid| get_session_id_of_process(pid.as_u32()))
-        .flatten()
-        .collect::<Vec<_>>();
-    kill_process_by_pids(&app_exe_name, main_window_pids)?;
-    let tray_pids = crate::platform::get_pids_of_process_with_args(&app_exe_name, &["--tray"]);
-    let tray_sessions = tray_pids
-        .iter()
-        .map(|pid| get_session_id_of_process(pid.as_u32()))
-        .flatten()
-        .collect::<Vec<_>>();
-    kill_process_by_pids(&app_exe_name, tray_pids)?;
-    let is_service_running = is_self_service_running();
-
-    let mut version_major = "0";
-    let mut version_minor = "0";
-    let mut version_build = "0";
-    let versions: Vec<&str> = crate::VERSION.split(".").collect();
-    if versions.len() > 0 {
-        version_major = versions[0];
-    }
-    if versions.len() > 1 {
-        version_minor = versions[1];
-    }
-    if versions.len() > 2 {
-        version_build = versions[2];
-    }
-    let version = crate::VERSION.replace("-", ".");
-    let size = get_directory_size_kb(&path);
-    let build_date = crate::BUILD_DATE;
-    // Use the icon in the previous installation directory if possible.
-    let display_icon = get_custom_icon("", &exe).unwrap_or(exe.to_string());
-
-    let is_msi = is_msi_installed().ok();
-
-    fn get_reg_cmd(
-        subkey: &str,
-        is_msi: Option<bool>,
-        display_icon: &str,
-        version: &str,
-        build_date: &str,
-        version_major: &str,
-        version_minor: &str,
-        version_build: &str,
-        size: u64,
-    ) -> String {
-        let reg_display_icon = if is_msi.unwrap_or(false) {
-            "".to_string()
-        } else {
-            format!(
-                "reg add {} /f /v DisplayIcon /t REG_SZ /d \"{}\"",
-                subkey, display_icon
-            )
-        };
-        format!(
-            "
-{reg_display_icon}
-reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
-reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
-reg add {subkey} /f /v BuildDate /t REG_SZ /d \"{build_date}\"
-reg add {subkey} /f /v VersionMajor /t REG_DWORD /d {version_major}
-reg add {subkey} /f /v VersionMinor /t REG_DWORD /d {version_minor}
-reg add {subkey} /f /v VersionBuild /t REG_DWORD /d {version_build}
-reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
-        "
-        )
-    }
-
-    let reg_cmd = {
-        let reg_cmd_main = get_reg_cmd(
-            &subkey,
-            is_msi,
-            &display_icon,
-            &version,
-            &build_date,
-            &version_major,
-            &version_minor,
-            &version_build,
-            size,
-        );
-        let reg_cmd_msi = if let Some(reg_msi_key) = get_reg_msi_key(&subkey, is_msi) {
-            get_reg_cmd(
-                &reg_msi_key,
-                is_msi,
-                &display_icon,
-                &version,
-                &build_date,
-                &version_major,
-                &version_minor,
-                &version_build,
-                size,
-            )
-        } else {
-            "".to_owned()
-        };
-        format!("{}{}", reg_cmd_main, reg_cmd_msi)
-    };
-
-    let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
-    let restore_service_cmd = if is_service_running {
-        format!("sc start {}", &app_name)
-    } else {
-        "".to_owned()
-    };
-
-    // No need to check the install option here, `is_rd_printer_installed` rarely fails.
-    let is_printer_installed = remote_printer::is_rd_printer_installed(&app_name).unwrap_or(false);
-    // Do nothing if the printer is not installed or failed to query if the printer is installed.
-    let (uninstall_printer_cmd, install_printer_cmd) = if is_printer_installed {
-        (
-            format!("\"{}\" --uninstall-remote-printer", &src_exe),
-            format!("\"{}\" --install-remote-printer", &src_exe),
-        )
-    } else {
-        ("".to_owned(), "".to_owned())
-    };
-
-    // We do not try to remove all files in the old version.
-    // Because I don't know whether additional files will be installed here after installation, such as drivers.
-    // Just copy files to the installation directory works fine.
-    //if exist \"{path}\" rd /s /q \"{path}\"
-    // md \"{path}\"
-    //
-    // We need `taskkill` because:
-    // 1. There may be some other processes like `rustdesk --connect` are running.
-    // 2. Sometimes, the main window and the tray icon are showing
-    // while I cannot find them by `tasklist` or the methods above.
-    // There's should be 4 processes running: service, server, tray and main window.
-    // But only 2 processes are shown in the tasklist.
-    let cmds = format!(
-        "
-chcp 65001
-sc stop {app_name}
-echo 1> \"{path}\\{upgrading}\"
-taskkill /F /IM {app_name}.exe{filter}
-{reg_cmd}
-{protect_dir}
-{copy_exe}
-{rename_exe}
-del /f /q \"{path}\\{upgrading}\"
-{remove_meta_toml}
-{restore_service_cmd}
-{uninstall_printer_cmd}
-{install_printer_cmd}
-{sleep}
-    ",
-        app_name = app_name,
-        upgrading = crate::qrd_update::UPGRADING_FILE,
-        protect_dir = qrd_protect_install_dir_cmd(&path),
-        copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
-        rename_exe = rename_exe_cmd(&src_exe, &path)?,
-        remove_meta_toml = remove_meta_toml_cmd(is_msi.unwrap_or(true), &path),
-        sleep = if debug { "timeout 300" } else { "" },
-    );
-
-    let _restore_session_guard = crate::common::SimpleCallOnReturn {
-        b: true,
-        f: Box::new(move || {
-            let is_root = is_root();
-            if tray_sessions.is_empty() {
-                log::info!("No tray process found.");
-            } else {
-                log::info!(
-                    "Try to restore the tray process..., sessions: {:?}",
-                    &tray_sessions
-                );
-                // When not running as root, only spawn once since run_exe_direct
-                // doesn't target specific sessions.
-                let mut spawned_non_root_tray = false;
-                for s in tray_sessions.clone().into_iter() {
-                    if s != 0 {
-                        // We need to check if is_root here because if `update_me()` is called from
-                        // the main window running with administrator permission,
-                        // `run_exe_in_session()` will fail with error 1314 ("A required privilege is
-                        // not held by the client").
-                        //
-                        // This issue primarily affects the MSI-installed version running in Administrator
-                        // session during testing, but we check permissions here to be safe.
-                        if is_root {
-                            allow_err!(run_exe_in_session(&exe, vec!["--tray"], s, true));
-                        } else if !spawned_non_root_tray {
-                            // Only spawn once for non-root since run_exe_direct doesn't take session parameter
-                            allow_err!(run_exe_direct(&exe, vec!["--tray"], false));
-                            spawned_non_root_tray = true;
-                        }
-                    }
-                }
-            }
-            if main_window_sessions.is_empty() {
-                log::info!("No main window process found.");
-            } else {
-                log::info!("Try to restore the main window process...");
-                std::thread::sleep(std::time::Duration::from_millis(2000));
-                // When not running as root, only spawn once since run_exe_direct
-                // doesn't target specific sessions.
-                let mut spawned_non_root_main = false;
-                for s in main_window_sessions.clone().into_iter() {
-                    if s != 0 {
-                        if is_root {
-                            allow_err!(run_exe_in_session(&exe, vec![], s, true));
-                        } else if !spawned_non_root_main {
-                            // Only spawn once for non-root since run_exe_direct doesn't take session parameter
-                            allow_err!(run_exe_direct(&exe, vec![], false));
-                            spawned_non_root_main = true;
-                        }
-                    }
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(300));
-        }),
-    };
-
-    run_cmds(cmds, debug, "update")?;
-
-    std::thread::sleep(std::time::Duration::from_millis(2000));
-    log::info!("Update completed.");
-
-    Ok(())
 }
 
 fn get_reg_msi_key(subkey: &str, is_msi: Option<bool>) -> Option<String> {
@@ -3760,27 +3719,6 @@ pub fn quit_main_gui_in_session() -> ResultType<usize> {
         }
     }
     Ok(n)
-}
-
-// Double confirm the process name
-fn kill_process_by_pids(name: &str, pids: Vec<Pid>) -> ResultType<()> {
-    let name = name.to_lowercase();
-    let s = System::new_all();
-    // No need to check all names of `pids` first, and kill them then.
-    // It's rare case that they're not matched.
-    for pid in pids {
-        if let Some(process) = s.process(pid) {
-            if process.name().to_lowercase() != name {
-                bail!("Failed to kill the process, the names are mismatched.");
-            }
-            if !process.kill() {
-                bail!("Failed to kill the process");
-            }
-        } else {
-            bail!("Failed to kill the process, the pid is not found");
-        }
-    }
-    Ok(())
 }
 
 pub fn handle_custom_client_staging_dir_before_update(
@@ -4152,6 +4090,20 @@ pub fn is_self_service_running() -> bool {
     is_service_running(&crate::get_app_name())
 }
 
+/// Whether the service is registered (doc 72 §5); None when that cannot be read. Everybody may
+/// read this key.
+pub fn qrd_service_installed() -> Option<bool> {
+    let key = format!(
+        "SYSTEM\\CurrentControlSet\\Services\\{}",
+        crate::get_app_name()
+    );
+    match RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(key, KEY_READ) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
 pub fn is_service_running(service_name: &str) -> bool {
     unsafe {
         let service_name = wide_string(service_name);
@@ -4469,7 +4421,10 @@ pub fn send_raw_data_to_printer(printer_name: Option<String>, data: Vec<u8>) -> 
             printer_name = String::from_utf16_lossy(&default_printer_name[..needed_bytes as usize]);
         }
     } else {
-        if let Ok(names) = crate::platform::windows::get_printer_names() {
+        let Some(names) = qrd_spooler::printer_names(crate::qrd_update_job::ASK_LIMIT) else {
+            bail!("The print service does not answer");
+        };
+        if let Ok(names) = names {
             if !names.contains(&printer_name) {
                 // Don't set the first printer as current printer.
                 // It may not be the desired printer.
@@ -4481,7 +4436,7 @@ pub fn send_raw_data_to_printer(printer_name: Option<String>, data: Vec<u8>) -> 
         return Err(anyhow!("Failed to get printer name"));
     }
 
-    log::info!("Sending data to printer: {}", &printer_name);
+    log::info!("Sending data to the printer");
     let printer_name = wide_string(&printer_name);
     unsafe {
         let res = PrintXPSRawData(

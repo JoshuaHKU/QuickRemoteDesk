@@ -1,0 +1,23 @@
+{
+  "sources": "c95638e7babe2674b09c81e9ca808bc1269b2b987b84c7e44bf85b6795f06891",
+  "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+  "wasm_bindgen": "0.2.130",
+  "files": {
+    "app.js": "a1ef2943dd819a4c2ff16097c00da885df67f9766706945c613c51735c81bd15",
+    "app.webmanifest": "8b6230d1be1bbfacdb96be59d7aa09c9ead79a2b03abb2bde54d3553e7338282",
+    "apple-touch-icon.png": "9be480140f0382be849d5d0fe7fa5a74185153cc92b93233d2acb387a3572576",
+    "files.js": "939b1c664ecdd75f8b6ead3eb2f0bb97c96c6254d988999f5ed7902b47083c69",
+    "icon-192.png": "88358762f599af4dcfe6cca0216aa4a3f0f164450f08cce0b3ee697f355930f6",
+    "icon-512.png": "14f11f740dbc21bc93fd66d2f0bc52305cc461f43ba669a22e2923efb7104b62",
+    "icon.svg": "9bce3b4dd0acb4cb3621f9a5ee6b72a22e3633777f1dd766c2d8dc1546285340",
+    "index.html": "78cda497b88d170e261516bb400613cc575a16fac6fc8a792ac31bc45f74cfdb",
+    "order.js": "85544086c9376de62df65a6ba2c6bbad159c8d588477842f34a29f431afb2aca",
+    "panel.js": "da5472d806eaec30c99b7a769141afdcbf20a6d6dbe6fcc2cd0a1631e9c6e407",
+    "qrd_web.js": "029a905cbffdff6e0a0ee18605691002f518c25328d6dbffdf843423717d8746",
+    "qrd_web_bg.wasm": "de7d9b057d9cdac125fc788d3586440a7c9641c35b1c8a2e9c0626405f236b23",
+    "remote.js": "8a8e7ca73ad3ad17a45b45175ea65611367f19a30a180d07dc7bdd373854f6e6",
+    "style.css": "f5ab78118a9d50fc2a6ee104615c58d16d1d56684acde3c07a51b2d557e383ad",
+    "touch.js": "9c3906e5e418f581d146cbb705522aff7a52d0cdd56429ce70488532dfc00ff6",
+    "words.js": "6c574da942a18588c578875521815b36def0d4b8d637b857ad6110150058840c"
+  }
+}

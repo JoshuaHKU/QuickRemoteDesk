@@ -475,7 +475,8 @@ pub fn list() -> Value {
                 user to enter them. On a Linux computer `auto` is subject to the input method that \
                 is switched on there (with a Chinese one, letters become candidates): use `paste` \
                 then. `paste` replaces the remote clipboard, as does `auto` for text that is not \
-                plain ASCII on Linux; the answer says so in clipboard_replaced.",
+                plain ASCII on Linux; the answer says so in clipboard_replaced. \
+                If `done` is false, the paste is not confirmed: look before you try again.",
             json!({"session": session, "text": {"type": "string", "maxLength": MAX_TEXT},
                 "mode": {"type": "string", "enum": ["auto", "paste"], "default": "auto"}}),
             &["session", "text"], false),

@@ -268,6 +268,18 @@ impl From<HashBusy> for AuthError {
     }
 }
 
+/// Longest account name accepted, in bytes. Room for the console's 64
+/// characters whatever the script, and for the 100 of the table's column.
+pub const NAME_MAX_BYTES: usize = 400;
+
+/// Whether no account can have this name. Sign-ins refuse it before anything is
+/// counted under it, so nobody can fill the counting tables with huge keys.
+///
+/// 不可能是账号名的超长名字。登录时在计数之前就拒绝，免得有人用巨大的键塞满计数表。
+pub fn name_too_long(name: &str) -> bool {
+    name.len() > NAME_MAX_BYTES
+}
+
 /// Look up a user by password.
 ///
 /// Returns `None` for unknown name, wrong password, or disabled account --

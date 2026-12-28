@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 核心库加载不了时显示；其他文字都在核心库里，此时取不到。 -->
+    <string name="qrd_core_unavailable">QRDesk 安装包已损坏，请重新安装。</string>
+</resources>

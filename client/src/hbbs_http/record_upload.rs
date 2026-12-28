@@ -202,7 +202,7 @@ impl RecordUploader {
                             ],
                             buf,
                         )?;
-                        log::info!("upload success, file: {}", self.filename);
+                        log::info!("upload success");
                         Ok(())
                     }
                     Err(e) => bail!(e.to_string()),

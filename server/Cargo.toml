@@ -85,6 +85,9 @@ libc = "0.2"
 hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
+# b79 (doc 70 §7): the QR code for binding an authenticator on the console; no dependencies, the
+# browser page uses the same.
+qrcodegen = "1.8"
 # b47 (doc 22): the key-bound TLS certificate.
 rcgen = "0.13"
 # b51 (doc 34 §4): reading certificates for the console (already in the lock via rcgen).
@@ -129,3 +132,9 @@ panic = 'abort'
 strip = true
 #opt-level = 'z' # only have smaller size after strip # Default is 3, better performance
 #rpath = true # Not needed
+
+# Tests only: the password hashing in the dependencies is several times faster this way,
+# and the whole test run is minutes shorter. Release builds are not concerned.
+# 只影响测试：依赖库里的密码散列快几倍，整套测试少好几分钟；与发布的程序无关。
+[profile.dev.package."*"]
+opt-level = 2

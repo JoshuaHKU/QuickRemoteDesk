@@ -15,7 +15,8 @@ use hbb_common::{
     bytes::Bytes,
     log,
     rendezvous_proto::*,
-    tokio::sync::{Mutex, RwLock},
+    tokio::sync::{oneshot, Mutex, RwLock},
+    tokio::{self, time::timeout},
     ResultType,
 };
 use serde_derive::{Deserialize, Serialize};
@@ -26,7 +27,7 @@ use std::{
     ops::DerefMut,
     sync::atomic::{AtomicI64, Ordering},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// `IP_BLOCKER`'s table, by source key (see below).
@@ -101,6 +102,12 @@ pub(crate) struct Peer {
     pub(crate) info: PeerInfo,
     // pub(crate) disabled: bool,
     pub(crate) reg_pk: (u32, Instant), // how often register_pk
+    /// Doc 72 §3.3: a write of this device was given up on and may have succeeded since, so
+    /// its row is read again before the next registration is judged by what is here.
+    ///
+    /// 设计 72 §3.3：这台设备有一次写库没等到结果，之后可能又成功了；下次登记要先重读它的记录，
+    /// 不能直接按这里的内容判断。
+    pub(crate) unsure: bool,
 }
 
 impl Default for Peer {
@@ -115,8 +122,107 @@ impl Default for Peer {
             // user: None,
             // disabled: false,
             reg_pk: (0, get_expired_time()),
+            unsure: false,
         }
     }
+}
+
+/// Doc 72 §3.3: how long one database access may keep the signalling loop.
+const LOOP_DB_WAIT: Duration = Duration::from_secs(1);
+/// After such a wait ran out, further ones fail at once for this long.
+const LOOP_DB_PAUSE: Duration = Duration::from_secs(10);
+
+/// Who waits for the database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Caller {
+    /// The signalling loop: nothing else is served meanwhile, so at most `LOOP_DB_WAIT`, and
+    /// not at all for `LOOP_DB_PAUSE` after a wait ran out.
+    Loop,
+    /// A task of its own (a TCP or WebSocket connection, an API request).
+    Task,
+}
+
+/// How [`PeerMap::update_pk`] stores a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Store {
+    /// As it always did (`QRD_REG_PROOF=record`).
+    Plain,
+    /// The same, but only over the key it was judged by: with `change`, one released or rotated
+    /// meanwhile must not be undone.
+    IfSame,
+    /// The old key signed for the new one: the account binding stays (doc 72 §6.3).
+    Rotate,
+}
+
+impl Peer {
+    /// Takes over what the database says; the live address and times stay.
+    fn set_row(&mut self, v: database::Peer) {
+        self.guid = v.guid;
+        self.uuid = v.uuid.into();
+        self.pk = v.pk.into();
+        self.info = serde_json::from_str::<PeerInfo>(&v.info).unwrap_or_default();
+    }
+}
+
+/// The database's part of [`PeerMap::update_pk`]: the new row of `guid` when that is empty (its
+/// guid is returned), else the device's new key and info, with the alarm of a key change. Runs to
+/// its end even if nobody waits for it any longer.
+///
+/// [`PeerMap::update_pk`] 的写库部分：`guid` 为空时新建记录并返回其 guid，否则更新密钥和信息，换了密钥
+/// 就记告警。即使已经没人等它，也会做完。
+async fn store_pk(
+    db: &database::Database,
+    rows: &AtomicI64,
+    id: &str,
+    uuid: &[u8],
+    pk: &[u8],
+    old_pk: &[u8],
+    guid: Vec<u8>,
+    info: String,
+    addr: SocketAddr,
+    how: Store,
+) -> ResultType<Option<Vec<u8>>> {
+    if guid.is_empty() {
+        let g = db.insert_peer(id, uuid, pk, &info).await?;
+        // Doc 48 T2: counted only once the row exists, for the
+        // `QRD_MAX_PEERS` ceiling (doc 49 R-8: not on a failed insert).
+        rows.fetch_add(1, Ordering::Relaxed);
+        return Ok(Some(g));
+    }
+    if how == Store::Rotate {
+        db.rotate_pk(&guid, id, old_pk, pk, &info).await?;
+        log::warn!(
+            "{}: public key replaced from {addr}, signed for by the old one; account binding kept",
+            crate::qrd::log_safe(id, 64)
+        );
+        crate::qrd::device_key_rotated(db, id, &guid, addr.ip()).await;
+        return Ok(None);
+    }
+    // A changed key on an existing row: the uuid is the only secret a
+    // key replacement needs, so the new key must not inherit the
+    // account binding (it would inherit same-account access). The
+    // new key and the unbinding are one transaction; if it fails the
+    // registration is refused and nothing changes.
+    let key_changed = !old_pk.is_empty() && old_pk != pk;
+    let unbound = db
+        .update_pk_after_check(
+            &guid,
+            id,
+            pk,
+            &info,
+            key_changed,
+            (how == Store::IfSame && !old_pk.is_empty()).then_some(old_pk),
+        )
+        .await?;
+    log::info!("pk updated instead of insert");
+    if let Some(user) = unbound {
+        log::warn!(
+            "{}: public key replaced from {addr}; account binding removed",
+            crate::qrd::log_safe(id, 64)
+        );
+        crate::qrd::device_key_changed(db, id, user, &info, addr.ip()).await;
+    }
+    Ok(None)
 }
 
 /// A shared, lockable [`Peer`].
@@ -178,6 +284,10 @@ pub(crate) struct PeerMap {
     rows: Arc<AtomicI64>,
     /// Doc 49 R-7: IDs in the table at start-up that the ID rule refuses.
     legacy_ids: Arc<HashSet<String>>,
+    /// Doc 72 §1: who has proved its key.
+    pub(crate) proofs: Arc<crate::regproof::RegProof>,
+    /// Doc 72 §3.3: until when the signalling loop does without the database.
+    paused: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 /// Doc 48 H-1 / doc 49 R-2: the rows `purge_unused` deletes (`?1`: the age
@@ -199,6 +309,8 @@ impl PeerMap {
             db,
             rows: Default::default(),
             legacy_ids: Default::default(),
+            proofs: Default::default(),
+            paused: Default::default(),
         }
     }
 
@@ -207,14 +319,46 @@ impl PeerMap {
     pub(crate) async fn new(mode: database::OpenMode) -> ResultType<Self> {
         let db = db_url();
         log::info!("DB_URL={}", db);
+        let file = database::db_file_path(&db);
+        if mode == database::OpenMode::Existing && !file.exists() {
+            hbb_common::bail!(
+                "there is no database {}, but this data directory has been in use (it has \
+                 id_ed25519, releases/ or a -wal or -shm file). If there was a database, do not \
+                 start with a new one, which has no accounts, devices or settings: check that the \
+                 disk is mounted, the working directory and DB_URL, or restore a backup. Only if \
+                 there never was one, as after a first installation that was interrupted, start \
+                 the service once with --init or QRD_DB_INIT=Y, and then take that out again",
+                file.display()
+            );
+        }
         let pm = Self {
             map: Default::default(),
             db: database::Database::open(&db, mode).await?,
             rows: Default::default(),
             legacy_ids: Default::default(),
+            proofs: Default::default(),
+            paused: Default::default(),
         };
         let n = pm.recount().await?;
         log::info!("{n} devices in the database");
+        // They only inform (doc 72 §1.4): a device is served without its record.
+        // With `change` they decide who may replace a key (§6.3): unread, all count as proven.
+        let mode = crate::switches::reg_proof();
+        pm.proofs
+            .set_change(mode == crate::switches::RegProofMode::Change);
+        match pm.proofs.load(&pm.db).await {
+            Ok(n) => log::info!(
+                "{n} devices have proved their key (QRD_REG_PROOF={})",
+                mode.as_str()
+            ),
+            Err(e) => {
+                log::error!("reading the registration proofs failed: {e}");
+                pm.proofs.set_unreadable();
+            }
+        }
+        if let Err(e) = pm.proofs.rekey.load(&pm.db).await {
+            log::error!("reading the requests for new device keys failed: {e}");
+        }
         let legacy = pm.load_legacy_ids().await?;
         if !legacy.is_empty() {
             log::warn!(
@@ -283,13 +427,17 @@ impl PeerMap {
     /// the map's write lock, so a device cannot come online between the check
     /// and the delete (a registration needs that lock to find its entry, and
     /// one in progress holds a clone, which keeps it). The delete checks every
-    /// condition again, and only rows really deleted leave memory. Nothing
-    /// takes this lock while holding a database connection, so waiting for
-    /// one here cannot deadlock.
+    /// condition again, and only rows really deleted leave memory.
+    ///
+    /// Doc 72 §3.3: the lock is taken only once the database's write lock is
+    /// held, never while waiting for the database: the signalling loop needs
+    /// it for every heartbeat. Nothing waits for the database while holding
+    /// it, so this order cannot deadlock.
     ///
     /// 清理从没被用过的设备记录（多半是伪造注册留下的）。
     /// 判断和删除在同一把写锁内完成，设备不可能在两者之间上线；凡是有账号、备注、
     /// 分组或 API 痕迹的都不删。误删的真设备下次上线会用原 ID 重新注册。
+    /// 先拿到数据库写锁再锁内存表：信令循环每次心跳都要用内存表，不能让它跟着等数据库。
     pub(crate) async fn purge_unused(
         &self,
         min_age_hours: i64,
@@ -307,33 +455,26 @@ impl PeerMap {
         };
         let mut total = 0;
         for chunk in ids.chunks(PURGE_BATCH) {
-            let mut map = self.map.write().await;
-            let del: Vec<String> = chunk
-                .iter()
-                .filter(|id| match map.get(*id) {
-                    None => true,
-                    Some(p) => {
-                        Arc::strong_count(p) == 1
-                            && p.try_read()
-                                .map(|r| r.last_reg_time.elapsed() >= online_within)
-                                .unwrap_or(false)
-                    }
-                })
-                .cloned()
-                .collect();
-            if del.is_empty() {
-                continue;
-            }
-            let age = age.clone();
+            let (chunk, map, age) = (chunk.to_vec(), self.map.clone(), age.clone());
             let deleted: Vec<String> = self
                 .db
                 .with_conn_detached(move |mut c| async move {
                     sqlx::query("begin immediate")
                         .execute(c.deref_mut())
                         .await?;
+                    let mut map = map.write().await;
+                    let del = chunk.iter().filter(|id| match map.get(*id) {
+                        None => true,
+                        Some(p) => {
+                            Arc::strong_count(p) == 1
+                                && p.try_read()
+                                    .map(|r| r.last_reg_time.elapsed() >= online_within)
+                                    .unwrap_or(false)
+                        }
+                    });
                     let mut deleted = Vec::new();
                     let r = async {
-                        for id in &del {
+                        for id in del {
                             let n = sqlx::query(&format!(
                                 "delete from peer where {PURGE_COND} and id = ?2"
                             ))
@@ -343,6 +484,14 @@ impl PeerMap {
                             .await?
                             .rows_affected();
                             if n > 0 {
+                                for t in
+                                    ["qrd_device_owner", "qrd_device_proof", "qrd_rekey_pending"]
+                                {
+                                    sqlx::query(&format!("delete from {t} where device_id = ?"))
+                                        .bind(id)
+                                        .execute(c.deref_mut())
+                                        .await?;
+                                }
                                 deleted.push(id.clone());
                             }
                         }
@@ -351,12 +500,14 @@ impl PeerMap {
                     .await;
                     let end = if r.is_ok() { "commit" } else { "rollback" };
                     sqlx::query(end).execute(c.deref_mut()).await?;
-                    r.map(|_| deleted)
+                    r?;
+                    for id in &deleted {
+                        map.remove(id);
+                    }
+                    Ok(deleted)
                 })
                 .await?;
-            for id in &deleted {
-                map.remove(id);
-            }
+            self.proofs.forget(&deleted);
             total += deleted.len();
         }
         self.recount().await?;
@@ -380,6 +531,7 @@ impl PeerMap {
         if n > 0 {
             crate::qrd_update::note_last_seen(&self.db, seen).await?;
         }
+        crate::rekey::stopped_cleanly(&self.db).await?;
         Ok(n)
     }
 
@@ -399,8 +551,14 @@ impl PeerMap {
     /// if the device has none yet. A changed key on an existing row drops the
     /// account binding (`key_changed`). Returns the RegisterPk result code.
     ///
+    /// Doc 72 §3.3: the write runs in a task of its own. When `caller` is the
+    /// signalling loop and it takes too long, the answer is `SERVER_ERROR` while
+    /// the write may still succeed; the entry is then marked `unsure`.
+    ///
     /// 已有设备换了公钥就解除账号绑定：可能是重装，也可能是别人冒用这个 ID，
     /// 不能让新密钥继承免密资格。
+    /// 写库在单独的任务里做。信令循环等得太久时回 `SERVER_ERROR`，而写库之后仍可能成功，所以把内存
+    /// 里的条目标为 `unsure`。
     #[inline]
     pub(crate) async fn update_pk(
         &mut self,
@@ -412,6 +570,8 @@ impl PeerMap {
         ip: String,
         hostname: String,
         platform: String,
+        caller: Caller,
+        how: Store,
     ) -> register_pk_response::Result {
         // The uuid is the only secret a pk replacement needs: never at
         // info level, and only a hash prefix at debug.
@@ -443,41 +603,51 @@ impl PeerMap {
                 r.pk.clone(),
             )
         };
-        let mut new_guid = None;
-        let mut unbound = None;
-        if guid.is_empty() {
-            match self.db.insert_peer(&id, &uuid, &pk, &info_str).await {
-                Err(err) => {
-                    log::error!("db.insert_peer failed: {}", err);
-                    return register_pk_response::Result::SERVER_ERROR;
-                }
-                Ok(g) => {
-                    new_guid = Some(g);
-                    // Doc 48 T2: counted only once the row exists, for the
-                    // `QRD_MAX_PEERS` ceiling (doc 49 R-8: not on a failed insert).
-                    self.rows.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        } else {
-            // A changed key on an existing row: the uuid is the only secret a
-            // key replacement needs, so the new key must not inherit the
-            // account binding (it would inherit same-account access). The
-            // new key and the unbinding are one transaction; if it fails the
-            // registration is refused and nothing changes.
-            let key_changed = !old_pk.is_empty() && old_pk != pk;
-            match self
-                .db
-                .update_pk_after_check(&guid, &id, &pk, &info_str, key_changed)
-                .await
-            {
-                Err(err) => {
-                    log::error!("db.update_pk failed: {}", err);
-                    return register_pk_response::Result::SERVER_ERROR;
-                }
-                Ok(u) => unbound = u,
-            }
-            log::info!("pk updated instead of insert");
+        if caller == Caller::Loop && self.paused() {
+            return register_pk_response::Result::SERVER_ERROR;
         }
+        let (tx, rx) = oneshot::channel();
+        {
+            let (db, rows, entry) = (self.db.clone(), self.rows.clone(), peer.clone());
+            let (id, uuid, pk) = (id.clone(), uuid.clone(), pk.clone());
+            tokio::spawn(async move {
+                let r = store_pk(
+                    &db, &rows, &id, &uuid, &pk, &old_pk, guid, info_str, addr, how,
+                )
+                .await;
+                if tx.send(r).is_err() {
+                    // Nobody took the result; whoever reads the entry next looks at the row.
+                    entry.write().await.unsure = true;
+                }
+            });
+        }
+        let done = match caller {
+            Caller::Task => rx.await,
+            Caller::Loop => match timeout(LOOP_DB_WAIT, rx).await {
+                Ok(r) => r,
+                Err(_) => {
+                    peer.write().await.unsure = true;
+                    self.pause();
+                    return register_pk_response::Result::SERVER_ERROR;
+                }
+            },
+        };
+        let new_guid = match done {
+            Ok(Ok(g)) => g,
+            Ok(Err(err)) => {
+                if how != Store::Plain {
+                    // Perhaps the key here is not the stored one any more: read it again.
+                    peer.write().await.unsure = true;
+                }
+                log::error!("storing a device's key failed: {err}");
+                return register_pk_response::Result::SERVER_ERROR;
+            }
+            Err(_) => {
+                log::error!("the task storing a device's key ended early");
+                peer.write().await.unsure = true;
+                return register_pk_response::Result::SERVER_ERROR;
+            }
+        };
         {
             let mut w = peer.write().await;
             w.socket_addr = addr;
@@ -495,14 +665,46 @@ impl PeerMap {
                 w.guid = g;
             }
         }
-        if let Some(user) = unbound {
-            log::warn!(
-                "{}: public key replaced from {addr}; account binding removed",
-                crate::qrd::log_safe(&id, 64)
-            );
-            crate::qrd::device_key_changed(&self.db, &id, user, &info_str, addr.ip()).await;
-        }
         register_pk_response::Result::OK
+    }
+
+    /// Whether a wait of the signalling loop for the database ran out lately.
+    fn paused(&self) -> bool {
+        let p = *self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        p.map_or(false, |until| Instant::now() < until)
+    }
+
+    fn pause(&self) {
+        log::warn!(
+            "the database did not answer the signalling loop within {LOOP_DB_WAIT:?}; it does \
+             without for {LOOP_DB_PAUSE:?}"
+        );
+        *self.paused.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Instant::now() + LOOP_DB_PAUSE);
+    }
+
+    /// The row of `id`, waiting as `caller` may. The query runs in a task of its own, so that
+    /// giving up on it leaves no half-finished query on a pooled connection.
+    async fn read_row(&self, id: &str, caller: Caller) -> ResultType<Option<database::Peer>> {
+        if caller == Caller::Task {
+            return self.db.get_peer(id).await;
+        }
+        if self.paused() {
+            return Err(database::DbBusy.into());
+        }
+        let (db, id) = (self.db.clone(), id.to_owned());
+        match timeout(
+            LOOP_DB_WAIT,
+            tokio::spawn(async move { db.get_peer(&id).await }),
+        )
+        .await
+        {
+            Ok(r) => r?,
+            Err(_) => {
+                self.pause();
+                Err(database::DbBusy.into())
+            }
+        }
     }
 
     /// LOCAL FORK (legacy 1.6.0): store what /api/sysinfo reported, in memory and in the
@@ -537,27 +739,50 @@ impl PeerMap {
     }
 
     /// Device `id` from memory, else loaded from the database into memory;
-    /// `None` if it has no row.
+    /// `None` if it has no row or the database does not answer.
     #[inline]
     pub(crate) async fn get(&self, id: &str) -> Option<LockPeer> {
-        let p = self.map.read().await.get(id).cloned();
-        if p.is_some() {
-            return p;
-        } else if let Ok(Some(v)) = self.db.get_peer(id).await {
-            let peer = Peer {
-                guid: v.guid,
-                uuid: v.uuid.into(),
-                pk: v.pk.into(),
-                // user: v.user,
-                info: serde_json::from_str::<PeerInfo>(&v.info).unwrap_or_default(),
-                // disabled: v.status == Some(0),
-                ..Default::default()
-            };
-            let peer = Arc::new(RwLock::new(peer));
-            self.map.write().await.insert(id.to_owned(), peer.clone());
-            return Some(peer);
+        self.get_as(id, Caller::Task).await
+    }
+
+    /// [`Self::get`] for `caller`. An entry that is `unsure` is better than none here.
+    pub(crate) async fn get_as(&self, id: &str, caller: Caller) -> Option<LockPeer> {
+        match self.find(id, caller).await {
+            Ok(p) => p,
+            Err(_) => self.get_in_memory(id).await,
         }
-        None
+    }
+
+    /// Device `id` from memory or the database, for a registration: `Ok(None)` only when it
+    /// surely has no row, an error when that cannot be told. An `unsure` entry is first made to
+    /// match its row (doc 72 §3.3); its live address stays.
+    ///
+    /// 登记时用：从内存或数据库取设备 `id`。只有确定没有记录才返回 `Ok(None)`，查不出来就是错误。
+    /// `unsure` 的条目先按数据库里的记录改正（设计 72 §3.3），当前地址保留。
+    pub(crate) async fn find(&self, id: &str, caller: Caller) -> ResultType<Option<LockPeer>> {
+        let Some(p) = self.get_in_memory(id).await else {
+            let Some(v) = self.read_row(id, caller).await? else {
+                return Ok(None);
+            };
+            let mut peer = Peer::default();
+            peer.set_row(v);
+            let peer = Arc::new(RwLock::new(peer));
+            let mut map = self.map.write().await;
+            return Ok(Some(map.entry(id.to_owned()).or_insert(peer).clone()));
+        };
+        if p.read().await.unsure {
+            // Cleared before reading: a write that ends meanwhile sets it again.
+            p.write().await.unsure = false;
+            match self.read_row(id, caller).await {
+                Ok(Some(v)) => p.write().await.set_row(v),
+                Ok(None) => p.write().await.set_row(database::Peer::default()),
+                Err(e) => {
+                    p.write().await.unsure = true;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(Some(p))
     }
 
     /// S6b (doc 29 cluster audit F14): the cluster mirror rewrote the rows
@@ -607,13 +832,45 @@ impl PeerMap {
         }
     }
 
-    /// Device `id` as `get` finds it, else a fresh empty entry inserted into
-    /// memory (not yet persisted).
-    #[inline]
+    /// The key of `id` was released to another machine (doc 72 §6.4): the entry in memory takes the
+    /// new row, and the device counts as not there until that machine registers. A route the old
+    /// machine had is not used any more.
+    ///
+    /// `id` 的密钥已放行给另一台机器（设计 72 §6.4）：内存里的条目换成新记录，在那台机器登记之前算不
+    /// 在线；旧机器原来的路由不再使用。
+    pub(crate) async fn rekeyed(&self, id: &str) {
+        self.proofs.rekey.cut(id);
+        let Some(p) = self.get_in_memory(id).await else {
+            return;
+        };
+        let row = self.db.get_peer(id).await;
+        let mut w = p.write().await;
+        let none = Peer::default();
+        (w.socket_addr, w.last_reg_time) = (none.socket_addr, none.last_reg_time);
+        match row {
+            Ok(v) => {
+                w.set_row(v.unwrap_or_default());
+                w.unsure = false;
+            }
+            Err(e) => {
+                log::warn!("reading a released device again failed: {e}");
+                w.unsure = true;
+            }
+        }
+    }
+
+    /// Device `id` as `get` finds it, else [`Self::fresh`].
+    #[cfg(test)]
     pub(crate) async fn get_or(&self, id: &str) -> LockPeer {
         if let Some(p) = self.get(id).await {
             return p;
         }
+        self.fresh(id).await
+    }
+
+    /// The entry of `id`, which has no row: a new, empty one unless there is one by now.
+    #[inline]
+    pub(crate) async fn fresh(&self, id: &str) -> LockPeer {
         let mut w = self.map.write().await;
         if let Some(p) = w.get(id) {
             return p.clone();
@@ -668,6 +925,30 @@ impl PeerMap {
     #[inline]
     pub(crate) async fn get_in_memory(&self, id: &str) -> Option<LockPeer> {
         self.map.read().await.get(id).cloned()
+    }
+
+    /// Devices that registered within `reg_timeout_ms`.
+    pub(crate) async fn count_online(&self, reg_timeout_ms: i64) -> usize {
+        let all: Vec<LockPeer> = self.map.read().await.values().cloned().collect();
+        let mut n = 0;
+        for p in all {
+            let last = p.read().await.last_reg_time;
+            n += usize::from((last.elapsed().as_millis() as i64) < reg_timeout_ms);
+        }
+        n
+    }
+
+    /// Devices whose last registration came from `net`, those of the last day or so included
+    /// that are offline now.
+    pub(crate) async fn count_registered_from(&self, net: &ipnetwork::IpNetwork) -> usize {
+        let all: Vec<LockPeer> = self.map.read().await.values().cloned().collect();
+        let mut n = 0;
+        for p in all {
+            let at = p.read().await.socket_addr;
+            let ip = crate::switches::canonical_ip(at.ip());
+            n += usize::from(at.port() != 0 && net.contains(ip));
+        }
+        n
     }
 
     /// Same as `list_briefs`, restricted to one account's devices.

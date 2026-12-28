@@ -301,11 +301,11 @@ dependencies = [
 [[package]]
 name = "arboard"
 version = "3.4.0"
-source = "git+https://github.com/rustdesk-org/arboard?rev=c7d5781f563176df9efd8df6287e823fb1b9bed5#c7d5781f563176df9efd8df6287e823fb1b9bed5"
 dependencies = [
  "clipboard-win",
  "core-graphics 0.23.2",
  "image 0.25.1",
+ "libc",
  "log",
  "objc2 0.5.2",
  "objc2-app-kit 0.2.2",
@@ -314,6 +314,7 @@ dependencies = [
  "percent-encoding",
  "serde 1.0.228",
  "serde_derive",
+ "socket2 0.5.10",
  "windows-sys 0.48.0",
  "wl-clipboard-rs",
  "x11rb 0.13.1",
@@ -368,7 +369,7 @@ dependencies = [
  "num-traits 0.2.19",
  "rusticata-macros",
  "thiserror 1.0.61",
- "time 0.3.36",
+ "time",
 ]
 
 [[package]]
@@ -2280,16 +2281,6 @@ dependencies = [
 
 [[package]]
 name = "dirs"
-version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13aea89a5c93364a98e9b37b2fa237effbb694d5cfe01c5b70941f7eb087d5e3"
-dependencies = [
- "cfg-if 0.1.10",
- "dirs-sys 0.3.7",
-]
-
-[[package]]
-name = "dirs"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca3aa72a6f96ea37bbc5aa912f6788242832f75369bdfdadcb0e38423f100059"
@@ -2579,18 +2570,6 @@ name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
-
-[[package]]
-name = "dylib_virtual_display"
-version = "0.1.0"
-dependencies = [
- "cc",
- "hbb_common",
- "lazy_static",
- "serde 1.0.228",
- "serde_derive",
- "thiserror 1.0.61",
-]
 
 [[package]]
 name = "ecdsa"
@@ -3126,19 +3105,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13624c2627564efccf4934284bdd98cbaa14e79b0b5a141218e507b3a823456"
 dependencies = [
  "percent-encoding",
-]
-
-[[package]]
-name = "fruitbasket"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "898289b8e0528c84fb9b88f15ac9d5109bcaf23e0e49bb6f64deee0d86b6a351"
-dependencies = [
- "dirs 2.0.2",
- "objc",
- "objc-foundation",
- "objc_id",
- "time 0.1.45",
 ]
 
 [[package]]
@@ -4022,15 +3988,6 @@ name = "hound"
 version = "3.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62adaabb884c94955b19907d60019f4e145d091c75345379e70d1ee696f7854f"
-
-[[package]]
-name = "html-escape"
-version = "0.2.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d1ad449764d627e22bfd7cd5e8868264fc9236e07c752972b4080cd351cb476"
-dependencies = [
- "utf8-width",
-]
 
 [[package]]
 name = "http"
@@ -4996,8 +4953,6 @@ dependencies = [
 [[package]]
 name = "mio"
 version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2886843bf800fba2e3377cff24abf6379b4c4d5c6681eaf9ea5b0d15090450bd"
 dependencies = [
  "libc",
  "wasi 0.11.0+wasi-snapshot-preview1",
@@ -6544,7 +6499,7 @@ dependencies = [
  "line-wrap",
  "quick-xml 0.31.0",
  "serde 1.0.228",
- "time 0.3.36",
+ "time",
 ]
 
 [[package]]
@@ -6832,31 +6787,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "qrcode-generator"
-version = "4.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d06cb9646c7a14096231a2474d7f21e5e8c13de090c68d13bde6157cfe7f159"
-dependencies = [
- "html-escape",
- "image 0.24.9",
- "qrcodegen",
-]
-
-[[package]]
-name = "qrcodegen"
-version = "1.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
-
-[[package]]
 name = "qrdesk"
 version = "1.0.0"
 dependencies = [
+ "aho-corasick",
  "android-wakelock",
  "android_logger",
  "apple-cf",
  "arboard",
- "async-process",
  "async-trait",
  "bytemuck",
  "bytes",
@@ -6885,7 +6823,6 @@ dependencies = [
  "fon",
  "fontdb",
  "foreign-types 0.3.2",
- "fruitbasket",
  "gtk",
  "hbb_common",
  "hex",
@@ -6905,7 +6842,6 @@ dependencies = [
  "nix 0.29.0",
  "num_cpus",
  "objc",
- "objc_id",
  "once_cell",
  "openssl",
  "os-version",
@@ -6916,7 +6852,6 @@ dependencies = [
  "piet",
  "piet-coregraphics",
  "portable-pty",
- "qrcode-generator",
  "rdev",
  "remote_printer",
  "repng",
@@ -6942,13 +6877,14 @@ dependencies = [
  "terminfo",
  "termios 0.3.3",
  "tiny-skia",
+ "tokio",
  "totp-rs",
  "tray-icon",
  "ttf-parser",
+ "unicode-normalization",
  "url",
  "uuid",
  "videotoolbox",
- "virtual_display",
  "wallpaper",
  "winapi 0.3.9",
  "windows 0.61.1",
@@ -6956,9 +6892,10 @@ dependencies = [
  "winit",
  "winreg 0.11.0",
  "winres",
+ "wl-clipboard-rs",
  "wol-rs",
  "x11-clipboard 0.8.1",
- "x11rb 0.12.0",
+ "x11rb 0.13.1",
  "zeroize",
  "zip",
 ]
@@ -7307,7 +7244,7 @@ dependencies = [
  "pem",
  "ring",
  "rustls-pki-types",
- "time 0.3.36",
+ "time",
  "x509-parser",
  "yasna",
 ]
@@ -7958,6 +7895,7 @@ dependencies = [
  "ndk-context",
  "nokhwa",
  "num_cpus",
+ "objc",
  "pkg-config",
  "quest",
  "repng",
@@ -8234,7 +8172,7 @@ dependencies = [
  "const_format",
  "git2",
  "is_debug",
- "time 0.3.36",
+ "time",
  "tzdb 0.5.10",
 ]
 
@@ -9010,17 +8948,6 @@ dependencies = [
 
 [[package]]
 name = "time"
-version = "0.1.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b797afad3f312d1c66a56d11d0316f916356d11bd158fbc6ca6389ff6bf805a"
-dependencies = [
- "libc",
- "wasi 0.10.0+wasi-snapshot-preview1",
- "winapi 0.3.9",
-]
-
-[[package]]
-name = "time"
 version = "0.3.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5dfd88e563464686c916c7e46e623e520ddc6d79fa6641390f2e3fa86e83e885"
@@ -9735,12 +9662,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "utf8-width"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86bd8d4e895da8537e5315b8254664e6b769c4ff3db18321b297a1e7004392e3"
-
-[[package]]
 name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9818,14 +9739,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c2c3d936f5f1bd6f9d706c68149ea5277e11142af9e580eb08607645d635cca"
 dependencies = [
  "apple-cf",
-]
-
-[[package]]
-name = "virtual_display"
-version = "0.1.0"
-dependencies = [
- "hbb_common",
- "lazy_static",
+ "doom-fish-utils",
 ]
 
 [[package]]
@@ -9874,12 +9788,6 @@ checksum = "bfa7760aed19e106de2c7c0b581b509f2f25d3dacaf737cb82ac61bc6d760b0e"
 dependencies = [
  "try-lock",
 ]
-
-[[package]]
-name = "wasi"
-version = "0.10.0+wasi-snapshot-preview1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a143597ca7c7793eff794def352d41792a93c481eb1042423ff7ff72ba2c31f"
 
 [[package]]
 name = "wasi"
@@ -11362,7 +11270,7 @@ dependencies = [
  "ring",
  "rusticata-macros",
  "thiserror 1.0.61",
- "time 0.3.36",
+ "time",
 ]
 
 [[package]]
@@ -11417,7 +11325,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
 dependencies = [
- "time 0.3.36",
+ "time",
 ]
 
 [[package]]
@@ -11563,7 +11471,7 @@ dependencies = [
  "hmac",
  "pbkdf2 0.11.0",
  "sha1",
- "time 0.3.36",
+ "time",
  "zstd 0.11.2+zstd.1.5.2",
 ]
 

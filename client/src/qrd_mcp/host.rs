@@ -62,6 +62,9 @@ pub fn additions(h: Host) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("qrd_agent".to_owned(), json!(h.allows as i32));
     m.insert("qrd_login_screen".to_owned(), json!(h.login_screen));
+    // We say so when a paste is skipped (doc 63 item 3), before we answer `qrd_seq` of a mouse
+    // event sent after it.
+    m.insert("qrd_paste_told".to_owned(), json!(1));
     m
 }
 

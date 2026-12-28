@@ -136,6 +136,20 @@ pub struct Diag {
     paths: Mutex<Paths>,
 }
 
+/// The paths of the session that changed last, for the diagnostic package (doc 72 §4): when, and
+/// what. In memory only.
+///
+/// 最近有变化的会话的路径，供诊断包使用（文档 72 §4）：时间和内容。只在内存里。
+static LAST: Mutex<Option<(std::time::SystemTime, Value)>> = Mutex::new(None);
+
+/// Times are as of `at`.
+pub fn last_connection() -> Option<Value> {
+    let last = LAST.lock().unwrap();
+    let (at, paths) = last.as_ref()?;
+    let at = hbb_common::chrono::DateTime::<hbb_common::chrono::Utc>::from(*at);
+    Some(json!({"at": at.format("%Y-%m-%d %H:%M:%S UTC").to_string(), "paths": paths}))
+}
+
 impl Diag {
     /// A new connection of the same session; the record of path changes stays.
     pub fn new_round(&self) {
@@ -197,6 +211,7 @@ impl Diag {
         let mut p = self.paths.lock().unwrap();
         p.cur = Some(cur);
         p.spares = spares;
+        p.remember();
     }
 
     pub fn path_event(&self, e: PathEvent) {
@@ -205,6 +220,7 @@ impl Diag {
             p.log.pop_front();
         }
         p.log.push_back(e);
+        p.remember();
     }
 
     /// What the panel shows; asking keeps the input probe on. Absent values are null.
@@ -234,6 +250,23 @@ impl Diag {
         let decode_us = shown().filter_map(|(d, _)| decode_us.get(d)).max();
         let frame_age_ms = f.last_video.map(ago);
         drop(f);
+        let paths = self.paths.lock().unwrap().json(now);
+        json!({
+            "host": host,
+            "recv_us": recv_us.map(|v| v as u32),
+            "decode_us": decode_us,
+            "echo": echo,
+            "frame_age_ms": frame_age_ms,
+            "path": paths["path"],
+            "spares": paths["spares"],
+            "log": paths["log"],
+        })
+    }
+}
+
+impl Paths {
+    fn json(&self, now: Instant) -> Value {
+        let ago = |t: Instant| now.saturating_duration_since(t).as_millis() as u64;
         let row = |r: &PathRow| {
             json!({
                 "class": r.class,
@@ -245,17 +278,11 @@ impl Diag {
                 "bw_bps": r.bw_bps,
             })
         };
-        let p = self.paths.lock().unwrap();
         json!({
-            "host": host,
-            "recv_us": recv_us.map(|v| v as u32),
-            "decode_us": decode_us,
-            "echo": echo,
-            "frame_age_ms": frame_age_ms,
-            "path": p.cur.as_ref().map(&row),
-            "spares": p.spares.iter().map(&row).collect::<Vec<_>>(),
+            "path": self.cur.as_ref().map(&row),
+            "spares": self.spares.iter().map(&row).collect::<Vec<_>>(),
             // Newest first.
-            "log": p.log.iter().rev().map(|e| json!({
+            "log": self.log.iter().rev().map(|e| json!({
                 "age_ms": ago(e.at),
                 "kind": e.kind,
                 "from": e.from,
@@ -265,6 +292,11 @@ impl Diag {
                 "bw_bps": e.bw_bps,
             })).collect::<Vec<_>>(),
         })
+    }
+
+    fn remember(&self) {
+        let value = self.json(Instant::now());
+        *LAST.lock().unwrap() = Some((std::time::SystemTime::now(), value));
     }
 }
 

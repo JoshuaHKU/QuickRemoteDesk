@@ -152,6 +152,7 @@ pub fn known() -> (&'static str, Option<bool>) {
     }
 }
 
+/// The router found last, unless that is too long ago or the computer is on another network now.
 fn cached() -> Option<Router> {
     let g = ROUTER.lock().unwrap();
     let (r, net, at) = g.as_ref()?;

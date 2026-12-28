@@ -1,19 +1,19 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math';
 
 import 'package:extended_text/extended_text.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/desktop/widgets/dragable_divider.dart';
 import 'package:percent_indicator/percent_indicator.dart';
-import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_breadcrumb/flutter_breadcrumb.dart';
 import 'package:flutter_hbb/desktop/widgets/list_search_action_listener.dart';
 import 'package:flutter_hbb/desktop/widgets/menu_button.dart';
+import 'package:flutter_hbb/desktop/widgets/qrd_file_drop.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
+import 'package:flutter_hbb/models/qrd_drop_rules.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
@@ -71,6 +71,9 @@ class FileManagerPage extends StatefulWidget {
 
   FFI get ffi => (_lastState.value! as _FileManagerPageState)._ffi;
 
+  /// Null until the page has been built for the first time.
+  FFI? get ffiOrNull => (_lastState.value as _FileManagerPageState?)?._ffi;
+
   @override
   State<StatefulWidget> createState() {
     final state = _FileManagerPageState();
@@ -83,7 +86,6 @@ class _FileManagerPageState extends State<FileManagerPage>
     with AutomaticKeepAliveClientMixin, WidgetsBindingObserver {
   final _mouseFocusScope = Rx<MouseFocusScope>(MouseFocusScope.none);
 
-  final _dropMaskVisible = false.obs; // TODO impl drop mask
   final _overlayKeyState = OverlayKeyState();
   final _uniqueKey = UniqueKey();
 
@@ -184,15 +186,11 @@ class _FileManagerPageState extends State<FileManagerPage>
   }
 
   Widget dropArea(FileManagerView fileView) {
-    return DropTarget(
-        onDragDone: (detail) =>
-            handleDragDone(detail, fileView.controller.isLocal),
-        onDragEntered: (enter) {
-          _dropMaskVisible.value = true;
-        },
-        onDragExited: (exit) {
-          _dropMaskVisible.value = false;
-        },
+    return QrdFileDrop(
+        active: () =>
+            qrdIsFrontTab(widget.tabController, widget.id) &&
+            !_ffi.dialogManager.qrdAnyOpen,
+        onDrop: (paths) => handleDrop(paths, fileView.controller.isLocal),
         child: fileView);
   }
 
@@ -370,32 +368,19 @@ class _FileManagerPageState extends State<FileManagerPage>
   /// Files dragged in from the desktop file manager (Explorer / Finder), not
   /// from the other pane -- `desktop_drop` only reports OS-level drops.
   ///
-  /// LOCAL FORK: the direction used to be inverted. The dropped paths are read
-  /// off the local disk here (`File(file.path).lengthSync()`), yet they were
-  /// tagged `SelectedItems(isLocal: false)` and handed to `remoteController`,
-  /// which makes `isRemoteToLocal` true and asks the *remote* machine to send
-  /// those local paths back. Unless the same path happens to exist over there,
-  /// the job just fails.
-  ///
   /// Dropping a local file onto the remote pane means "upload it", so the local
   /// controller sends and the remote pane's directory is the destination.
-  void handleDragDone(DropDoneDetails details, bool isLocal) {
+  void handleDrop(List<String> paths, bool isLocal) {
     if (isLocal) {
       // Dropping onto the local pane would be a local file copy, which is not
       // this window's job -- leave it to the OS file manager.
       return;
     }
+    final drop = qrdDropPaths(paths);
+    if (drop.hint != null) showToast(drop.hint!);
+    if (drop.paths.isEmpty) return;
     final items = SelectedItems(isLocal: true);
-    for (var file in details.files) {
-      final f = File(file.path);
-      items.add(Entry()
-        ..path = file.path
-        ..name = file.name
-        ..size = FileSystemEntity.isDirectorySync(f.path) ? 0 : f.lengthSync());
-    }
-    if (!SelectedItems.valid(items.items)) {
-      return;
-    }
+    drop.paths.map(qrdDropEntry).forEach(items.add);
     model.localController
         .sendFiles(items, model.remoteController.directoryData());
   }

@@ -199,6 +199,8 @@ struct AuthState {
     /// Version 2 negotiated: frames are sealed and must verify.
     on: AtomicBool,
     pinned: Mutex<std::collections::HashSet<[u8; CTL_NONCE]>>,
+    /// Every path of the session, those not added to it yet included. See [`Inbound`].
+    paths: Mutex<Vec<std::sync::Weak<PathShared>>>,
 }
 
 impl AuthState {
@@ -210,6 +212,7 @@ impl AuthState {
             controller,
             on: AtomicBool::new(false),
             pinned: Mutex::new(Default::default()),
+            paths: Default::default(),
         }
     }
 
@@ -382,6 +385,12 @@ struct PathShared {
     /// 0 control, 1 session (reader side: what the peer sends us here).
     mode: AtomicU8,
     last_rx: Mutex<Instant>,
+    /// See [`crate::bytes_codec::BytesCodec::partial_reads`].
+    partial_reads: Arc<AtomicU64>,
+    /// When the last session frame came, read by the session or not.
+    frame_rx: Mutex<Option<Instant>>,
+    /// The reader waits for the session to take frames, and so sees nothing new.
+    reader_full: AtomicBool,
     closed: AtomicBool,
     /// This side sends session frames on this path (set and cleared by the
     /// writer when it writes QSST / QSWO). Control frames are not sent then.
@@ -409,6 +418,9 @@ enum QItem {
     /// authenticates) it, and knows from this rather than from the bytes that
     /// our session frames start or stop here.
     Mark(&'static [u8; 4], u32),
+    /// A control frame that must be written before the marker behind it, see
+    /// [`PathHandle::push_ctl_in_order`].
+    Ctl(Bytes),
 }
 
 impl PathShared {
@@ -460,6 +472,18 @@ impl PathHandle {
 
     fn push_prio(&self, b: Bytes) -> bool {
         push_ctl(&self.shared, &self.prio, b)
+    }
+
+    /// Queues a control frame behind what the session has queued, for one that has to go out before
+    /// the QSST that follows it. As a priority frame it could be overtaken: the writer looks at that
+    /// queue first and then at this one, and if both frames came between the two looks, it sent the
+    /// QSST and then dropped the control frame.
+    ///
+    /// 把控制帧排在会话队列里，用于必须先于随后的 QSST 发出的控制帧。走优先队列可能被超过：写任务先看
+    /// 优先队列、再看会话队列，两帧恰好在两次查看之间到达时，会先发 QSST，然后把控制帧丢掉。
+    fn push_ctl_in_order(&self, b: Bytes) -> bool {
+        self.shared.queued.fetch_add(b.len(), Ordering::SeqCst);
+        self.q.send(QItem::Ctl(b)).is_ok()
     }
 }
 
@@ -642,6 +666,7 @@ fn spawn_framed(
     auth: Option<Arc<AuthState>>,
 ) -> (PathHandle, ProbeHandle, tokio::sync::oneshot::Receiver<()>) {
     let FramedStream(framed, _addr, _enc, _timeout) = fs;
+    let partial_reads = framed.codec().partial_reads();
     let (sink, src) = framed.split();
     let (stop_tx, stop_rx) = watch::channel(false);
     let shared = Arc::new(PathShared {
@@ -649,6 +674,9 @@ fn spawn_framed(
         label: label.to_owned(),
         mode: AtomicU8::new(if session { 1 } else { 0 }),
         last_rx: Mutex::new(Instant::now()),
+        partial_reads,
+        frame_rx: Default::default(),
+        reader_full: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         sending: AtomicBool::new(session),
         queued: AtomicUsize::new(0),
@@ -664,6 +692,10 @@ fn spawn_framed(
             n
         },
     });
+    if let Some(mut paths) = shared.auth.as_ref().and_then(|a| a.paths.lock().ok()) {
+        paths.retain(|p| p.strong_count() > 0);
+        paths.push(Arc::downgrade(&shared));
+    }
     let (q_tx, q_rx) = mpsc::unbounded_channel();
     let (prio_tx, prio_rx) = mpsc::unbounded_channel();
     let (in_tx, in_rx) = mpsc::channel(64);
@@ -762,6 +794,10 @@ async fn writer(
                     Some(MARKER_LEN),
                     Some(tag == M_START),
                 ),
+                QItem::Ctl(b) => {
+                    let n = b.len();
+                    (seal(&mut seq, b), Some(n), None)
+                }
             },
             else => break,
         };
@@ -909,10 +945,17 @@ async fn reader(
             control_frame(&b, b.len(), &probe_tx, &prio_tx, &shared)
         };
         if let Some(ev) = ev {
+            if let (PathIn::Frame(_), Ok(mut t)) = (&ev, shared.frame_rx.lock()) {
+                *t = Some(Instant::now());
+            }
+            shared
+                .reader_full
+                .store(in_tx.capacity() == 0, Ordering::Relaxed);
             let sent = tokio::select! {
                 r = in_tx.send(ev) => r.is_ok(),
                 _ = stop.changed() => false,
             };
+            shared.reader_full.store(false, Ordering::Relaxed);
             if !sent {
                 break;
             }
@@ -1210,6 +1253,47 @@ pub struct MigStream {
     gc: std::pin::Pin<Box<tokio::time::Sleep>>,
 }
 
+/// Watches what a [`MigStream`] receives while it is busy sending (doc 63 item 2). Each path has
+/// a reader of its own, which goes on meanwhile.
+pub struct Inbound {
+    paths: Vec<Arc<PathShared>>,
+    /// Knows the paths that were opened since; the peer may already have switched to one.
+    session: Option<Arc<AuthState>>,
+}
+
+impl Inbound {
+    fn all(&self) -> Vec<Arc<PathShared>> {
+        let mut all = self.paths.clone();
+        if let Some(opened) = self.session.as_ref().and_then(|s| s.paths.lock().ok()) {
+            for p in opened.iter().filter_map(|p| p.upgrade()) {
+                if !all.iter().any(|q| q.id == p.id) {
+                    all.push(p);
+                }
+            }
+        }
+        all
+    }
+
+    /// When the last session frame came. "Now" if the readers cannot tell: they are full.
+    pub fn last_frame(&self) -> Option<Instant> {
+        let all = self.all();
+        if all.iter().any(|p| p.reader_full.load(Ordering::Relaxed)) {
+            return Some(Instant::now());
+        }
+        all.iter()
+            .filter_map(|p| p.frame_rx.lock().map_or(None, |t| *t))
+            .max()
+    }
+
+    /// As [`MigStream::partial_reads`].
+    pub fn partial_reads(&self) -> u64 {
+        self.paths
+            .iter()
+            .map(|p| p.partial_reads.load(Ordering::Relaxed))
+            .fold(0, u64::wrapping_add)
+    }
+}
+
 enum Ev {
     Path(u32, Option<PathIn>),
     Cmd(MigCmd),
@@ -1335,6 +1419,19 @@ impl MigStream {
         self.seal_and_queue(&data)
     }
 
+    /// Moves while a long frame is still arriving on any path.
+    pub fn partial_reads(&self) -> u64 {
+        self.inbound().partial_reads()
+    }
+
+    /// What arrives while a send has the stream.
+    pub fn inbound(&self) -> Inbound {
+        Inbound {
+            paths: self.paths.iter().map(|p| p.shared.clone()).collect(),
+            session: self.paths.iter().find_map(|p| p.shared.auth.clone()),
+        }
+    }
+
     /// Unencrypted bytes are not supported once the session can migrate.
     pub async fn send_bytes(&mut self, _bytes: Bytes) -> ResultType<()> {
         bail!("raw sends are not supported on a migrating stream")
@@ -1343,30 +1440,25 @@ impl MigStream {
     /// Back-pressure: waits until the send path's queue is under `QUEUE_LIMIT`
     /// (or the path is gone), bounded by the send timeout when one is set.
     async fn wait_capacity(&mut self) -> ResultType<()> {
-        let started = Instant::now();
+        crate::qrd_hurry::limited(self.send_timeout_ms, self.capacity()).await?;
+        Ok(())
+    }
+
+    async fn capacity(&self) {
         loop {
             let Some(p) = self.path(self.send_id) else {
                 // Gone: the frame goes to the replay buffer and the path's end
                 // is handled by `next`.
-                return Ok(());
+                return;
             };
             let shared = p.shared.clone();
             let notified = shared.drained.notified();
             if shared.queued.load(Ordering::SeqCst) <= QUEUE_LIMIT
                 || shared.closed.load(Ordering::SeqCst)
             {
-                return Ok(());
+                return;
             }
-            if self.send_timeout_ms > 0 {
-                let left = Duration::from_millis(self.send_timeout_ms)
-                    .checked_sub(started.elapsed())
-                    .unwrap_or_default();
-                if left.is_zero() || tokio::time::timeout(left, notified).await.is_err() {
-                    bail!("send timed out");
-                }
-            } else {
-                notified.await;
-            }
+            notified.await;
         }
     }
 
@@ -1398,7 +1490,7 @@ impl MigStream {
     /// path; while suspended it is only kept (up to `RING_BYTES_SUSPENDED`).
     ///
     /// 每帧只加密一次并留底；续接时补发的是同一份密文，计数不会重复使用。
-    fn seal_and_queue(&mut self, data: &[u8]) -> ResultType<()> {
+    pub(crate) fn seal_and_queue(&mut self, data: &[u8]) -> ResultType<()> {
         let suspended = self.suspend.is_some();
         let ct = Bytes::from(self.enc.enc(data));
         // While a RESUME is held, the frames the controller may not have
@@ -1909,7 +2001,8 @@ impl MigStream {
         self.paths.retain(|p| !old.contains(&p.id()));
         self.epoch = epoch;
         if let Some(p) = self.path(via) {
-            p.push_prio(resume_frame(C_RESUME_ACK, epoch, self.enc.received));
+            // Before the QSST of `replay`: behind it the controller would not take it for an answer.
+            p.push_ctl_in_order(resume_frame(C_RESUME_ACK, epoch, self.enc.received));
         }
         crate::log::info!(
             "qrd_mig: resume over {} (path {}, epoch {}): peer received {}, we received {}",
@@ -2091,6 +2184,74 @@ mod tests {
         assert_eq!(b.path_label(), "LAN");
     }
 
+    /// Waits until a frame came after `t`, at most ten seconds.
+    async fn seen_after(inbound: &Inbound, t: Option<Instant>) -> Instant {
+        for _ in 0..500 {
+            match inbound.last_frame() {
+                Some(x) if Some(x) > t => return x,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        panic!("the frame was not seen");
+    }
+
+    /// Doc 63 item 2: the sender is stuck, and still sees whether the peer talks.
+    #[tokio::test]
+    async fn qrd_inbound_is_seen_while_a_send_is_stuck() {
+        let (mut a, _cta, mut b, _ctb) = setup().await;
+        let inbound = b.inbound();
+        assert!(inbound.last_frame().is_none());
+        // Nobody reads at `a`: before long `b` waits for room.
+        let big = vec![0x0au8; 1 << 20];
+        let stuck = async {
+            loop {
+                b.send_raw(big.clone()).await.unwrap();
+            }
+        };
+        tokio::pin!(stuck);
+        let wait = |ms| Duration::from_millis(ms);
+        assert!(tokio::time::timeout(wait(300), &mut stuck).await.is_err());
+        a.send_raw(msg(1)).await.unwrap();
+        // How soon the reader runs depends on what else this computer does.
+        let first = tokio::select! {
+            _ = &mut stuck => panic!("there was room"),
+            t = seen_after(&inbound, None) => t,
+        };
+        assert!(tokio::time::timeout(wait(100), &mut stuck).await.is_err());
+        assert_eq!(inbound.last_frame(), Some(first));
+        // More than the session can be handed: then "nothing new" means nothing.
+        for i in 0..80 {
+            a.send_raw(msg(i)).await.unwrap();
+        }
+        // The reader waits for room, and that counts as hearing the peer now.
+        tokio::select! {
+            _ = &mut stuck => panic!("there was room"),
+            _ = async {
+                loop {
+                    let t = Instant::now();
+                    if inbound.last_frame().unwrap() >= t {
+                        break;
+                    }
+                    tokio::time::sleep(wait(20)).await;
+                }
+            } => {}
+            _ = tokio::time::sleep(wait(10_000)) => panic!("not taken for heard"),
+        }
+    }
+
+    /// The peer talks on a path that the stuck session has not taken in yet.
+    #[tokio::test]
+    async fn qrd_inbound_sees_a_path_opened_meanwhile() {
+        let (_a, cta, b, ctb) = setup().await;
+        let inbound = b.inbound();
+        let (x, y) = pair().await;
+        let (ha, _pa, _) = cta.auth.spawn_path(x, "new").unwrap();
+        let (_hb, _pb, _) = ctb.auth.spawn_path(y, "new").unwrap();
+        ha.push_mark(M_START, 1);
+        ha.push_data(Bytes::from(vec![0x0a; 64]));
+        seen_after(&inbound, None).await;
+    }
+
     #[tokio::test]
     async fn switch_and_back() {
         let (a, cta, b, ctb) = setup().await;
@@ -2217,42 +2378,142 @@ mod tests {
         assert_eq!(f.to_vec(), msg(7));
     }
 
-    #[tokio::test]
-    async fn resume_by_itself_when_the_peer_closes_the_path() {
-        let (a, cta, b, ctb) = setup().await;
+    /// Longest time that a task which wants to run every 10 ms did not: when a test is late, this
+    /// tells a busy computer from an answer that never comes.
+    #[derive(Clone, Default)]
+    struct Pauses(Arc<AtomicU64>);
+
+    impl Pauses {
+        fn watch() -> Self {
+            let p = Self::default();
+            let longest = Arc::downgrade(&p.0);
+            tokio::spawn(async move {
+                let mut last = Instant::now();
+                while let Some(l) = longest.upgrade() {
+                    l.fetch_max(last.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    last = Instant::now();
+                    drop(l);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            p
+        }
+    }
+
+    /// The controlled side loses its end of the session path; the controller sees that and resumes
+    /// over the spare path by itself. With `unread` the closing side has frames it did not read: then
+    /// TCP resets the connection instead of ending it, and what is on the way is lost.
+    async fn closed_by_the_peer(unread: bool) {
+        let pauses = Pauses::watch();
+        let (a, mut cta, b, mut ctb) = setup().await;
         let (id, _pa, _pb) = add_path(&cta, &ctb, "Relay").await;
         let first = a.send_id;
         let (mut a, mut b) = exchange(a, b, 60, 1000, || {}).await;
-        // The controlled side loses its end of the first path; the controller
-        // sees the TCP close and resumes over the spare path on its own.
+        if unread {
+            // More than the reader task passes on before somebody takes it (64 frames).
+            for i in 0..100 {
+                a.send_raw(msg(400 + i)).await.unwrap();
+            }
+            a.flush(5000).await;
+        }
+        let start = if unread { 400 } else { 500 };
         let bfirst = b.send_id;
         b.paths.retain(|p| p.id() != bfirst);
         let recv_b = tokio::spawn(async move {
-            for i in 0..30 {
-                let f = tokio::time::timeout(Duration::from_secs(5), b.next())
+            for i in start..530 {
+                let f = tokio::time::timeout(Duration::from_secs(10), b.next())
                     .await
                     .expect("frame in time")
                     .unwrap()
                     .unwrap();
-                assert_eq!(f.to_vec(), msg(500 + i));
-                b.send_raw(msg(600 + i)).await.unwrap();
+                assert_eq!(f.to_vec(), msg(i));
+                b.send_raw(msg(i + 1000)).await.unwrap();
             }
             b
         });
-        for i in 0..30 {
-            a.send_raw(msg(500 + i)).await.unwrap();
+        for i in 500..530 {
+            a.send_raw(msg(i)).await.unwrap();
         }
-        for i in 0..30 {
-            let f = tokio::time::timeout(Duration::from_secs(5), a.next())
-                .await
-                .expect("reply in time")
-                .unwrap()
-                .unwrap();
-            assert_eq!(f.to_vec(), msg(600 + i));
+        for i in start..530 {
+            let r = tokio::time::timeout(Duration::from_secs(5), a.next()).await;
+            let Ok(f) = r else {
+                let events = |c: &mut MigCtl| {
+                    let next = || c.ev.try_recv().ok();
+                    std::iter::from_fn(next).collect::<Vec<_>>()
+                };
+                let paths = a.paths.iter().map(|p| {
+                    let s = &p.shared;
+                    let closed = s.closed.load(Ordering::SeqCst);
+                    let queued = s.queued.load(Ordering::SeqCst);
+                    format!("{} closed {} queued {}", p.label(), closed, queued)
+                });
+                panic!(
+                    "no reply {}: suspended {:?}, paths {:?}, events {:?}, of the peer {:?}, pause {:?} ms",
+                    i,
+                    a.suspend.as_ref().map(|s| (s.since.elapsed(), s.via)),
+                    paths.collect::<Vec<_>>(),
+                    events(&mut cta),
+                    events(&mut ctb),
+                    pauses.0
+                );
+            };
+            assert_eq!(f.unwrap().unwrap().to_vec(), msg(i + 1000));
         }
         let _b = recv_b.await.unwrap();
         assert_ne!(a.send_id, first);
         assert_eq!(a.send_id, id);
+    }
+
+    #[tokio::test]
+    async fn resume_by_itself_when_the_peer_closes_the_path() {
+        closed_by_the_peer(false).await;
+    }
+
+    #[tokio::test]
+    async fn resume_by_itself_when_the_peer_resets_the_path() {
+        closed_by_the_peer(true).await;
+    }
+
+    /// As in the program, where the tasks of a path run on several threads. QRD_TEST_MIG_ROUNDS: more
+    /// rounds, to look for something rare.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn resume_by_itself_again_and_again() {
+        let rounds = std::env::var("QRD_TEST_MIG_ROUNDS").ok();
+        let rounds = rounds.and_then(|n| n.parse().ok()).unwrap_or(6);
+        for n in 0..rounds {
+            closed_by_the_peer(n % 2 == 0).await;
+        }
+    }
+
+    /// The answer to a RESUME must be written before the QSST, however the writer comes to look at its
+    /// queues: here it looks at the session's queue first, as if both had come after its look at the
+    /// other one.
+    #[tokio::test]
+    async fn resume_is_answered_before_the_session_starts() {
+        let (_a, _cta, mut b, _ctb) = setup().await;
+        let (x, _y) = pair().await;
+        let (mut via, _p, _) = spawn_path(x, "Relay", false).unwrap();
+        // The test is the writer.
+        let (q_tx, mut q) = mpsc::unbounded_channel();
+        let (prio_tx, mut prio) = mpsc::unbounded_channel();
+        via.q = q_tx;
+        via.prio = prio_tx;
+        let id = via.id();
+        b.paths.push(via);
+        b.send_raw(msg(1)).await.unwrap();
+        assert!(b.accept_resume(id, 1, 0).is_none());
+
+        let mut order = Vec::new();
+        while let Ok(item) = q.try_recv() {
+            order.push(match item {
+                QItem::Ctl(f) => f[0],
+                QItem::Mark(tag, 1) if tag == M_START => b'S',
+                QItem::Mark(..) => b'?',
+                QItem::Data(_) => b'D',
+            });
+        }
+        assert_eq!(order, [C_RESUME_ACK, b'S', b'D']);
+        assert!(prio.try_recv().is_err());
     }
 
     #[tokio::test]

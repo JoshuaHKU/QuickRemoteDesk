@@ -14,7 +14,7 @@
     <div class="logo">QR</div>
     <div>
       <h1>QuickRemoteDesk Installation and Maintenance Guide</h1>
-      <p class="sub">Version 1.0.0 (build 74, GitHub release v1.0.7) · 2026-12</p>
+      <p class="sub">Version 1.0.0 · 2026-12</p>
     </div>
   </div>
   <p class="muted">Applies to: client QRDesk 1.0.0 (macOS / Windows / Linux); server QRDeskServer, QRDeskRelay and QRDesk-utils 1.0.0. Audience: administrators who deploy this system themselves and operate it over the long term.</p>
@@ -57,6 +57,7 @@
       <li><a href="#relays">The relay list and automatic relay selection</a></li>
       <li><a href="#relay-register">Adding relay hosts and relay registration</a></li>
       <li><a href="#backup-id">Primary and backup ID servers</a></li>
+      <li><a href="#web-control">Browser control (the web entrance)</a></li>
     </ol></li>
   <li><a href="#accounts">Account and device management</a>
     <ol>
@@ -81,6 +82,7 @@
       <li><a href="#client-ca">How clients trust a private CA</a></li>
       <li><a href="#client-files">Client file locations</a></li>
       <li><a href="#client-linux">Installing on Linux (Ubuntu)</a></li>
+      <li><a href="#client-android">Android installation</a></li>
     </ol></li>
   <li><a href="#updates">Client update distribution</a>
     <ol>
@@ -244,6 +246,7 @@
 <h4>HTTPS API and web console</h4>
 <p>QRDeskServer provides the account and device API over HTTPS on port P+4: sign-in, My devices, access records, alert push settings, remote wake, update checks and so on. The server can hold two certificates and picks one by the host name the client sends in the TLS handshake (SNI): a client connecting by a domain name covered by the CA certificate gets the CA certificate and validates it against the <b>domain name</b>; a client connecting by IP address gets the <b>key-bound certificate</b> the server generates itself and validates it with the <b>Key</b> it was given (see <a href="#tls">section 2.4</a>). So account features work with either a domain name or an IP address as the server address; with an IP address the Key is required. In addition, the server signs every API response with the server private key and the client verifies it with the server public key in its configuration, so even someone holding a valid certificate cannot forge responses as a man in the middle.</p>
 <p>The plaintext HTTP API (port P−2) is off by default. The web console lives under <code>/admin/</code> on the same HTTPS port; it is off by default, and once turned on it only accepts connections from the server itself by default; LAN addresses can be added to a whitelist (see <a href="#console">section 5.9</a>).</p>
+<p>The server can also open an entrance for <b>browser control</b>, where users control the devices of their own account from a browser, without the client installed. It has a port, domain name and certificate of its own, asks for two-step verification, and is off by default; see <a href="#web-control">section 4.10</a>.</p>
 <h4>Server-side DDNS</h4>
 <p>When the server's public address changes (dynamic IPv4, a changing IPv6 prefix), QRDeskServer can maintain the domain's A / AAAA records itself. The settings follow ddns-go closely and are made in the web console (see <a href="#ddns">section 4.6</a>).</p>
 
@@ -272,6 +275,7 @@
 <tr><td>P+2</td><td>21118</td><td>41118</td><td>TCP</td><td>QRDeskServer</td><td>WebSocket signaling</td><td><b>Do not</b> expose</td></tr>
 <tr><td>P+3</td><td>21119</td><td>41119</td><td>TCP</td><td>QRDeskRelay</td><td>WebSocket relay (not listening unless <code>QRD_RELAY_WS=Y</code>)</td><td><b>Do not</b> expose</td></tr>
 <tr><td>P+4</td><td>21120</td><td>41120</td><td>TCP</td><td>QRDeskServer</td><td>Account and device API (HTTPS), web console <code>/admin/</code></td><td>Exposed (the console has its own source restriction)</td></tr>
+<tr><td>—</td><td colspan="2">41121 (fixed, does not follow P; change it with <code>QRD_WEB_PORT</code>)</td><td>TCP</td><td>QRDeskServer</td><td>Browser control <code>/web/</code> (HTTPS), <b>off by default</b> (needs <code>QRD_WEB=Y</code>)</td><td>Yes, when turned on</td></tr>
 </table>
 
 <figure>
@@ -312,7 +316,7 @@
 <figcaption>Figure 3. Ports and what to open (P is the base port)</figcaption>
 </figure>
 
-<div class="warn"><b>Caution</b>The WebSocket ports P+2 / P+3 are only for a reverse proxy (WSS) on the server itself or on the LAN; do not expose them directly to the internet. The proxy's address must also be listed in <code>TRUSTED_PROXIES</code>, otherwise the server will not trust the <code>X-Real-IP</code> / <code>X-Forwarded-For</code> headers. The QRDesk client does not use WebSocket by default; the WebSocket relay on P+3 is not even listening unless <code>QRD_RELAY_WS=Y</code>.</div>
+<div class="warn"><b>Caution</b>The WebSocket ports P+2 / P+3 are only for a reverse proxy (WSS) on the server itself or on the LAN; do not expose them directly to the internet. The proxy's address must also be listed in <code>TRUSTED_PROXIES</code>, otherwise the server will not trust the <code>X-Real-IP</code> / <code>X-Forwarded-For</code> headers. A client that cannot reach the server the usual way can register over TCP or WebSocket instead; such a device can be reached through a relay only. The QRDesk client does not use WebSocket by default; the WebSocket relay on P+3 is not even listening unless <code>QRD_RELAY_WS=Y</code>.</div>
 <div class="note"><b>Two ports on the clients</b>A client (controlled side) may itself listen on two ports. They have nothing to do with the server and need no firewall rule on it: TCP 21121 is the <b>encrypted LAN connection</b> that works without a server (on by default in LAN mode, off in server mode); TCP 21118 is the <b>direct IP access</b> inherited from upstream (plaintext, off by default). The client's 21118 only shares its number with the server's default P+2 (21118, WebSocket signalling); they are different ports on different machines. How to use both, and the precautions, are in sections 4.8 and 4.9 of the User Manual.</div>
 
 <h3 id="platforms">1.4 Supported platforms</h3>
@@ -321,7 +325,8 @@
 <tr><td>Windows 10 / 11 (x64)</td><td>Supported and tested</td></tr>
 <tr><td>macOS 12.3 and later (Apple Silicon)</td><td>Supported and tested; Intel Macs not tested</td></tr>
 <tr><td>Ubuntu 24.04 / 26.04 (x86_64, GNOME on Wayland)</td><td>Supported and tested; other distributions, desktops and X11 sessions untested</td></tr>
-<tr><td>Android and iOS clients</td><td>Not available yet</td></tr>
+<tr><td>Android client (64-bit ARM)</td><td>You can build the package yourself; so far tried on one Android 16 tablet only (<a href="#client-android">section 6.10</a>)</td></tr>
+<tr><td>iOS client</td><td>None; computers can be controlled from a browser (<a href="#web-control">section 4.10</a>)</td></tr>
 <tr><td>Server</td><td>Linux x86_64 + systemd (tested on Ubuntu 22.04 / 24.04)</td></tr>
 </table>
 
@@ -358,6 +363,7 @@
 <tr><th>Protocol</th><th>Port</th><th>Purpose</th><th>Open to the outside?</th></tr>
 <tr><td>TCP</td><td>41115–41117</td><td>NAT test, signaling, relay</td><td><b>Yes</b></td></tr>
 <tr><td>TCP</td><td>41120</td><td>HTTPS API, web console</td><td><b>Yes</b></td></tr>
+<tr><td>TCP</td><td>41121</td><td>Browser control</td><td>Not listening by default; needed only with browser control turned on (<a href="#web-control">section 4.10</a>)</td></tr>
 <tr><td>UDP</td><td>41115–41117</td><td>NAT test, registration and hole punching, UDP relay</td><td><b>Yes</b> (if relay UDP is blocked it falls back to TCP, but is slower)</td></tr>
 <tr><td>TCP</td><td>41114</td><td>Plaintext HTTP API</td><td>Not listening by default; needed only if <code>QRD_PLAIN_API=updates|full</code> is set</td></tr>
 <tr><td>TCP</td><td>41118, 41119</td><td>WebSocket signaling / relay</td><td><b>No</b>, do not open</td></tr>
@@ -368,12 +374,20 @@
 sudo ufw allow 41120/tcp
 sudo ufw allow 41115:41117/udp
 # Only needed if the plaintext API is on (QRD_PLAIN_API=updates|full):
-# sudo ufw allow 41114/tcp</code></pre>
+# sudo ufw allow 41114/tcp
+# Only needed if browser control is on (QRD_WEB=Y):
+# sudo ufw allow 41121/tcp</code></pre>
 
 <p>If the server sits behind a home or office router, forward the ports marked “Yes” above (TCP and UDP separately) on the router to the server's LAN address <code>192.168.1.10</code>, keeping the external and internal port numbers the same.</p>
 
 <div class="tip"><b>Tip</b>When <code>install.sh</code> finishes, it prints the list of ports to open for the base port you gave it (the “Firewall:” line), which you can check against directly.</div>
 <div class="note"><b>Additional relay hosts and DDNS</b>A relay added on another host (<a href="#relay-register">section 4.8</a>) needs its own relay port open (TCP and UDP, for example 41117), reachable not only by clients but also by the <b>main server</b>, which checks every relay every 10 seconds. Relay registration is the relay connecting out to the main server's HTTPS port (P+4); the main server needs no extra port for it. DDNS only needs outbound HTTPS from the server to the DNS provider and the echo URLs.</div>
+
+<div class="note"><b>Keep these ports for the services</b>By default Linux gives outgoing connections temporary ports from 32768–60999, and the ports of the example in this guide, 41114–41121, are in that range. If one of them happens to be taken when a service starts or restarts, the service does not start or misses one listener. Reserve them beforehand:
+<pre><code>echo 'net.ipv4.ip_local_reserved_ports = 41114-41121' | sudo tee /etc/sysctl.d/60-qrdesk.conf
+sudo sysctl -p /etc/sysctl.d/60-qrdesk.conf
+cat /proc/sys/net/ipv4/ip_local_reserved_ports     # check</code></pre>
+This only affects automatic assignment; the services can still listen on the ports. If the machine already reserves other ports, write them all on one line, separated by commas, or the file read last replaces the others. With the default base port 21116, only 41121 of browser control needs reserving.</div>
 
 <h3 id="tls">2.4 TLS certificate</h3>
 
@@ -443,7 +457,7 @@ systemctl reload QRDeskServer      # if the service is already running</code></p
 <tr><td>Server private key <code>id_ed25519</code></td><td>Server <code>data/</code> (generated automatically on first start); with a backup ID server, the backup holds a copy of the same key (<a href="#backup-id">section 4.9</a>)</td><td>Someone can impersonate your server</td><td>After switching to a new key, <b>the Key must be changed on every client</b> (see <a href="#key-change">section 8.8</a>). Be sure to back it up</td></tr>
 <tr><td>TLS private key <code>key.pem</code></td><td>Server <code>tls/</code></td><td>Combined with DNS hijacking, someone can impersonate the HTTPS endpoint (API responses are still protected by the server signature)</td><td>Just issue a new certificate</td></tr>
 <tr><td>Key-bound certificate <code>qrd-tls-pinned.crt</code> / <code>qrd-tls-pinned.key</code></td><td>Server <code>data/</code> (created by the service; private key mode 0600)</td><td>If the private key leaks, someone who can intercept traffic can impersonate the HTTPS endpoint for clients that connect by IP address (API responses are still protected by the server signature). Delete both files and restart the service to get a new one</td><td>Harmless: a new one is created at the next start (or the daily check); only its SHA-256 fingerprint changes, so compare the fingerprint again when you open the console by IP address (<a href="#console">section 5.9</a>)</td></tr>
-<tr><td>DDNS provider AccessKey secret (if you use DDNS)</td><td>Encrypted in the database; the key is the server's <code>data/secret.key</code> (0600, created when a secret is first saved, included in encrypted backups)</td><td>Someone can change the DNS records that account may change. Use a provider sub-account limited to DNS</td><td>Without <code>secret.key</code> the saved secrets cannot be opened; enter them again on the console's DDNS page</td></tr>
+<tr><td>DDNS provider AccessKey secret (if you use DDNS)</td><td>Encrypted in the database; the key is the server's <code>data/secret.key</code> (0600, created on first use, included in encrypted backups; it also encrypts the two-step verification secrets)</td><td>Someone can change the DNS records that account may change. Use a provider sub-account limited to DNS</td><td>Without <code>secret.key</code> the saved secrets cannot be opened; enter them again on the console's DDNS page</td></tr>
 <tr><td>Relay registration token (if a relay registers)</td><td>The relay host's drop-in (the server stores only a hash)</td><td>Someone can report as that relay and change the address an <code>auto</code> relay is handed out at (session content stays end-to-end encrypted)</td><td>Click <span class="ui">New token</span> on the console's “Relays” page and put the new token on the relay host</td></tr>
 <tr><td>Private CA key (if used)</td><td>Offline computer, encrypted backup</td><td>Someone can issue any certificate for your domain</td><td>You cannot renew the server certificate; you can only switch CAs and recompile every client</td></tr>
 <tr><td>Release private key (if using automatic updates)</td><td>Offline computer or password manager, encrypted backup, <b>never on the server</b></td><td>Someone can push any “update” to every device</td><td>You can no longer publish updates; you can only recompile with a new public key and reinstall the client by hand on each device</td></tr>
@@ -526,7 +540,7 @@ TasksMax=1024</code></pre>
 <ul>
   <li><code>-p</code>: base port.</li>
   <li><code>-r</code>: the address of the local relay. Together with the relays added on the console's “Relays” page it makes up the <b>relay list</b>: when hole punching fails the server hands both sides a relay from the list, and any relay not on it is refused (<a href="#relays">section 4.7</a>). With no relay in <code>-r</code> and none on the console, the server places no restriction on relay addresses and logs a warning at startup.</li>
-  <li><code>-k _</code>: use <code>id_ed25519</code> in the working directory (generated automatically on first start) and require clients to hold the matching public key. QRDeskRelay also uses <code>-k _</code> and only accepts pairings that carry the correct public key.</li>
+  <li><code>-k _</code>: use <code>id_ed25519</code> in the working directory (generated automatically on first start) and require clients to hold the matching public key. QRDeskRelay also uses <code>-k _</code> and only accepts pairings that carry the correct public key. QRDeskServer makes the key; when both services start for the first time together, the relay waits for it for up to 10 seconds. With <code>-k _</code> the account that runs the relay must be able to read <code>id_ed25519</code>: from build 84 on, the relay exits if the file cannot be read or is damaged, instead of running with an empty key (which, in earlier versions, meant that the Key was not checked).</li>
 </ul>
 
 <h3 id="manual-install">3.4 Manual installation</h3>
@@ -598,12 +612,12 @@ cat /home/QRDServer/logs/QRDeskServer.error</code></pre>
 <h3 id="config-sources">4.1 Where configuration comes from</h3>
 <p>Every QRDeskServer option can be set from the following sources, in order of decreasing priority:</p>
 <ol>
-  <li>Command-line arguments (<code>-p</code>, <code>-r</code>, <code>-k</code> and so on in the unit file's <code>ExecStart</code>);</li>
-  <li>An INI file given with <code>-c/--config &lt;file&gt;</code>;</li>
+  <li>The service file: command-line arguments (<code>-p</code>, <code>-r</code>, <code>-k</code> and so on in the unit file's <code>ExecStart</code>), then an INI file given with <code>-c/--config &lt;file&gt;</code>, then process environment variables (<code>Environment=</code> in the systemd unit or a drop-in);</li>
+  <li>Settings saved on the console's <span class="ui">System › Service config</span> page (only some options can be changed there; they take effect when the service restarts, and an option set in the service file is read-only on the page);</li>
   <li>A <code>.env</code> file in the working directory (<code>/home/QRDServer/data</code>) (INI format, <code>NAME=value</code>);</li>
-  <li>Process environment variables (<code>Environment=</code> in the systemd unit or a drop-in).</li>
+  <li>The built-in default.</li>
 </ol>
-<p>For QRDeskRelay the order is: command line → <code>.env</code> → process environment variables.</p>
+<p>So once an option is set in a drop-in or on the console, a value for it in <code>.env</code> has no effect (older versions did the opposite and preferred <code>.env</code>). For QRDeskRelay the order is: command line → process environment variables → <code>.env</code>; the console's settings do not apply to it.</p>
 <div class="warn"><b>Exception</b>The log level <code>RUST_LOG</code> takes effect before <code>.env</code> is read, so it can only be set in the process environment (a systemd drop-in); setting it in <code>.env</code> has no effect.</div>
 <p>This guide recommends doing all configuration through a <b>systemd drop-in</b>: on upgrade, <code>install.sh</code> rewrites the unit files themselves but never touches drop-ins or <code>.env</code>.</p>
 
@@ -650,7 +664,7 @@ systemctl show QRDeskServer -p Environment     # confirm the variables were load
 <tr><td><code>QRD_TLS_CERT</code></td><td><code>/home/QRDServer/tls/fullchain.pem</code></td><td>Certificate chain (leaf certificate first)</td><td>When the certificate lives elsewhere (for example in an ACME tool's output directory)</td></tr>
 <tr><td><code>QRD_TLS_KEY</code></td><td><code>/home/QRDServer/tls/key.pem</code></td><td>Private key (PKCS#8 / RSA / SEC1 EC)</td><td>Same as above</td></tr>
 <tr><td><code>QRD_PLAIN_API</code></td><td><code>off</code></td><td>What the plaintext port P−2 serves: <code>off</code> does not listen; <code>updates</code> serves only capability queries, heartbeat, device info, update check and download, and health check, answering 426 to everything else; <code>full</code> serves everything. Unrecognized values are treated as <code>off</code></td><td>Practically never: all QRDesk clients use HTTPS</td></tr>
-<tr><td><code>QRD_HTTP_MAX_CONN</code></td><td>2048</td><td>Maximum concurrent connections per HTTP listener; connections idle for 120 seconds are closed</td><td>With a very large number of devices</td></tr>
+<tr><td><code>QRD_HTTP_MAX_CONN</code></td><td>2048</td><td>Maximum concurrent connections per HTTP listener. One source (an IPv4 address, or an IPv6 /64 network) may hold a quarter of them, 512 by default, and open as many new ones a minute as the whole limit. Devices behind one router are one source. With a lower limit the share of each source gets smaller too (25 with a limit of 100). The server itself and the addresses in <code>TRUSTED_PROXIES</code> have no limit per source. Connections idle for 120 seconds are closed</td><td>With a very large number of devices, or many devices behind one public address</td></tr>
 </table>
 
 <h4>Web console</h4>
@@ -660,6 +674,27 @@ systemctl show QRDeskServer -p Environment     # confirm the variables were load
 <tr><td><code>QRD_ADMIN_WEB_ALLOW</code></td><td><code>127.0.0.0/8,::1/128</code></td><td>Source addresses allowed to reach the console (CIDR, separated by commas or spaces); all other sources get 404. If set but none of the entries can be parsed, nobody can reach it. Combined with the whitelist under the console's “System › Console access” (<a href="#console">section 5.9</a>)</td><td>To allow public addresses (the console only accepts LAN addresses); LAN addresses can go here too, for example <code>192.168.1.0/24</code></td></tr>
 <tr><td><code>QRD_RELEASE_PUBKEY</code></td><td>(empty)</td><td>Release public key (base64), used for console uploads and <code>release add</code>; if unset, <code>release.pub</code> in the data directory is read</td><td>When using automatic updates (a <code>release.pub</code> file is recommended)</td></tr>
 <tr><td><code>QRD_BACKUP_DIR</code></td><td><code>/home/QRDServer/backup</code></td><td>Directory where the console's “Health” page looks for the latest backup</td><td>When backups are stored elsewhere</td></tr>
+<tr><td><code>QRD_BACKUP_MAX_AGE_HOURS</code></td><td>50</td><td>Age in hours at which the newest backup counts as “backups stopped” (alarm 2027; the Health page goes by it too); <code>0</code>: not checked</td><td>When backups are not made every day</td></tr>
+<tr><td><code>QRD_PATH_STATS</code></td><td>N</td><td><code>Y</code>: controlling clients report at the end of a session whether it was direct or relayed, and the console's home page shows the last 30 days. Only counts per day are kept (400 days), no devices, addresses or times</td><td>To see how many sessions are direct</td></tr>
+</table>
+
+<h4>Browser control</h4>
+<p>Needed only when browser control is turned on; see <a href="#web-control">section 4.10</a>. These can only be set in the service file (a drop-in) or <code>.env</code>, take effect at a restart, and cannot be changed on the console.</p>
+<table>
+<tr><th>Variable</th><th>Default</th><th>Meaning</th></tr>
+<tr><td><code>QRD_WEB</code></td><td>N</td><td><code>Y</code>: open the entrance for browser control. While off, no port is opened and no certificate is requested</td></tr>
+<tr><td><code>QRD_WEB_HOST</code></td><td>(empty)</td><td>The host name used only for the entrance, without <code>https://</code>. It must not be the one of the account API, a relay or a backup ID server. If the public port differs from <code>QRD_WEB_PORT</code>, write <code>host:port</code></td></tr>
+<tr><td><code>QRD_WEB_PORT</code></td><td>41121</td><td>Port of the entrance (TCP), on the same addresses as <code>API_BIND</code></td></tr>
+<tr><td><code>QRD_WEB_TLS_CERT</code> / <code>QRD_WEB_TLS_KEY</code></td><td>(empty)</td><td>Certificate and private key kept by another tool; set both. The console then does not renew them</td></tr>
+<tr><td><code>QRD_WEB_TLS_DIR</code></td><td><code>data/tls-web</code></td><td>Where the certificate obtained by the console is kept</td></tr>
+<tr><td><code>QRD_WEB_MAX_SESSIONS</code></td><td>16</td><td>Browser sessions at a time; each may use up to 1 MiB of server memory</td></tr>
+<tr><td><code>QRD_WEB_MAX_PER_ACCOUNT</code> / <code>QRD_WEB_MAX_PER_IP</code></td><td>4 / 4</td><td>Of those, by one account and from one source address (IPv6 per /64)</td></tr>
+<tr><td><code>QRD_WEB_MAX_CONN</code></td><td>256</td><td>Connections to the entrance in total; one source address may hold a quarter of them</td></tr>
+<tr><td><code>QRD_WEB_CONNECT_PER_MIN</code></td><td>10</td><td>Connection requests of one account per minute</td></tr>
+<tr><td><code>QRD_WEB_FILES</code></td><td>N</td><td><code>Y</code>: browser sessions can send files to a device; each device has to allow it as well. With <code>N</code> the page does not show the button</td></tr>
+<tr><td><code>QRD_WEB_FILES_MAX_SESSIONS</code></td><td>4</td><td>Browser file connections at the same time</td></tr>
+<tr><td><code>QRD_WEB_FILES_MB_PER_DAY</code></td><td>10240</td><td>File data per account and day through the browser (MiB), counted in memory and starting over after a restart</td></tr>
+<tr><td><code>QRD_CAPS_PRIVATE</code></td><td>N</td><td><code>Y</code>: the names of relays and backup ID servers are told only to devices bound to an account and to signed-in users. With <code>N</code>, whoever finds the server's address can read those host names. Optional; with <code>Y</code>, older clients get no relay list and no longer measure relay latency</td></tr>
 </table>
 
 <h4>Sign-in, credentials and device trust</h4>
@@ -672,7 +707,7 @@ systemctl show QRDeskServer -p Environment     # confirm the variables were load
 <tr><td><code>QRD_RDV_RAW</code></td><td>N</td><td><code>Y</code>: signaling also accepts raw tokens (instead of one-time proofs)</td></tr>
 <tr><td><code>QRD_RDV_P1</code></td><td>N</td><td>Whether same-account passwordless access accepts old-style proofs that do not include the requesting device. With <code>N</code> only new-style proofs are accepted, and the controlled side also checks the requesting device's signature</td></tr>
 <tr><td><code>QRD_SIG_NONCE</code></td><td>Y</td><td>Device-signed requests (heartbeat, update check, access records and so on) must use the signature format with a one-time nonce (replay protection)</td></tr>
-<tr><td><code>TRUSTED_PROXIES</code></td><td>(empty)</td><td>IPs / CIDRs of trusted reverse proxies; <code>X-Forwarded-For</code> is trusted only from them. If a reverse proxy on the same machine is not listed, every client appears as 127.0.0.1. QRDeskRelay reads this variable too</td></tr>
+<tr><td><code>TRUSTED_PROXIES</code></td><td>(empty)</td><td>IPs / CIDRs of trusted reverse proxies; <code>X-Forwarded-For</code> is trusted only from them. If a reverse proxy on the same machine is not listed, every client appears as 127.0.0.1. The proxy must <b>overwrite</b> the <code>X-Real-IP</code> and <code>X-Forwarded-For</code> sent by the client, not pass them on or append to them, or the source can be forged; in nginx: <code>proxy_set_header X-Real-IP $remote_addr;</code> and <code>proxy_set_header X-Forwarded-For $remote_addr;</code>. QRDeskRelay reads this variable too. A proxy listed here has no limit of connections per source, so limit clients in the proxy itself (in nginx with <code>limit_conn</code>, for example). The proxy has to use HTTP/1.0 or 1.1 towards the server, which is what nginx does by default; the server does not accept HTTP/2</td></tr>
 <tr><td><code>NOTIFY_ALLOW_HOSTS</code></td><td>(empty)</td><td>Internal host names that alert pushes may use (by default a push target must not resolve to a private, loopback or this server's address)</td></tr>
 <tr><td><code>QRD_SELF_HOSTS</code></td><td>(empty)</td><td>Other names of this server; push channels must not point to them</td></tr>
 </table>
@@ -701,7 +736,7 @@ systemctl show QRDeskServer -p Environment     # confirm the variables were load
 <tr><td><code>UDP_PUNCH</code></td><td>Y</td><td>Answer UDP NAT tests and forward UDP hole-punch requests. <code>N</code>: only TCP hole punching and relay</td></tr>
 <tr><td><code>QRD_IPV6_PUNCH</code></td><td>Y</td><td>Forward both sides' public IPv6 addresses in hole-punch requests and answers (only global unicast addresses are forwarded). <code>N</code>: not forwarded, and clients leave IPv6 direct connections off by default</td></tr>
 <tr><td><code>ALWAYS_USE_RELAY</code></td><td>N</td><td><code>Y</code>: force all sessions through the relay (only <code>Y</code> counts)</td></tr>
-<tr><td><code>TEST_HBBS</code></td><td>(automatic)</td><td>Target of the UDP self-test at startup; <code>no</code> skips it; it can also be written as <code>host:port</code></td></tr>
+<tr><td><code>TEST_HBBS</code></td><td>(automatic)</td><td>Target of the UDP self-test at startup; <code>no</code> skips it and also turns off the self-check of signaling while running (<a href="#monitor">section 8.9</a>); it can also be written as <code>host:port</code></td></tr>
 <tr><td><code>QRD_RELAY_REQUIRE_KEY</code></td><td>N</td><td><code>Y</code>: a relay request (RequestRelay) without the Key is refused (“Key mismatch”), as a hole-punching request without one already is. Current 1.0.0 clients always send the Key; earlier test clients can no longer be relayed through the server once this is <code>Y</code> (hole punching and direct connections still work). No effect when the server runs without <code>-k</code>. Turn it on once every device has been upgraded (<a href="#compat">section 4.4</a>)</td></tr>
 </table>
 
@@ -709,12 +744,15 @@ systemctl show QRDeskServer -p Environment     # confirm the variables were load
 <table>
 <tr><th>Variable</th><th>Default</th><th>Meaning</th></tr>
 <tr><td><code>QRD_SIGNAL_MAX_CONN</code> / <code>QRD_SIGNAL_CONN_PER_MIN</code></td><td>8192 / 240</td><td>Total TCP connections on the signalling ports (P−1, P, P+2), and new connections per minute per source address (IPv6 per /64); loopback is not limited</td></tr>
-<tr><td><code>QRD_RELAY_MAX_CONN</code> / <code>QRD_RELAY_CONN_PER_MIN</code></td><td>4096 / 120</td><td>The same two limits for the relay (read by QRDeskRelay). Frames are limited to 64 KiB before pairing and 16 MiB after; at most 2048 connections wait for pairing; sends time out after 30 s</td></tr>
+<tr><td><code>QRD_RELAY_MAX_CONN</code> / <code>QRD_RELAY_CONN_PER_MIN</code></td><td>4096 / 120</td><td>The same two limits for the relay (read by QRDeskRelay). A session counts as two connections until it ends, so the default allows about 2048 sessions. Frames are limited to 64 KiB before pairing and 16 MiB after; at most 2048 connections wait for pairing; sends time out after 30 s</td></tr>
 <tr><td><code>QRD_SIGNAL_MAX_PER_SOURCE</code> / <code>QRD_RELAY_MAX_PER_SOURCE</code></td><td>256 / 256</td><td>Signalling / relay connections one source (IPv6 per /64) may hold at a time; raise it when many devices share one address</td></tr>
-<tr><td><code>QRD_RELAY_WS</code></td><td>N</td><td><code>Y</code>: QRDeskRelay listens for WebSocket relay connections on P+3. Off by default: QRDesk clients do not use WebSocket, and an unpaired WebSocket connection can make the relay hold tens of MiB of memory</td></tr>
-<tr><td><code>QRD_RELAY_WS_MAX_CONN</code> / <code>QRD_RELAY_WS_MAX_PER_SOURCE</code></td><td>8 / 2</td><td>With the WebSocket relay on: connections in total (including those through a reverse proxy on this host) and held by one source at a time; new ones per minute follow <code>QRD_RELAY_CONN_PER_MIN</code>. Earlier versions defaulted the total to 32 and also used it as the per-source limit</td></tr>
+<tr><td><code>QRD_RELAY_WS</code></td><td>N</td><td><code>Y</code>: QRDeskRelay listens for WebSocket relay connections on P+3. Off by default: QRDesk clients do not use WebSocket unless told to, and an unpaired WebSocket connection can make the relay hold tens of MiB of memory. While this is <code>N</code>, a device registered over WebSocket shows as online but cannot be reached</td></tr>
+<tr><td><code>QRD_RELAY_WS_MAX_CONN</code> / <code>QRD_RELAY_WS_MAX_PER_SOURCE</code></td><td>8 / 2</td><td>With the WebSocket relay on: connections in total (including those through a reverse proxy on this host) and held by one source at a time; new ones per minute follow <code>QRD_RELAY_CONN_PER_MIN</code>. A session with WebSocket at both ends takes two. Earlier versions defaulted the total to 32 and also used it as the per-source limit</td></tr>
 <tr><td><code>QRD_NEW_ID_PER_MIN</code></td><td>600</td><td>QRDeskServer: device IDs never seen before that it registers per minute in all; beyond that a new device is told “too frequent” and registers on a later try. Registrations come over UDP, whose source can be forged, so this bounds how fast the device table can grow. Device IDs follow the client's custom-ID rule: 6–64 bytes (UTF-8), the first character an ASCII letter or digit, then <code>\w</code> or <code>-</code>, <code>\w</code> in the Unicode sense (letters, combining marks, digits, connector punctuation such as <code>_</code>, and the zero-width joiner / non-joiner); no spaces, control characters or other format characters (such as bidi overrides or the zero-width space). IDs already in the database when the server starts that do not follow the rule (stored by an older server, which checked only the length) may still register and keep their ID; the start-up log says how many there are. One source (IPv6 per /64) may register at most 100 distinct device IDs a day; the registration throttle table holds at most 50 000 sources and stores only hashes of the IDs, and when full a new source is served without being tracked; devices silent for 24 hours leave memory (their last-seen time is written back to the database as they leave) and are read back from the database when needed. When the server stops normally (SIGTERM, e.g. <code>systemctl stop</code> / <code>restart</code>) the last registration of every device in memory is written back too, taking at most 5 s; after a crash up to a day of last-seen precision may be lost. So <code>qrd_update_status.seen_at</code> (<code>seen</code> in <code>QRDesk-utils release status</code>, and the console's last seen for devices not in memory) is the last update check or the last registration written back, whichever is later</td></tr>
 <tr><td><code>QRD_MAX_PEERS</code></td><td>100000</td><td>QRDeskServer: rows in the device table. When it is reached, devices whose ID has never been seen are told “too frequent” and cannot register; devices already registered are not affected. A warning is logged once a minute, and server alarm 2023 is recorded and sent to all administrators at most once an hour. Registrations come over UDP, whose source can be forged, so without this made-up IDs could fill memory and disk. Raise it for deployments with more than 100 000 devices. Every 10 minutes the server also deletes device rows that have no account binding, no note or state set in the console, no group or pin, no trace of an API call (no row in <code>qrd_update_status</code>; the signed heartbeat of every QRDesk client writes one), were created more than 24 hours ago and are not online (the count is logged), so a full table recovers by itself about a day after a flood stops. A real device that happens to match never reached the API, so it cannot have been bound or named; it registers again under the same ID the next time it is online. With a cluster (backup server) configured no rows are deleted (the device table is mirrored between the two), but the count is still redone; a full table there needs manual cleanup or a larger <code>QRD_MAX_PEERS</code></td></tr>
+<tr><td><code>QRD_TCP_REG_MAX</code> / <code>QRD_TCP_REG_PER_SOURCE</code></td><td>4096 / 64</td><td>Devices registered over TCP or WebSocket (when the client has UDP disabled) in total, and per source address. Raise the second if many such devices are behind one address</td></tr>
+<tr><td><code>QRD_NO_ANSWER_MS</code></td><td>5500</td><td>After how many milliseconds the controlling side is told that a device is online but did not answer the connection request (3000–6500; <code>0</code> turns it off)</td></tr>
+<tr><td><code>QRD_REG_PROOF</code></td><td><code>record</code></td><td>What happens when a device changes its key. <code>record</code>: it is recorded and handled as before; <code>change</code>: a change not signed with the old key has to be released first (<a href="#reg-proof">section 5.5</a>). It can also be changed on the console under <span class="ui">System › Service config</span></td></tr>
 <tr><td><code>QRD_RUNTIME_CONSOLE</code></td><td>N</td><td><code>Y</code>: allow the runtime console, which takes text commands over loopback on P−1 / P+1. Off by default; use the web console and QRDesk-utils for day-to-day work</td></tr>
 </table>
 
@@ -936,18 +974,21 @@ Environment=QRD_RELAY_SERVER_KEY=&lt;server public key&gt;</code></pre>
 <tr><td>Creating / disabling / deleting accounts, changing passwords, granting administrator</td><td>✓</td><td>Refused: a client changing its password is told to do it on the primary (or “the primary server is not available, try again later”); the console and QRDesk-utils say it can only be done on the primary</td></tr>
 <tr><td>Publishing releases and distributing updates</td><td>✓</td><td>Not served (update checks always answer “no new version”); release changes are refused</td></tr>
 <tr><td>Relay list, backup ID server list</td><td>Maintained here</td><td>Mirrored from the primary, read-only</td></tr>
-<tr><td>DDNS, console whitelist</td><td>Its own</td><td>Its own (not mirrored)</td></tr>
+<tr><td>Temporary limits</td><td>Set here</td><td>Mirrored from the primary; in force, read-only</td></tr>
+<tr><td>DDNS, console whitelist, session statistics, the two-step verification requirement</td><td>Its own</td><td>Its own (not mirrored)</td></tr>
 </table>
 
 <h4>What is mirrored</h4>
 <ul>
-  <li>Both ways: accounts (password hashes included), sign-in tokens (not web console sessions), devices (matched by device ID); access records and alarms only from the time the backup joined. Conflicts: the newer change wins, the primary wins within the same millisecond; deletions leave a tombstone for 30 days.</li>
+  <li>Both ways: accounts (password hashes included), sign-in tokens (not web console sessions), devices (matched by device ID); which accounts have two-step verification on (this mark only, no keys or recovery codes); access records and alarms only from the time the backup joined. Conflicts: the newer change wins, the primary wins within the same millisecond; deletions leave a tombstone for 30 days.</li>
   <li>Primary to backup only: the relay list and the backup ID server list.</li>
   <li>Not mirrored: release files and records, DDNS configurations, the console whitelist, <code>secret.key</code>, relays' presence and <code>auto</code> addresses.</li>
+  <li><b>The keys of two-step verification are not mirrored.</b> An administrator who set up an authenticator on the primary has to set one up on the backup too (run <code>U user totp bind &lt;name&gt;</code> on the backup; the console there only shows two-step verification and cannot change it) before signing in to the backup's console. Do this in advance. Sign-in codes, the requirement and the list of “administrators from before” are not mirrored either: a backup whose database was made with build 84 or later knows no administrators from before. As soon as one administrator has two-step verification on the primary, those without it are refused at the backup's console, and the one who has it must be set up there first. So have at least one administrator set up there in advance. If the backup becomes the primary, set the requirement there again.</li>
+  <li><code>QRD_REG_PROOF</code> is not mirrored; set it alike on both, and when changing to <code>change</code>, change the backup first. A new device key can only be released on the primary.</li>
   <li>The first time the backup reaches the primary, it <b>replaces</b> its own accounts, devices and tokens with a full snapshot from the primary (its own administrator account and device table disappear; the primary's are used), then syncs incrementally, normally within a second. The primary never takes a snapshot.</li>
   <li>The cluster channel uses only the two servers' HTTPS ports (P+4): each request is signed with the server key, its source must be an address that <code>QRD_CLUSTER_PEER</code> resolves to (IPv6: the same /64 counts), and the clocks may differ by at most 60 seconds.</li>
 </ul>
-<div class="warn"><b>Caution</b>The backup holds a <b>second copy</b> of the server private key and the password and token hashes of every account: protect it like the primary. If the key may have leaked, change it on both servers together (generate a new <code>id_ed25519</code>, copy it to the other server, and change the Key on every client, see <a href="#key-change">section 8.8</a>). When a backup is retired, delete its <code>id_ed25519</code> and run <code>U idsrv rm</code> on the primary.</div>
+<div class="warn"><b>Caution</b>The backup holds a <b>second copy</b> of the server private key and the password and token hashes of every account: protect it like the primary. If the key may have leaked, change it on both servers together, as described in <a href="#key-change">section 8.8</a>. When a backup is retired, delete its <code>id_ed25519</code> and run <code>U idsrv rm</code> on the primary.</div>
 
 <h4>Setting it up</h4>
 <ol class="steps">
@@ -1011,6 +1052,85 @@ U idsrv list</code></pre>
   <li>Back to a single server: remove the lines above from both drop-ins, <code>daemon-reload</code> and restart; on the primary run <code>U idsrv rm rd2</code>. To make the backup an independent server again, restore its <code>data/</code> from step 1 (in particular its original <code>id_ed25519*</code> and database).</li>
 </ul>
 
+<h3 id="web-control">4.10 Browser control (the web entrance)</h3>
+<p>With this turned on, a user at a computer, phone or tablet without QRDesk opens an address in a browser, signs in to their account and controls the account's devices: see the screen, use keyboard and mouse, copy and paste text, switch displays; phones and tablets work too. Sending files to the computer can be allowed as an option. Fetching files from the computer, forwarding ports or changing the device's settings is not possible. The server does not offer it by default and no device accepts it by default; both sides have to be turned on.</p>
+<div class="warn"><b>Know this before turning it on</b>
+<ul>
+  <li><b>The domain name becomes public for good.</b> Browsers accept only certificates of a public CA, and once such a certificate is issued, the name on it stays in the public certificate logs for ever: anybody can look it up, and it cannot be taken back. So the entrance has a host name of its own (for example <code>control.example.com</code>); do not put a company, place or similar in it. If your domain must not become public, leave this off or use a private certificate of your own (below).</li>
+  <li><b>The page comes from the server.</b> Picture and input are encrypted end to end between the browser and the controlled device, and the server and relay only forward ciphertext; but the web page itself is served by the server, so whoever can change the server program can change the page.</li>
+  <li>Browser sessions always use a relay and pass through QRDeskServer: they use the server's bandwidth, and <b>restarting QRDeskServer ends them</b>.</li>
+</ul></div>
+
+<h4>What you need</h4>
+<ul>
+  <li>A separate host name, which may be a subdomain of the domain you already have, resolving to the server's public address. It must not be the name of the account API (<code>rd.example.com</code>), a relay or a backup ID server.</li>
+  <li>At least one relay on the list (<code>-r</code> in the service file, or <span class="ui">Network › Relays</span> on the console).</li>
+  <li>The console turned on (<a href="#console">section 5.9</a>), to obtain the certificate and turn on two-step verification; and the key-bound certificate not turned off (leave <code>QRD_TLS_PINNED</code> at its default).</li>
+  <li>For a certificate obtained by the console: the domain's DNS at Alibaba Cloud, DNSPod, Cloudflare or Huawei Cloud, with an account that may change its records.</li>
+</ul>
+
+<h4>Step 1: open the entrance</h4>
+<ol class="steps">
+  <li>Add an A record for <code>control.example.com</code> pointing to the server's public address (and an AAAA record if it has public IPv6). If the address changes, add the name to the same configuration on the console's DDNS page, on a line of its own next to the existing one (<a href="#ddns">section 4.6</a>).</li>
+  <li>Add two lines to the drop-in and restart (as long as there are no browser sessions, the restart does not affect any session):
+<pre><code>[Service]
+Environment=QRD_WEB=Y
+Environment=QRD_WEB_HOST=control.example.com</code></pre>
+    To let users send files from a phone or the web page to a computer, also add <code>Environment=QRD_WEB_FILES=Y</code> (off by default; limits in <a href="#env">section 4.3</a>).
+<pre><code>sudo systemctl daemon-reload
+sudo systemctl restart QRDeskServer</code></pre></li>
+  <li>Open TCP 41121: <code>sudo ufw allow 41121/tcp</code>. If the server is behind a router, forward external TCP 41121 to port 41121 of the server. If the external port is a different one (say 8443), write <code>QRD_WEB_HOST=control.example.com:8443</code>. Access over IPv6 also needs <code>API_BIND=::</code>.</li>
+</ol>
+
+<h4>Step 2: obtain the certificate</h4>
+<ol class="steps">
+  <li>The console's <span class="ui">Network › DDNS</span> page must hold a saved configuration: its DNS account is used to prove that the domain is yours. If it is only for the certificate, leave its domains empty, and it updates no records.</li>
+  <li>Open <span class="ui">System › Certificates</span> and click <span class="ui">ACME settings…</span> under “Browser control certificate: automatic renewal (ACME, public CA)”: choose the DNS account and tick “Renew automatically”; the certificate name is <code>QRD_WEB_HOST</code> unless changed. To try the flow first, choose the staging certificate authority; browsers do not accept its certificates, so switch to production and order again afterwards.</li>
+  <li>Click <span class="ui">Renew now…</span>. When it succeeds the entrance opens by itself, without a restart. From then on the certificate is renewed when a third of its life is left.</li>
+</ol>
+<p><b>Without the console</b>: if another tool keeps the certificate, or your own private CA issues it, set <code>QRD_WEB_TLS_CERT</code> and <code>QRD_WEB_TLS_KEY</code> in the drop-in (the qrdesk account must be able to read both files). Updated files are picked up within 10 minutes, or at once with <code>systemctl reload QRDeskServer</code>. With a private CA, every computer and phone to be used must trust that CA first, or the browser shows a warning. Install only the CA <b>certificate</b> (<code>ca.crt</code>) there and never give the CA private key to anybody. On an iPhone or iPad, after installing the profile, also turn on full trust for it under Settings › General › About › Certificate Trust Settings. A private certificate is not renewed automatically: issue a new one before it expires.</p>
+
+<h4>Step 3: check</h4>
+<p>On the console, <span class="ui">System › Health</span> shows the line “Browser entrance” as normal, with the port. Then open <code>https://control.example.com:41121/web/</code> in a browser from outside your network: the sign-in page should appear without a certificate warning.</p>
+
+<h4>Step 4: turn on two-step verification for the accounts</h4>
+<p>Signing in on the web takes the account password plus a code (6 digits shown by an authenticator app on the phone, changing every 30 seconds). The code is mandatory: an account without an authenticator cannot sign in on the web, and no setting turns this off. Each account is set up once:</p>
+<ol class="steps">
+  <li>As the administrator, turn on two-step verification for your own account first (<a href="#admin-totp">section 5.8</a>); without it an administrator cannot change that of others.</li>
+  <li>Open the account on the <span class="ui">Accounts</span> page, click <span class="ui">Turn on…</span> on the <span class="ui">Two-step verification</span> card, enter the 6 digits on your own phone and choose one of two ways:
+    <ul>
+      <li><span class="ui">Scan now</span>: when the user's phone is at hand. The user scans the QR code with an authenticator app (valid for 15 minutes); then enter the 6 digits shown on that phone.</li>
+      <li><span class="ui">Send a link</span>: send the link to the user, who scans the code alone; you do not see the secret. The link is valid for 24 hours and works once, and the user has to enter the account password too. It is shown only this once; an unused one can be taken back with <span class="ui">Withdraw link</span>. The computer or phone on which the user opens it must be able to reach the console's address (the whitelist in <a href="#console">section 5.9</a> applies to this page too); for users outside your network use one of the other two ways, or have them open the address of the web sign-in and enter the part of the link after <code>#</code> as the setup code.</li>
+    </ul></li>
+  <li>The command line works too: <code>U user totp bind &lt;name&gt;</code> gives a bind code, shown once, valid for 24 hours and usable once. The user opens the address of the web sign-in, clicks <span class="ui">Set up an authenticator, for the first time or again</span>, enters account, password and that code (“Setup code”), scans the QR code and enters the 6 digits.</li>
+  <li>At the end the page shows ten recovery codes, this once only. The user should keep them somewhere safe: they let the user in when the phone is lost, each one once.</li>
+</ol>
+<p>“This account must be given two-step verification before it can sign in” means that the requirement of <a href="#totp-policy">section 5.8</a> applies to the account and it has none yet: turn it on as described above.</p>
+<p>For an ordinary account the code is used for browser control only; the client still asks for the password alone. Once an <b>administrator account</b> has an authenticator, the console asks for the code too (<a href="#admin-totp">section 5.8</a>). After ten wrong codes within 24 hours only recovery codes are accepted.</p>
+
+<h4>Step 5: allow it on the devices</h4>
+<p>On every device that is to be controlled from a browser, turn on <span class="ui">Settings › Incoming access › Allow control of this device from a browser</span> (off by default; neither the server nor an administrator can turn it on for the user). For extra protection also turn on “Also ask for this device's password”. On devices that are to receive files, also turn on <span class="ui">Allow file transfer from a browser</span> on the same card (off by default); files go to <code>QRDesk-Web/Received</code> in the home folder of the signed-in user. The device must be bound to the account and run a version that supports browser control; otherwise the device list says why not. Use a current Chrome, Edge or Safari.</p>
+
+<h4>Day-to-day management</h4>
+<ul>
+  <li>A web sign-in lasts 8 hours at most and ends after 30 idle minutes. Changing the password, disabling the account or <code>U token revoke</code> (type <code>webctl</code>) ends it and its sessions at once.</li>
+  <li>Users can change their phone and recovery codes themselves after signing in on the web (<span class="ui">Two-step verification</span> at the top of the page), with the password and their present 6 digits or a recovery code. Give somebody whose phone is not at hand a <a href="#totp-temp">sign-in code</a>. Do not use <code>user totp reset</code> below for a mere change of phone: it turns two-step verification off.</li>
+  <li>A new phone, a lost phone, lost recovery codes, or an account locked after too many wrong codes: all of this is done on the <span class="ui">Two-step verification</span> card of the account on the console, see <a href="#totp-manage">section 5.8</a>. On the command line, <code>U user totp reset &lt;name&gt;</code> turns two-step verification off in any state and ends the browser and console sessions; <code>U user totp status &lt;name&gt;</code> shows the state.</li>
+  <li>Making an account an administrator ends its browser sessions, and its two-step verification may have to be set up again, see <a href="#totp-manage">section 5.8</a>.</li>
+  <li>Records: sign-ins and sessions are recorded as alarms 2006 and 2025 (not pushed), file connections under 2025 too, with the file names only in the records of the device; a failed sign-in with the right password (2007) and a device added to an account (2008) are pushed, see <a href="#utils-audit">section 5.6</a>.</li>
+  <li>After restoring an old backup, recovery codes used since that backup work again, and so do old phones that were replaced or reported lost since; check these accounts at once and set them up again.</li>
+  <li>A backup ID server does not offer browser control. Only the mark that an account uses two-step verification is mirrored, not its key or recovery codes.</li>
+</ul>
+
+<h4>Turning it off</h4>
+<ol class="steps">
+  <li>Remove <code>QRD_WEB=Y</code> from the drop-in (or set it to <code>N</code>), run <code>systemctl daemon-reload</code> and restart QRDeskServer. The port is no longer listening, running browser sessions end and the certificate is no longer renewed; nothing else is affected.</li>
+  <li>Take back the firewall rule and the router's port forwarding: <code>sudo ufw delete allow 41121/tcp</code>; also delete the DNS record and the DDNS line that are no longer used.</li>
+  <li>The accounts' two-step verification and <code>data/tls-web/</code> are kept and used again if you turn it back on. The name in the certificate logs cannot be taken back.</li>
+</ol>
+<p>To stop a single device from accepting: turn off “Allow control of this device from a browser” on it. To stop a single account from signing in on the web: <code>U user totp reset &lt;name&gt;</code>.</p>
+<p>For problems see <a href="#ts-web">section 9.10</a>.</p>
+
 <!-- ============================================================ 5 -->
 <h2 id="accounts">5. Account and device management</h2>
 
@@ -1025,14 +1145,14 @@ U idsrv list</code></pre>
   <li>Files you pass to it (manifests, installers) must be given as <b>absolute paths</b> (with the <code>U</code> function the tool already runs in the data directory, so relative paths are resolved against it), and the qrdesk account must be able to read them (for example put them in <code>/tmp/qrd-upload/</code>, directory 755, files 644).</li>
   <li>The local checks of <code>doctor</code> do not switch identity automatically (file ownership is exactly what they check), so run it with the <code>U</code> function as well.</li>
   <li>After changing accounts, tokens, bindings or releases, QRDesk-utils sends SIGUSR1 to the service using <code>QRDeskServer.pid</code> in the data directory, and the service refreshes its caches immediately (the screen shows <code>(running server notified)</code>); no restart is needed.</li>
-  <li>If the database schema is older or newer than the tool, the tool refuses to operate and tells you to stop the service, install the new programs and start the service (which performs the migration) before using the tool; alternatively, add <code>--migrate</code> to let the tool migrate by itself.</li>
+  <li>If the database schema is older than the tool, the tool refuses to operate and tells you to stop the service, install the new programs and start the service (which performs the migration) before using the tool; alternatively, add <code>--migrate</code> to let the tool migrate by itself. If the database is newer than the tool, it only prints a warning: use the tool of the same version as the server.</li>
   <li>On error the exit code is 1 and the error message goes to stderr; running it without arguments prints all subcommands.</li>
 </ul>
 
 <h3 id="utils-ref">5.2 Subcommand reference</h3>
 <table>
 <tr><th>Category</th><th>Command</th><th>Purpose</th></tr>
-<tr><td rowspan="9">Accounts</td><td><code>user list</code></td><td>List accounts (name, status, whether admin)</td></tr>
+<tr><td rowspan="10">Accounts</td><td><code>user list</code></td><td>List accounts (name, status, whether admin)</td></tr>
 <tr><td><code>user add &lt;name&gt;</code></td><td>Create an account (password entered interactively, at least 10 characters)</td></tr>
 <tr><td><code>user passwd &lt;name&gt;</code></td><td>Reset the password and sign the account out on its other devices</td></tr>
 <tr><td><code>user disable &lt;name&gt;</code></td><td>Disable the account and immediately sign out all of its logins</td></tr>
@@ -1041,11 +1161,13 @@ U idsrv list</code></pre>
 <tr><td><code>user admin &lt;name&gt; on|off</code></td><td>Grant / revoke administrator rights (at least one enabled administrator is always kept)</td></tr>
 <tr><td><code>user devices &lt;name&gt;</code></td><td>List the devices bound to the account</td></tr>
 <tr><td><code>user bind &lt;name&gt; &lt;device ID&gt;</code>&#160;&#160;<code>user unbind &lt;device ID&gt;</code></td><td>Bind / unbind a device by hand</td></tr>
+<tr><td><code>user totp bind|status|reset &lt;name&gt;</code></td><td>Two-step verification for browser control and the console: issue a bind code / show the state / turn off and end the browser and console sessions. Normally done on the console; use this for the first administrator, or when no other administrator can help (see 4.10 and 5.8)</td></tr>
 <tr><td rowspan="2">Login tokens</td><td><code>token list [name]</code></td><td>List logins (8-character ID, user, device, type, issue and expiry times)</td></tr>
 <tr><td><code>token revoke &lt;ID prefix&gt;|--user &lt;name&gt;|--device &lt;device ID&gt;</code></td><td>Revoke one login / all logins of an account / the logins on one device</td></tr>
-<tr><td rowspan="3">Records and devices</td><td><code>audit list [--device ID] [--kind conn|file|alarm] [--limit N]</code></td><td>View access records (newest first; default conn, 50 entries)</td></tr>
+<tr><td rowspan="4">Records and devices</td><td><code>audit list [--device ID] [--kind conn|file|alarm] [--limit N]</code></td><td>View access records (newest first; default conn, 50 entries)</td></tr>
 <tr><td><code>audit purge --days N</code></td><td>Delete records older than N days (N ≥ 1)</td></tr>
 <tr><td><code>peer nics &lt;device ID&gt; &lt;mac,mac,…&gt;</code></td><td>Register network adapter MACs by hand for remote wake</td></tr>
+<tr><td><code>peer proof-reset [--migrate]</code></td><td>After restoring an older database: lets every device register its key anew once (see 5.5 and 8.4)</td></tr>
 <tr><td rowspan="7">Releases</td><td><code>release add &lt;manifest.json&gt; &lt;manifest.sig&gt; &lt;installer&gt; [--pubkey B64]</code></td><td>Publish a signed release</td></tr>
 <tr><td><code>release list</code></td><td>List published releases (those needing renewal are marked <code>RENEW</code> / <code>EXPIRED</code>)</td></tr>
 <tr><td><code>release withdraw &lt;platform&gt; &lt;build&gt;</code></td><td>Withdraw; no longer distributed</td></tr>
@@ -1112,7 +1234,26 @@ U user unbind &lt;device ID&gt;</code></pre>
 <p>Remote wake requires the server to know the target device's network adapter MAC. Devices report it automatically while online (virtual adapters, VPNs and randomized Wi-Fi addresses are not counted); for devices that have never reported, register it by hand:</p>
 <pre><code>U peer nics &lt;device ID&gt; aa:bb:cc:dd:ee:ff,11:22:33:44:55:66</code></pre>
 <p>Only hardware MACs are accepted (no locally administered addresses).</p>
-<div class="note"><b>Device key change</b>When the same device (same uuid, same IP) re-registers with a different device public key, the server removes its account binding and raises alarm 2005; the legitimate device is bound again at its next heartbeat that carries its sign-in credential. Registrations that change the public key along with the uuid or IP are always refused.</div>
+<div class="note"><b>Device key change</b>When the same device (same uuid, same IP) re-registers with a different device public key, the server removes its account binding and raises alarm 2005; the legitimate device is bound again at its next heartbeat that carries its sign-in credential. Registrations that change the public key along with the uuid or IP are always refused. When a current client changes its key and signs the change with the old key, the binding stays and only alarm 2031 is recorded. All this is the default, <code>QRD_REG_PROOF=record</code>; for <code>change</code> see below.</div>
+
+<h4 id="reg-proof">Releasing a changed device key</h4>
+<p>Every device has a key of its own, by which the server recognizes that it is still the same computer. After a reinstall, or when its configuration was deleted, a device registers with its old ID and a new key. What the server does then is set by <code>QRD_REG_PROOF</code> (“Registration proof” on the console under <span class="ui">System › Service config</span>):</p>
+<table>
+<tr><th>Value</th><th>What happens</th></tr>
+<tr><td><code>record</code> (default)</td><td>The rules above apply, and the server records which devices can prove their key</td></tr>
+<tr><td><code>change</code></td><td>For a device that has proved its key before, a change not signed with the old key does not take effect until somebody releases it; the device shows “Device key changed, waiting for approval” and its fingerprint</td></tr>
+</table>
+<p><b>Keep <code>record</code> for now.</b> Before you change to <code>change</code>, update all devices to build 81 or later and watch for about two weeks: change it only if the alarms show no key change that nobody can explain. The console refuses the change as long as no device has proved its key. With a backup server, change the backup first.</p>
+<p>With <code>change</code>, when a new key is waiting (alarm 2030), deal with it on the console's <span class="ui">Devices</span> page under “New keys waiting for a release”:</p>
+<ol class="steps">
+  <li>Contact the person who uses the device and make sure that the fingerprint shown on the device is <b>exactly</b> the one on the console. If it is not, or the device was never reinstalled, click <span class="ui">Delete the request</span> and find out who it was.</li>
+  <li>If it is, click <span class="ui">Release the new key</span>. The old account binding is then removed, so sign in again on that device; a computer holding the old key can no longer use the ID.</li>
+</ol>
+<ul>
+  <li>Users can also release their own device: sign in again on it with the original account and click “Release with the account” within 10 minutes. This is not possible if the old key was in use within the last 24 hours or if there is a backup server; then an administrator has to do it.</li>
+  <li>Requests are kept for 7 days. You can also click <span class="ui">Allow one new registration</span> beforehand; the device then has to register within 10 minutes and still be the same machine at the same address; otherwise let it register first and release it as above.</li>
+  <li>After restoring an older database, see <a href="#restore">section 8.4</a>.</li>
+</ul>
 
 <h3 id="utils-audit">5.6 Access records and alarms</h3>
 <pre><code>U audit list --limit 50
@@ -1129,10 +1270,14 @@ U audit purge --days 90</code></pre>
 <tr><td>1005</td><td>The controlled side changed permissions in its prompt window</td><td>Recorded only</td></tr>
 <tr><td>1006</td><td>Remote logout: the controlling side logged out the controlled side's current user from the session menu</td><td>The device's account</td></tr>
 <tr><td>1007</td><td>The controlling side's AI assistant started or stopped operating the controlled side</td><td>Recorded only</td></tr>
+<tr><td>1008</td><td>Restart or shutdown without a session: accepted, cancelled, refused and so on</td><td>The device's account</td></tr>
 <tr><td>2001</td><td>A certificate is about to expire: the account API certificate at 30, 14, 7, 3, 1 and 0 days left, the key-bound certificate at 20, 7 and 1, the CA certificate at 365, 180, 90 and 30; pushed once per threshold</td><td>All administrators</td></tr>
-<tr><td>2002 / 2003</td><td>Web console sign-in succeeded / failed</td><td>All administrators</td></tr>
+<tr><td>2002 / 2003</td><td>Web console sign-in succeeded / failed (a right password with a wrong code, or without one, also counts as failed)</td><td>All administrators</td></tr>
 <tr><td>2004</td><td>A change made in the web console</td><td>All administrators (“Mark handled” is recorded only)</td></tr>
-<tr><td>2005</td><td>Device public key replaced; account binding removed</td><td>The account it was bound to</td></tr>
+<tr><td>2005</td><td>Device public key replaced; account binding removed</td><td>The account it was bound to and all administrators</td></tr>
+<tr><td>2006 / 2009</td><td>Browser sign-in / two-step verification turned on for an account</td><td>2006 is recorded only; 2009 goes to the account and all administrators</td></tr>
+<tr><td>2007</td><td>A browser sign-in with the right password did not succeed; somebody may know the password. If it was not the user, change the password at once. The right password of an account whose phone was reported lost and is not set up again raises it too (2003 when signing in to the console); this does not count as a wrong code</td><td>The account and all administrators</td></tr>
+<tr><td>2008</td><td>A device was added to an account, however it was bound</td><td>The account and all administrators; only the account when a device signs out and in again to the same account</td></tr>
 <tr><td>2010</td><td>DDNS update failed (three times in a row; see 4.6)</td><td>All administrators</td></tr>
 <tr><td>2011</td><td>DDNS updated (a record was written, or it recovered from failures)</td><td>All administrators</td></tr>
 <tr><td>2012</td><td>Primary / backup mirror: the peer cannot be reached (3 failed pulls in a row), or has recovered (see 4.9)</td><td>All administrators</td></tr>
@@ -1145,6 +1290,16 @@ U audit purge --days 90</code></pre>
 <tr><td>2020 / 2021</td><td>The signature of a GitHub release did not verify / a new version is available on GitHub</td><td>All administrators</td></tr>
 <tr><td>2022</td><td>The service failed to start repeatedly; settings changed before the last restart were put back</td><td>All administrators</td></tr>
 <tr><td>2023</td><td>Device limit reached: new devices cannot register (<code>QRD_MAX_PEERS</code>, see 4.3)</td><td>All administrators (at most once an hour)</td></tr>
+<tr><td>2024</td><td>An administrator made a setup link or bind code for two-step verification of an account</td><td>The account and all administrators</td></tr>
+<tr><td>2025</td><td>A browser session started, ended or was refused; sessions still running when the server stops get their end record too</td><td>Recorded only</td></tr>
+<tr><td>2026</td><td>The data disk is nearly full</td><td>All administrators</td></tr>
+<tr><td>2027</td><td>Backups stopped: encrypted backups are set up, but the newest is more than 50 hours old or the backup directory cannot be read (<code>QRD_BACKUP_MAX_AGE_HOURS</code>; <code>0</code> turns it off)</td><td>All administrators (every 24 hours until there is a new one)</td></tr>
+<tr><td>2028</td><td>The server is stuck (database, signaling and so on do not answer), or has recovered (see 8.9)</td><td>All administrators (at most once an hour for the same trouble)</td></tr>
+<tr><td>2029</td><td>Memory or open files of the server have stayed high</td><td>All administrators (at most every 6 hours)</td></tr>
+<tr><td>2030</td><td>A device asks to change its key and waits for a release (see 5.5)</td><td>The device's account and all administrators (at most once an hour per device)</td></tr>
+<tr><td>2031</td><td>A device changed its key, signed with the old one; the binding stays</td><td>The device's account and all administrators</td></tr>
+<tr><td>2032</td><td>A change of a device key coming from the backup server was refused</td><td>All administrators</td></tr>
+<tr><td>2033</td><td>Two-step verification of an account changed: phone replaced or reported lost, turned off, new recovery codes, unlocked, link withdrawn. If none of you did it, change the password at once and check the account</td><td>The account and all administrators</td></tr>
 </table>
 
 <h3 id="utils-doctor">5.7 Self-check: doctor</h3>
@@ -1170,6 +1325,68 @@ U doctor devices --port 41116                     # how devices reach the API
   <li>An administrator account is also an ordinary account: it can sign in on clients and have devices bound to it.</li>
   <li>Forgotten administrator password: reset it on the server with <code>U user passwd &lt;name&gt;</code>.</li>
 </ul>
+
+<h4 id="admin-totp">Two-step verification for administrators</h4>
+<p>Once an administrator account has two-step verification (an authenticator), signing in to the console takes a code as well as the password: the 6 digits shown by an authenticator app on the phone. Every administrator should turn it on. Accounts that were administrators before the upgrade to build 84 (“administrators from before”) can still sign in with the password alone; those made since cannot sign in without it once any enabled administrator has it. The <span class="ui">Accounts</span> page shows the state of each account. Any common authenticator app will do, such as Google Authenticator or Microsoft Authenticator.</p>
+<p><b>The first administrator</b> has to begin on the server, because only an administrator who has two-step verification can manage that of others:</p>
+<ol class="steps">
+  <li>On the server run <code>U user totp bind &lt;name&gt;</code> to get a setup code (valid for 24 hours, usable once).</li>
+  <li>Open the console's sign-in page, click <span class="ui">Set up an authenticator</span>, enter the account, the password and the setup code, scan the QR code with the authenticator app, then enter the 6-digit code.</li>
+  <li>Keep the recovery codes safe. Existing console and browser sessions of the account end; sign in again.</li>
+</ol>
+<p><b>The other administrators</b> are set up on the console by one who already has it: open the account, click <span class="ui">Turn on…</span> and follow “1. Confirm it is you, 2. Set up the phone, 3. Save the recovery codes”. The two ways, scanning and sending a link, are described in <a href="#web-control">section 4.10, step 4</a>. Until then, a new administrator who tries to sign in sees “This account must be given two-step verification before it can sign in…”.</p>
+<div class="tip"><b>At least two</b>Have at least two administrators with two-step verification: when one loses the phone and has no recovery code, the other can set the account up again on the console, without signing in to the server.</div>
+
+<h4 id="totp-manage">Managing two-step verification</h4>
+<p>For somebody else, open the account on the <span class="ui">Accounts</span> page and look at the <span class="ui">Two-step verification</span> card; for yourself, use <span class="ui">My security</span> at the top right of the console. The card shows the state (<span class="ui">On</span>, <span class="ui">Off</span>, <span class="ui">Waiting for setup</span>, <span class="ui">Must be set up again</span>, <span class="ui">Locked</span>), who turned it on and when, and how many recovery codes are left.</p>
+<table>
+<tr><th>Situation</th><th>What to do</th></tr>
+<tr><td>New phone, the old one still works</td><td>Click <span class="ui">Replace…</span> and choose <span class="ui">New phone, the old one still works</span>. The old phone works until the new one is set up; then the old phone and the old recovery codes stop working, and new recovery codes are shown. For your own phone: <span class="ui">My security</span> › <span class="ui">New phone…</span>. Do not run <code>U user totp reset</code> for this: it turns two-step verification off, and the account may then be unable to sign in</td></tr>
+<tr><td>Phone lost, or somebody else may have it</td><td>Another administrator clicks <span class="ui">Replace…</span> and chooses <span class="ui">The old phone is lost or not safe</span>. The old phone and recovery codes stop working at once, all browser sign-ins end, and setup links this account issued are void. Until it is set up again, the account cannot sign in to the console or control a computer from a browser (signing in on clients is not affected; if the password may be known too, change it as well). Then let the user scan the code or send a link</td></tr>
+<tr><td>Phone not at hand</td><td>Click <span class="ui">Use a recovery code</span> when signing in; each works once. Without one, another administrator can issue a <a href="#totp-temp">sign-in code</a></td></tr>
+<tr><td>Recovery codes used up or lost</td><td>Click <span class="ui">New recovery codes…</span>. The old ones stop working at once, and so does an unused sign-in code; the digits on the phone stay as they are</td></tr>
+<tr><td>Ten wrong codes within 24 hours; the card says <span class="ui">Locked</span></td><td>Sign in with a recovery code, or have another administrator click <span class="ui">Unlock</span></td></tr>
+<tr><td>No longer needed</td><td>Click <span class="ui">Turn off…</span>. Computers can then no longer be controlled from a browser, and for an administrator from before the password alone opens the console. An administrator made since the upgrade to build 84, or an account within the <a href="#totp-policy">requirement</a>, cannot sign in again until it is turned on again. If nobody else has it, the requirement is paused, and the page says so first. After turning off your own you cannot turn it on again yourself: that takes another administrator who has it, or a command on the server</td></tr>
+<tr><td>Neither phone nor recovery codes, and no other administrator has two-step verification</td><td>On the server run <code>U user totp reset &lt;name&gt;</code> (works in any state), then <code>U user totp bind &lt;name&gt;</code>, and set it up again as described for the first administrator</td></tr>
+<tr><td>“Two-step verification may be on already”, or no recovery codes were shown</td><td>The answer got lost on its way. Keep the entry in the authenticator and try to sign in with its 6 digits. If that works, it is on; then make new recovery codes. Only if it does not, start again</td></tr>
+<tr><td>Codes are always refused</td><td>Check first that the phone sets its clock automatically, then look at the server's clock. If the server's clock ran fast and was set back, codes work again only once the time has caught up with the last code used; sign in with a recovery code until then</td></tr>
+</table>
+<ul>
+  <li><b>When a code is asked for again</b>: after your code for changing two-step verification of an ordinary account, no other is needed for 5 minutes. For an administrator (or an account that was one within 24 hours), for your own account and for turning it off, the password and a code are needed every time.</li>
+  <li>An administrator with two-step verification also gives a code when making an account an administrator and when resetting the password of, enabling or <b>deleting</b> another administrator. Disabling one and removing the rights take no code, so that you can act at once in an emergency; but if the other one has two-step verification, you must have it yourself. The exception is <b>disabling yourself</b> when you are the last enabled administrator with two-step verification: that pauses the requirements, so it takes a code (if the page asks for a code but shows no field, because somebody's status changed after it was opened, reload it). An administrator without it can use the commands on the server.</li>
+  <li>Changing your own password on the console always takes the present password and, with two-step verification, a code or a recovery code. Afterwards you are signed out on every device and in every browser.</li>
+  <li><b>Making an administrator</b>: if the account has no two-step verification yet, the console shows a QR code next; let the user scan it right away, because until then the account cannot sign in to the console (unless no enabled administrator has two-step verification yet). An account whose rights were removed and given back counts as new, too. If it has two-step verification that was not turned on by an administrator (set up with a bind code from the command line, for example, or before this version), that is cleared, and the account cannot sign in until it is set up again. If an administrator turned it on, it stays. The command <code>user admin … on</code> has no such step: set it up afterwards, as the command reminds you; until then the account cannot sign in either.</li>
+  <li>Every change is written to the operation log and told to the account and all administrators (alarms 2009, 2024 and 2033, see <a href="#utils-audit">section 5.6</a>).</li>
+  <li>With a backup server, set up an authenticator there separately (<a href="#backup-id">section 4.9</a>). The two do not affect each other: when a phone is lost, run <code>U user totp reset &lt;name&gt;</code> on the backup server too.</li>
+</ul>
+<h4 id="totp-temp">Sign-in codes</h4>
+<p>For somebody whose phone is not at hand and who has no recovery code, another administrator who has two-step verification issues one: open the account on the <span class="ui">Accounts</span> page and click <span class="ui">Sign-in code…</span> on the <span class="ui">Two-step verification</span> card. Make sure by other means that it is really that person who is asking before you pass it on.</p>
+<ul>
+  <li>It is valid for one hour, signs in once and is shown only this once. The user's own password is needed as well: on the console, click <span class="ui">Use a sign-in code from an admin</span>; on the web sign-in, <span class="ui">Use a sign-in code from an administrator</span>.</li>
+  <li>It stands in for the code of one sign-in only. It cannot be used to change the phone or the recovery codes, or to confirm a change. The digits on the phone and the recovery codes stay as they are; an account locked after too many wrong codes is unlocked as well.</li>
+  <li>You cannot issue one for yourself. An unused one can be taken back with <span class="ui">Withdraw sign-in code</span>. It is void once another is issued, or the phone or the recovery codes are changed, and also when the administrator who issued it is no longer an enabled administrator with two-step verification.</li>
+  <li>There is no command for it on the server. If no other administrator can help, set the account up again with <code>U user totp reset</code> and <code>U user totp bind</code>.</li>
+</ul>
+
+<h4 id="totp-policy">Requiring two-step verification</h4>
+<p>On the <span class="ui">Accounts</span> page, under <span class="ui">Two-step verification requirement</span>, click <span class="ui">Change…</span> and choose who it is for and how long they have. It takes your password and the 6 digits on your phone every time (no recovery code), and you must have two-step verification yourself.</p>
+<table>
+<tr><th>Choice</th><th>Meaning</th></tr>
+<tr><td><span class="ui">Nobody has to</span></td><td>The default: up to each account. Administrators made since the upgrade to build 84 still need it first</td></tr>
+<tr><td><span class="ui">All admins</span></td><td>Recommended; it includes the administrators from before</td></tr>
+<tr><td><span class="ui">All accounts</span></td><td>Accounts made later included</td></tr>
+<tr><td><span class="ui">Chosen accounts</span></td><td>Tick them in the list</td></tr>
+<tr><td><span class="ui">Time to do it</span></td><td><span class="ui">At once</span>, <span class="ui">7 days</span> or <span class="ui">30 days</span></td></tr>
+</table>
+<ul>
+  <li>Before you save, the window lists the accounts concerned that have none yet. Tell them first, and turn it on for them on the <span class="ui">Accounts</span> page while there is time. All administrators are notified when it is saved.</li>
+  <li>In the operation log, a long list of chosen accounts is cut and says how many there are in all.</li>
+  <li>Until the date, administrators without it see a banner on the console. After it, accounts without it can neither sign in to the console nor control a computer from a browser, and console sessions they have open end.</li>
+  <li>Signing in with the QRDesk client and devices already signed in are not affected.</li>
+  <li><b>Paused</b>: while no enabled administrator has two-step verification, these rules (the one for new administrators included) are paused so that nobody is locked out for good. The password alone is then enough, and the console keeps saying so. They apply again as soon as one administrator has it.</li>
+</ul>
+<div class="warn"><b>Before you require it of everybody</b>Make sure that at least two administrators have it and keep their recovery codes. If really nobody can get in, run <code>U user totp bind &lt;name&gt;</code> on the server and click <span class="ui">Set up an authenticator</span> on the sign-in page: this always works.</div>
+
 
 <h3 id="console">5.9 Web console</h3>
 
@@ -1198,11 +1415,12 @@ Environment=QRD_ADMIN_WEB_ALLOW=192.168.1.0/24</code></pre>
 
 <h4>Sessions and security</h4>
 <ul>
-  <li>Console sign-in shares rate limiting and lockout with client sign-in. A session expires 8 hours after sign-in regardless of activity, or after 30 minutes idle; changing the password, disabling the account or revoking administrator rights ends the session immediately. Sessions appear in <code>token list</code> as type <code>web</code> and can be ended with <code>token revoke</code>.</li>
+  <li>Console sign-in shares rate limiting and lockout with client sign-in. A session expires 8 hours after sign-in regardless of activity, or after 30 minutes idle (pages that refresh by themselves do not count as activity); changing the password, disabling the account or revoking administrator rights ends the session immediately. Sessions appear in <code>token list</code> as type <code>web</code> and can be ended with <code>token revoke</code>.</li>
   <li>Changes come in three levels. Routine actions (pin, note, handle alarm and so on) and ordinary changes (create account, publish a release, change settings and so on) ask for <b>your own password once</b> in a dialog (“Your password (to confirm)”; wrong entries count toward rate limiting and lockout); after that you are not asked again for 10 and 5 minutes respectively, and the header shows the time left. Changes that are hard to undo (deleting an account or device, granting / removing administrator, publishing or rolling back a certificate, restarting the service, ACME settings) <b>ask for the password every time and for the target to be typed again</b>. After a service restart you are asked again.</li>
-  <li>Every change (failed ones too) is recorded in the operation log (<span class="ui">System › Operation log</span>, kept for a year); changes other than routine actions are also recorded as alarm 2004, pushed to all administrators. Resetting your own password ends the current web session.</li>
+  <li>Every change (failed ones too) is recorded in the operation log (<span class="ui">System › Operation log</span>, kept for a year); changes other than routine actions are also recorded as alarm 2004, pushed to all administrators. Change your own password under <span class="ui">My security</span> at the top right; all your sign-ins end afterwards.</li>
   <li>Cross-site requests are refused (<code>Origin</code> and <code>Sec-Fetch-Site</code> are checked).</li>
   <li>Pages are shown in Chinese or English according to the browser language.</li>
+  <li>From build 84 on, on a narrow screen such as a phone the side bar folds into a <span class="ui">Menu</span> button and each table row becomes a card. The phone's network has to be among those allowed, too.</li>
   <li>Every page footer links to the source code (offered under AGPL-3.0) and the licence.</li>
   <li>On a backup ID server (<a href="#backup-id">section 4.9</a>) the page header says “backup server”; changes that only the primary can make answer “This is the backup server; change this on the primary server”.</li>
 </ul>
@@ -1212,15 +1430,17 @@ Environment=QRD_ADMIN_WEB_ALLOW=192.168.1.0/24</code></pre>
 <table>
 <tr><th>Page</th><th>What it shows</th><th>Changes you can make</th></tr>
 <tr><td><span class="ui">Home</span></td><td>Cards: devices online / total, connections today, alarms in the last 24 hours, unhandled alarms, certificate days left, server version, uptime; below them recent connections, the health check (“All OK” when everything is fine, otherwise the items needing attention) and versions in use</td><td>—</td></tr>
-<tr><td><span class="ui">Devices</span></td><td>Name, ID, online status, account, platform, version (build), channel, result of the last update, network adapters, last seen, last registration IP; searchable by name / ID / account</td><td>Bind to account, Unbind, Move to test channel / Back to stable, Register NICs, Push update (for devices that are online and whose version is known)</td></tr>
+<tr><td><span class="ui">Live connections</span></td><td>Who is controlling which device right now, refreshed every 5 seconds. Devices that are not signed in to an account do not report and are not listed</td><td>Disconnect, with a temporary limit at the same time if you like</td></tr>
+<tr><td><span class="ui">Devices</span></td><td>Name, ID, online status, account, platform, version (build), channel, result of the last update, network adapters, last seen, last registration IP, registration proof; when new keys are waiting, a card “New keys waiting for a release” at the top; searchable by name / ID / account</td><td>Bind to account, Unbind, Move to test channel / Back to stable, Register NICs, Push update (for devices that are online and whose version is known), Release the new key, Allow one new registration (<a href="#reg-proof">section 5.5</a>)</td></tr>
 <tr><td><span class="ui">Access log</span></td><td>Filter by type (connections / file transfer / alarms), device ID and start time (<code>YYYY-MM-DD</code> or <code>YYYY-MM-DD HH:MM</code>); connection records show the peer, IP, authentication method and end time (“Live” if not yet ended, “Not authenticated” if authentication failed); load more, export CSV</td><td>Alarms can be marked with “Mark handled” (except the two types 2002 console sign-in and 2004 console change)</td></tr>
-<tr><td><span class="ui">Accounts</span></td><td>Account, admin, status, number of devices, active logins, console sessions, logins (token ID), alert channels</td><td>New account, Reset password, Enable / Disable, delete accounts, grant / revoke administrator rights</td></tr>
+<tr><td><span class="ui">Network › Temporary limits</span></td><td>Source addresses (or networks) and devices that cannot start connections through this server for a while: those in force, and those that ended in the last 30 days. They end by themselves</td><td>Limit a source, limit a device (with a reason and a period, 90 days at most), change, lift early; the Alarms and Devices pages have a button for it too. The console, device registration, updates and running sessions are not affected; connections straight to an address inside one LAN do not use the server and cannot be stopped. A limited device that is not signed in to an account may still connect out (limit its source to stop it), and after its ID is changed the limit no longer applies</td></tr>
+<tr><td><span class="ui">Accounts</span></td><td>Account, admin, status, number of devices, active logins, console sessions, logins (token ID), alert channels</td><td>New account, Reset password, Enable / Disable, delete accounts, grant / revoke administrator rights, manage two-step verification (<a href="#totp-manage">section 5.8</a>), set who has to have it</td></tr>
 <tr><td><span class="ui">Releases</span></td><td>Cards at the top: distribution (on / off), devices on the test channel; release table: platform, build, version, channel, state, size, published, signed (marked “Renew” / “Expired” when renewal is due, with a notice above the table), installed devices, file, first 16 characters of SHA-256</td><td>Upload a signed release (requires a release public key configured on the server; installer limit 200 MB), Promote to stable (releases that need re-signing prompt you to use <code>release reissue</code> instead), Withdraw</td></tr>
 <tr><td><span class="ui">Relays</span></td><td>The relay list: name, address, source, status, UDP, whether handed out, reporting, last check (see <a href="#relays">section 4.7</a>)</td><td>Add relay, edit, test, token (create / new / revoke), enable / disable, remove (relays from <code>-r</code> in the service file are read-only)</td></tr>
 <tr><td><span class="ui">Network › ID servers</span></td><td>Backup ID servers: name, signalling address, API address, state (see <a href="#backup-id">section 4.9</a>)</td><td>Add, edit, enable / disable, remove (on the primary only; read-only on a backup)</td></tr>
 <tr><td><span class="ui">DDNS</span></td><td>Configuration drop-down; provider, IPv4, IPv6 and other sections; status card and the last 50 log lines (see <a href="#ddns">section 4.6</a>)</td><td>New configuration, rename, delete configuration, save, test, update now</td></tr>
 <tr><td><span class="ui">System › Console access</span></td><td>Console whitelist, your address, <code>QRD_ADMIN_WEB_ALLOW</code> from the service file</td><td>Add / remove whitelist addresses or ranges (LAN ranges only)</td></tr>
-<tr><td><span class="ui">System › Health</span></td><td>Check items (“OK” / “Check”): TLS certificate days left (“Check” below 30 days) and the individual certificate checks, server key, plain API port off, rendezvous port and relay port (TCP, probed from the server itself), database schema version, latest backup (“Check” at 2 days or more), initial admin password file still present (listed only if it exists), default admin password; the “Primary / backup mirror” section (“No peer configured (single server)” when not set up; otherwise this server's role, peer, state, last successful pull, changes applied, last full snapshot, device conflicts, last inbound check passed); below them the ports, switches (<code>QRD_LOGIN_PLAIN</code>, <code>QRD_RDV_ONLY</code>, <code>QRD_RDV_RAW</code>, <code>QRD_LISTPEERS_TOKEN</code>, <code>QRD_UPDATE</code>), the latest backup and the backup directory</td><td>—</td></tr>
+<tr><td><span class="ui">System › Health</span></td><td>Check items (“OK” / “Check”): TLS certificate days left (“Check” below 30 days) and the individual certificate checks, server key, plain API port off, rendezvous port and relay port (TCP, probed from the server itself), database schema version, latest backup (“Check” at 50 hours or more, or when the directory cannot be read), initial admin password file still present (listed only if it exists), default admin password; the “Primary / backup mirror” section (“No peer configured (single server)” when not set up; otherwise this server's role, peer, state, last successful pull, changes applied, last full snapshot, device conflicts, last inbound check passed); below them the ports, switches (<code>QRD_LOGIN_PLAIN</code>, <code>QRD_RDV_ONLY</code>, <code>QRD_RDV_RAW</code>, <code>QRD_LISTPEERS_TOKEN</code>, <code>QRD_UPDATE</code>), the latest backup and the backup directory</td><td>—</td></tr>
 </table>
 
 <figure><img src="../img/admin-overview.png" alt="Console Home page: stat cards, recent connections, health check, versions in use"><figcaption>Figure 6. Home page</figcaption></figure>
@@ -1249,6 +1469,7 @@ Environment=QRD_ADMIN_WEB_ALLOW=192.168.1.0/24</code></pre>
   <li>After installation, start QRDesk; the first-run wizard pops up automatically (see <a href="#wizard">section 6.4</a>).</li>
   <li>If the file name does not end in <code>install.exe</code>, the program does not show the installation page and instead runs directly <b>as a portable program</b>; the home page then shows a notice card, and you can click <span class="ui">Install</span> at any time to install. The portable mode is subject to UAC restrictions: as a controlled device it sometimes cannot control the mouse and keyboard or record the screen, and it <b>cannot update automatically</b>, so it is not recommended for computers that are controlled long-term.</li>
 </ol>
+<div class="warn"><b>“The installation is incomplete”</b>If files could not be replaced because they were in use, the installer lists them at the end and says that the installation is incomplete. Old and new files are then mixed: close QRDesk on the computer, including its icon in the notification area, and install again; if it happens again, restart the computer first. The settings are kept. A silent installation shows no window but ends with a failure code and writes the reason to the log, so check the exit code when you deploy to many computers.</div>
 <figure>
 <svg viewBox="0 0 700 430" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="14"><rect x="1" y="1" width="698" height="428" rx="8" fill="#fff" stroke="#cfd5de"/><rect x="1" y="1" width="698" height="34" rx="8" fill="#f3f5f8"/><text x="16" y="23" font-size="13" fill="#5d6676">QRDesk</text><text x="640" y="23" font-size="13" fill="#5d6676">—&#160;&#160;☐&#160;&#160;✕</text><text x="48" y="86" font-size="26" fill="#1f2329">Installation</text><text x="48" y="136" fill="#1f2329">Installation path:</text><rect x="174" y="114" width="350" height="34" rx="4" fill="#fff" stroke="#cfd5de"/><text x="186" y="136" fill="#1f2329">C:\Program Files\QRDesk</text><rect x="536" y="114" width="116" height="34" rx="6" fill="#fff" stroke="#1A66E0"/><text x="594" y="136" text-anchor="middle" fill="#1A66E0">Change path</text><rect x="50" y="177" width="16" height="16" rx="3" fill="#1A66E0" stroke="#1A66E0" stroke-width="1.4"/><path d="M53.5,185 l3.5,3.5 l6,-7" fill="none" stroke="#fff" stroke-width="2"/><text x="76" y="190" fill="#1f2329">Create start menu shortcuts</text><rect x="50" y="207" width="16" height="16" rx="3" fill="#1A66E0" stroke="#1A66E0" stroke-width="1.4"/><path d="M53.5,215 l3.5,3.5 l6,-7" fill="none" stroke="#fff" stroke-width="2"/><text x="76" y="220" fill="#1f2329">Create desktop icon</text><rect x="50" y="237" width="16" height="16" rx="3" fill="#fff" stroke="#8a94a6" stroke-width="1.4"/><text x="76" y="250" fill="#1f2329">Install QRDesk Printer</text><rect x="48" y="276" width="604" height="74" rx="8" fill="#f3f5f8" stroke="#8a94a6"/><circle cx="80" cy="313" r="13" fill="none" stroke="#5d6676" stroke-width="2"/><text x="80" y="319" text-anchor="middle" font-weight="700" fill="#5d6676">i</text><text x="110" y="304" fill="#1f2329">By starting the installation, you accept the license agreement.</text><text x="110" y="332" fill="#1f2329" text-decoration="underline">End-user license agreement</text><rect x="392" y="372" width="100" height="32" rx="6" fill="#fff" stroke="#1A66E0"/><text x="442.0" y="393" text-anchor="middle" fill="#1A66E0">Cancel</text><rect x="504" y="372" width="148" height="32" rx="6" fill="#1A66E0"/><text x="578.0" y="393" text-anchor="middle" fill="#fff" font-weight="600">Accept and install</text></svg>
 <figcaption>Figure 12. Windows installation page (schematic, drawn from the program's interface text)</figcaption>
@@ -1404,6 +1625,22 @@ qrdesk --get-id</code></pre>
   <li>Service state: <code>systemctl status qrdesk</code>, <code>journalctl -u qrdesk -e</code>. Uninstall with <code>sudo apt remove qrdesk</code>, or <code>sudo apt purge qrdesk</code> to delete the service's configuration too.</li>
 </ul>
 
+<h3 id="client-android">6.10 Android installation</h3>
+<p>The Android client is for 64-bit ARM phones and tablets; so far it has been tried on one Android 16 tablet only. You build and sign the package (<code>.apk</code>) yourself. Sign every later version with <b>the same signing key</b>: otherwise the system refuses to install it over the old one, and after uninstalling and installing again the device has another ID.</p>
+<ol class="steps">
+  <li>Copy the package to the device, open it and allow unknown apps to be installed when the system asks.</li>
+  <li>Open QRDesk, enter the server address and Key in the wizard, then sign in to the account.</li>
+  <li>To be controlled, start the service on the <span class="ui">Share screen</span> page and allow screen recording; to let others operate the device, also turn on <span class="ui">Input control</span>.</li>
+</ol>
+<ul>
+  <li><b>Taking back the permission to record the screen ends all connections</b>. But as long as the service runs and input control is on, somebody with the password or signed in to the same account can still connect and operate the device, only without a picture. To stop being controlled, stop the service. Tell your users about this.</li>
+  <li><b>Updates</b>: QRDesk must be allowed to install unknown apps on the device, and the system always asks for confirmation the first time. After an update or a restart, somebody at the device has to allow screen recording again, so this does not suit devices nobody looks after. The previous version cannot be restored automatically.</li>
+  <li>The <code>qrd-sign.py</code> that comes with the source code cannot sign Android packages yet. Releases published with it do not reach Android devices; install the new package by hand.</li>
+  <li><b>Channel</b>: Android has no command line. To move a device that has already checked for updates, the person at the device turns <span class="ui">Receive test builds</span> under <span class="ui">Settings › Software update</span> on or off, together with <code>release target</code> on the server (<a href="#upd-channel">section 7.4</a>). A failed update says why (wrong channel, version too old, manifest expired, wrong clock, cancelled by the user, no storage, server not reachable).</li>
+  <li><b>Port forwarding and passwords</b>: an Android device being controlled has <span class="ui">Enable TCP tunneling</span> under <span class="ui">Settings › Share screen</span> (on by default), and its connection card says “Port forwarding” while somebody forwards through it. Once signed in, the account password can be changed under <span class="ui">Settings › Account</span>.</li>
+  <li>If the core library in the package cannot be loaded, opening QRDesk shows only “The installation package of QRDesk is damaged. Please install QRDesk again.”, and no background part starts. Install a complete package over it; the settings are kept. Such a device cannot update itself, so install by hand.</li>
+</ul>
+
 <!-- ============================================================ 7 -->
 <h2 id="updates">7. Client update distribution</h2>
 
@@ -1485,8 +1722,8 @@ U release target &lt;device ID&gt; stable    # back to the stable channel (defau
 <div class="warn"><b>Devices remember their channel</b>The first time a device receives a verified check result, it records the channel the server reported in the local option <code>qrd-update-channel</code>; from then on, a device on the stable channel only accepts stable manifests. Therefore:
 <ul>
 <li>For new devices, run <code>release target … test</code> <b>before</b> their first update check if possible;</li>
-<li>To move a device that has already checked for updates from stable to test, besides <code>release target</code> on the server you must also set <code>--option qrd-update-channel test</code> on that device (with <code>sudo -H</code> on macOS, from an administrator command prompt on Windows);</li>
-<li>To move from test back to stable, changing the server is enough.</li>
+<li>To move a device that has already checked for updates from stable to test, besides <code>release target</code> on the server you must also set <code>--option qrd-update-channel test</code> on that device (with <code>sudo -H</code> on macOS, from an administrator command prompt on Windows); on Android the person at the device turns on <span class="ui">Settings › Software update › Receive test builds</span>;</li>
+<li>To move from test back to stable, changing the server is enough. On Android, after <span class="ui">Receive test builds</span> is turned off, the server must also move the device back to stable, or it never gets stable builds.</li>
 </ul></div>
 <p>The server caches its answer to “is there a new version” for 60 seconds; devices learn about new versions in their heartbeat and usually show the notice within two or three minutes.</p>
 
@@ -1539,7 +1776,7 @@ U release status                     # each device's build and latest update res
 <tr><td>Status</td><td><code>systemctl status QRDeskServer QRDeskRelay</code></td><td></td></tr>
 <tr><td>Reload certificate</td><td><code>systemctl reload QRDeskServer</code></td><td>Sends SIGHUP; does not drop connections</td></tr>
 <tr><td>Refresh caches</td><td><code>systemctl kill -s USR1 QRDeskServer</code></td><td>Re-reads device bindings, blacklist and releases; QRDesk-utils sends it automatically after changes</td></tr>
-<tr><td>Restart signaling</td><td><code>systemctl restart QRDeskServer</code></td><td>Established sessions are not affected (sessions run directly or through the relay)</td></tr>
+<tr><td>Restart signaling</td><td><code>systemctl restart QRDeskServer</code></td><td>Established sessions are not affected (sessions run directly or through the relay); browser sessions pass through QRDeskServer and end</td></tr>
 <tr><td>Restart relay</td><td><code>systemctl restart QRDeskRelay</code></td><td><b>Drops all relayed sessions</b>; make sure there are none first</td></tr>
 </table>
 <p>Before restarting the relay, make sure there are no relayed sessions: look at the latest pairing records in <code>QRDeskRelay.log</code>, or check the console's “Access log” for connections marked “Live”.</p>
@@ -1560,7 +1797,7 @@ journalctl -u QRDeskServer -n 50          # systemd's own start/stop records</co
 
 <h3 id="backup">8.3 Backup</h3>
 <p>Backups are created by <code>QRDesk-utils backup</code> and encrypted with <code>age</code>: the server holds only the <b>public key</b>, and the private key for decryption is kept offline, so a stolen backup file cannot be read.</p>
-<p><b>Backup contents</b>: a consistent copy of the database (<code>VACUUM INTO</code>, safe while the service is running), the server key pair, <code>release.pub</code>, <code>.env</code>, <code>secret.key</code> (opens the DDNS secrets), the TLS files, the relay's <code>blacklist.txt</code> / <code>blocklist.txt</code> (if present), each release's manifest and signature (<b>not</b> the installers themselves) and a <code>BACKUP-INFO.txt</code>. Plaintext exists only in a 0700 temporary directory, which is deleted in every case.</p>
+<p><b>Backup contents</b>: a consistent copy of the database (<code>VACUUM INTO</code>, safe while the service is running), the server key pair, <code>release.pub</code>, <code>.env</code>, <code>secret.key</code> (opens the DDNS secrets and two-step secrets), the TLS files, the relay's <code>blacklist.txt</code> / <code>blocklist.txt</code> (if present), each release's manifest and signature (<b>not</b> the installers themselves) and a <code>BACKUP-INFO.txt</code>. Plaintext exists only in a 0700 temporary directory, which is deleted in every case.</p>
 <ol class="steps">
   <li>Install age: <code>sudo apt install age</code>.</li>
   <li>Generate a key pair on your own computer and keep the private key offline (for example in a password manager); <b>do not put it on the server</b>:
@@ -1589,7 +1826,7 @@ ssh qrdesk-backup@rd.example.com get qrdesk-backup-20261202-033000.tar.gz.age &g
 <p>This key can only run <code>list</code> and <code>get &lt;file name&gt;</code>; no other commands.</p>
 
 <h4>Automatic backup before database migration</h4>
-<p>When the database schema needs migrating after an upgrade, the service (or <code>QRDesk-utils --migrate</code>) first writes a consistent copy alongside it, <code>db_v2.sqlite3.pre-v&lt;N&gt;-&lt;UTC time&gt;.bak</code> (0600, the latest 3 kept), and records the path in the log. If this copy cannot be written, both the migration and startup are aborted.</p>
+<p>When the database schema needs migrating after an upgrade, the service (or <code>QRDesk-utils --migrate</code>) first writes a consistent copy alongside it, <code>db_v2.sqlite3.pre-v&lt;N&gt;-&lt;UTC time&gt;.bak</code> (0600, the latest 3 kept, older ones deleted at the next migration; you may delete them by hand once the new version has proved itself), and records the path in the log. If this copy cannot be written, both the migration and startup are aborted.</p>
 
 <h3 id="restore">8.4 Restore</h3>
 <ol class="steps">
@@ -1610,6 +1847,9 @@ install -o root -g qrdesk -m 0640 $R/tls/key.pem /home/QRDServer/tls/
 install -o root -g qrdesk -m 0644 $R/tls/fullchain.pem /home/QRDServer/tls/
 [ -d $R/releases ] &amp;&amp; cp -r $R/releases $D/ &amp;&amp; chown -R qrdesk:qrdesk $D/releases</code></pre></li>
   <li>Put the installers back. The database still records the releases that were published at backup time, but the backup does not contain the installers: put each installer you archived into <code>/home/QRDServer/data/releases/&lt;platform&gt;/&lt;build&gt;/</code> (with the same file name as <code>"file"</code> in that directory's <code>manifest.json</code>) and run <code>chown qrdesk:qrdesk</code>. <b>You cannot republish them with <code>release add</code></b>: the database already has these build numbers, and it would refuse them because the build does not increase. For releases whose installer you cannot find, withdraw them after startup with <code>U release withdraw &lt;platform&gt; &lt;build&gt;</code>, otherwise downloads by devices will fail.</li>
+  <li><b>Before starting</b>, let the devices register their keys anew once. For a device that changed its key after the backup, the old database still has the former key, and without this step it may not be able to register:
+<pre><code>(cd $D &amp;&amp; sudo -u qrdesk /home/QRDServer/bin/QRDesk-utils peer proof-reset --migrate)</code></pre>
+    If the server is already running, run <code>U peer proof-reset</code> and restart QRDeskServer, or click <span class="ui">Allow all to register again once</span> on the console's Devices page.</li>
   <li>Start, check, then delete the plaintext copy:
 <pre><code>systemctl enable --now QRDeskServer QRDeskRelay
 U doctor --host rd.example.com
@@ -1621,6 +1861,58 @@ shred -u $R/id_ed25519 $R/tls/key.pem; [ -f $R/secret.key ] &amp;&amp; shred -u 
 <p>A restore drill every quarter is recommended: restore onto a temporary machine following the steps above and confirm that you can sign in and that the device list and access records are complete.</p>
 
 <h3 id="upgrade">8.5 Upgrading the server</h3>
+<p><b>Use <code>upgrade.sh</code></b> (for upgrades only; <code>install.sh</code> is for the first installation). <b>Whether you upgrade or go back, always use the one in the newest package</b>; it belongs with the <code>QRDesk-utils</code> of the same package. Only if no package is left, use the latest copy under <code>/home/QRDServer/upgrade/</code>. In the directory of the new version (<code>server/</code> once built, or an unpacked release package) run:</p>
+<pre><code>sudo ./upgrade.sh --dry-run          # only the checks; the running service and its data are not touched
+sudo ./upgrade.sh                    # upgrades QRDeskServer; relayed sessions go on
+sudo ./upgrade.sh --restart-relay    # the relay too; does not start while anybody is connected to it
+sudo ./upgrade.sh --list             # versions to go back to (the last 3)
+sudo ./upgrade.sh --rollback &lt;time&gt;  # go back; with --with-database the database too, in any case
+sudo ./upgrade.sh --continue         # after a power cut or kill during an upgrade: go on with the check; what was written since is kept</code></pre>
+<ul>
+  <li>First it checks the service, its ports and the disk space, and tries the database upgrade on a copy. If anything is wrong it stops there, and the running service and its data are not touched.</li>
+  <li>The old programs and the database are saved in <code>/home/QRDServer/upgrade/&lt;time&gt;/</code>. The new version passes after 45 seconds without a fault (no repeated restarts, every port answers as before, the API's signature is right, the database is intact). <b>If it does not pass, the script goes back by itself</b>, with the database if its version had changed. A lost SSH connection does not keep it from finishing.</li>
+  <li><b>Look at the last line and the exit status</b> (<code>echo $?</code>):
+    <table>
+    <tr><th>Ending</th><th>Status</th><th>Meaning and what to do</th></tr>
+    <tr><td>The last line begins with <code>SUCCESS:</code></td><td>0</td><td>Everything went as asked. The line says in English and Chinese what became of the server and of the relay, for example that the relay still runs its earlier program</td></tr>
+    <tr><td>The last line begins with <code>DONE, BUT CHECK THIS:</code></td><td>0</td><td>The upgrade or the way back is done and the service runs, but a port does not answer, or the checking tool failed and could not check it. Check the ports named there; <code>ss -lnup</code>, for example, shows who holds a UDP port</td></tr>
+    <tr><td><code>NOT DONE:</code></td><td>1</td><td>Not started; the running service and its data were not touched. Remove the cause given and run it again</td></tr>
+    <tr><td>It says that it went back, or is not complete</td><td>2</td><td>The server runs but not everything went as asked: stopped and started again unchanged, back on the old version, only the relay went back, or going back is not complete. See what is printed, and <code>upgrade.log</code></td></tr>
+    <tr><td>It says that the server or the relay does not run properly, or that the relay could not be checked</td><td>3</td><td>One of three; read what is printed first:<br>the server or the relay does not work properly;<br>the server is upgraded or back and the relay runs, but the relay could not be checked;<br>the server passed its check after the start, and then stopped or was restarted. The script then <b>does not go back by itself</b>; after an upgrade it prints the command for going back, and you decide. If a setting just changed on the console caused it and the service runs now, nothing more is to be done</td></tr>
+    </table>
+    “Could not be checked” is not “does not answer”: the checking tool itself failed and the service may be fine, so look for yourself as described above. The checks need the system's <code>ss</code> command.</li>
+  <li>With <code>--rollback</code>, if that upgrade changed the database version, or the present database is missing or damaged, <b>everything written since is lost</b>; the script says so and asks for a <code>yes</code>. Changes to two-step verification are undone too: phones that were replaced or reported lost <b>work again</b>, so check these accounts right after going back.</li>
+  <li>Units, drop-ins, certificates and keys are left alone. Add <code>--no-api-check</code> if the API is switched off on purpose.</li>
+</ul>
+<h4>When upgrading to builds 85–87</h4>
+<ul>
+  <li><b>The database stays at version 14</b>. From build 84 you can just replace the programs, and going back to build 84 needs no database restore.</li>
+  <li><b>Replace the relay as well</b> (<code>--restart-relay</code>; relays on other hosts one by one): from build 85 on, a relayed UDP session that is completely idle while the other end has dropped out ends as broken, instead of being closed quietly as if it had ended normally.</li>
+  <li>Console: disabling yourself when you are the last enabled administrator with two-step verification takes a code (<a href="#admin-totp">section 5.8</a>). Console pages left open during the upgrade get a refusal; reload them.</li>
+  <li>Clients do not depend on the new server; either may come first.</li>
+</ul>
+<h4>When upgrading to build 84</h4>
+<ul>
+  <li><b>Replace the relay as well</b>, also when coming from build 83. Use <code>sudo ./upgrade.sh --restart-relay</code>. Restarting the relay ends all relayed sessions, and the script does not start while anybody is connected, so choose a quiet time. Relays on other hosts (<a href="#relay-register">section 4.8</a>) have to be replaced too, one by one. With only QRDeskServer replaced, forwarded ports through the relay still break off by the rules of the old relay:
+    <table>
+    <tr><th>Forwarded ports through the relay</th><th>Relay of build 84</th><th>Relay of build 83 or earlier</th></tr>
+    <tr><td>The receiving program stops reading for a while</td><td>Stays for up to two minutes, whatever version the clients have</td><td>Cut after about 30 seconds</td></tr>
+    <tr><td>WebSocket connection, idle</td><td>Stays if both ends have build 77 or later (tried for 10 idle minutes)</td><td>Stays if the controlled end has build 84 and the controlling end build 84 or 77–82; other combinations are cut after about half a minute, and so is a Mac with the session broker on</td></tr>
+    <tr><td>One end loses power or its network</td><td>Cut after about 30 seconds when idle, about 45 seconds while transferring, and at most about a minute after the network is lost; a break of up to 25 seconds normally ends nothing</td><td>Cut after about 30 seconds; an idle connection may stay longer</td></tr>
+    </table>
+    The new relay clears connections that are out of reach sooner. If a laptop sleeps for longer than about 45–60 seconds, idle forwarded connections through the relay therefore end; connect again after it wakes up.</li>
+  <li><b>Macs with the session broker on</b> (experimental switch <code>qrd-broker</code>, off by default): stop port forwarding through them before you upgrade them. While the old broker has not been replaced yet, a break may look like a normal end, and a partial download like a complete one.</li>
+  <li><b>Before upgrading, make sure that the relay can read the private key.</b> With <code>-k _</code> (which is how <code>install.sh</code> sets it up) the account that runs the relay must be able to read <code>data/id_ed25519</code>. Earlier versions started without it and did not check the Key; from build 84 on the relay exits. To check (the account set up by <code>install.sh</code> is <code>qrdesk</code>):
+<pre><code>systemctl show -p User QRDeskRelay
+sudo -u qrdesk test -r /home/QRDServer/data/id_ed25519 &amp;&amp; echo ok</code></pre>
+    If it does not say <code>ok</code>, correct the owner and permissions of the file (owner <code>qrdesk</code>, 600); if the relay runs under another account, change its option to <code>-k &lt;server public key&gt;</code>.</li>
+  <li><b>The database moves to schema v14.</b> This happens by itself at startup and only adds tables. Accounts that are administrators already sign in as before; <b>administrators made after the upgrade need two-step verification first</b> (<a href="#admin-totp">section 5.8</a>). When coming from build 82 or earlier, authenticators and recovery codes already set up keep working; a setup that was begun but not finished is done again with the same bind code.</li>
+  <li><b>Go back to build 83</b> with <code>--rollback</code>, which restores the database too: what was written after the upgrade is lost, sign-in codes and the requirement included, and changes to two-step verification are undone (see above). If only the programs are put back and the database is not restored, build 83 does not check these rules; an administrator whose rights were removed and given back in the meantime still counts as one from before after the next upgrade, so turn two-step verification on for that account on the <span class="ui">Accounts</span> page.</li>
+  <li>When upgrading from build 81 or earlier, <b>administrators with an authenticator</b> need a code for the console after the upgrade, and their console sessions end. <code>--dry-run</code> lists these accounts and how many recovery codes they have left; before upgrading, make sure that they have their authenticator or a recovery code at hand.</li>
+  <li>The number of connections from one source is limited now (a quarter of <code>QRD_HTTP_MAX_CONN</code>). If many devices share one public address, or there is a reverse proxy in front, read about <code>QRD_HTTP_MAX_CONN</code> and <code>TRUSTED_PROXIES</code> in <a href="#env">section 4.3</a> first.</li>
+  <li>Reserve the ports first (<a href="#firewall">section 2.3</a>), so that none of them happens to be taken during the restart.</li>
+</ul>
+<p>The earlier way still works:</p>
 <ol class="steps">
   <li>Build the new version (section 3.1), preferably running <code>cargo test</code> on a test machine first.</li>
   <li>If the relay has changed too, make sure there are no relayed sessions first.</li>
@@ -1636,16 +1928,17 @@ systemctl restart QRDeskServer          # if the relay changed and there are no 
   <li>If the database schema has changed, the service migrates it automatically at startup (after an automatic backup, see 8.3). QRDesk-utils refuses to work with an old schema, so <b>restart QRDeskServer first, then use the new QRDesk-utils</b>.</li>
 </ol>
 <div class="note"><b>Primary and backup ID servers</b>With a backup ID server (<a href="#backup-id">section 4.9</a>), upgrade both servers to the same version together: the signature format of cluster requests can change between versions, and the mirror stops while the versions differ (alarm 2012). Upgrade the backup first, then the primary.</div>
-<div class="tip"><b>Upgrade order</b>Upgrading the server first and the clients afterward is the safest. Clients read the server's signed capability list and automatically hide features the server does not support; a new client talking to an old server merely lacks the new features. Build the server and clients from the same version of the source whenever possible.</div>
+<div class="tip"><b>Upgrade order</b>Upgrade the server <b>and the relay</b> first, then publish the new client, then update the devices one by one. The new server works with older clients; the improvements to port forwarding and “Always connect via relay” take full effect only when both ends are updated. Clients read the server's signed capability list and automatically hide features the server does not support; a new client talking to an old server merely lacks the new features. Build the server and clients from the same version of the source whenever possible.</div>
 
 <h3 id="rollback">8.6 Rollback</h3>
+<p>If you upgraded with <code>upgrade.sh</code>, go back with <code>sudo ./upgrade.sh --list</code> and <code>--rollback &lt;time&gt;</code> (section 8.5). Take the script from the newest package: it tells you when changes to two-step verification are undone, older ones do not. After a manual upgrade:</p>
 <pre><code>systemctl stop QRDeskServer
 cd /home/QRDServer/bin &amp;&amp; cp -p QRDeskServer.prev QRDeskServer &amp;&amp; cp -p QRDesk-utils.prev QRDesk-utils
 systemctl start QRDeskServer
 # Same for the relay, after making sure there are no sessions:
 install -o root -g root -m 0755 QRDeskRelay.prev QRDeskRelay &amp;&amp; systemctl restart QRDeskRelay   # the relay is running: cp cannot overwrite it</code></pre>
 <ul>
-  <li>If the new version has already migrated the database to a higher schema version that the old programs cannot use: stop the service, put the automatic pre-migration backup <code>db_v2.sqlite3.pre-v&lt;N&gt;-….bak</code> back as <code>db_v2.sqlite3</code> (and delete <code>-wal</code>/<code>-shm</code>), then start the old programs. Note that this loses any data written after the migration.</li>
+  <li>If the new version has already migrated the database to a higher schema version that the old programs cannot use: stop the service, put the automatic pre-migration backup <code>db_v2.sqlite3.pre-v&lt;N&gt;-….bak</code> back as <code>db_v2.sqlite3</code> (and delete <code>-wal</code>/<code>-shm</code>), then start the old programs. Note that this loses any data written after the migration, and that phones replaced or reported lost since then give valid codes again.</li>
   <li><code>.prev</code> keeps only the previous version; to roll back across several versions, use programs you have archived yourself.</li>
 </ul>
 
@@ -1667,6 +1960,15 @@ install -o root -g root -m 0755 QRDeskRelay.prev QRDeskRelay &amp;&amp; systemct
   <li><b>the only way to recover is to change the Key in each client one by one</b> (wizard, Settings › Network, or <code>--option key &lt;new public key&gt;</code>). Even clients with automatic updates on cannot be fixed by pushing an update, because the update check itself depends on the API.</li>
 </ul>
 <p>So: always back up <code>id_ed25519</code>; take it with you when migrating the server; replace it deliberately only when you are sure the private key has leaked, and prepare a plan for changing every client beforehand (the command-line methods in section 6.6).</p>
+<h4>Changing the key after a leak</h4>
+<ol class="steps">
+  <li>Stop both services: <code>systemctl stop QRDeskRelay QRDeskServer</code>.</li>
+  <li>Move <b>both</b> <code>id_ed25519</code> and <code>id_ed25519.pub</code> out of <code>data/</code> (with only the <code>.pub</code> left the services refuse to start), and delete <code>qrd-tls-pinned.*</code>.</li>
+  <li>Start QRDeskServer first, which makes the new pair, then QRDeskRelay.</li>
+  <li>With a backup ID server, stop both of its services, copy the two new files there as in <a href="#backup-id">section 4.9, “Share the server key”</a>, set owner and permissions, delete <code>qrd-tls-pinned.*</code> there, then start them.</li>
+  <li>Relays on other hosts: change both <code>-k &lt;public key&gt;</code> and <code>QRD_RELAY_SERVER_KEY</code> to the new public key and restart the relay.</li>
+  <li>Change the Key on the clients one by one, and replace installers and configuration strings you made.</li>
+</ol>
 
 <h3 id="monitor">8.9 Monitoring and health checks</h3>
 <table>
@@ -1682,7 +1984,7 @@ install -o root -g root -m 0755 QRDeskRelay.prev QRDeskRelay &amp;&amp; systemct
 <tr><td>Renewal reminder</td><td><code>U release list</code></td><td>No <code>RENEW</code> / <code>EXPIRED</code></td></tr>
 <tr><td>Resources</td><td>The Memory line of <code>systemctl status QRDeskServer</code></td><td>Well below 1 G</td></tr>
 </table>
-<p>You can add the first two to your existing monitoring system (for example probing <code>/api/health</code> once a minute). The server's own alarms (certificate expiry, console sign-ins and changes, DDNS failures and updates) are pushed to administrator accounts that have a push channel configured; every administrator should set up a channel in the client.</p>
+<p>You can add the first two to your existing monitoring system (for example probing <code>/api/health</code> once a minute). The server checks its own database and signaling: when the database fails to answer several times in a row, or the main signaling port (UDP P) is not open, <code>/api/health</code> returns 503 and alarm 2028 is recorded (for the port, after 3 minutes). Clients do not change servers because of this result: they turn to a backup server when a request to the account API fails, and those already on the backup do not come back until this answers normally. If the whole program is stuck for about a minute, it exits and systemd starts it again. The server's own alarms (certificate expiry, console sign-ins and changes, DDNS failures and updates) are pushed to administrator accounts that have a push channel configured; every administrator should set up a channel in the client.</p>
 
 <h3 id="checklist">8.10 Periodic checklist</h3>
 <table>
@@ -1696,7 +1998,7 @@ install -o root -g root -m 0755 QRDeskRelay.prev QRDeskRelay &amp;&amp; systemct
 
 <!-- ============================================================ 9 -->
 <h2 id="trouble">9. Troubleshooting</h2>
-<p>When troubleshooting connection problems, look at the server logs and the client logs on <b>both</b> ends (for client log locations see section 6.8; on the controlling side look at the main window logs, on the controlled side at the <code>server</code> subdirectory). When asking for help or recording an issue, you can attach the output of <span class="ui">Copy diagnostic information</span> under <span class="ui">Settings › About</span> in the client (version, platform, device ID, server address, connection status and a few network options; no Key, passwords or tokens).</p>
+<p>When troubleshooting connection problems, look at the server logs and the client logs on <b>both</b> ends (for client log locations see section 6.8; on the controlling side look at the main window logs, on the controlled side at the <code>server</code> subdirectory). When asking for help or recording an issue, you can attach the output of <span class="ui">Copy diagnostic information</span> under <span class="ui">Settings › About</span> in the client (version, platform, connection status and a few network options; no Key, passwords or tokens; device IDs and addresses are replaced by codes), or <span class="ui">Export a diagnostic package</span> on the same page (which adds recent logs).</p>
 
 <h3 id="ts-cannot-connect">9.1 Client cannot connect to the server / device shows as offline</h3>
 <ol class="steps">
@@ -1737,6 +2039,7 @@ findstr /c:"IPv6" /c:"path:" /c:"used to establish" "%APPDATA%\QRDesk\log\*.log"
       <li><code>HTTP 401 …</code>: wrong token (the main server also records alarm 2013). Create a new token on the console and put it into the drop-in again. <code>HTTP 403 relay disabled</code>: the relay is disabled on the console.</li>
       <li>Connection or certificate errors: can the relay host reach the main server's address and port; is <code>QRD_RELAY_CA</code> set when the main server uses a private CA; when registering by IP address, is <code>QRD_RELAY_SERVER_KEY</code> set and equal to the main server's <code>id_ed25519.pub</code> (a mismatch makes the certificate check fail with <code>certificate is bound to a different server key</code>; the log may show only a general connection error).</li>
     </ul></li>
+  <li>The relay does not start after the upgrade to build 84: most likely its account cannot read <code>id_ed25519</code>, see the last item of <a href="#ts-port">section 9.8</a>.</li>
   <li>Relay log: <code>tail -f /home/QRDServer/logs/QRDeskRelay.log</code>.</li>
 </ul>
 
@@ -1787,13 +2090,16 @@ ls -l /home/QRDServer/tls/        # key.pem should be root:qrdesk 0640</code></p
 <h3 id="ts-port">9.8 Port in use / service will not start</h3>
 <pre><code>systemctl status QRDeskServer
 cat /home/QRDServer/logs/QRDeskServer.error
-sudo ss -lntup | grep -E ':4111[4-9]|:41120'     # see who holds the port</code></pre>
+sudo ss -lntup | grep -E ':4111[4-9]|:4112[01]'     # see who holds the port</code></pre>
 <ul>
   <li>The port is held by another program (for example an old RustDesk server, hbbs/hbbr): stop and disable that program, or choose a different base port and rerun <code>install.sh --port</code> (clients must be changed accordingly).</li>
+  <li>The log says <code>cannot be opened, trying again every 5 s</code>: only this port is not open; the service and its other ports work as usual. This is how the plain API (P−2), the HTTPS port with the console (P+4) and the UDP ports are treated. About 5 seconds after the port is free it is opened and the log says <code>is open now</code>, without a restart. If a TCP port of signaling or of the relay is taken, the service does not start and systemd keeps restarting it.</li>
+  <li>The log says that another QRDeskServer is running in this directory: only one can run in a working directory, which a lock on <code>data/QRDeskServer.lock</code> ensures. Stop the other one (started by hand, perhaps) and do not delete the file.</li>
+  <li>The port is held by an outgoing connection (in <code>sudo ss -tnp | grep -E ':411(1[4-9]|2[01])'</code> it is in the local address column): end that connection or wait for it to close, then start the service; after that reserve the ports (<a href="#firewall">section 2.3</a>) so that it does not happen again.</li>
   <li>Refuses to start because the database is missing: the data directory has been used but the database is gone. Restore from backup first (section 8.4); only if you really want to start with an empty database, start once with <code>--init</code> / <code>QRD_DB_INIT=Y</code>.</li>
   <li>Wrong ownership on database files (for example after running QRDesk-utils as root): <code>U doctor</code> marks them <code>WRONG</code>; run <code>chown qrdesk:qrdesk</code> as suggested.</li>
   <li>Killed by systemd for hitting the memory limit: <code>journalctl -u QRDeskServer</code> contains an OOM record. Investigate the cause and, if necessary, raise <code>MemoryMax</code> in a drop-in.</li>
-  <li>If the <code>id_ed25519</code> file is corrupted, the process exits immediately: restore the original from backup.</li>
+  <li>If <code>id_ed25519</code> cannot be read, is damaged, or only <code>id_ed25519.pub</code> is left, QRDeskServer and a relay with <code>-k _</code> exit immediately, with <code>Fatal error</code> in the log or in <code>journalctl</code>. If it cannot be read, correct owner and permissions (<code>chown qrdesk:qrdesk</code>, <code>chmod 600</code>); if it is lost or damaged, restore the original from backup rather than have a new one made.</li>
 </ul>
 
 <h3 id="ts-wake">9.9 Remote wake not available</h3>
@@ -1802,7 +2108,36 @@ sudo ss -lntup | grep -E ':4111[4-9]|:41120'     # see who holds the port</code>
   <li>The wake packet was sent but the device did not come online: check the target machine's Wake-on-LAN settings in the BIOS / network adapter, the network cable and the power; some machines do not respond to wake packets after a complete power loss.</li>
 </ul>
 
-<h3 id="ts-misc">9.10 Other issues</h3>
+<h3 id="ts-web">9.10 Browser control does not open or connect</h3>
+<p>Look at the line “Browser entrance” under <span class="ui">System › Health</span> on the console first: it says why the entrance is closed. The server log says so too (the code in brackets).</p>
+<table>
+<tr><th>Symptom</th><th>Fix</th></tr>
+<tr><td>There is no line “Browser entrance”</td><td><code>QRD_WEB=Y</code> is not in effect: check with <code>systemctl show QRDeskServer -p Environment</code>; after editing the drop-in, run <code>daemon-reload</code> and restart</td></tr>
+<tr><td>“QRD_WEB_HOST or QRD_WEB_PORT is not usable” (<code>web_bad_settings</code>)</td><td><code>QRD_WEB_HOST</code> is not set or malformed (no <code>https://</code>, no path), or the port is invalid</td></tr>
+<tr><td>“There is no usable certificate yet” (<code>web_no_cert</code>)</td><td>Order one on the Certificates page (step 2) and look at “Last error”; staging certificates cannot be used</td></tr>
+<tr><td>“QRD_WEB_HOST is already used by the API” (<code>web_host_taken</code>)</td><td>The host name is used by the account API's certificate, a relay or a backup ID server; choose a separate name</td></tr>
+<tr><td>“The certificate names do not cover QRD_WEB_HOST (a wildcard stands for one level only)” (<code>web_host_not_covered</code>)</td><td>The certificate names do not cover <code>QRD_WEB_HOST</code>. A wildcard stands for one level: <code>*.example.com</code> is good for <code>control.example.com</code></td></tr>
+<tr><td>“The port of the browser entrance is in use” (<code>web_port_busy</code>) / “QRD_WEB_PORT is one of this server's own ports” (<code>web_port_conflict</code>)</td><td>Another program uses the port (<code>ss -ltnp | grep 41121</code>; it is tried again by itself once free) / it is one of this server's own ports, change <code>QRD_WEB_PORT</code></td></tr>
+<tr><td>“The entrance's certificate directory (QRD_WEB_TLS_DIR) overlaps the API's” (<code>web_dir_conflict</code>)</td><td><code>QRD_WEB_TLS_DIR</code> overlaps the account API's certificate directory; use another directory</td></tr>
+<tr><td>“The API has no key-bound certificate and would show its domain to everybody” (<code>web_api_not_pinned</code>)</td><td>The account API has no key-bound certificate: remove <code>QRD_TLS_PINNED=N</code> and make sure the server has its key <code>id_ed25519</code></td></tr>
+<tr><td>Ordering the certificate fails</td><td>Test the DNS account on the DDNS page and make sure it may change the records of this domain; port 41121 must be free or in use by the entrance. Failed orders are repeated after 12, 24, 48 and then every 72 hours; you can also click <span class="ui">Renew now…</span></td></tr>
+<tr><td>Health is normal, but the browser cannot open the address</td><td>Check DNS, the firewall and the router's forwarding (TCP 41121). Connections by IP address or another name are refused: use the name in <code>QRD_WEB_HOST</code>; a reverse proxy must connect with that name (SNI) too</td></tr>
+<tr><td>The page says the address does not match</td><td>The host name or port in the browser's address bar differs from <code>QRD_WEB_HOST</code>; if the public port is not <code>QRD_WEB_PORT</code>, include it in <code>QRD_WEB_HOST</code></td></tr>
+<tr><td>Verification codes are always wrong</td><td>Check the clocks of the phone and the server (<code>timedatectl</code>); after ten wrong codes only recovery codes work for 24 hours</td></tr>
+<tr><td>“The old phone of this account was reported lost…”</td><td>Its codes and recovery codes no longer work. Give the account a new setup code or link on the console and have the user click <span class="ui">Set up an authenticator, for the first time or again</span> (<a href="#totp-manage">section 5.8</a>). These messages appear only after the right password, and this one raises an alarm (2007); if it was not the user, change the password first</td></tr>
+<tr><td>“This account must be given two-step verification before it can sign in…”</td><td>An administrator made since the upgrade to build 84, or the requirement now applies to the account (<a href="#totp-policy">section 5.8</a>). Another administrator who has it turns it on under <span class="ui">Accounts</span>; if nobody can, run <code>U user totp bind &lt;name&gt;</code> on the server. It appears only after the right password and raises an alarm (2007, on the console 2003)</td></tr>
+<tr><td>“This account has no authenticator now…”</td><td>None was set up, or an administrator turned it off. Give the user a setup code or link; sign in after setting it up</td></tr>
+<tr><td>“The authenticator of this account was set up on another server…”</td><td>Two-step verification works only on the server where it was set up and is not copied with the account. Run <code>U user totp bind &lt;name&gt;</code> on this server and give the user the code to set it up again</td></tr>
+<tr><td>A device shows “Browser control is off” or “Does not support browser control”</td><td>Turn it on at that device (step 5), or update its QRDesk</td></tr>
+<tr><td>The page says no relay is available</td><td>At least one enabled relay must be on the list; with <code>QRD_RUNTIME_CONSOLE=Y</code> a relay on the server's own loopback is not used</td></tr>
+<tr><td>The device did not accept the browser sign-in</td><td>The ticket is valid for a short time: check the clocks of the device and the server, which may differ by 5 minutes at most</td></tr>
+<tr><td>The device accepts only listed device IDs</td><td>It has an ID whitelist; a browser has no device ID and cannot connect to it</td></tr>
+<tr><td>This browser cannot play the picture</td><td>Use a current Chrome, Edge or Safari</td></tr>
+<tr><td>The page has no <span class="ui">Files</span> button</td><td>Set <code>QRD_WEB_FILES=Y</code> on the server and restart; on the device turn on <span class="ui">Allow file transfer from a browser</span> and leave “Enable file transfer” on</td></tr>
+<tr><td>The phone says that the certificate is not trusted</td><td>With a private CA, install the CA certificate on the phone first; an iPhone also needs full trust turned on (step 2)</td></tr>
+</table>
+
+<h3 id="ts-misc">9.11 Other issues</h3>
 <table>
 <tr><th>Symptom</th><th>Fix</th></tr>
 <tr><td>QRDesk-utils reports <code>cannot open db_v2.sqlite3</code></td><td>It was not run in the data directory, or not as qrdesk. Use the <code>U</code> function from section 5.1</td></tr>
@@ -1815,6 +2150,8 @@ sudo ss -lntup | grep -E ':4111[4-9]|:41120'     # see who holds the port</code>
 <tr><td>DDNS shows “updated”, but clients still connect to the old address</td><td>DNS caches keep a record for up to one TTL; lower the TTL if you need changes to take effect sooner. For clients connecting over IPv6, make sure <code>API_BIND=::</code> (<a href="#ddns">section 4.6</a>)</td></tr>
 <tr><td>The primary / backup mirror does not sync / alarm 2012</td><td>Run <code>U cluster status</code> on both; check that each server reaches the other's <code>QRD_CLUSTER_PEER</code> (P+4), that both run the same version and that their clocks differ by less than 60 seconds. If the other side logs <code>cluster: refused …</code> (alarm 2014), the source address is not among what <code>QRD_CLUSTER_PEER</code> resolves to (add <code>QRD_CLUSTER_ALLOW</code> if needed) or the two keys differ (compare the sha256 of <code>id_ed25519.pub</code>)</td></tr>
 <tr><td>Clients do not show the backup ID server</td><td>The list is maintained on the primary only (<code>U idsrv list</code>) and travels in the capabilities, so it takes up to about an hour; older clients do not support it. If adding one by hand says “The test failed”, the backup's Key differs from the primary's</td></tr>
+<tr><td>A device shows as online but can never be reached</td><td>“Use WebSocket” is on at that device while the server does not have <code>QRD_RELAY_WS=Y</code>. Turn WebSocket off on the device, or turn on the WebSocket relay (<a href="#env">section 4.3</a>)</td></tr>
+<tr><td>A device says “Device key changed, waiting for approval”</td><td>Compare the fingerprint and release the key on the console, see <a href="#reg-proof">section 5.5</a></td></tr>
 <tr><td>Alarm 2016 (relay failed repeatedly within 30 seconds)</td><td>Check the relay's state on the console's Relays page and run <code>U relay test &lt;name&gt;</code> on the primary; check the relay host's firewall and service, and whether the controlled sides' networks can reach it</td></tr>
 <tr><td>After a restore, DDNS says a secret cannot be opened</td><td><code>secret.key</code> was not restored together with the database. Restore it, or enter the secret again on the console</td></tr>
 <tr><td>Connections slow down on Windows after installing a VPN or virtual network adapter</td><td>Disable virtual adapters you do not use; make sure both ends run the latest version</td></tr>
@@ -1826,11 +2163,12 @@ sudo ss -lntup | grep -E ':4111[4-9]|:41120'     # see who holds the port</code>
 <h3 id="security">10.1 Security recommendations</h3>
 <ul>
   <li><b>Keep the strict defaults</b>: do not loosen <code>QRD_LOGIN_PLAIN</code>, <code>QRD_RDV_*</code>, <code>QRD_LISTPEERS_TOKEN</code> or <code>QRD_SIG_NONCE</code>; keep the plaintext API off.</li>
-  <li><b>Open only the necessary ports</b>: P−1, P, P+1, P+4; keep the WebSocket ports and the plaintext API port closed to the outside.</li>
+  <li><b>Open only the necessary ports</b>: P−1, P, P+1, P+4 (plus 41121 with browser control on); keep the WebSocket ports and the plaintext API port closed to the outside.</li>
+  <li><b>Browser control</b>: keep it off when not needed. When needed, use a separate host name, turn on two-step verification only for accounts that really use it, and turn it on only on the devices to be controlled; sign out after using a shared computer (<a href="#web-control">section 4.10</a>).</li>
   <li><b>Console</b>: keep it off when not needed; when needed, allow only the management subnet (the console whitelist accepts only LAN addresses; public addresses have to go into the service file, so think twice), or use it only from the server itself via SSH forwarding.</li>
   <li><b>DDNS and relays</b>: use a DNS-only sub-account for DDNS; put only the server public key on relay hosts, never the private key; keep relay tokens only in the relay host's drop-in (0600) and replace a token you suspect has leaked.</li>
   <li><b>Separate secrets</b>: the release private key, the backup decryption key and the private CA key are never stored on the server; the server private key and the TLS private key exist only on the server (plus encrypted backups).</li>
-  <li><b>Administrator accounts</b>: change the initial password right after the first start; one administrator account per person; when staff change, run <code>user admin … off</code> / <code>user disable</code> and <code>token revoke</code>.</li>
+  <li><b>Administrator accounts</b>: change the initial password right after the first start; one administrator account per person; when staff change, run <code>user admin … off</code> / <code>user disable</code> and <code>token revoke</code>. Turn on two-step verification for every administrator, at least two (<a href="#admin-totp">section 5.8</a>).</li>
   <li><b>Passwords</b>: never put passwords on the command line; new passwords must be at least 10 characters.</li>
   <li><b>Backups</b>: enable encrypted backups and pull them off the server regularly; run a restore drill every quarter.</li>
   <li><b>Alarms</b>: every administrator configures a push channel in the client, so certificate expiry and console sign-in and change alarms are seen promptly.</li>
@@ -1852,6 +2190,7 @@ sudo ss -lntup | grep -E ':4111[4-9]|:41120'     # see who holds the port</code>
 <tr><td>P+2</td><td>21118</td><td>41118</td><td>TCP</td><td>QRDeskServer</td><td>WebSocket signaling</td><td>No</td></tr>
 <tr><td>P+3</td><td>21119</td><td>41119</td><td>TCP</td><td>QRDeskRelay</td><td>WebSocket relay (off by default)</td><td>No</td></tr>
 <tr><td>P+4</td><td>21120</td><td>41120</td><td>TCP</td><td>QRDeskServer</td><td>HTTPS API, console</td><td>Yes</td></tr>
+<tr><td>—</td><td colspan="2">41121 (<code>QRD_WEB_PORT</code>)</td><td>TCP</td><td>QRDeskServer</td><td>Browser control (off by default)</td><td>Yes, when on</td></tr>
 <tr><td>—</td><td colspan="2">21121 (client, changeable)</td><td>TCP</td><td>QRDesk client</td><td>Encrypted LAN connection (on by default in LAN mode)</td><td>No: LAN only</td></tr>
 <tr><td>—</td><td colspan="2">21118 (client, changeable)</td><td>TCP</td><td>QRDesk client</td><td>Direct IP access (plaintext, off by default); unrelated to the server's P+2</td><td>No: trusted LAN only</td></tr>
 </table>
@@ -1870,10 +2209,15 @@ sudo ss -lntup | grep -E ':4111[4-9]|:41120'     # see who holds the port</code>
 <tr><td><code>/home/QRDServer/data/QRDeskServer.pid</code></td><td>Service PID (used by QRDesk-utils to send signals)</td></tr>
 <tr><td><code>/home/QRDServer/data/blacklist.txt</code>, <code>blocklist.txt</code></td><td>IP lists for relay rate limiting / refusal (optional)</td></tr>
 <tr><td><code>/home/QRDServer/data/qrd-tls-pinned.crt</code>, <code>qrd-tls-pinned.key</code></td><td>Key-bound certificate and its private key (created and renewed by the service; private key 0600)</td></tr>
-<tr><td><code>/home/QRDServer/data/secret.key</code></td><td>Key that encrypts the DDNS secrets (created when a secret is first saved, 0600; included in backups)</td></tr>
+<tr><td><code>/home/QRDServer/data/secret.key</code></td><td>Key that encrypts the DDNS secrets and two-step secrets (created on first use, 0600; included in backups)</td></tr>
+<tr><td><code>/home/QRDServer/data/id_ed25519.new-*</code>, <code>id_ed25519.pub.new-*</code></td><td>Left behind if the power failed while the key was being made. The server removes those older than 10 minutes when it starts. To delete one by hand use <code>rm</code> only, <b>never <code>shred</code> it or overwrite it</b>: it may be the key itself under a second name</td></tr>
+<tr><td><code>/home/QRDServer/data/secret.key.new-*</code></td><td>Left behind if the power failed while the file above was being made. The server removes those older than 10 minutes when it starts. To delete one by hand use <code>rm</code> only, <b>never <code>shred</code> it or overwrite it</b>: it may be the key itself under a second name</td></tr>
+<tr><td><code>/home/QRDServer/data/QRDeskServer.lock</code></td><td>Makes sure that only one QRDeskServer runs in this directory; do not delete it</td></tr>
+<tr><td><code>/home/QRDServer/data/tls-web/</code></td><td>Certificate and private key of the browser control entrance (when obtained by the console)</td></tr>
 <tr><td><code>/home/QRDServer/tls/fullchain.pem</code>, <code>key.pem</code></td><td>TLS certificate chain and private key (CA certificate, optional)</td></tr>
 <tr><td><code>/home/QRDServer/logs/</code></td><td>Service logs</td></tr>
 <tr><td><code>/home/QRDServer/backup/</code></td><td>Encrypted backups</td></tr>
+<tr><td><code>/home/QRDServer/upgrade/&lt;time&gt;/</code></td><td>Old programs and database saved by <code>upgrade.sh</code> (the latest 3 upgrades)</td></tr>
 <tr><td><code>/etc/systemd/system/QRDeskServer.service</code>, <code>QRDeskRelay.service</code></td><td>systemd units (generated by install.sh, rewritten on upgrade)</td></tr>
 <tr><td><code>/etc/systemd/system/QRDeskServer.service.d/*.conf</code></td><td>Your drop-ins (not overwritten on upgrade)</td></tr>
 <tr><td><code>/etc/systemd/system/QRDeskRelay.service.d/qrd.conf</code></td><td>Registration settings on a relay host (contains the token; 0600 advisable)</td></tr>
@@ -1888,13 +2232,27 @@ sudo ss -lntup | grep -E ':4111[4-9]|:41120'     # see who holds the port</code>
 <tr><td><code>QRD_TLS_PORT</code></td><td>P+4</td><td>HTTPS port; 0 turns it off</td></tr>
 <tr><td><code>QRD_TLS_CERT</code> / <code>QRD_TLS_KEY</code></td><td><code>/home/QRDServer/tls/…</code></td><td>Certificate chain / private key path</td></tr>
 <tr><td><code>QRD_TLS_PINNED</code></td><td>Y</td><td>Key-bound certificate (account API by IP address); N turns it off</td></tr>
+<tr><td><code>QRD_TLS_DIR</code></td><td><code>data/tls</code></td><td>Directory of the account API certificates managed by the console</td></tr>
+<tr><td><code>QRD_SECRET_KEY</code></td><td><code>secret.key</code></td><td>Path of the key file that encrypts the DDNS secrets and two-step secrets</td></tr>
 <tr><td><code>QRD_PLAIN_API</code></td><td>off</td><td>Plaintext API: off / updates / full</td></tr>
-<tr><td><code>QRD_HTTP_MAX_CONN</code></td><td>2048</td><td>Concurrency cap per HTTP listener</td></tr>
+<tr><td><code>QRD_HTTP_MAX_CONN</code></td><td>2048</td><td>Concurrency cap per HTTP listener; a quarter of it per source</td></tr>
 <tr><td><code>API_BIND</code></td><td><code>0.0.0.0</code></td><td>API listen address; <code>::</code> for access over IPv6</td></tr>
 <tr><td><code>QRD_ADMIN_WEB</code></td><td>N</td><td>Turn on the web console</td></tr>
 <tr><td><code>QRD_ADMIN_WEB_ALLOW</code></td><td>Loopback</td><td>Source subnets allowed to reach the console (combined with the console whitelist)</td></tr>
 <tr><td><code>QRD_RELEASE_PUBKEY</code></td><td>Empty</td><td>Release public key (otherwise <code>release.pub</code> is read)</td></tr>
 <tr><td><code>QRD_BACKUP_DIR</code></td><td><code>/home/QRDServer/backup</code></td><td>Where the console looks for backups</td></tr>
+<tr><td><code>QRD_BACKUP_MAX_AGE_HOURS</code></td><td>50</td><td>Hours after which backups count as stopped</td></tr>
+<tr><td><code>QRD_PATH_STATS</code></td><td>N</td><td>Count direct and relayed sessions</td></tr>
+<tr><td><code>QRD_CAPS_PRIVATE</code></td><td>N</td><td>Tell relay and backup server names only to signed-in devices and users</td></tr>
+<tr><td><code>QRD_WEB</code></td><td>N</td><td>Open the entrance for browser control</td></tr>
+<tr><td><code>QRD_WEB_HOST</code></td><td>Empty</td><td>Host name used only for the entrance</td></tr>
+<tr><td><code>QRD_WEB_PORT</code></td><td>41121</td><td>Port of the entrance</td></tr>
+<tr><td><code>QRD_WEB_TLS_CERT</code> / <code>QRD_WEB_TLS_KEY</code></td><td>Empty</td><td>Certificate / key of the entrance (when you keep them yourself)</td></tr>
+<tr><td><code>QRD_WEB_TLS_DIR</code></td><td><code>data/tls-web</code></td><td>Directory of the certificate the console obtains</td></tr>
+<tr><td><code>QRD_WEB_MAX_SESSIONS</code> / <code>QRD_WEB_MAX_PER_ACCOUNT</code> / <code>QRD_WEB_MAX_PER_IP</code></td><td>16 / 4 / 4</td><td>Browser session limits (total / per account / per source)</td></tr>
+<tr><td><code>QRD_WEB_MAX_CONN</code> / <code>QRD_WEB_CONNECT_PER_MIN</code></td><td>256 / 10</td><td>Connections to the entrance / connection requests per account per minute</td></tr>
+<tr><td><code>QRD_WEB_FILES</code></td><td>N</td><td>Browser sessions can send files to a device</td></tr>
+<tr><td><code>QRD_WEB_FILES_MAX_SESSIONS</code> / <code>QRD_WEB_FILES_MB_PER_DAY</code></td><td>4 / 10240</td><td>File connections at the same time / data per account and day (MiB)</td></tr>
 <tr><td><code>QRD_LOGIN_PLAIN</code></td><td>N</td><td>Accept plaintext sign-in</td></tr>
 <tr><td><code>QRD_RDV_ONLY</code></td><td>Y</td><td>Signaling accepts only the dedicated credential</td></tr>
 <tr><td><code>QRD_LISTPEERS_TOKEN</code></td><td>Y</td><td>Device list requires sign-in</td></tr>
@@ -1923,6 +2281,9 @@ sudo ss -lntup | grep -E ':4111[4-9]|:41120'     # see who holds the port</code>
 <tr><td><code>QRD_RELAY_WS_MAX_CONN</code> / <code>QRD_RELAY_WS_MAX_PER_SOURCE</code></td><td>8 / 2</td><td>WebSocket relay connection limits (total / per source)</td></tr>
 <tr><td><code>QRD_NEW_ID_PER_MIN</code></td><td>600</td><td>New device IDs registered per minute</td></tr>
 <tr><td><code>QRD_MAX_PEERS</code></td><td>100000</td><td>Rows in the device table</td></tr>
+<tr><td><code>QRD_TCP_REG_MAX</code> / <code>QRD_TCP_REG_PER_SOURCE</code></td><td>4096 / 64</td><td>Devices registered over TCP / WebSocket (total / per source)</td></tr>
+<tr><td><code>QRD_NO_ANSWER_MS</code></td><td>5500</td><td>When the controlling side is told that a device did not answer (milliseconds)</td></tr>
+<tr><td><code>QRD_REG_PROOF</code></td><td><code>record</code></td><td>What happens when a device changes its key: <code>record</code> / <code>change</code></td></tr>
 <tr><td><code>QRD_RUNTIME_CONSOLE</code></td><td>N</td><td>Loopback runtime console</td></tr>
 <tr><td><code>QRD_ROLE</code></td><td>primary</td><td>Primary / backup role</td></tr>
 <tr><td><code>QRD_CLUSTER_PEER</code></td><td>Empty</td><td>The other server's <code>https://host:P+4</code></td></tr>
@@ -1950,9 +2311,13 @@ sudo ss -lntup | grep -E ':4111[4-9]|:41120'     # see who holds the port</code>
 <pre><code># Helper function
 U() { sudo -u qrdesk bash -c 'cd /home/QRDServer/data &amp;&amp; exec /home/QRDServer/bin/QRDesk-utils "$@"' QRDesk-utils "$@"; }
 
-# Install / upgrade
+# Install
 sudo ./install.sh --host rd.example.com --port 41116 --cert fullchain.pem --key key.pem
-sudo ./install.sh --host rd.example.com --port 41116 [--restart-relay]
+
+# Upgrade (section 8.5)
+sudo ./upgrade.sh --dry-run
+sudo ./upgrade.sh --restart-relay
+sudo ./upgrade.sh --list ; sudo ./upgrade.sh --rollback &lt;time&gt;
 
 # After the first start
 sudo cat /home/QRDServer/data/id_ed25519.pub; echo
@@ -1963,7 +2328,7 @@ U doctor --host rd.example.com [--ca ca.crt]
 # Services
 systemctl status QRDeskServer QRDeskRelay
 systemctl reload QRDeskServer             # reload certificate
-systemctl restart QRDeskServer            # sessions not affected
+systemctl restart QRDeskServer            # ends browser sessions only
 systemctl restart QRDeskRelay             # drops relayed sessions! check first
 systemctl daemon-reload                   # after editing a drop-in
 
@@ -1971,12 +2336,14 @@ systemctl daemon-reload                   # after editing a drop-in
 U user list | add &lt;name&gt; | passwd &lt;name&gt; | disable &lt;name&gt; | enable &lt;name&gt; | delete &lt;name&gt;
 U user admin &lt;name&gt; on|off
 U user devices &lt;name&gt; ; U user bind &lt;name&gt; &lt;ID&gt; ; U user unbind &lt;ID&gt;
+U user totp bind|status|reset &lt;name&gt;      # two-step verification for browser control and the console
 U token list [name] ; U token revoke &lt;prefix&gt;|--user &lt;name&gt;|--device &lt;ID&gt;
 
 # Records and devices
 U audit list [--device ID] [--kind conn|file|alarm] [--limit N]
 U audit purge --days N
 U peer nics &lt;ID&gt; &lt;mac,mac&gt;
+U peer proof-reset                       # after restoring an older database: every device may register its key anew once
 
 # Releases
 U release add &lt;manifest.json&gt; &lt;manifest.sig&gt; &lt;installer&gt; [--pubkey B64]
@@ -2014,7 +2381,7 @@ QRDesk --option qrd-update-channel test
 QRDesk --get-id</code></pre>
 
 <footer>
-QuickRemoteDesk Installation and Maintenance Guide · Version 1.0.0 (build 74, GitHub release v1.0.7) · 2026-12<br>
+QuickRemoteDesk Installation and Maintenance Guide · Version 1.0.0 · 2026-12<br>
 QuickRemoteDesk is a modified version of the open-source RustDesk, released under the GNU AGPL-3.0; it is not affiliated with the official RustDesk project.
 </footer>
 

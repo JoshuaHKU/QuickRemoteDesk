@@ -14,14 +14,33 @@ pub use self::server::*;
 mod client;
 // legacy 1.9: private-address candidates.
 mod lan;
+/// Which boot of the computer this is (doc 70 §2.3).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_boot;
 pub mod qrd_broker;
 mod qrd_candidates;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod qrd_clip_read;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod qrd_copy_first;
 pub mod qrd_diag;
 pub mod qrd_handover;
+mod qrd_heard;
+mod qrd_held;
 pub mod qrd_mcp;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod qrd_paste;
+#[cfg(target_os = "linux")]
+mod qrd_x11_clipboard;
+#[cfg(all(test, target_os = "linux"))]
+mod qrd_x11_stall_tests;
 // Doc 60: UDP behaviour of our NAT, and ports opened on the router.
 mod qrd_nat;
+mod qrd_path_stat;
 pub mod qrd_pathfinder;
+// Doc 70 §5: no picture for a window that nobody sees.
+#[cfg(feature = "flutter")]
+pub mod qrd_pause;
 mod qrd_port_map;
 mod qrd_repunch;
 // b29: interface list without blocking on Windows gateway ARP.
@@ -38,6 +57,11 @@ pub mod qrd_lan;
 // Doc 54: unlock a FileVault Mac waiting at its pre-boot screen.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod qrd_fv_unlock;
+// Doc 72 §1: proof of the device's key when it registers.
+#[cfg(not(any(target_os = "ios")))]
+mod qrd_reg_client;
+#[cfg(not(any(target_os = "ios")))]
+mod qrd_reg_state;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;
 #[cfg(not(any(target_os = "ios")))]
@@ -49,6 +73,9 @@ pub mod ipc;
 // QRDesk ships only the Flutter UI; the upstream Sciter UI was removed.
 #[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
 compile_error!("desktop builds require the `flutter` feature (the Sciter UI was removed)");
+/// Entry point of the root `service` launcher (doc 74 A1).
+#[cfg(target_os = "macos")]
+mod qrd_service_entry;
 mod version;
 pub use version::*;
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
@@ -67,10 +94,15 @@ mod custom_server;
 mod lang;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod port_forward;
-
-#[cfg(all(feature = "flutter", feature = "plugin_framework"))]
+mod qrd_kept;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub mod plugin;
+mod qrd_rdp;
+#[cfg(test)]
+mod qrd_test_accept;
+mod qrd_tunnel_beats;
+mod qrd_tunnel_pump;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod qrd_tunnel_state;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod tray;
@@ -104,6 +136,9 @@ pub mod qrd_cm_tray;
 
 /// "Test connection" for the first-run wizard and Network settings.
 pub mod qrd_server_test;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_web_files;
+pub mod qrd_web_host;
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub mod clipboard_file;
@@ -118,15 +153,41 @@ pub mod virtual_display_manager;
 ///
 /// 进入密码（桌面主窗口的本地密码）。
 pub mod qrd_app_lock;
+/// The diagnostic package (doc 72 §4) and what is taken out of its texts.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_diag_pack;
 #[cfg(target_os = "linux")]
 pub mod qrd_gdm_greeter;
+/// Why the host process ended (doc 74 A6).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_host_exits;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_ipc_wait;
 pub mod qrd_logout;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_option_keys;
+/// Restart and shutdown without a session (doc 72 §7).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_power;
 #[cfg(target_os = "linux")]
 pub mod qrd_reboot_linux;
 #[cfg(target_os = "macos")]
 pub mod qrd_restart;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_scrub;
+/// `--status` and the exit codes of the command line (doc 72 §5).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_status;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_stay_awake;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_stop_service;
 /// legacy 1.7.0: updates from the self-hosted server.
 pub mod qrd_update;
+/// The steps of a Windows update and their time limits.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod qrd_update_job;
 #[cfg(target_os = "macos")]
 pub mod vdisplay;
 #[cfg(target_os = "macos")]

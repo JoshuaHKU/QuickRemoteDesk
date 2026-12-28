@@ -9,6 +9,7 @@ mod common;
 // Shared with QRDeskServer (lib.rs); the relay uses only part of it.
 #[allow(dead_code)]
 mod conngate;
+mod relay_leg;
 mod relay_server;
 mod relay_udp;
 use flexi_logger::*;
@@ -28,8 +29,9 @@ fn main() -> ResultType<()> {
         -k, --key=[KEY] 'Only allow the client with the same key'
         ",
     );
+    let version = common::version_text();
     let matches = App::new("QRDeskRelay")
-        .version(version::VERSION)
+        .version(version.as_str())
         .author("QuickRemoteDesk Ltd")
         .about("QRDesk Relay Server")
         .args_from_usage(&args)

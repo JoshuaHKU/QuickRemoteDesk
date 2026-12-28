@@ -11,7 +11,7 @@ use super::{
     act,
     coords::{Display, Layout},
     frame::{self, Picture},
-    link::Link,
+    link::{Link, Pasted},
     machine::{self, Change, Grant, Seen, State},
     program::{self, Program},
     stdio::message,
@@ -71,6 +71,9 @@ struct Held {
     at: (i32, i32),
 }
 
+/// A window in front reports a question a second after it came (`QrdAgentDelay`).
+const UNSEEN_AFTER: Duration = Duration::from_millis(2500);
+
 /// A session window that an AI client has seen or asked for.
 struct Entry {
     id: String,
@@ -88,6 +91,8 @@ struct Entry {
     refused: HashMap<u64, Instant>,
     /// What the window was last told.
     told: String,
+    /// The session window has had the present question on screen, in front of the user.
+    looked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -419,6 +424,8 @@ impl Entry {
     fn begin(&mut self) {
         self.link.set_asking(false);
         self.link.set_on(true);
+        // Doc 70 §5: the assistant needs the picture, also of a window that nobody sees.
+        flutter::sessions::qrd_wake_picture(&self.session);
         self.tap.set_on(true);
         self.shots.clear();
         self.log.clear();
@@ -446,6 +453,19 @@ impl Entry {
         }
         self.held = None;
         log::info!("mcp: {} ended: {why}, {} actions", self.id, g.actions);
+    }
+
+    /// A question that its window has not brought before the user: minimized, covered, or on
+    /// another desktop, where the system did not let us raise it.
+    fn unseen(&self) -> Option<Value> {
+        let g = self.grant.as_ref()?;
+        let State::Asking { since } = g.state else {
+            return None;
+        };
+        if self.looked || since.elapsed() < UNSEEN_AFTER {
+            return None;
+        }
+        Some(json!({"session": self.id, "client": g.client, "peer": self.session.get_id()}))
     }
 
     /// The window's state as its bar shows it.
@@ -510,6 +530,7 @@ impl Hub {
                     ended: Default::default(),
                     refused: Default::default(),
                     told: String::new(),
+                    looked: false,
                 });
             }
         }
@@ -658,6 +679,8 @@ fn clients_json(h: &Hub) -> Value {
     let active = h.entries.iter().filter(|e| e.grant.is_some()).count();
     json!({
         "active": active,
+        // Questions nobody can have seen: the main window says where they are.
+        "unseen": h.entries.iter().filter_map(Entry::unseen).collect::<Vec<_>>(),
         "clients": h.clients.iter().map(|(id, c)| json!({
             "id": id,
             "program": c.program.path,
@@ -714,6 +737,12 @@ pub fn window(session_id: &uuid::Uuid, cmd: &str) -> String {
                 }
             }
             "stop" => e.end("stopped_by_user"),
+            // The question is in front of the user; the main window need not mention it.
+            "looked" => {
+                if e.grant.as_ref().is_some_and(|g| Some(g.client) == of) {
+                    e.looked = true;
+                }
+            }
             // The user connects anew by hand: what was approved is over (doc 38 B.5).
             "reconnect" => e.end("reconnected_by_user"),
             _ => return e.json().to_string(),
@@ -1099,6 +1128,7 @@ async fn attach(client: u64, id: &str, until: TokioInstant) -> Result<Answer, Fa
                     e.program = program;
                     asked = true;
                     e.grant = Some(Grant::ask(client, Instant::now()));
+                    e.looked = false;
                     e.link.set_asking(true);
                     notify(&format!(
                         "{}: {}",
@@ -1129,7 +1159,7 @@ fn state(client: u64, id: &str) -> Result<Answer, Fail> {
     let e = h.entry(id)?;
     e.observe();
     let mut v = describe(e, client);
-    let view_only = e.session.lc.read().unwrap().view_only.v;
+    let view_only = e.session.lc.read().unwrap().qrd_view_only();
     v["permissions"] = json!({
         "input": !view_only && *e.session.server_keyboard_enabled.read().unwrap(),
         "clipboard": !view_only && *e.session.server_clipboard_enabled.read().unwrap(),
@@ -1375,7 +1405,7 @@ async fn wait_change(
 /// 调用开始时查一遍。
 fn acting<'a>(h: &'a mut Hub, client: u64, id: &str) -> Result<&'a mut Entry, Fail> {
     let e = h.seeing(client, id)?;
-    let view_only = e.session.lc.read().unwrap().view_only.v;
+    let view_only = e.session.lc.read().unwrap().qrd_view_only();
     allowed(
         !view_only && *e.session.server_keyboard_enabled.read().unwrap(),
         "input",
@@ -1542,8 +1572,22 @@ async fn input(client: u64, id: &str, i: Input) -> Result<Answer, Fail> {
             };
             if paste {
                 sleep(Duration::from_millis(150)).await;
+                let mut wait = None;
                 if let Some(m) = act::paste(&platform) {
-                    going_on(&mut hub(), client, id)?.send(m);
+                    let mut h = hub();
+                    let e = going_on(&mut h, client, id)?;
+                    // An older host never skips a paste, and is not asked.
+                    if e.link.host().tells_paste {
+                        wait = Some((e.link.clone(), e.link.paste_starts()));
+                    }
+                    e.send(m);
+                    if let Some((_, seq)) = &wait {
+                        e.send(act::probe(*seq));
+                    }
+                }
+                if let Some((link, seq)) = wait {
+                    let pasted = link.pasted(seq, PASTE_ANSWER).await;
+                    return paste_answer(pasted, n).map(Answer::Text);
                 }
             }
             Ok(Answer::Text(json!({
@@ -1564,6 +1608,32 @@ async fn input(client: u64, id: &str, i: Input) -> Result<Answer, Fail> {
             e.note(format!("clipboard_set {}", text.len()));
             done()
         }
+    }
+}
+
+/// How long the host has to say what became of a paste. By itself it waits 1.5 s for its clipboard.
+const PASTE_ANSWER: Duration = Duration::from_secs(5);
+
+fn paste_answer(pasted: Pasted, characters: usize) -> Result<Value, Fail> {
+    match pasted {
+        Pasted::Done => Ok(json!({
+            "done": true,
+            "characters": characters,
+            "clipboard_replaced": true,
+        })),
+        Pasted::Skipped => Err(Fail::new(
+            "paste_skipped",
+            "Nothing was pasted: the text did not reach the remote clipboard in time. \
+                Call type_text again.",
+        )),
+        Pasted::Unknown => Ok(json!({
+            "done": false,
+            "unconfirmed": true,
+            "characters": characters,
+            "clipboard_replaced": true,
+            "note": "The remote computer has not confirmed the paste. Take a screenshot to see \
+                whether the text is there before you try again.",
+        })),
     }
 }
 
@@ -1653,5 +1723,15 @@ mod tests {
         assert!(!super::cut_to(&mut s, 5));
         assert!(super::cut_to(&mut s, 4));
         assert_eq!(s, "ab");
+    }
+
+    #[test]
+    fn qrd_mcp_a_paste_is_done_only_when_the_host_says_so() {
+        use super::{paste_answer, Pasted};
+        assert_eq!(paste_answer(Pasted::Done, 3).unwrap()["done"], true);
+        let v = paste_answer(Pasted::Unknown, 3).unwrap();
+        assert!(v["done"] == false && v["unconfirmed"] == true);
+        let f = paste_answer(Pasted::Skipped, 3).unwrap_err();
+        assert_eq!(f.code, "paste_skipped");
     }
 }

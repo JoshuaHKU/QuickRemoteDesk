@@ -16,18 +16,20 @@ use hbb_common::{
     tokio::{sync::mpsc, time},
 };
 use serde_derive::Serialize;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-use std::process::Child;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::{process::Child, time::Instant};
 
 use crate::common::SOFTWARE_UPDATE_URL;
 #[cfg(feature = "flutter")]
 use crate::hbbs_http::account;
 #[cfg(not(any(target_os = "ios")))]
 use crate::ipc;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::qrd_ipc_wait::{self, Wait};
 
 type Message = RendezvousMessage;
 
@@ -93,7 +95,14 @@ pub fn get_id() -> String {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     return Config::get_id();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    return ipc::get_id();
+    {
+        // The main window asks every second. The answer to a refused question is this one, too.
+        // 主窗口每秒都来问。问了被拒绝，得到的也是这个值。
+        if qrd_ipc_wait::refused() {
+            return Config::get_id();
+        }
+        return ipc::get_id();
+    }
 }
 
 #[inline]
@@ -325,7 +334,9 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
 #[inline]
 pub fn set_peer_option(id: String, name: String, value: String) {
     let mut c = PeerConfig::load(&id);
-    if value.is_empty() {
+    if crate::client::qrd_relay_wish::set_option(&mut c.options, &name, &value) {
+        // Done, with where it comes from.
+    } else if value.is_empty() {
         c.options.remove(&name);
     } else {
         c.options.insert(name, value);
@@ -1279,16 +1290,24 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
     #[cfg(not(feature = "flutter"))]
     let mut id = "".to_owned();
     let is_cm = crate::common::is_cm();
+    let mut wait = Wait::new(Instant::now());
 
     loop {
-        if let Ok(mut c) = ipc::connect(1000, "").await {
+        let active = qrd_ipc_wait::session_active();
+        let server = ipc::connect(1000, "");
+        let other = ipc::qrd_server_in_other_session;
+        if let Some(mut c) = wait.connect(Instant::now, active, server, other).await {
             let mut timer = crate::rustdesk_interval(time::interval(time::Duration::from_secs(1)));
             loop {
                 tokio::select! {
                     res = c.next() => {
+                        if wait.received(Instant::now(), &res) {
+                            qrd_ipc_wait::publish(wait.why());
+                            wait.log();
+                        }
                         match res {
                             Err(err) => {
-                                log::error!("ipc connection closed: {}", err);
+                                log::debug!("ipc connection closed: {}", err);
                                 if is_cm {
                                     crate::ui_cm_interface::quit_cm();
                                 }
@@ -1373,6 +1392,8 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                 }
             }
         }
+        qrd_ipc_wait::publish(wait.why());
+        wait.log();
         if !reconnect {
             OPTIONS
                 .lock()
@@ -1416,7 +1437,7 @@ pub(crate) async fn send_to_cm(data: &ipc::Data) {
     }
 }
 
-const INVALID_FORMAT: &'static str = "Invalid format";
+pub(crate) const INVALID_FORMAT: &'static str = "Invalid format";
 const UNKNOWN_ERROR: &'static str = "Unknown error";
 
 #[inline]

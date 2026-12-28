@@ -4,8 +4,9 @@
 //!   to a one-shot reply key. Rust-side copies of the password are zeroized. Not
 //!   wipeable: the Dart string, the FFI transfer buffer, and serde_json's internal
 //!   scratch while parsing escaped strings.
-//! * Split signalling credential: signalling carries the separate `rdv_token`, never the API bearer
-//!   (except for sessions signed in before 1.8, see [`rdv_credential`]).
+//! * Split signalling credential: signalling is not encrypted, so it carries only one-time proofs
+//!   of the separate `rdv_token`; never that token itself, never the API bearer
+//!   ([`rdv_credential`]).
 //!
 //! Compiled on every platform (unlike qrd_api.rs), since iOS logs in too.
 //!
@@ -14,8 +15,8 @@
 //! * 加密登录：登录请求用服务器公钥封装，应答再封装给一次性的应答密钥，因此能改动 HTTPS 内容的
 //!   人既读不到密码，也伪造不出登录成功。Rust 一侧的密码副本都会抹掉；Dart 字符串、FFI 传输缓冲
 //!   和 serde_json 解析时的内部缓冲无法抹除。
-//! * 独立的信令凭据：信令携带单独的 `rdv_token`，绝不携带 API 令牌（1.8 之前登录的会话例外，见
-//!   [`rdv_credential`]）。服务端支持时改发一次性证明，不发令牌本身。
+//! * 独立的信令凭据：信令不加密，所以只携带由单独的 `rdv_token` 算出的一次性证明，绝不携带这个令牌
+//!   本身，也绝不携带 API 令牌（见 [`rdv_credential`]）。
 //!
 //! 没有配置服务器公钥时登录直接失败，绝不改用未封装的方式。
 //!
@@ -39,58 +40,68 @@ pub const OPT_ACCESS_TOKEN: &str = "access_token";
 
 /// Split signalling credential, step 2: "p1" when the server takes one-time proofs (login answer
 /// `rdv_proof`, or caps feature `p1` seen by qrd_api); "p2" (1.0 b35) when
-/// it also takes proofs that name this device (caps feature `p2`).
+/// it also takes proofs that name this device (caps feature `p2`). Only written, for older
+/// versions of the program that read it: see `OPT_RDV_CAPS`.
 pub const OPT_RDV_PROOF: &str = "qrd-rdv-proof";
 /// The proof formats the configured server takes, from its signed caps
 /// ("p1", "p1,p2", or "none"), recorded by `qrd_api` whenever caps arrive.
 /// The format to send is worked out from this at send time
-/// (`effective_proof_mode`), not stored: `OPT_RDV_PROOF` is written at login
+/// (`proof_mode_for`), not stored: `OPT_RDV_PROOF` is written at login
 /// from the login answer (which only knows "p1"), so a controller that signed
 /// in again kept sending p1 proofs -- which do not name it, so a server with
 /// QRD_RDV_P1=N refused same-account and asked for the password -- until the
 /// cached caps expired (b50 fix).
 ///
 /// 服务器接受的证明格式，来自其签名的能力列表（"p1"、"p1,p2" 或 "none"）。发送时才据此决定用哪
-/// 种格式（`effective_proof_mode`），不保存结论：登录应答只知道 "p1"，若照存，重新登录后会一直
+/// 种格式（`proof_mode_for`），不保存结论：登录应答只知道 "p1"，若照存，重新登录后会一直
 /// 发不含本设备名的 p1，同账号就会被要求输入密码。
 pub const OPT_RDV_CAPS: &str = "qrd-rdv-caps";
 /// ListPeers proofs name this target.
 pub const LIST_TARGET: &str = "*list";
 
 /// Split signalling credential: the credential PunchHole / RequestRelay / ListPeers carry for `target`
-/// (the device asked for, or `LIST_TARGET`). Step 2: a fresh one-time proof
-/// bound to `target` when the server supports it, so a captured message is
-/// good for one use, for that device, for two minutes. Otherwise the raw rdv
-/// token, or the API token for sessions signed in before 1.8. Call it for
-/// every message sent: a proof must not be resent.
+/// (the device asked for, or `LIST_TARGET`): a fresh one-time proof bound to
+/// `target`, so a captured message is good for one use, for that device, for
+/// two minutes. Call it for every message sent: a proof must not be resent.
 ///
-/// PunchHole / RequestRelay / ListPeers 为 `target` 携带的凭据。服务端支持时用绑定 `target` 的
-/// 一次性证明：被截获也只能对那台设备用一次，两分钟内有效。否则用原始的信令令牌；1.8 之前登录的
-/// 会话只有 API 令牌。每发一条消息都要重新调用，证明不能重复使用。
+/// Empty when no proof can be made: not signed in, a session without a signalling token (signing in
+/// again gives one), or a server that takes no proofs. That is the same as not being signed in: the
+/// target asks for its password, the device list for a sign-in. No token is ever sent instead, as
+/// these messages can be read on the network.
+///
+/// PunchHole / RequestRelay / ListPeers 为 `target` 携带的凭据：绑定 `target` 的一次性证明，被截获也只能
+/// 对那台设备用一次，两分钟内有效。每发一条消息都要重新调用，证明不能重复使用。
+///
+/// 做不出证明时为空：没有登录、会话没有信令令牌（重新登录即可得到），或服务端不接受证明。这等于没有登录：
+/// 被控端会要密码，设备列表会要求登录。绝不改发任何令牌，因为这些消息在网络上可以被直接读到。
 pub fn rdv_credential(target: &str) -> String {
-    let rdv = LocalConfig::get_option(OPT_RDV_TOKEN);
-    let mode = effective_proof_mode(&rdv);
-    if !rdv.is_empty() && (mode == "p1" || mode == "p2") {
-        let nonce = hex(&hbb_common::sodiumoxide::randombytes::randombytes(16));
-        let ts = hbb_common::get_time() / 1000;
-        if mode == "p2" {
-            let from = hbb_common::config::Config::get_id();
-            if !from.is_empty() {
-                return make_proof2(&rdv, &from, target, ts, &nonce);
-            }
-        }
-        return make_proof(&rdv, target, ts, &nonce);
+    credential_for(
+        &LocalConfig::get_option(OPT_RDV_TOKEN),
+        &LocalConfig::get_option(OPT_RDV_CAPS),
+        &Config::get_id(),
+        target,
+    )
+}
+
+/// `rdv_credential` without the config.
+fn credential_for(rdv: &str, caps: &str, from: &str, target: &str) -> String {
+    let ts = hbb_common::get_time() / 1000;
+    let nonce = || hex(&hbb_common::sodiumoxide::randombytes::randombytes(16));
+    match proof_mode_for(caps, from, !rdv.is_empty()) {
+        "p2" => make_proof2(rdv, from, target, ts, &nonce()),
+        "p1" => make_proof(rdv, target, ts, &nonce()),
+        _ => String::new(),
     }
-    pick_rdv_credential(rdv, LocalConfig::get_option(OPT_ACCESS_TOKEN))
 }
 
 /// Whether this controller is signed in, so a target in the same account may let it in
-/// without a password (doc 36 A.17: the password box then waits for the login's outcome).
+/// without a password (doc 36 A.17: the password box then waits for the login's outcome). A
+/// session without a signalling token has nothing to show the server, so it does not count.
 ///
-/// 本控制端是否已登录账号。已登录时同账号的被控端可能免密放行，因此密码框先等登录结果。
+/// 本控制端是否已登录账号。已登录时同账号的被控端可能免密放行，因此密码框先等登录结果。没有信令令牌的
+/// 会话无法向服务端证明账号，不算已登录。
 pub fn signed_in() -> bool {
     !LocalConfig::get_option(OPT_RDV_TOKEN).is_empty()
-        || !LocalConfig::get_option(OPT_ACCESS_TOKEN).is_empty()
 }
 
 /// Whether this controller's proofs name it (p2), so a target may require
@@ -98,37 +109,48 @@ pub fn signed_in() -> bool {
 ///
 /// 本控制端的证明是否写明自己（p2）。被控端据此可以要求 `same_login_sig` 之后才免密。
 pub fn proofs_name_this_device() -> bool {
-    let rdv = LocalConfig::get_option(OPT_RDV_TOKEN);
-    !rdv.is_empty() && effective_proof_mode(&rdv) == "p2"
-}
-
-/// The proof format to send now: from the server's recorded caps when known,
-/// else the value stored at login / by older builds.
-fn effective_proof_mode(rdv: &str) -> String {
-    proof_mode_for(
+    let mode = proof_mode_for(
         &LocalConfig::get_option(OPT_RDV_CAPS),
-        &LocalConfig::get_option(OPT_RDV_PROOF),
-        !rdv.is_empty(),
-    )
+        &Config::get_id(),
+        signed_in(),
+    );
+    mode == "p2"
 }
 
-/// `effective_proof_mode` without the config: p2 when the server takes it,
-/// else p1, else none; with no caps recorded yet, `stored`.
-pub(crate) fn proof_mode_for(caps: &str, stored: &str, has_rdv: bool) -> String {
-    if caps.is_empty() {
-        return stored.to_owned();
-    }
+/// The proof format to send, by what the server takes (`OPT_RDV_CAPS`): "p2", else "p1", else "".
+///
+/// Caps not seen yet: p2. Every server since 1.0 b35 takes it whatever its settings, while p1 gets
+/// no same-account login from it (`QRD_RDV_P1=N`, the default); so the first connection after
+/// signing in works without a password too. An older server refuses it, until its caps say "p1".
+///
+/// `from` is this device's ID. If it is empty, or one the server does not take in a proof, p2
+/// cannot be made; p1 still shows the account its device list.
+///
+/// 按服务端接受的格式（`OPT_RDV_CAPS`）选择：先 "p2"，再 "p1"，否则为空。
+///
+/// 还没拿到能力列表时用 p2：1.0 b35 起的服务端在任何设置下都接受它，而 p1 默认（`QRD_RDV_P1=N`）换不来同账号
+/// 免密；这样刚登录后的第一次连接也能免密。更旧的服务端会拒绝，直到它的能力列表写明 "p1"。
+///
+/// `from` 是本机编号。为空或服务端不接受时做不出 p2；p1 仍能让账号看到自己的设备列表。
+pub(crate) fn proof_mode_for(caps: &str, from: &str, has_rdv: bool) -> &'static str {
+    let has = |f: &str| caps.is_empty() || caps.split(',').any(|c| c.trim() == f);
     if !has_rdv {
-        return String::new();
-    }
-    let has = |f: &str| caps.split(',').any(|c| c.trim() == f);
-    if has("p2") {
-        "p2".to_owned()
+        ""
+    } else if has("p2") && names_a_device(from) {
+        "p2"
     } else if has("p1") {
-        "p1".to_owned()
+        "p1"
     } else {
-        String::new()
+        ""
     }
+}
+
+/// The IDs a proof may name: the server's rule (`valid_device_id` in its rdvproof.rs).
+fn names_a_device(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// The `OPT_RDV_CAPS` value for a server's caps features.
@@ -138,16 +160,6 @@ pub(crate) fn proof_caps_value(p1: bool, p2: bool) -> &'static str {
         (_, true) => "p2",
         (true, false) => "p1",
         _ => "none",
-    }
-}
-
-/// The signalling credential to use: the split `rdv` token when the server
-/// issued one, else the API token.
-fn pick_rdv_credential(rdv: String, api: String) -> String {
-    if rdv.is_empty() {
-        api
-    } else {
-        rdv
     }
 }
 
@@ -489,10 +501,27 @@ mod tests {
     }
 
     #[test]
-    fn rdv_credential_prefers_rdv_token() {
-        assert_eq!(pick_rdv_credential("r".into(), "a".into()), "r");
-        assert_eq!(pick_rdv_credential("".into(), "a".into()), "a");
-        assert_eq!(pick_rdv_credential("".into(), "".into()), "");
+    fn rdv_credential_is_a_proof_or_nothing() {
+        let (rdv, id) = ("signalling-token", "987654321");
+        for caps in ["", "p1", "p2", "p1,p2", "none"] {
+            for from in [id, "", "my.pc"] {
+                let c = credential_for(rdv, caps, from, "123456789");
+                assert!(!c.contains(rdv), "{caps} {from}");
+                let proof = c.starts_with("p1:") || c.starts_with("p2:");
+                assert!(c.is_empty() || proof, "{caps} {from}: {c}");
+                // Without a signalling token there is nothing to prove.
+                assert_eq!(credential_for("", caps, from, "123456789"), "");
+            }
+        }
+        assert_eq!(credential_for(rdv, "none", id, "123456789"), "");
+        // Right after signing in, and never the same twice.
+        let c = credential_for(rdv, "", id, "123456789");
+        let f: Vec<_> = c.split(':').collect();
+        assert_eq!(
+            c,
+            make_proof2(rdv, id, "123456789", f[2].parse().unwrap(), f[3])
+        );
+        assert_ne!(c, credential_for(rdv, "", id, "123456789"));
     }
 
     /// Mock server: opens the request with its secret key, checks the added
@@ -568,30 +597,23 @@ mod tests {
     }
 
     #[test]
-    fn proof_format_follows_the_server_not_the_login_answer() {
-        use super::{proof_caps_value, proof_mode_for};
-        // Signed in again: the login answer stored "p1", the server takes p2.
-        assert_eq!(
-            proof_mode_for(proof_caps_value(true, true), "p1", true),
-            "p2"
-        );
-        assert_eq!(proof_mode_for(proof_caps_value(true, true), "", true), "p2");
-        assert_eq!(
-            proof_mode_for(proof_caps_value(true, false), "", true),
-            "p1"
-        );
-        // Server without proofs: the raw token.
-        assert_eq!(
-            proof_mode_for(proof_caps_value(false, false), "p1", true),
-            ""
-        );
+    fn proof_format_follows_the_server() {
+        let id = "987654321";
+        let mode = |p1, p2, id| proof_mode_for(proof_caps_value(p1, p2), id, true);
+        assert_eq!(mode(true, true, id), "p2");
+        assert_eq!(mode(false, true, id), "p2");
+        assert_eq!(mode(true, false, id), "p1");
+        assert_eq!(mode(false, false, id), "");
         // Not signed in: nothing to prove.
-        assert_eq!(
-            proof_mode_for(proof_caps_value(true, true), "p2", false),
-            ""
-        );
-        // Caps not seen yet (first start after upgrade): the stored value.
-        assert_eq!(proof_mode_for("", "p2", true), "p2");
-        assert_eq!(proof_mode_for("", "p1", true), "p1");
+        assert_eq!(proof_mode_for("p1,p2", id, false), "");
+        assert_eq!(proof_mode_for("", id, false), "");
+        // Caps not seen yet: the one that gets a same-account login.
+        assert_eq!(proof_mode_for("", id, true), "p2");
+        // No ID the server would take: the account's device list still works.
+        for bad in ["", "my.pc", "a:b", &"1".repeat(65)] {
+            assert_eq!(mode(true, true, bad), "p1", "{bad}");
+            assert_eq!(proof_mode_for("", bad, true), "p1", "{bad}");
+            assert_eq!(mode(false, true, bad), "", "{bad}");
+        }
     }
 }

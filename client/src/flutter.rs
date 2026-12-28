@@ -210,6 +210,8 @@ struct SessionHandler {
     // We need this variable to check if the display is in use before pushing rgba to flutter.
     displays: Vec<usize>,
     renderer: VideoRenderer,
+    /// Doc 70 §5: since when nobody can see this window; `None` while it is seen.
+    hidden_since: Option<std::time::Instant>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -225,12 +227,11 @@ pub struct FlutterHandler {
     session_handlers: Arc<RwLock<HashMap<SessionID, SessionHandler>>>,
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
     peer_info: Arc<RwLock<PeerInfo>>,
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    hooks: Arc<RwLock<HashMap<String, SessionHook>>>,
     use_texture_render: Arc<AtomicBool>,
     /// Doc 38 B: copies frames for the AI that operates the session.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub qrd_tap: Arc<crate::qrd_mcp::frame::Tap>,
+    qrd_pause: Arc<crate::qrd_pause::Shared>,
 }
 
 /// What the AI tools need to know of the host.
@@ -249,13 +250,12 @@ impl Default for FlutterHandler {
             session_handlers: Default::default(),
             display_rgbas: Default::default(),
             peer_info: Default::default(),
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            hooks: Default::default(),
             use_texture_render: Arc::new(
                 AtomicBool::new(crate::ui_interface::use_texture_render()),
             ),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             qrd_tap: Default::default(),
+            qrd_pause: Default::default(),
         }
     }
 }
@@ -700,30 +700,6 @@ impl FlutterHandler {
         serde_json::ser::to_string(&msg_vec).unwrap_or("".to_owned())
     }
 
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    pub(crate) fn add_session_hook(&self, key: String, hook: SessionHook) -> bool {
-        let mut hooks = self.hooks.write().unwrap();
-        if hooks.contains_key(&key) {
-            // Already has the hook with this key.
-            return false;
-        }
-        let _ = hooks.insert(key, hook);
-        true
-    }
-
-    #[cfg(feature = "plugin_framework")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    pub(crate) fn remove_session_hook(&self, key: &String) -> bool {
-        let mut hooks = self.hooks.write().unwrap();
-        if !hooks.contains_key(key) {
-            // The hook with this key does not found.
-            return false;
-        }
-        let _ = hooks.remove(key);
-        true
-    }
-
     pub fn update_use_texture_render(&self) {
         self.use_texture_render
             .store(crate::ui_interface::use_texture_render(), Ordering::Relaxed);
@@ -853,6 +829,14 @@ impl InvokeUiSession for FlutterHandler {
         self.push_event("qrd_encryption", &[("v", state)], &[]);
     }
 
+    fn qrd_os_password_result(&self, result: &str, by_hand: bool) {
+        self.push_event(
+            "qrd_os_password_result",
+            &[("result", result), ("by_hand", &by_hand.to_string())],
+            &[],
+        );
+    }
+
     fn set_fingerprint(&self, fingerprint: String) {
         self.push_event("fingerprint", &[("fingerprint", &fingerprint)], &[]);
     }
@@ -882,6 +866,46 @@ impl InvokeUiSession for FlutterHandler {
 
     fn load_last_job(&self, _cnt: i32, job_json: &str, _auto_start: bool) {
         self.push_event("load_last_job", &[("value", job_json)], &[]);
+    }
+
+    fn qrd_drop_dir(&self, path: &str, entries: &[FileEntry], downloads: Option<&str>) {
+        let of_type = |dir: bool| -> Vec<&str> {
+            let is_dir = |e: &&FileEntry| e.entry_type == FileType::Dir.into();
+            let entries = entries.iter().filter(|e| is_dir(e) == dir);
+            entries.map(|e| e.name.as_str()).collect()
+        };
+        self.push_event(
+            "qrd_drop_dir",
+            &[
+                ("path", path),
+                ("dirs", &json!(of_type(true)).to_string()),
+                ("others", &json!(of_type(false)).to_string()),
+                ("downloads", if downloads.is_some() { "Y" } else { "" }),
+                ("error", downloads.unwrap_or_default()),
+            ],
+            &[],
+        );
+    }
+
+    fn qrd_files_skipped(&self, id: i32, skipped: &hbb_common::fs::SkippedEntries) {
+        self.push_event(
+            "qrd_files_skipped",
+            &[
+                ("id", &id.to_string()),
+                ("links", &skipped.links.to_string()),
+                ("specials", &skipped.specials.to_string()),
+                ("unreadable", &skipped.unreadable.to_string()),
+            ],
+            &[],
+        );
+    }
+
+    fn qrd_file_renamed(&self, id: i32, name: &str) {
+        self.push_event(
+            "qrd_file_renamed",
+            &[("id", &id.to_string()), ("file", &name.to_string())],
+            &[],
+        );
     }
 
     fn update_folder_files(
@@ -973,6 +997,7 @@ impl InvokeUiSession for FlutterHandler {
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
         // First: the renderers below may swap the buffer away or skip the frame.
         self.qrd_tap.offer(display, rgba);
+        self.qrd_pause.picture(display);
         let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
         self.on_rgba_flutter_texture_render(use_texture_render, display, rgba);
         if !use_texture_render {
@@ -983,6 +1008,7 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+        self.qrd_pause.picture(display);
         self.on_rgba_soft_render(display, rgba);
     }
 
@@ -990,6 +1016,7 @@ impl InvokeUiSession for FlutterHandler {
     #[cfg(feature = "vram")]
     fn on_texture(&self, display: usize, texture: *mut c_void) {
         self.qrd_tap.offer_gpu(display);
+        self.qrd_pause.picture(display);
         if !self.use_texture_render.load(Ordering::Relaxed) {
             return;
         }
@@ -1019,13 +1046,20 @@ impl InvokeUiSession for FlutterHandler {
         let is_support_multi_ui_session = crate::common::is_support_multi_ui_session(&pi.version);
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let is_support_multi_ui_session = false;
-        self.session_handlers
-            .write()
-            .unwrap()
-            .values_mut()
-            .for_each(|h| {
+        {
+            let mut handlers = self.session_handlers.write().unwrap();
+            // A single window goes back to the display that the host starts with, and need not say
+            // so (`sessionSetSize` is only called for another size).
+            let only = handlers.len() == 1;
+            for h in handlers.values_mut() {
                 h.renderer.is_support_multi_ui_session = is_support_multi_ui_session;
-            });
+                if only {
+                    h.displays = vec![pi.current_display.max(0) as usize];
+                }
+            }
+        }
+        // After the displays, which the next step sends to the host.
+        self.qrd_pause.login(&pi.platform_additions);
         self.push_event(
             "peer_info",
             &[
@@ -1045,6 +1079,7 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn set_displays(&self, displays: &Vec<DisplayInfo>) {
+        self.qrd_pause.changed();
         self.peer_info.write().unwrap().displays = displays.clone();
         self.push_event(
             "sync_peer_info",
@@ -1054,6 +1089,7 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn set_platform_additions(&self, data: &str) {
+        self.qrd_pause.additions(data);
         self.push_event(
             "sync_platform_additions",
             &[("platform_additions", &data)],
@@ -1121,6 +1157,7 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn switch_display(&self, display: &SwitchDisplay) {
+        self.qrd_pause.changed();
         let resolutions = serialize_resolutions(&display.resolutions.resolutions);
         self.push_event(
             "switch_display",
@@ -1317,15 +1354,6 @@ impl FlutterHandler {
 
     #[inline]
     fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
-        // Give a chance for plugins or etc to hook a rgba data.
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        for (key, hook) in self.hooks.read().unwrap().iter() {
-            match hook {
-                SessionHook::OnSessionRgba(cb) => {
-                    cb(key.to_owned(), rgba);
-                }
-            }
-        }
         // If the current rgba is not fetched by flutter, i.e., is valid.
         // We give up sending a new event to flutter.
         let mut rgba_write_lock = self.display_rgbas.write().unwrap();
@@ -1463,6 +1491,7 @@ pub fn session_add(
     password: String,
     is_shared_password: bool,
     conn_token: Option<String>,
+    qrd_drop: bool,
 ) -> ResultType<FlutterSession> {
     let conn_type = if is_file_transfer {
         ConnType::FILE_TRANSFER
@@ -1538,6 +1567,9 @@ pub fn session_add(
         shared_password,
         conn_token,
     );
+    if qrd_drop {
+        session.lc.write().unwrap().qrd_set_drop();
+    }
 
     let session = Arc::new(session.clone());
     sessions::insert_session(session_id.to_owned(), conn_type, session.clone());
@@ -1566,6 +1598,8 @@ pub fn session_start_(
             is_connected = h.event_stream.is_some();
             try_send_close_event(&h.event_stream);
             h.event_stream = Some(event_stream);
+            // Doc 70 §5: a tab moved to a window of its own is seen there.
+            h.hidden_since = None;
             is_found = true;
             break;
         }
@@ -1613,6 +1647,9 @@ pub fn update_text_clipboard_required() {
     #[cfg(target_os = "android")]
     let _ = scrap::android::ffi::call_clipboard_manager_enable_client_clipboard(is_required);
     Client::set_is_text_clipboard_required(is_required);
+    // Off and on again in between two changes would not be noticed later.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    sessions::clipboard_takers();
 }
 
 #[cfg(feature = "unix-file-copy-paste")]
@@ -1802,33 +1839,47 @@ pub fn send_clipboard_msg_to(
             skipped.push(id);
             continue;
         }
-        #[cfg(feature = "unix-file-copy-paste")]
-        if _is_file {
-            if crate::is_support_file_copy_paste_num(s.lc.read().unwrap().version)
-                && s.is_file_clipboard_required()
-            {
-                s.send(Data::Message(msg.clone()));
-            }
-            continue;
-        }
-        if s.is_text_clipboard_required() {
-            // Check if the client supports multi clipboards
-            if let Some(message::Union::MultiClipboards(multi_clipboards)) = &msg.union {
-                let version = s.ui_handler.peer_info.read().unwrap().version.clone();
-                let platform = s.ui_handler.peer_info.read().unwrap().platform.clone();
-                if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(
-                    &version,
-                    &platform,
-                    multi_clipboards,
-                ) {
-                    s.send(Data::Message(msg_out));
-                    continue;
-                }
-            }
-            s.send(Data::Message(msg.clone()));
-        }
+        send_clipboard_msg_to_session(&s, &msg, _is_file);
     }
     skipped
+}
+
+/// To those sessions only that have one of these numbers, see `sessions::clipboard_takers`.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn send_clipboard_msg_to_takers(msg: Message, is_file: bool, numbers: &HashSet<u64>) {
+    for (number, s) in sessions::clipboard_takers() {
+        if numbers.contains(&number) {
+            send_clipboard_msg_to_session(&s, &msg, is_file);
+        }
+    }
+}
+
+fn send_clipboard_msg_to_session(s: &FlutterSession, msg: &Message, _is_file: bool) {
+    #[cfg(feature = "unix-file-copy-paste")]
+    if _is_file {
+        if crate::is_support_file_copy_paste_num(s.lc.read().unwrap().version)
+            && s.is_file_clipboard_required()
+        {
+            s.send(Data::Message(msg.clone()));
+        }
+        return;
+    }
+    if s.is_text_clipboard_required() {
+        // Check if the client supports multi clipboards
+        if let Some(message::Union::MultiClipboards(multi_clipboards)) = &msg.union {
+            let version = s.ui_handler.peer_info.read().unwrap().version.clone();
+            let platform = s.ui_handler.peer_info.read().unwrap().platform.clone();
+            if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(
+                &version,
+                &platform,
+                multi_clipboards,
+            ) {
+                s.send(Data::Message(msg_out));
+                return;
+            }
+        }
+        s.send(Data::Message(msg.clone()));
+    }
 }
 
 /// Whether session `id` may receive a forwarded clipboard: any session when
@@ -2153,6 +2204,11 @@ pub mod connection_manager {
                 "qrd_cm_show",
                 &[("id", &id.to_string()), ("x", &x), ("y", &y)],
             );
+        }
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        fn qrd_power(&self, notice: &str) {
+            self.push_event("qrd_power_notice", &[("notice", notice)]);
         }
     }
 
@@ -2577,12 +2633,6 @@ pub fn session_on_waiting_for_image_dialog_show(session_id: SessionID) {
     }
 }
 
-/// Hooks for session.
-#[derive(Clone)]
-pub enum SessionHook {
-    OnSessionRgba(fn(String, &mut scrap::ImageRgb)),
-}
-
 /// Doc 38 B: takes the answer to a screenshot that the AI tools asked for; false if it is
 /// another one. One with our mark that we did not ask for is dropped (doc 46 MCP-02).
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2613,7 +2663,7 @@ pub fn try_sync_peer_option(
     if key == "view-only" {
         event = vec![
             ("k", json!(key.to_string())),
-            ("v", json!(session.lc.read().unwrap().view_only.v)),
+            ("v", json!(session.lc.read().unwrap().qrd_view_only())),
         ];
     }
     if ["keyboard_mode", "input_source"].contains(&key) {
@@ -2676,10 +2726,15 @@ pub(super) fn session_update_virtual_display(session: &FlutterSession, index: i3
 pub mod sessions {
 
     use super::*;
+    use crate::qrd_pause::{Capture, Facts, Why, Window};
+    use hbb_common::config::LocalConfig;
+    use std::time::{Duration, Instant};
+
+    pub(super) type PeerKey = (String, ConnType);
 
     lazy_static::lazy_static! {
         // peer -> peer session, peer session -> ui sessions
-        static ref SESSIONS: RwLock<HashMap<(String, ConnType), FlutterSession>> = Default::default();
+        static ref SESSIONS: RwLock<HashMap<PeerKey, FlutterSession>> = Default::default();
     }
 
     #[inline]
@@ -2738,19 +2793,19 @@ pub mod sessions {
     pub fn remove_session_by_session_id(id: &SessionID) -> Option<FlutterSession> {
         let mut remove_peer_key = None;
         for (peer_key, s) in SESSIONS.write().unwrap().iter_mut() {
-            let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
-            let remove_ret = write_lock.remove(id);
-            match remove_ret {
-                Some(_) => {
-                    if write_lock.is_empty() {
-                        remove_peer_key = Some(peer_key.clone());
-                    } else {
-                        check_remove_unused_displays(None, id, s, &write_lock);
-                    }
-                    break;
+            let last = {
+                let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
+                if write_lock.remove(id).is_none() {
+                    continue;
                 }
-                None => {}
+                write_lock.is_empty()
+            };
+            if last {
+                remove_peer_key = Some(peer_key.clone());
+            } else {
+                qrd_update_capture(s, Why::Removed);
             }
+            break;
         }
         let s = SESSIONS.write().unwrap().remove(&remove_peer_key?);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2817,99 +2872,194 @@ pub mod sessions {
         false
     }
 
-    fn check_remove_unused_displays(
-        current: Option<usize>,
-        session_id: &SessionID,
-        session: &FlutterSession,
-        handlers: &HashMap<SessionID, SessionHandler>,
-    ) {
-        // Set capture displays if some are not used any more.
-        let mut remains_displays = HashSet::new();
-        if let Some(current) = current {
-            remains_displays.insert(current);
-        }
-        for (k, h) in handlers.iter() {
-            if k == session_id {
-                continue;
+    /// The only place that tells the host which displays to send (doc 70 §5): all windows of the
+    /// connection count, and the entries that change what one of them shows end here. Returns the
+    /// displays that are asked for.
+    ///
+    /// Must not be called with `session_handlers` locked for writing.
+    ///
+    /// 只有这里告诉被控端该传哪些显示器（文档 70 §5）：同一连接的所有窗口一起算，凡是改变窗口所看
+    /// 显示器的入口最后都到这里。返回需要的显示器。调用时不能持有 `session_handlers` 的写锁。
+    pub fn qrd_update_capture(session: &FlutterSession, why: Why) -> Vec<i32> {
+        let (round, connected) = {
+            let r = session.connection_round_state.lock().unwrap();
+            (r.round(), r.is_connected())
+        };
+        let facts = {
+            let lc = session.lc.read().unwrap();
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let agent = lc.qrd_agent.is_on() || lc.qrd_agent.asking();
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let agent = false;
+            Facts {
+                round,
+                live: connected && lc.peer_info.is_some(),
+                wanted: lc.conn_type == ConnType::DEFAULT_CONN
+                    && LocalConfig::get_option(crate::qrd_pause::OPTION) != "N",
+                recording: lc.record_state,
+                agent,
+                ..Default::default()
             }
-            remains_displays.extend(
-                h.renderer
-                    .map_display_sessions
-                    .read()
-                    .unwrap()
-                    .keys()
-                    .cloned(),
-            );
+        };
+        let (state, windows, todo) =
+            session
+                .ui_handler
+                .qrd_pause
+                .step(why, || qrd_windows(session), facts);
+        match todo.capture {
+            Some(Capture::Set(d)) => {
+                log::debug!("capture displays: {:?}", d);
+                session.capture_displays(vec![], vec![], d)
+            }
+            Some(Capture::Add(d)) => session.capture_displays(d, vec![], vec![]),
+            None => {}
         }
-        if !remains_displays.is_empty() {
-            session.capture_displays(
-                vec![],
-                vec![],
-                remains_displays.iter().map(|d| *d as i32).collect(),
+        for d in todo.refresh {
+            session.refresh_video(d);
+        }
+        let needed = state.needed(&windows);
+        drop(state);
+        for (id, state) in todo.tell {
+            session
+                .ui_handler
+                .push_event_to("qrd_picture", &[("state", state)], &[&id]);
+        }
+        needed
+    }
+
+    fn qrd_windows(session: &FlutterSession) -> Vec<Window> {
+        session
+            .ui_handler
+            .session_handlers
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(id, h)| Window {
+                id: *id,
+                hidden_since: h.hidden_since,
+                displays: h.displays.clone(),
+            })
+            .collect()
+    }
+
+    /// The window of `session_id` came into view, or nobody can see it any more.
+    ///
+    /// 该会话窗口变为看得见，或没人看得见了。
+    pub fn qrd_set_visible(session_id: &SessionID, visible: bool) {
+        let Some(s) = get_session_by_session_id(session_id) else {
+            return;
+        };
+        {
+            let mut handlers = s.ui_handler.session_handlers.write().unwrap();
+            let Some(h) = handlers.get_mut(session_id) else {
+                return;
+            };
+            if visible {
+                h.hidden_since = None;
+            } else if h.hidden_since.is_none() {
+                h.hidden_since = Some(Instant::now());
+            }
+        }
+        qrd_update_capture(&s, Why::Look);
+        qrd_keep_looking();
+    }
+
+    /// Recording and AI assistants need the picture before their own state says so.
+    ///
+    /// 开始录像或 AI 助手开始操作之前先恢复画面，此时它们自己的状态还没更新。
+    pub fn qrd_wake_picture(session: &FlutterSession) {
+        qrd_update_capture(session, Why::Wake);
+        qrd_keep_looking();
+    }
+
+    lazy_static::lazy_static! {
+        static ref LOOKING: std::sync::Mutex<bool> = Default::default();
+    }
+
+    /// Looks twice a second for as long as a window is hidden or waits for its picture.
+    fn qrd_keep_looking() {
+        let mut looking = LOOKING.lock().unwrap();
+        if *looking {
+            return;
+        }
+        *looking = true;
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let sessions = get_sessions();
+            for s in &sessions {
+                qrd_update_capture(s, Why::Look);
+            }
+            // Under the lock: who hides a window after this finds that nobody looks any more.
+            let mut looking = LOOKING.lock().unwrap();
+            if !get_sessions()
+                .iter()
+                .any(|s| s.ui_handler.qrd_pause.busy(|| qrd_windows(s)))
+            {
+                *looking = false;
+                return;
+            }
+        });
+    }
+
+    pub fn session_switch_display(_is_desktop: bool, session_id: SessionID, value: Vec<i32>) {
+        let Some(s) = get_session_by_session_id(&session_id) else {
+            return;
+        };
+        if let Some(h) = s
+            .ui_handler
+            .session_handlers
+            .write()
+            .unwrap()
+            .get_mut(&session_id)
+        {
+            h.displays = value.iter().map(|x| *x as usize).collect::<_>();
+        }
+        if value.len() == 1 {
+            // Switch display.
+            // This operation will also cause the peer to send a switch display message.
+            // The switch display message will contain `SupportedResolutions`, which is useful when changing resolutions.
+            s.switch_display(value[0]);
+            // Reset the valid flag of the display.
+            s.next_rgba(value[0] as usize);
+        }
+        let shown = value.iter().map(|x| *x as usize).collect();
+        let needed = qrd_update_capture(&s, Why::Switched(shown));
+        // When switching display, we also need to send "Refresh display" message.
+        // On the controlled side:
+        // 1. If this display is not currently captured -> Refresh -> Message "Refresh display" is not required.
+        // One more key frame (first frame) will be sent because the refresh message.
+        // 2. If this display is currently captured -> Not refresh -> Message "Refresh display" is required.
+        // Without the message, the control side cannot see the latest display image.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let is_support_multi_ui_session = crate::common::is_support_multi_ui_session(
+                &s.ui_handler.peer_info.read().unwrap().version,
             );
+            if is_support_multi_ui_session {
+                for display in value.iter().filter(|d| needed.contains(d)) {
+                    s.refresh_video(*display);
+                }
+            }
         }
     }
 
-    pub fn session_switch_display(is_desktop: bool, session_id: SessionID, value: Vec<i32>) {
-        for s in SESSIONS.read().unwrap().values() {
-            let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
-            if let Some(h) = write_lock.get_mut(&session_id) {
-                h.displays = value.iter().map(|x| *x as usize).collect::<_>();
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                let displays_refresh = value.clone();
-                if value.len() == 1 {
-                    // Switch display.
-                    // This operation will also cause the peer to send a switch display message.
-                    // The switch display message will contain `SupportedResolutions`, which is useful when changing resolutions.
-                    s.switch_display(value[0]);
-                    // Reset the valid flag of the display.
-                    s.next_rgba(value[0] as usize);
-
-                    if !is_desktop {
-                        s.capture_displays(vec![], vec![], value);
-                    } else {
-                        // Check if other displays are needed.
-                        if value.len() == 1 {
-                            check_remove_unused_displays(
-                                Some(value[0] as _),
-                                &session_id,
-                                &s,
-                                &write_lock,
-                            );
-                        }
-                    }
-                } else {
-                    // Try capture all displays.
-                    s.capture_displays(vec![], vec![], value);
-                }
-                // When switching display, we also need to send "Refresh display" message.
-                // On the controlled side:
-                // 1. If this display is not currently captured -> Refresh -> Message "Refresh display" is not required.
-                // One more key frame (first frame) will be sent because the refresh message.
-                // 2. If this display is currently captured -> Not refresh -> Message "Refresh display" is required.
-                // Without the message, the control side cannot see the latest display image.
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                {
-                    let is_support_multi_ui_session = crate::common::is_support_multi_ui_session(
-                        &s.ui_handler.peer_info.read().unwrap().version,
-                    );
-                    if is_support_multi_ui_session {
-                        for display in displays_refresh.iter() {
-                            s.refresh_video(*display);
-                        }
-                    }
-                }
-                break;
-            }
+    /// Windows of the same device and type share a connection. A session of dropped files (doc
+    /// 89e §2.2) shares with nobody: it has the panel of one window. No device id has a newline.
+    pub(super) fn qrd_key(id: String, conn_type: ConnType, drop: Option<&SessionID>) -> PeerKey {
+        match drop {
+            Some(session_id) => (format!("{id}\n{session_id}"), conn_type),
+            None => (id, conn_type),
         }
     }
 
     #[inline]
     pub fn insert_session(session_id: SessionID, conn_type: ConnType, session: FlutterSession) {
+        let drop = session.lc.read().unwrap().qrd_is_drop();
+        let key = qrd_key(session.get_id(), conn_type, drop.then_some(&session_id));
         SESSIONS
             .write()
             .unwrap()
-            .entry((session.get_id(), conn_type))
+            .entry(key)
             .or_insert(session)
             .ui_handler
             .session_handlers
@@ -2971,6 +3121,63 @@ pub mod sessions {
         SESSIONS.read().unwrap().iter().any(|((_, r#type), s)| {
             *r#type == conn_type && s.session_handlers.read().unwrap().len() != 0
         })
+    }
+
+    /// The remote control sessions that are logged in, each with its number: another one after it
+    /// connected anew, its window was closed and opened again, or its clipboard was switched off or
+    /// on. What was copied while it was off is not for it, whenever it is read. Connected is not
+    /// enough: the password may not even have been typed yet.
+    ///
+    /// 已登录的远程控制会话，各带一个编号：重新连接、窗口关掉再开、剪贴板关掉或打开，都会换一个。关着时复制的内容
+    /// 与它无关，不管什么时候读到。只连上不算：密码可能还没有输入。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn clipboard_takers() -> Vec<(u64, FlutterSession)> {
+        // Before the sessions are looked at: of two looks the later one has the last word.
+        let mut takers = CLIPBOARD_TAKERS.lock().unwrap();
+        let now: Vec<_> = get_sessions()
+            .into_iter()
+            .filter(|s| s.is_default() && s.lc.read().unwrap().peer_info.is_some())
+            .filter_map(|s| {
+                let round = {
+                    let state = s.connection_round_state.lock().unwrap();
+                    state.is_connected().then(|| state.round())
+                };
+                let is_on = s.is_text_clipboard_required();
+                round.map(|round| (s, (round, is_on)))
+            })
+            .collect();
+        let numbers = takers.look(
+            now.iter()
+                .map(|(s, state)| (s.connection_round_state.clone(), *state)),
+        );
+        numbers
+            .into_iter()
+            .zip(now)
+            .map(|(number, (s, _))| (number, s))
+            .collect()
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    static CLIPBOARD_TAKERS: std::sync::Mutex<
+        crate::qrd_clip_read::Takers<
+            std::sync::Mutex<crate::ui_session_interface::ConnectionRoundState>,
+            (u32, bool),
+        >,
+    > = std::sync::Mutex::new(crate::qrd_clip_read::Takers::new());
+
+    /// Doc 89f B6-3: sessions this device has open to others that count as in use (connected, or
+    /// lost less than two minutes ago). A session left behind by a page that never closed it does
+    /// not hold back an update for ever.
+    /// 文档 89f B6-3：本机向别人开着的、算在用的会话数（已连接，或断开不到 2 分钟）。页面没关掉而
+    /// 留下的会话不会一直推迟更新。
+    pub fn qrd_sessions_in_use() -> usize {
+        let now = std::time::Instant::now();
+        SESSIONS
+            .read()
+            .unwrap()
+            .values()
+            .filter(|s| s.connection_round_state.lock().unwrap().qrd_in_use(now))
+            .count()
     }
 
     #[inline]
@@ -3038,15 +3245,140 @@ pub(super) mod async_tasks {
         Ok(())
     }
 
-    fn handle_query_onlines(onlines: Vec<String>, offlines: Vec<String>) {
-        let data = HashMap::from([
-            ("name", "callback_query_onlines".to_owned()),
-            ("onlines", onlines.join(",")),
-            ("offlines", offlines.join(",")),
-        ]);
+    fn handle_query_onlines(onlines: Vec<String>, offlines: Vec<String>, failed: bool) {
+        let data = online_event(onlines, offlines, failed);
         let _res = super::push_global_event(
             super::APP_TYPE_MAIN,
             serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
+        );
+    }
+
+    pub(super) fn online_event(
+        onlines: Vec<String>,
+        offlines: Vec<String>,
+        failed: bool,
+    ) -> HashMap<&'static str, String> {
+        HashMap::from([
+            // The server said nothing; `offlines` is only a guess then.
+            ("name", "callback_query_onlines".to_owned()),
+            ("onlines", onlines.join(",")),
+            ("offlines", offlines.join(",")),
+            ("failed", if failed { "Y" } else { "" }.to_owned()),
+        ])
+    }
+}
+
+#[cfg(test)]
+mod qrd_window_tests {
+    use super::*;
+
+    fn login(displays: &[&[usize]], current_display: i32) -> Vec<Vec<usize>> {
+        let h = FlutterHandler::default();
+        for d in displays {
+            h.session_handlers.write().unwrap().insert(
+                SessionID::new_v4(),
+                SessionHandler {
+                    displays: d.to_vec(),
+                    ..Default::default()
+                },
+            );
+        }
+        h.set_peer_info(&PeerInfo {
+            current_display,
+            ..Default::default()
+        });
+        let handlers = h.session_handlers.read().unwrap();
+        let mut out: Vec<_> = handlers.values().map(|h| h.displays.clone()).collect();
+        out.sort();
+        out
+    }
+
+    /// Doc 89e T8: dropping files neither joins a file transfer window nor another drop.
+    #[test]
+    fn qrd_dropped_files_have_a_connection_of_their_own() {
+        use sessions::qrd_key;
+        let (id, files) = ("111111111".to_owned(), ConnType::FILE_TRANSFER);
+        let window = qrd_key(id.clone(), files, None);
+        assert_eq!(window, (id.clone(), files));
+        let (a, b) = (SessionID::new_v4(), SessionID::new_v4());
+        let drop = |s| qrd_key(id.clone(), files, Some(s));
+        assert_ne!(drop(&a), window);
+        assert_ne!(drop(&a), drop(&b));
+        assert_eq!(drop(&a), drop(&a));
+    }
+
+    /// Review S11: the sessions themselves, not only their key; and cancelling reaches the list that
+    /// is restored after a lost connection.
+    #[test]
+    fn qrd_dropped_files_share_no_session_and_stay_cancelled() {
+        let id = "qrd-test-drop";
+        let add = |drop: bool| {
+            let (session, sid) = (FlutterSession::default(), SessionID::new_v4());
+            {
+                let mut lc = session.lc.write().unwrap();
+                lc.initialize(
+                    id.to_owned(),
+                    ConnType::FILE_TRANSFER,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                );
+                if drop {
+                    lc.qrd_set_drop();
+                }
+            }
+            sessions::insert_session(sid, ConnType::FILE_TRANSFER, session);
+            sid
+        };
+        let all = [add(false), add(true), add(true)];
+        let of = |sid: &SessionID| sessions::get_session_by_session_id(sid).unwrap();
+        for sid in &all {
+            assert_eq!(of(sid).session_handlers.read().unwrap().len(), 1);
+        }
+        let dropped = of(&all[1]);
+        let jobs = hbb_common::config::TransferSerde {
+            read_jobs: vec![r#"{"id":7,"file_num":0}"#.to_owned()],
+            ..Default::default()
+        };
+        dropped.lc.write().unwrap().qrd_save_transfers(jobs);
+        assert_eq!(
+            dropped.lc.read().unwrap().qrd_transfers().read_jobs.len(),
+            1
+        );
+        crate::flutter_ffi::session_cancel_job(all[1], 7);
+        assert!(dropped
+            .lc
+            .read()
+            .unwrap()
+            .qrd_transfers()
+            .read_jobs
+            .is_empty());
+        for sid in &all {
+            sessions::remove_session_by_session_id(sid);
+        }
+    }
+
+    #[test]
+    fn qrd_login_leaves_no_window_without_displays() {
+        // `on_rgba_soft_render` and the list for the host both go by them.
+        assert_eq!(login(&[&[]], 0), [[0]]);
+        assert_eq!(login(&[&[1]], 0), [[0]]);
+        assert_eq!(login(&[&[0, 1]], 2), [[2]]);
+        assert_eq!(login(&[&[0]], -1), [[0]]);
+        // Several windows ask for their own again.
+        assert_eq!(login(&[&[0], &[1]], 0), [[0], [1]]);
+    }
+
+    #[test]
+    fn qrd_online_event_says_when_nobody_was_asked() {
+        let e = async_tasks::online_event(vec!["1".into()], vec!["2".into(), "3".into()], false);
+        assert_eq!((&*e["onlines"], &*e["offlines"]), ("1", "2,3"));
+        assert_eq!(e["failed"], "");
+        assert_eq!(
+            async_tasks::online_event(vec![], vec![], true)["failed"],
+            "Y"
         );
     }
 }

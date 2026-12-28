@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<!-- What a phone's browser really does (design 71 §1, items 5-7 and 10-21). Not part of the page.
+     Stands alone; `probe.mjs` serves it over HTTPS with the page's own policy, sample videos and an echo. -->
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="robots" content="noindex">
+<title>QRDesk 探测页</title>
+<link rel="manifest" href="probe.webmanifest">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; padding: 12px max(12px, env(safe-area-inset-right)) 60px max(12px, env(safe-area-inset-left)); font: 16px/1.5 system-ui, sans-serif; }
+h2 { font-size: 17px; margin: 24px 0 4px; border-top: 1px solid #999; padding-top: 10px; }
+p { margin: 4px 0; }
+button, input, textarea { font-size: 16px; }
+button { min-height: 44px; padding: 6px 12px; margin: 4px 4px 4px 0; }
+textarea, input[type=text] { width: 100%; padding: 8px; }
+pre { margin: 4px 0; padding: 6px; background: #8882; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; max-height: 220px; overflow: auto; }
+.pad { height: 200px; background: #1a66e033; border: 2px dashed #1a66e0; touch-action: none; display: flex; align-items: center; justify-content: center; user-select: none; -webkit-user-select: none; }
+.strip { display: flex; overflow-x: auto; border: 1px solid #999; }
+.strip button { flex: none; }
+#report { height: 300px; font: 12px/1.4 monospace; }
+</style>
+</head>
+<body>
+<h1>QRDesk 手机探测页</h1>
+<p>从上到下逐项做，做完到最下面点“复制全部结果”。每项的结果自动记录，不用自己抄。</p>
+<pre id="env"></pre>
+
+<h2>10 全屏接口（自动）</h2><pre id="r10"></pre>
+
+<h2>11 触摸</h2>
+<p>在蓝框里：点 5 下、滑动 3 次、长按 1 次、双指捏合 2 次、快速连点两下 2 次。</p>
+<div class="pad" id="pad">在这里操作</div>
+<button id="b11">做完了，记录</button><pre id="r11"></pre>
+
+<h2>12 软键盘与可见区域</h2>
+<p>点输入框弹出键盘，等 1 秒，再收起键盘。横屏、竖屏各一次。</p>
+<input id="i12" type="text" autocomplete="off" placeholder="点这里"><pre id="r12"></pre>
+
+<h2>13 大画布</h2><button id="b13">开始</button><pre id="r13"></pre>
+
+<h2>14 解码</h2>
+<p>约 1 分钟，期间不要切走。“每秒”是全速解码的上限，不是播放帧率。</p>
+<button id="b14">开始</button><pre id="r14"></pre>
+
+<h2>15 保持亮屏</h2>
+<p>先看手机“自动锁定 / 屏幕超时”是多久。点开始，放着不动，超过那个时间 1 分钟后再点“还亮着”。用浏览器和主屏幕图标各做一次。</p>
+<button id="b15">开始</button><button id="b15ok">还亮着</button><pre id="r15"></pre>
+
+<h2>16 主屏幕图标与浏览器是否共用数据</h2>
+<p>先在浏览器里点“写入标记”，再“添加到主屏幕”，从图标打开本页，看下面写的是“有”还是“没有”。</p>
+<button id="b16">写入标记</button><pre id="r16"></pre>
+
+<h2>17 保存 200 MB 文件</h2>
+<p>先生成，再分别用两种方式保存，到“文件”或“下载”里看大小对不对。浏览器和主屏幕图标各一次。小文件用来看分享面板里有没有“存储图像”。</p>
+<button id="b17">生成 200 MB</button><button id="b17a">下载方式保存</button><button id="b17s">分享方式保存</button><button id="b17i">分享一张小图片</button>
+<br><button id="b17ok">大小对，能打开</button><button id="b17no">失败或大小不对</button><pre id="r17"></pre>
+
+<h2>18 选文件时连接会不会断</h2>
+<p>依次：选照片（在选择界面停 20 秒）、选文件、拍照、选一个 500 MB 左右的文件。每次选完等它读完。</p>
+<p><label>照片 <input type="file" id="f18a" accept="image/*" multiple></label></p>
+<p><label>文件 <input type="file" id="f18b" multiple></label></p>
+<p><label>拍照 <input type="file" id="f18c" accept="image/*" capture="environment"></label></p><pre id="r18"></pre>
+
+<h2>19 键盘开着时点按钮行</h2>
+<p>先点输入框弹出键盘，再点每个按钮一下，再左右滑动按钮行。看键盘有没有收起。</p>
+<textarea id="i19" rows="2" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></textarea>
+<div class="strip" id="strip19"></div>
+<button id="b19">滑动正常</button><button id="b19no">不能滑动</button><pre id="r19"></pre>
+
+<h2>20 外接键盘</h2>
+<p>点灰框：软键盘不应弹出。接上蓝牙键盘，按 A、Enter、方向键、Ctrl+C。没有蓝牙键盘就只点一下。</p>
+<div class="pad" id="focus20" tabindex="0">点我，再按外接键盘</div><pre id="r20"></pre>
+
+<h2>21 占位字符，以及 5–7 软键盘事件</h2>
+<p>三个框各做一遍：点进去，先按退格 3 下，再长按退格 2 秒；打英文 hello、回车；用拼音打“你好”并选词；点一个联想词；用一次语音输入。</p>
+<p>甲：普通空格</p><textarea id="i21a" rows="2" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></textarea>
+<p>乙：零宽字符</p><textarea id="i21b" rows="2" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></textarea>
+<p>丙：没有占位</p><textarea id="i21c" rows="2" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></textarea>
+<button id="b21a">甲的联想、选词、连删都正常</button><button id="b21b">乙的都正常</button><button id="b21c">丙的都正常</button><pre id="r21"></pre>
+
+<h2>4 点输入框时整页有没有放大</h2>
+<p>两个框各点一次，每次之后收起键盘。</p>
+<input id="i4a" type="text" placeholder="14px" style="font-size:14px"><input id="i4b" type="text" placeholder="16px"><pre id="r4"></pre>
+
+<h2>结果</h2>
+<p>手机型号、系统版本、浏览器版本、备注：</p><textarea id="note" rows="2"></textarea>
+<button id="copy">复制全部结果</button><button id="post">发到电脑</button><span id="done"></span>
+<textarea id="report" readonly></textarea>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const T0 = Date.now(), log = {}, ITEMS = ['env', 'r4', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15', 'r16', 'r17', 'r18', 'r19', 'r20', 'r21'];
+const at = () => ((Date.now() - T0) / 1000).toFixed(1) + 's';
+/** One more line of an item; `key` replaces the line with the same key. */
+function note(item, text, key) {
+  const l = log[item] ??= [], old = key ? l.findIndex(x => x.key === key) : -1;
+  if (old >= 0) l[old].text = text; else if (l.length < 400) l.push({ key, text });
+  $(item).textContent = l.map(x => x.text).join('\n');
+  $(item).scrollTop = 1e6;
+  $('report').value = result();
+}
+const result = () => '备注: ' + $('note').value + '\n' + ITEMS.map(i => `[${i.replace('r', '')}]\n` + (log[i] || [{ text: '（没做）' }]).map(x => x.text).join('\n')).join('\n');
+const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+const mode = standalone ? '主屏幕' : '浏览器';
+$('note').oninput = () => { $('report').value = result(); };
+
+note('env', navigator.userAgent);
+note('env', `平台 ${navigator.platform}，触点 ${navigator.maxTouchPoints}，打开方式 ${mode}，安全环境 ${isSecureContext}，倍率 ${devicePixelRatio}，屏幕 ${screen.width}x${screen.height}，页面 ${innerWidth}x${innerHeight}`);
+note('env', `(pointer: coarse) ${matchMedia('(pointer: coarse)').matches}，(any-pointer: fine) ${matchMedia('(any-pointer: fine)').matches}，语言 ${navigator.language}`);
+if (!isSecureContext) note('env', '注意：不是 HTTPS，解码、亮屏、分享都测不了');
+addEventListener('securitypolicyviolation', e => note('env', `${at()} 策略拦截: ${e.violatedDirective} ${e.blockedURI}`));
+addEventListener('error', e => note('env', `${at()} 错误: ${e.message}`));
+document.addEventListener('visibilitychange', () => note('env', `${at()} 页面${document.hidden ? '到后台' : '回前台'}`));
+
+// 10
+note('r10', `fullscreenEnabled ${document.fullscreenEnabled}，webkitFullscreenEnabled ${document.webkitFullscreenEnabled}，requestFullscreen ${typeof document.documentElement.requestFullscreen}`);
+
+// 11
+{
+  const n = {}, count = e => { n[e.type] = (n[e.type] || 0) + 1; };
+  const zoom = () => visualViewport ? visualViewport.scale.toFixed(2) : '?';
+  let most = 0;
+  for (const t of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) $('pad').addEventListener(t, e => { e.preventDefault(); count(e); most = Math.max(most, e.touches.length); }, { passive: false });
+  for (const t of ['mousedown', 'mouseup', 'mousemove', 'click', 'dblclick', 'contextmenu', 'pointerdown', 'pointercancel', 'gesturestart', 'selectstart']) $('pad').addEventListener(t, count);
+  $('b11').onclick = () => note('r11', `${JSON.stringify(n)}，最多 ${most} 指，页面缩放 ${zoom()}（应为 1.00，且没有 mousedown、click）`);
+}
+
+// 12, and the size of everything whenever it changes
+const sizes = () => `可见 ${Math.round(visualViewport?.width)}x${Math.round(visualViewport?.height)} 顶 ${Math.round(visualViewport?.offsetTop)} 倍 ${visualViewport?.scale.toFixed(2)}，布局 ${document.documentElement.clientWidth}x${document.documentElement.clientHeight}，inner ${innerWidth}x${innerHeight}，滚动 ${Math.round(scrollY)}`;
+let sized, focused = '';
+const onSize = () => { clearTimeout(sized); sized = setTimeout(() => { if (focused) note(focused, `${at()} ${document.activeElement?.id || '无焦点'}: ${sizes()}`); }, 400); };
+visualViewport?.addEventListener('resize', onSize);
+addEventListener('resize', onSize);
+note('r12', '开始: ' + sizes());
+for (const [i, r] of [['i12', 'r12'], ['i4a', 'r4'], ['i4b', 'r4']]) $(i).onfocus = () => { focused = r; note(r, `${at()} 点了 ${$(i).placeholder}: ${sizes()}`); onSize(); };
+
+// 13
+$('b13').onclick = () => {
+  for (const [w, h] of [[3840, 2160], [4000, 4000], [4096, 4096], [6016, 3384], [8192, 4320]]) {
+    const c = document.createElement('canvas'), t = performance.now();
+    let r;
+    try {
+      c.width = w; c.height = h;
+      const g = c.getContext('2d', { alpha: false });
+      g.fillStyle = '#f00'; g.fillRect(0, 0, w, h);
+      const p = g.getImageData(w - 1, h - 1, 1, 1).data;
+      r = p[0] > 200 ? '正常' : '变黑 ' + [...p];
+    } catch (e) { r = '出错 ' + e.message; }
+    note('r13', `${w}x${h}（${(w * h / 1e6).toFixed(1)} 百万）${r}，${(performance.now() - t).toFixed(0)} ms`);
+    c.width = c.height = 1;
+  }
+};
+
+// 14
+const NAMES = {
+  h264: { 1080: 'avc1.640028', 2160: 'avc1.640033' }, h265: { 1080: 'hev1.1.6.L120.B0', 2160: 'hev1.1.6.L153.B0' },
+  vp9: { 1080: 'vp09.00.40.08', 2160: 'vp09.00.51.08' }, av1: { 1080: 'av01.0.08M.08', 2160: 'av01.0.12M.08' },
+};
+/** The frames of an IVF file, or of a raw stream cut before every access unit delimiter. */
+function cut(b, codec) {
+  const out = [];
+  if (codec[0] !== 'h') {
+    const v = new DataView(b.buffer);
+    for (let i = 32; i + 12 <= b.length;) { const n = v.getUint32(i, true); out.push(b.subarray(i + 12, i + 12 + n)); i += 12 + n; }
+    return out;
+  }
+  let from = -1;
+  for (let i = 0; i + 4 < b.length; i++) {
+    if (b[i] || b[i + 1] || b[i + 2] || b[i + 3] !== 1) continue;
+    if (codec === 'h264' ? (b[i + 4] & 31) !== 9 : (b[i + 4] >> 1 & 63) !== 35) continue;
+    if (from >= 0) out.push(b.subarray(from, i));
+    from = i;
+  }
+  if (from >= 0) out.push(b.subarray(from));
+  return out;
+}
+$('b14').onclick = async () => {
+  if (!window.VideoDecoder) return note('r14', '没有 VideoDecoder');
+  for (const codec of Object.keys(NAMES)) for (const size of [1080, 2160]) {
+    const name = NAMES[codec][size], what = `${codec} ${size}p`;
+    let can;
+    try { can = (await VideoDecoder.isConfigSupported({ codec: name, optimizeForLatency: true })).supported; } catch (e) { can = e.message; }
+    if (can !== true) { note('r14', `${what} 不支持（${can}）`); continue; }
+    try {
+      const r = await fetch(`sample/${size}.${codec}`);
+      if (!r.ok) { note('r14', `${what} 声明支持，没有样片`); continue; }
+      const all = cut(new Uint8Array(await r.arrayBuffer()), codec);
+      let done = 0, bad = '', first = 0;
+      const d = new VideoDecoder({ output: f => { first ||= performance.now(); done++; f.close(); }, error: e => { bad = e.message; } });
+      d.configure({ codec: name, optimizeForLatency: true });
+      const t = performance.now();
+      let i = 0;
+      for (; i < all.length && !bad && performance.now() - t < 8000; i++) {
+        d.decode(new EncodedVideoChunk({ type: i ? 'delta' : 'key', timestamp: i * 1000, data: all[i] }));
+        while (d.decodeQueueSize > 4 && !bad && performance.now() - t < 8000) await new Promise(r => setTimeout(r, 1));
+      }
+      if (!bad) await Promise.race([d.flush().catch(() => {}), new Promise(r => setTimeout(r, 3000))]);
+      const s = (performance.now() - t) / 1000;
+      note('r14', `${what} 解出 ${done}/${i} 帧，每秒 ${(done / s).toFixed(0)}，首帧 ${first ? (first - t).toFixed(0) : '-'} ms${bad ? '，出错 ' + bad : ''}`);
+      if (d.state !== 'closed') d.close();
+    } catch (e) { note('r14', `${what} 出错 ${e.message}`); }
+  }
+  note('r14', '完');
+};
+
+// 15
+let lock, awake;
+$('b15').onclick = async () => {
+  awake = Date.now();
+  try {
+    lock = await navigator.wakeLock.request('screen');
+    note('r15', `${at()} ${mode}：已申请到`);
+    lock.addEventListener('release', () => note('r15', `${at()} ${mode}：被收回，已过 ${((Date.now() - awake) / 1000).toFixed(0)} 秒`));
+  } catch (e) { note('r15', `${at()} ${mode}：申请不到，${navigator.wakeLock ? e.name + ' ' + e.message : '没有接口'}`); }
+};
+$('b15ok').onclick = () => { if (awake) note('r15', `${at()} ${mode}：${((Date.now() - awake) / 1000).toFixed(0)} 秒后仍亮着，锁 ${lock ? (lock.released ? '已收回' : '有效') : '没有'}`); lock?.release(); };
+
+// 16
+{
+  const read = () => { try { return localStorage.getItem('qrd.probe'); } catch { return null; } };
+  const show = () => note('r16', `现在是 ${mode}：本机存储标记 ${read() || '没有'}，Cookie 标记 ${document.cookie.match(/qrdprobe=([^;]*)/)?.[1] || '没有'}`, 'now');
+  show();
+  $('b16').onclick = () => {
+    const v = standalone ? 'from-home-screen' : 'from-browser';
+    try { localStorage.setItem('qrd.probe', v); } catch { /* shown as missing */ }
+    document.cookie = `qrdprobe=${v}; path=/; max-age=86400; secure; samesite=strict`;
+    show();
+  };
+}
+
+// 17
+let big;
+$('b17').onclick = async () => {
+  const t = performance.now(), parts = [];
+  try {
+    // As design 71 §6.8 does it: 4 MB at a time, each made into a Blob at once.
+    for (let i = 0; i < 50; i++) { const b = new Uint8Array(4 << 20); b.fill(i); parts.push(new Blob([b])); if (i % 5 === 0) await new Promise(r => setTimeout(r)); }
+    big = new Blob(parts, { type: 'application/octet-stream' });
+    note('r17', `${at()} ${mode}：生成 ${big.size} 字节，${(performance.now() - t).toFixed(0)} ms`);
+  } catch (e) { note('r17', `${at()} ${mode}：生成失败 ${e.message}`); }
+};
+$('b17a').onclick = () => {
+  if (!big) return note('r17', '先生成');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(big);
+  a.download = 'qrdesk-probe-200MB.bin';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  note('r17', `${at()} ${mode}：已点下载`);
+};
+const share = async (file, what) => {
+  try {
+    if (!navigator.canShare?.({ files: [file] })) return note('r17', `${mode}：${what} 不能分享（canShare 为假或没有接口）`);
+    await navigator.share({ files: [file] });
+    note('r17', `${at()} ${mode}：${what} 分享完成`);
+  } catch (e) { note('r17', `${at()} ${mode}：${what} 分享 ${e.name} ${e.message}`); }
+};
+$('b17s').onclick = () => big ? share(new File([big], 'qrdesk-probe-200MB.zip', { type: 'application/zip' }), '200 MB') : note('r17', '先生成');
+{
+  const c = document.createElement('canvas');
+  let png;
+  c.width = c.height = 64;
+  c.getContext('2d').fillRect(8, 8, 48, 48);
+  c.toBlob(b => { png = b; }, 'image/png');
+  $('b17i').onclick = () => share(new File([png], 'qrdesk-probe.png', { type: 'image/png' }), '图片');
+}
+$('b17ok').onclick = () => note('r17', `${at()} ${mode}：用户确认大小正确`);
+$('b17no').onclick = () => note('r17', `${at()} ${mode}：用户说失败`);
+
+// 18
+{
+  let ws, heard = 0, lost = 0;
+  const join = () => {
+    if (location.protocol !== 'https:') return note('r18', '没有 HTTPS，不测连接', 'ws');
+    ws = new WebSocket(`wss://${location.host}/echo`);
+    ws.onopen = () => { heard = Date.now(); note('r18', `${at()} 连上`); };
+    ws.onmessage = () => { const gap = Date.now() - heard; if (gap > 3000) note('r18', `${at()} 有 ${(gap / 1000).toFixed(1)} 秒没有收到数据，之后恢复`); heard = Date.now(); };
+    ws.onclose = e => { note('r18', `${at()} 连接断开，代码 ${e.code}`); if (++lost < 20) setTimeout(join, 2000); };
+  };
+  join();
+  setInterval(() => { if (ws?.readyState === 1) ws.send('x'); }, 1000);
+  for (const [id, what] of [['f18a', '照片'], ['f18b', '文件'], ['f18c', '拍照']]) {
+    $(id).onclick = () => note('r18', `${at()} 打开选择：${what}`);
+    $(id).onchange = async e => {
+      for (const f of e.target.files) {
+        const t = performance.now(), mem = () => performance.memory ? `，内存 ${(performance.memory.usedJSHeapSize / 1e6).toFixed(0)} MB` : '';
+        note('r18', `${at()} 选了 ${(f.size / 1e6).toFixed(1)} MB，类型 ${f.type || '无'}${mem()}`);
+        try {
+          let sum = 0;
+          for (let i = 0; i < f.size; i += 61440) sum += (await f.slice(i, i + 61440).arrayBuffer()).byteLength;
+          const s = (performance.now() - t) / 1000;
+          note('r18', `${at()} 按 60 KB 读完 ${sum === f.size ? '完整' : '不完整 ' + sum}，${s.toFixed(1)} 秒，每秒 ${(sum / 1e6 / s).toFixed(1)} MB${mem()}`);
+        } catch (x) { note('r18', `${at()} 读取出错 ${x.name} ${x.message}`); }
+      }
+    };
+  }
+}
+
+// 19
+$('i19').onfocus = () => { focused = 'r19'; };
+for (const [name, how] of [['A 只拦 mousedown', 'mousedown'], ['B 不拦', ''], ['C 拦 mousedown，再聚焦', 'again'], ['D 拦 pointerdown', 'pointerdown'], ['E 占位', ''], ['F 占位', ''], ['G 占位', '']]) {
+  const b = document.createElement('button');
+  b.textContent = name;
+  if (how) b.addEventListener(how === 'again' ? 'mousedown' : how, e => e.preventDefault());
+  b.onclick = () => {
+    const before = document.activeElement?.id || '无';
+    if (how === 'again') $('i19').focus({ preventScroll: true });
+    setTimeout(() => note('r19', `${at()} ${name}：点击时焦点 ${before}，之后 ${document.activeElement?.id || '无'}；${sizes()}`), 700);
+  };
+  $('strip19').append(b);
+}
+$('b19').onclick = () => note('r19', '用户说：按钮行能滑动');
+$('b19no').onclick = () => note('r19', '用户说：按钮行不能滑动');
+
+// 20
+{
+  const pad = $('focus20');
+  pad.addEventListener('touchstart', e => e.preventDefault(), { passive: false });
+  pad.addEventListener('touchend', e => { e.preventDefault(); pad.focus({ preventScroll: true }); focused = 'r20'; setTimeout(() => note('r20', `${at()} 点了：焦点 ${document.activeElement?.id || '无'}；${sizes()}`), 700); });
+  pad.addEventListener('keydown', e => { e.preventDefault(); note('r20', `${at()} key ${e.key}，code ${e.code || '空'}，keyCode ${e.keyCode}${e.ctrlKey ? '，ctrl' : ''}${e.metaKey ? '，meta' : ''}`); });
+}
+
+// 21 (and 5-7)
+for (const [id, name, fill] of [['i21a', '甲', '    '], ['i21b', '乙', '\u200b\u200b\u200b\u200b'], ['i21c', '丙', '']]) {
+  const i = $(id), show = s => s == null ? 'null' : JSON.stringify(s).replaceAll('\u200b', '·');
+  i.value = fill;
+  let idle;
+  const again = () => { clearTimeout(idle); idle = setTimeout(() => { if (i.value !== fill) { i.value = fill; i.setSelectionRange(fill.length, fill.length); note('r21', `${name} 放回占位`); } }, 1500); };
+  i.onfocus = () => i.setSelectionRange(fill.length, fill.length);
+  for (const t of ['keydown', 'beforeinput', 'input', 'compositionstart', 'compositionupdate', 'compositionend']) i.addEventListener(t, e => {
+    note('r21', name + ' ' + t + (t === 'keydown' ? ` key ${e.key} code ${e.code || '空'} keyCode ${e.keyCode}${e.repeat ? ' 重复' : ''}` : ` ${e.inputType || ''} ${show(e.data)}`) + (e.isComposing ? ' 组字中' : '') + (t === 'input' ? ` 值 ${show(i.value)}` : ''));
+    if (!e.isComposing) again(); else clearTimeout(idle);
+  });
+}
+for (const [b, n] of [['b21a', '甲'], ['b21b', '乙'], ['b21c', '丙']]) $(b).onclick = () => note('r21', `用户说：${n} 都正常`);
+
+const say = s => { $('done').textContent = s; };
+$('copy').onclick = async () => {
+  const r = $('report');
+  r.value = result();
+  try { await navigator.clipboard.writeText(r.value); say('已复制'); } catch { r.focus(); r.select(); say(document.execCommand('copy') ? '已复制' : '请长按下面的文字，全选后复制'); }
+};
+$('post').onclick = async () => {
+  try { const r = await fetch('report', { method: 'POST', body: result() }); say(r.ok ? '已发到电脑' : '发送失败'); } catch { say('发送失败，请用复制'); }
+};
+</script>
+</body>
+</html>

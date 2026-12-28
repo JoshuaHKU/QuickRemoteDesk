@@ -78,6 +78,9 @@ const String kWindowEventNewViewCamera = "new_view_camera";
 const String kWindowEventNewPortForward = "new_port_forward";
 const String kWindowEventNewTerminal = "new_terminal";
 const String kWindowEventRestoreTerminalSessions = "restore_terminal_sessions";
+
+/// Argument: the request of `newSession` as JSON. The window that has a tab for
+/// it comes to the front, connects again if that session is over, answers true.
 const String kWindowEventActiveSession = "active_session";
 const String kWindowEventActiveDisplaySession = "active_display_session";
 const String kWindowEventGetRemoteList = "get_remote_list";
@@ -95,6 +98,7 @@ const String kOptionEdgeScrollEdgeThickness = "edge-scroll-edge-thickness";
 const String kOptionImageQuality = "image_quality";
 const String kOptionOpenNewConnInTabs = "enable-open-new-connections-in-tabs";
 const String kOptionTextureRender = "use-texture-render";
+const String kOptionQrdPauseHidden = "qrd-pause-hidden";
 const String kOptionD3DRender = "allow-d3d-render";
 const String kOptionOpenInTabs = "allow-open-in-tabs";
 const String kOptionOpenInWindows = "allow-open-in-windows";
@@ -235,10 +239,19 @@ const String kOptionKeepAwakeDuringIncomingSessions =
 const String kOptionKeepAwakeDuringOutgoingSessions =
     "keep-awake-during-outgoing-sessions";
 
+/// Doc 70 §4: "" off, "ac", "always"; carried out by the background service.
+const String kOptQrdStayAwake = 'qrd-stay-awake';
+
 /// Forward one remote device's clipboard to the other sessions of this
 /// controller. Local option, default on ("" = on).
 const String kOptionQrdClipboardRelay = 'qrd-clipboard-relay';
 // Doc 54: unlock FileVault Macs waiting at their pre-boot screen (default on).
+/// Doc 63 §3.6: a browser may control this device; off unless set.
+const String kOptQrdBrowser = "allow-qrd-browser";
+
+/// Doc 71 §6.3: whoever controls this device from a browser may also send files to it.
+const String kOptQrdBrowserFiles = "allow-qrd-browser-files";
+const String kOptQrdBrowserAskPassword = "allow-qrd-browser-ask-password";
 const String kOptionQrdFvAuto = 'qrd-fv-auto';
 
 const String kOptionShowMobileAction = "showMobileActions";

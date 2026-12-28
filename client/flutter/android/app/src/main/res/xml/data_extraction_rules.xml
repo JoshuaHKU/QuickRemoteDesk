@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  QRD (doc 86 M5): nothing goes into cloud backups or to a new device. The app's data holds the
+  device key, the permanent password and the account login; a restored copy would make two
+  devices with one ID that push each other out.
+  QRD（文档 86 M5）：什么都不进云备份，也不迁移到新设备。应用数据里有设备密钥、固定密码和
+  账号登录信息；恢复出来的副本会让两台设备共用一个 ID，互相顶替。
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>

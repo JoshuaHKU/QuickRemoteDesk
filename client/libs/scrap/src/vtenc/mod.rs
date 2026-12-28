@@ -20,6 +20,9 @@
 //! | `annexb`    | pure bitstream rewriting, unit-tested without any Apple API |
 //! | `bitstream` | pulls parameter sets and keyframe state out of CoreMedia |
 //! | `encoder`   | the `EncoderApi` implementation |
+//! | `h264`      | whether hardware H.264 works here, and up to which size |
+//! | `held`      | the last surface, kept for a key frame on a still screen |
+//! | `rest`      | how long an encoder is left alone after a failure |
 //!
 //! # Measured effect
 //!
@@ -50,3 +53,11 @@
 pub mod annexb;
 pub mod bitstream;
 pub mod encoder;
+pub mod h264;
+pub mod held;
+pub mod rest;
+
+/// `RUSTDESK_VT_ZEROCOPY=0` turns this module off.
+pub fn enabled() -> bool {
+    std::env::var("RUSTDESK_VT_ZEROCOPY").map_or(true, |v| v != "0")
+}

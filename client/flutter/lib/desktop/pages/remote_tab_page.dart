@@ -6,6 +6,7 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/common/widgets/qrd_picture_hint.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -22,6 +23,7 @@ import 'package:bot_toast/bot_toast.dart';
 
 import '../../common/widgets/dialog.dart';
 import '../../models/platform_model.dart';
+import '../widgets/qrd_drop_panel.dart';
 
 class _MenuTheme {
   static const Color blueColor = MyTheme.button;
@@ -96,11 +98,18 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           switchUuid: params['switch_uuid'],
           forceRelay: params['forceRelay'],
           isSharedPassword: params['isSharedPassword'],
+          viewOnly: params['viewOnly'] == true,
         ),
       ));
       _update_remote_count();
     }
     tabController.onRemoved = (_, id) => onRemoveId(id);
+    tabController.qrdMayClose = (id) {
+      // The new window of a tab is there already; that was asked before.
+      if (closeSessionOnDispose[id] == false) return null;
+      final n = _qrdUnfinished(id);
+      return n == 0 ? null : qrdAskStopSending(n);
+    };
     rustDeskWinManager.setMethodHandler(_remoteMethodHandler);
   }
 
@@ -169,12 +178,17 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
               msgFingerprint += fingerprint;
             }
 
+            final page = tabController.widget(key);
+            final paused = page is RemotePage &&
+                page.ffiOrNull?.ffiModel.qrdPicture.value == kQrdPicturePaused;
+            final pausedLine =
+                paused ? '${translate('qrd_picture_paused')}\n' : '';
             final tab = Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 icon,
                 Tooltip(
-                  message: '$msgConn\n$msgFingerprint',
+                  message: '$pausedLine$msgConn\n$msgFingerprint',
                   child: SvgPicture.asset(
                     'assets/${connectionType.secure.value}${connectionType.direct.value}.svg',
                     width: themeConf.iconSize,
@@ -269,6 +283,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           style: style,
         ),
         proc: () async {
+          if (!await qrdAskStopSending(_qrdUnfinished(key))) return;
           await DesktopMultiWindow.invokeMethod(
               kMainWindowId,
               kWindowEventMoveTabToNewWindow,
@@ -377,7 +392,15 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     return widget.params["windowId"];
   }
 
+  /// Dropped files that would be lost with the page of [id], or with all.
+  int _qrdUnfinished([String? id]) => tabController.state.value.tabs
+      .where((tab) => id == null || tab.key == id)
+      .map((tab) => tab.page)
+      .whereType<RemotePage>()
+      .fold(0, (n, page) => n + page.qrdUnfinishedDrops);
+
   Future<bool> handleWindowCloseButton() async {
+    if (!await qrdAskStopSending(_qrdUnfinished())) return false;
     final connLength = tabController.length;
     if (connLength == 1) {}
     if (connLength <= 1) {
@@ -401,6 +424,16 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
   _update_remote_count() =>
       RemoteCountState.find().value = tabController.length;
 
+  /// See [FfiModel.qrdConnectAgainHere].
+  void _connectAgain(Map<String, dynamic> request) {
+    final page = tabController.state.value.tabs
+        .firstWhereOrNull((tab) => tab.key == request['id'])
+        ?.page;
+    if (page is RemotePage) {
+      page.ffiOrNull?.ffiModel.qrdConnectAgainHere(request);
+    }
+  }
+
   Future<dynamic> _remoteMethodHandler(call, fromWindowId) async {
     debugPrint("[Remote Page] call ${call.method} from window $fromWindowId");
 
@@ -416,6 +449,10 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       final displays = args['displays'];
       final screenRect = parseParamScreenRect(args);
       final prePeerCount = tabController.length;
+      // "Open connections in tabs": a tab that exists is only selected below.
+      final connectAgain = sessionId == null &&
+          tabWindowId == null &&
+          tabController.state.value.tabs.any((tab) => tab.key == id);
       Future.delayed(Duration.zero, () async {
         if (stateGlobal.fullscreen.isTrue) {
           await WindowController.fromWindowId(windowId()).setFullscreen(false);
@@ -449,8 +486,10 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           switchUuid: switchUuid,
           forceRelay: args['forceRelay'],
           isSharedPassword: args['isSharedPassword'],
+          viewOnly: args['viewOnly'] == true,
         ),
       ));
+      if (connectAgain) _connectAgain(args);
     } else if (call.method == kWindowDisableGrabKeyboard) {
       // ???
     } else if (call.method == "onDestroy") {
@@ -458,9 +497,11 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     } else if (call.method == kWindowActionRebuild) {
       reloadCurrentWindow();
     } else if (call.method == kWindowEventActiveSession) {
-      final jumpOk = tabController.jumpToByKey(call.arguments);
+      final args = jsonDecode(call.arguments);
+      final jumpOk = tabController.jumpToByKey(args['id']);
       if (jumpOk) {
         windowOnTop(windowId());
+        _connectAgain(args);
       }
       return jumpOk;
     } else if (call.method == kWindowEventActiveDisplaySession) {

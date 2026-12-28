@@ -26,6 +26,7 @@
 //! 前提。每天检查一次，剩 30 天以内才续；新证书走与手工续期相同的核对、启用、
 //! 自检和回退流程，连续失败三次告警。
 
+use crate::certmgr::Slot;
 use crate::database::Database;
 use crate::ddns::provider::Provider;
 use crate::qrd::{self, QrdState};
@@ -43,8 +44,15 @@ pub const LETSENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.
 /// Renew when this many days or fewer are left.
 pub const RENEW_DAYS: i64 = 30;
 pub const FAILS_BEFORE_ALARM: i64 = 3;
-const CONFIG_ROW: &str = "@acme";
-const STATE_ROW: &str = "@acme_state";
+
+/// The `qrd_config` rows with the settings and the state of `slot`.
+fn rows_of(slot: Slot) -> (&'static str, &'static str) {
+    match slot {
+        Slot::Api => ("@acme", "@acme_state"),
+        Slot::Web => ("@acme_web", "@acme_web_state"),
+    }
+}
+
 const ACCOUNT_SECRET: &str = "acme:account";
 /// Default wait for the TXT records to be visible to the CA's resolvers.
 const DNS_WAIT_SECS: u64 = 60;
@@ -90,6 +98,14 @@ impl Config {
             confirmed: v["confirmed"].as_bool().unwrap_or(false),
             dns_wait_secs: v["dns_wait_secs"].as_u64().unwrap_or(DNS_WAIT_SECS),
         }
+    }
+
+    /// Whether the CA is a test environment, whose certificates nobody trusts.
+    ///
+    /// 这个 CA 是否为测试环境；它签发的证书没有人信任。
+    fn is_staging(&self) -> bool {
+        matches!(self.directory.as_str(), "staging" | "")
+            || cfg!(test) && self.directory.contains("/staging/")
     }
 
     pub fn directory_url(&self) -> String {
@@ -138,18 +154,86 @@ async fn write_row(
 }
 
 pub async fn config(db: &Database) -> Config {
-    read_row(db, CONFIG_ROW)
+    config_for(Slot::Api, db).await
+}
+
+/// [`config`] for `slot`. The entrance's certificate is for `QRD_WEB_HOST`
+/// alone unless told otherwise, and needs none of the confirmations: they are
+/// about clients of the API.
+///
+/// `slot` 的 [`config`]。没有另行设置时，网页入口的证书只为 `QRD_WEB_HOST` 一个名字申请；它不需要那
+/// 些确认，确认的内容都是关于账号接口的客户端的。
+pub async fn config_for(slot: Slot, db: &Database) -> Config {
+    let mut c = read_row(db, rows_of(slot).0)
         .await
         .map(|v| Config::from_json(&v))
         .unwrap_or_else(|| Config {
             directory: "staging".into(),
             dns_wait_secs: DNS_WAIT_SECS,
             ..Default::default()
-        })
+        });
+    if slot == Slot::Web {
+        if c.names.is_empty() {
+            c.names.extend(crate::switches::web_host());
+        }
+        c.confirmed = true;
+    }
+    c
+}
+
+/// Whether a certificate for `names` will do for the entrance's own host. Said
+/// before anything is ordered: the CA would issue it, and nobody could use it.
+///
+/// 为 `names` 申请的证书能否用于网页入口自己的主机名。要在下单前判断：CA 照样会签发，只是没人用得
+/// 上。
+fn web_host_covered(names: &[String]) -> Result<(), (&'static str, String)> {
+    let host = crate::switches::web_host().ok_or(("web_bad_settings", String::new()))?;
+    if names.iter().any(|n| crate::certmgr::covers(n, &host)) {
+        return Ok(());
+    }
+    let detail = format!("{} / {host}", names.join(", "));
+    Err(("web_host_not_covered", detail))
+}
+
+/// Whether the entrance may start as it is set up: a host of its own, and one
+/// that the certificate to be renewed for it covers.
+///
+/// 以当前设置能否启动网页入口：有自己专用的主机名，且将要续签的证书覆盖它。
+pub(crate) async fn web_may_start(db: &Database) -> Result<(), (&'static str, String)> {
+    let host = crate::switches::web_host().ok_or(("web_bad_settings", String::new()))?;
+    crate::certmgr::web_host_free(db, &host).await?;
+    let c = config_for(Slot::Web, db).await;
+    if c.enabled && !Slot::Web.locked() {
+        web_host_covered(&c.names)?;
+    }
+    Ok(())
+}
+
+/// What the names of an order for the entrance must be: good for its host, which
+/// nothing else uses, and no other host among them.
+///
+/// 为网页入口下单的名字要满足：覆盖它的主机名，该主机名没有别的用途，且不夹带其他主机名。
+async fn web_names_ok(db: &Database, names: &[String]) -> Result<(), (&'static str, String)> {
+    let host = crate::switches::web_host().ok_or(("web_bad_settings", String::new()))?;
+    web_host_covered(names)?;
+    crate::certmgr::web_host_free(db, &host).await?;
+    crate::certmgr::web_names_free(db, names, &host).await
 }
 
 /// Validates and saves; public trust follows the confirmation.
 pub async fn save(db: &Database, c: &Config, by: &str) -> Result<(), (&'static str, String)> {
+    save_for(Slot::Api, db, c, by).await
+}
+
+/// [`save`] for `slot`; the entrance's settings leave the API's trust alone.
+///
+/// 保存 `slot` 的设置（[`save`]）；网页入口的设置不影响账号接口信任哪些 CA。
+pub async fn save_for(
+    slot: Slot,
+    db: &Database,
+    c: &Config,
+    by: &str,
+) -> Result<(), (&'static str, String)> {
     if !matches!(c.directory.as_str(), "production" | "staging")
         && !(cfg!(test) && c.directory.starts_with("http://127.0.0.1"))
     {
@@ -177,11 +261,27 @@ pub async fn save(db: &Database, c: &Config, by: &str) -> Result<(), (&'static s
         if !ddns.iter().any(|d| d.id == c.ddns_id) {
             return Err(("no_ddns", c.ddns_id.to_string()));
         }
+        if slot == Slot::Web {
+            web_names_ok(db, &c.names).await?;
+        }
     }
-    write_row(db, CONFIG_ROW, &c.to_json(), by)
+    write_row(db, rows_of(slot).0, &c.to_json(), by)
         .await
         .map_err(|e| ("db", e.to_string()))?;
-    crate::certrenew::set_public_trust(c.confirmed);
+    match slot {
+        Slot::Api => crate::certrenew::set_public_trust(c.confirmed),
+        // New settings start afresh: earlier failures do not hold them back.
+        Slot::Web => {
+            let old = state(slot, db).await;
+            let new = State {
+                last_run: old.last_run,
+                last_ok: old.last_ok,
+                account_url: old.account_url,
+                ..Default::default()
+            };
+            save_state(slot, db, &new).await;
+        }
+    }
     Ok(())
 }
 
@@ -192,42 +292,64 @@ pub struct State {
     pub fails: i64,
     pub last_error: String,
     pub account_url: String,
+    /// Orders in a row (the entrance's only) that came to nothing.
+    pub lost_orders: i64,
+    /// When a run with the CA's test environment last went through.
+    pub test_ok: i64,
 }
 
-async fn state(db: &Database) -> State {
-    let v = read_row(db, STATE_ROW).await.unwrap_or(Value::Null);
+async fn state(slot: Slot, db: &Database) -> State {
+    let v = read_row(db, rows_of(slot).1).await.unwrap_or(Value::Null);
     State {
         last_run: v["last_run"].as_i64().unwrap_or(0),
         last_ok: v["last_ok"].as_i64().unwrap_or(0),
         fails: v["fails"].as_i64().unwrap_or(0),
         last_error: v["last_error"].as_str().unwrap_or("").to_owned(),
         account_url: v["account_url"].as_str().unwrap_or("").to_owned(),
+        lost_orders: v["lost_orders"].as_i64().unwrap_or(0),
+        test_ok: v["test_ok"].as_i64().unwrap_or(0),
     }
 }
 
-async fn save_state(db: &Database, s: &State) {
+async fn save_state(slot: Slot, db: &Database, s: &State) {
     let v = json!({"last_run": s.last_run, "last_ok": s.last_ok, "fails": s.fails,
-                   "last_error": s.last_error, "account_url": s.account_url});
-    let _ = write_row(db, STATE_ROW, &v, "acme").await;
+                   "last_error": s.last_error, "account_url": s.account_url,
+                   "lost_orders": s.lost_orders, "test_ok": s.test_ok});
+    let _ = write_row(db, rows_of(slot).1, &v, "acme").await;
+}
+
+/// Settings and state of `slot` for the console; no key and no account address.
+async fn slot_view(slot: Slot, db: &Database) -> Value {
+    let c = config_for(slot, db).await;
+    let s = state(slot, db).await;
+    // Issued, but not in use yet: that part is tried again without a new order.
+    let waiting =
+        slot == Slot::Web && crate::certrenew::issued(slot, &c.names, &c.directory_url()).is_some();
+    json!({
+        "issued_waiting": waiting,
+        "config": c.to_json(),
+        "state": {"last_run": s.last_run, "last_ok": s.last_ok, "fails": s.fails, "last_error": s.last_error,
+                  "account": !s.account_url.is_empty(), "test_ok": s.test_ok},
+    })
 }
 
 /// The page: settings, state, the DNS accounts that can be used.
 pub async fn view(db: &Database) -> Value {
-    let c = config(db).await;
-    let s = state(db).await;
     let ddns: Vec<Value> = crate::ddns::load_all(db)
         .await
         .unwrap_or_default()
         .iter()
         .map(|d| json!({"id": d.id, "name": d.name, "provider": d.provider}))
         .collect();
-    json!({
-        "config": c.to_json(),
-        "state": {"last_run": s.last_run, "last_ok": s.last_ok, "fails": s.fails, "last_error": s.last_error,
-                  "account": !s.account_url.is_empty()},
-        "ddns": ddns,
-        "running": RUNNING.try_lock().is_err(),
-    })
+    let mut v = slot_view(Slot::Api, db).await;
+    v["ddns"] = json!(ddns);
+    v["running"] = json!(RUNNING.try_lock().is_err());
+    if crate::switches::web() {
+        v["web"] = slot_view(Slot::Web, db).await;
+        v["web"]["locked"] = json!(Slot::Web.locked());
+        v["web"]["pending"] = json!(crate::certrenew::has_pending(Slot::Web));
+    }
+    v
 }
 
 // ------------------------------------------------------------------ JWS
@@ -495,6 +617,8 @@ pub fn challenge_record(name: &str, zones: &[String]) -> Result<(String, String)
 
 /// Everything one order needs.
 pub struct Order<'a> {
+    /// Whose pending directory the new key goes to.
+    pub slot: Slot,
     pub directory: String,
     pub key: AccountKey,
     pub email: String,
@@ -610,7 +734,7 @@ pub async fn obtain(o: Order<'_>) -> Result<Issued, String> {
     cleanup(o.provider, &written).await;
     r?;
     // Finalize with a request whose key stays on this server.
-    let csr_pem = crate::certrenew::csr_create(&o.names)?;
+    let csr_pem = crate::certrenew::csr_create_for(o.slot, &o.names)?;
     let csr_der = {
         let b64: String = csr_pem
             .lines()
@@ -623,13 +747,13 @@ pub async fn obtain(o: Order<'_>) -> Result<Issued, String> {
         .post(&fin, Some(&json!({"csr": b64u(&csr_der)})), None)
         .await?;
     if r.status != 200 {
-        crate::certrenew::discard_pending();
+        crate::certrenew::discard_pending_for(o.slot);
         return Err(format!("finalize: {}", problem(&r)));
     }
     let done = match c.poll(&order_url, o.poll_interval).await {
         Ok(v) => v,
         Err(e) => {
-            crate::certrenew::discard_pending();
+            crate::certrenew::discard_pending_for(o.slot);
             return Err(e);
         }
     };
@@ -637,15 +761,26 @@ pub async fn obtain(o: Order<'_>) -> Result<Issued, String> {
         .as_str()
         .filter(|_| done["status"] == "valid")
     else {
-        crate::certrenew::discard_pending();
+        crate::certrenew::discard_pending_for(o.slot);
         return Err(format!("order ended {}", done["status"]));
     };
     let cert_url = cert_url.to_owned();
-    let r = c
-        .post(&cert_url, None, Some("application/pem-certificate-chain"))
-        .await?;
+    // It is issued by now and counts against the CA's quota, so the entrance asks for it again
+    // before giving it up.
+    let mut tries = if o.slot == Slot::Web { 5 } else { 1 };
+    let r = loop {
+        tries -= 1;
+        let r = c
+            .post(&cert_url, None, Some("application/pem-certificate-chain"))
+            .await;
+        match r {
+            Ok(r) if r.status == 200 || tries == 0 => break r,
+            Err(e) if tries == 0 => return Err(e),
+            _ => tokio::time::sleep(o.poll_interval).await,
+        }
+    };
     if r.status != 200 {
-        crate::certrenew::discard_pending();
+        crate::certrenew::discard_pending_for(o.slot);
         return Err(format!("certificate: {}", problem(&r)));
     }
     Ok(Issued {
@@ -672,7 +807,7 @@ async fn cleanup(p: &dyn Provider, written: &[(String, String, String)]) {
 // ------------------------------------------------------------------ renewal
 
 lazy_static::lazy_static! {
-    static ref RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
+    pub(crate) static ref RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
 }
 
 #[cfg(test)]
@@ -684,15 +819,27 @@ lazy_static::lazy_static! {
 /// Whether the certificate in use needs a new one: ≤ 30 days left, or it
 /// does not cover the configured names.
 pub fn due(cfg: &Config) -> bool {
-    let (cert, _) = crate::listener::tls_paths();
+    due_for(Slot::Api, cfg)
+}
+
+/// [`due`] for `slot`. The entrance renews with a third of the certificate's life
+/// left, whatever that life is: public certificates are getting shorter.
+///
+/// 网页入口在证书剩三分之一寿命时续期，不写死天数，因为公共证书的有效期正在缩短。
+pub fn due_for(slot: Slot, cfg: &Config) -> bool {
+    let (cert, _) = slot.paths();
     let Some(info) = crate::certmgr::load_chain(&cert)
         .ok()
         .and_then(|c| c.first().and_then(|d| crate::certmgr::parse(d)))
     else {
         return true;
     };
-    let days = (info.not_after - chrono::Utc::now().timestamp()) / 86400;
-    days <= RENEW_DAYS || cfg.names.iter().any(|n| !info.names.contains(n))
+    let now = chrono::Utc::now().timestamp();
+    let soon = match slot {
+        Slot::Api => (info.not_after - now) / 86400 <= RENEW_DAYS,
+        Slot::Web => crate::certmgr::third_left(info.not_before, info.not_after, now),
+    };
+    soon || cfg.names.iter().any(|n| !info.names.contains(n))
 }
 
 async fn provider(db: &Database, ddns_id: i64) -> Result<std::sync::Arc<dyn Provider>, String> {
@@ -730,34 +877,74 @@ async fn account_key(db: &Database) -> Result<AccountKey, String> {
 
 /// One renewal: order, check, publish. `by` names who started it.
 pub async fn renew(state: &QrdState, by: &str) -> Result<String, String> {
+    renew_for(Slot::Api, state, by).await
+}
+
+/// [`renew`] for `slot`. One renewal at a time, for both certificates together. An order that came
+/// to nothing is counted: [`retry_after`] waits longer because of it.
+///
+/// 对 `slot` 执行 [`renew`]。两张证书合起来同一时刻只续一张。下了单却没有结果的要计数，
+/// [`retry_after`] 据此延长等待。
+pub async fn renew_for(slot: Slot, state: &QrdState, by: &str) -> Result<String, String> {
     let Ok(_g) = RUNNING.try_lock() else {
-        return Err("acme_busy".into());
+        return Err(BUSY.into());
     };
     let db = &state.db;
-    let cfg = config(db).await;
+    let cfg = config_for(slot, db).await;
     if !cfg.confirmed || cfg.names.is_empty() {
         return Err("acme_unconfigured".into());
     }
-    let (cert, _) = crate::listener::tls_paths();
-    if crate::certmgr::api_source(&cert) == "env" {
+    if slot.locked() {
         return Err("env_locked".into());
     }
-    if crate::certrenew::pending_name().is_some() {
+    // Only the API's request can be a person's; nobody makes one by hand for
+    // the entrance, so what is left there is from a renewal that was cut off.
+    if slot == Slot::Api && crate::certrenew::pending_name().is_some() {
         return Err("pending_in_progress".into());
     }
-    let mut st = self::state(db).await;
+    let mut st = self::state(slot, db).await;
     st.last_run = chrono::Utc::now().timestamp();
-    let r = renew_inner(db, &cfg).await;
+    let mut ordered = false;
+    let r = match may_order(slot, db, &cfg).await {
+        Ok(()) => renew_inner(slot, db, &cfg, &mut ordered).await,
+        Err(e) => Err(e),
+    };
+    st.lost_orders = match &r {
+        Err(e) if ordered && e != TEST_OK => st.lost_orders + 1,
+        Err(_) if !ordered => st.lost_orders,
+        _ => 0,
+    };
     match &r {
-        Ok((issued, change)) => {
+        // The test environment has done all it can: its certificates are not trusted, so none is
+        // put into service.
+        Err(e) if e == TEST_OK => {
             st.fails = 0;
-            st.last_ok = st.last_run;
             st.last_error.clear();
-            st.account_url = issued.account_url.clone();
+            st.test_ok = st.last_run;
             crate::certrenew::record_event(
                 db,
                 "acme",
-                "api",
+                slot.as_str(),
+                "",
+                "",
+                "",
+                by,
+                "ok",
+                "staging",
+            )
+            .await;
+        }
+        Ok((account_url, change)) => {
+            st.fails = 0;
+            st.last_ok = st.last_run;
+            st.last_error.clear();
+            if let Some(u) = account_url {
+                st.account_url = u.clone();
+            }
+            crate::certrenew::record_event(
+                db,
+                "acme",
+                slot.as_str(),
                 &change.from_fp,
                 &change.to_fp,
                 &change.not_after,
@@ -769,9 +956,9 @@ pub async fn renew(state: &QrdState, by: &str) -> Result<String, String> {
             qrd::record_server_alarm(
                 state,
                 crate::certrenew::ALARM_CERT_CHANGED,
-                json!({"cert": "api", "kind": "acme", "from_fp": change.from_fp, "to_fp": change.to_fp,
+                json!({"cert": slot.as_str(), "kind": "acme", "from_fp": change.from_fp, "to_fp": change.to_fp,
                        "not_after": change.not_after, "by": by}),
-                format!("【QRDesk】账号接口证书已由 ACME 续签（{}，有效期至 {}）", change.name, change.not_after),
+                format!("【QRDesk】{}证书已由 ACME 续签（{}，有效期至 {}）", what(slot), change.name, change.not_after),
                 String::new(),
             )
             .await;
@@ -782,7 +969,7 @@ pub async fn renew(state: &QrdState, by: &str) -> Result<String, String> {
             crate::certrenew::record_event(
                 db,
                 "acme",
-                "api",
+                slot.as_str(),
                 "",
                 "",
                 "",
@@ -795,10 +982,12 @@ pub async fn renew(state: &QrdState, by: &str) -> Result<String, String> {
                 qrd::record_server_alarm(
                     state,
                     ALARM_ACME_FAILED,
-                    json!({"fails": st.fails, "error": st.last_error}),
+                    json!({"cert": slot.as_str(), "fails": st.fails, "error": st.last_error}),
                     format!(
-                        "【QRDesk】ACME 证书续签已连续失败 {} 次：{}",
-                        st.fails, st.last_error
+                        "【QRDesk】{}证书的 ACME 续签已连续失败 {} 次：{}",
+                        what(slot),
+                        st.fails,
+                        st.last_error
                     ),
                     String::new(),
                 )
@@ -806,22 +995,76 @@ pub async fn renew(state: &QrdState, by: &str) -> Result<String, String> {
             }
         }
     }
-    save_state(db, &st).await;
+    save_state(slot, db, &st).await;
     r.map(|(_, c)| format!("{} {}", c.name, c.to_fp))
 }
 
-/// Order, check as an upload would be, then publish. A failed check or publish discards the pending
-/// key, so nothing half-made goes live.
+/// Gives up what was issued for the entrance and could not be put into service, with
+/// its key; `false` if there is nothing. Not during a run, which works on it. The
+/// count of lost orders stays, so the next order still waits its time. The directory
+/// is compared first: were it the API's, the API's request would go.
 ///
-/// 申请证书，按上传的同一套检查，再发布；检查或发布失败就丢弃待用密钥，半成品不会上线。
+/// 放弃已为网页入口签发但一直启用不了的证书，连同私钥；没有可放弃的返回 `false`。续签进行中不能
+/// 放弃，因为它正在用。白费的订单数不清零，下一次下单仍要等够时间。先核对目录：如果它其实是账号
+/// 接口的目录，删掉的就会是账号接口的请求。
+pub(crate) fn discard_web() -> Result<bool, (&'static str, String)> {
+    let Ok(_g) = RUNNING.try_lock() else {
+        return Err((BUSY, String::new()));
+    };
+    if let Some(dirs) = crate::certmgr::web_dir_conflict() {
+        return Err(("web_dir_conflict", dirs));
+    }
+    Ok(crate::certrenew::discard_pending_for(Slot::Web))
+}
+
+/// What a run ends with that went through up to a certificate of the CA's test environment.
+pub(crate) const TEST_OK: &str = "acme_test_ok";
+
+/// What has to be right before the entrance's certificate is ordered: an order that cannot end
+/// in service costs one of the few the CA grants, and publishes the name for ever. The directory
+/// is compared again because a link may have changed since the start.
+///
+/// 为网页入口下单前必须成立的条件。用不上的订单会白白占掉 CA 有限的额度，还会永久公开域名。
+/// 目录要再核对一次，因为启动之后符号链接可能变了。
+async fn may_order(slot: Slot, db: &Database, cfg: &Config) -> Result<(), String> {
+    if slot == Slot::Api {
+        return Ok(());
+    }
+    if let Some(dirs) = crate::certmgr::web_dir_conflict() {
+        return Err(format!("web_dir_conflict {dirs}"));
+    }
+    web_names_ok(db, &cfg.names)
+        .await
+        .map_err(|(code, detail)| format!("{code} {detail}").trim().to_owned())?;
+    crate::listener::web_port_ready().await
+}
+
+/// Order, check as an upload would be, then publish; the URL of the ACME account if there was an
+/// order, which `ordered` tells too. After a failed check or publish nothing half-made goes live:
+/// the API's pending key is discarded; the entrance's is kept with what was issued for it, and
+/// the next run starts from there.
+///
+/// 申请证书，按上传的同一套检查，再发布。检查或发布失败时，半成品不会上线：账号接口的待用密钥直接
+/// 丢弃；网页入口的连同已签的证书一起保留，下次从这里接着做，不重新下单。
 async fn renew_inner(
+    slot: Slot,
     db: &Database,
     cfg: &Config,
-) -> Result<(Issued, crate::certrenew::Change), String> {
+    ordered: &mut bool,
+) -> Result<(Option<String>, crate::certrenew::Change), String> {
+    let directory = cfg.directory_url();
+    if slot == Slot::Web {
+        if let Some(pem) = crate::certrenew::issued(slot, &cfg.names, &directory) {
+            log::info!("ACME: putting the certificate issued earlier into service, no new order");
+            return put_in_service(slot, cfg, &pem).await.map(|c| (None, c));
+        }
+    }
     let p = provider(db, cfg.ddns_id).await?;
     let key = account_key(db).await?;
+    *ordered = true;
     let issued = obtain(Order {
-        directory: cfg.directory_url(),
+        slot,
+        directory: directory.clone(),
         key,
         email: cfg.email.clone(),
         names: cfg.names.clone(),
@@ -834,13 +1077,43 @@ async fn renew_inner(
         },
     })
     .await?;
-    if let Err(checks) = crate::certrenew::upload(&issued.chain_pem) {
-        crate::certrenew::discard_pending();
+    if slot == Slot::Web {
+        if let Err(e) = crate::certrenew::keep_issued(slot, &issued.chain_pem, &directory) {
+            log::warn!("ACME: the new certificate could not be kept for later: {e}");
+        }
+    }
+    let c = put_in_service(slot, cfg, &issued.chain_pem).await?;
+    Ok((Some(issued.account_url), c))
+}
+
+/// Checks a chain issued for the pending key and publishes it. On failure the API's request is
+/// dropped; the entrance's is kept, because putting the same certificate into service again costs
+/// no new order. A test certificate that fails only for its CA is the expected end of a test run.
+///
+/// 检查为等待中的密钥签发的证书链，然后发布。失败时账号接口的申请作废；网页入口的留着，因为再次启用
+/// 同一张证书不用重新下单。测试证书如果只有 CA 一项不过，就是试跑的正常结果。
+async fn put_in_service(
+    slot: Slot,
+    cfg: &Config,
+    chain_pem: &[u8],
+) -> Result<crate::certrenew::Change, String> {
+    if let Err(checks) = crate::certrenew::upload_for(slot, chain_pem) {
+        let bad = |c: &&Value| c["ok"] == false;
+        let only_ca = checks
+            .as_array()
+            .is_some_and(|a| a.iter().filter(bad).all(|c| c["id"] == "ca"));
+        let test_ok = slot == Slot::Web && cfg.is_staging() && only_ca;
+        if slot == Slot::Api || test_ok {
+            crate::certrenew::discard_pending_for(slot);
+        }
+        if test_ok {
+            return Err(TEST_OK.to_owned());
+        }
         let failed: Vec<String> = checks
             .as_array()
             .map(|a| {
                 a.iter()
-                    .filter(|c| c["ok"] == false)
+                    .filter(bad)
                     .map(|c| {
                         format!(
                             "{}: {}",
@@ -853,31 +1126,125 @@ async fn renew_inner(
             .unwrap_or_default();
         return Err(format!("check: {}", failed.join("; ")));
     }
-    match crate::certrenew::publish().await {
-        Ok(c) => Ok((issued, c)),
+    match crate::certrenew::publish_for(slot).await {
+        Ok(c) => Ok(c),
         Err((code, detail)) => {
-            crate::certrenew::discard_pending();
+            if slot == Slot::Api {
+                crate::certrenew::discard_pending_for(slot);
+            }
             Err(format!("{code} {detail}").trim().to_owned())
         }
     }
 }
 
+/// The certificate's name in messages.
+fn what(slot: Slot) -> &'static str {
+    match slot {
+        Slot::Api => "账号接口",
+        Slot::Web => "浏览器控制",
+    }
+}
+
+/// How long after the last run the entrance's next one waits. An order that came to nothing is
+/// repeated ever later, so that a lasting fault does not use up the CA's quota. What costs no
+/// order (putting an issued certificate into service, a port in use) is tried again soon.
+///
+/// 网页入口上次续签后隔多久再试。下单后没有结果的，间隔越来越长，免得持续的故障用光签发额度；
+/// 不用下单的（启用已签发的证书、端口被占）很快就再试。
+fn retry_after(lost_orders: i64, issued: bool) -> Duration {
+    if issued || lost_orders <= 0 {
+        return WEB_RETRY;
+    }
+    (WEB_CHECK_EVERY * 2u32.pow(lost_orders.clamp(1, 8) as u32 - 1)).min(WEB_RETRY_MAX)
+}
+
+/// One look at the entrance's certificate; how long until the next.
+///
+/// 检查一次网页入口的证书，返回多久之后再查。
+pub(crate) async fn web_round(state: &QrdState) -> Duration {
+    let slot = Slot::Web;
+    let c = config_for(slot, &state.db).await;
+    let st = self::state(slot, &state.db).await;
+    if !c.enabled
+        || c.names.is_empty()
+        || slot.locked()
+        || crate::cluster::is_backup()
+        || !due_for(slot, &c)
+        // Once is enough to try the flow.
+        || c.is_staging() && st.test_ok > 0
+    {
+        return WEB_CHECK_EVERY;
+    }
+    let kept = || crate::certrenew::issued(slot, &c.names, &c.directory_url()).is_some();
+    if st.fails > 0 {
+        let past = chrono::Utc::now().timestamp() - st.last_run;
+        let wait = retry_after(st.lost_orders, kept()).as_secs() as i64;
+        // A clock that was set back must not hold it up for longer than that.
+        if (0..wait).contains(&past) {
+            return Duration::from_secs((wait - past) as u64).min(WEB_CHECK_EVERY);
+        }
+    }
+    match renew_for(slot, state, "acme").await {
+        Ok(m) => log::info!("ACME: browser entrance certificate renewed: {m}"),
+        Err(e) if e == TEST_OK => log::info!("ACME: browser entrance: the test run went through"),
+        Err(e) if e == BUSY => return BUSY_RETRY,
+        Err(e) => {
+            log::warn!("ACME: browser entrance renewal failed: {e}");
+            let lost = self::state(slot, &state.db).await.lost_orders;
+            return retry_after(lost, kept()).min(WEB_CHECK_EVERY);
+        }
+    }
+    WEB_CHECK_EVERY
+}
+
+/// The entrance's certificate, looked at twice a day from `WEB_CHECK_FIRST` after the start.
+fn spawn_web(state: QrdState) {
+    tokio::spawn(async move {
+        tokio::time::sleep(WEB_CHECK_FIRST).await;
+        loop {
+            let next = web_round(&state).await;
+            tokio::time::sleep(next).await;
+        }
+    });
+}
+
+const WEB_CHECK_FIRST: Duration = Duration::from_secs(240);
+const WEB_CHECK_EVERY: Duration = Duration::from_secs(12 * 3600);
+const WEB_RETRY: Duration = Duration::from_secs(3 * 3600);
+const WEB_RETRY_MAX: Duration = Duration::from_secs(72 * 3600);
+/// The other certificate is being renewed.
+const BUSY: &str = "acme_busy";
+const BUSY_RETRY: Duration = Duration::from_secs(300);
+
+/// One look at the API's certificate; how long until the next.
+///
+/// 检查一次账号接口的证书，返回多久之后再查。
+pub(crate) async fn api_round(state: &QrdState) -> Duration {
+    let c = config(&state.db).await;
+    if c.enabled && c.confirmed && !crate::cluster::is_backup() && due(&c) {
+        match renew(state, "acme").await {
+            Ok(m) => log::info!("ACME: certificate renewed: {m}"),
+            // Not a day later: the entrance's renewal may hold the lock right then every day.
+            Err(e) if e == BUSY => return BUSY_RETRY,
+            Err(e) => log::warn!("ACME: renewal failed: {e}"),
+        }
+    }
+    Duration::from_secs(86400)
+}
+
 /// Start-up: public trust from the saved confirmation; then once a day
 /// (first check 5 minutes after start) renew when due. Not on a backup server.
 pub fn spawn(state: QrdState) {
+    if crate::switches::web() {
+        spawn_web(state.clone());
+    }
     tokio::spawn(async move {
         let c = config(&state.db).await;
         crate::certrenew::set_public_trust(c.confirmed);
         tokio::time::sleep(Duration::from_secs(300)).await;
         loop {
-            let c = config(&state.db).await;
-            if c.enabled && c.confirmed && !crate::cluster::is_backup() && due(&c) {
-                match renew(&state, "acme").await {
-                    Ok(m) => log::info!("ACME: certificate renewed: {m}"),
-                    Err(e) => log::warn!("ACME: renewal failed: {e}"),
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(86400)).await;
+            let next = api_round(&state).await;
+            tokio::time::sleep(next).await;
         }
     });
 }
@@ -906,6 +1273,13 @@ mod tests {
         let v = dns01_value("tok", "thumb");
         assert_eq!(v.len(), 43);
         assert!(!v.contains('='));
+    }
+
+    #[test]
+    fn lost_orders_are_repeated_ever_later() {
+        let h = |lost, issued| retry_after(lost, issued).as_secs() / 3600;
+        assert_eq!([1, 2, 3, 4, 99].map(|n| h(n, false)), [12, 24, 48, 72, 72]);
+        assert_eq!((h(0, false), h(9, true)), (3, 3), "nothing to order");
     }
 
     #[test]

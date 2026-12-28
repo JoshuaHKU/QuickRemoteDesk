@@ -592,7 +592,7 @@ pub fn try_stop_record_cursor_pos() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|c| c.conn_type == AuthConnType::Remote)
+        .filter(|c| c.conn_type.controls_screen())
         .count();
     if remote_count > 0 {
         return;
@@ -795,6 +795,181 @@ fn get_modifier_state(key: Key, en: &mut Enigo) -> bool {
     }
 }
 
+thread_local! {
+    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The system did not take an input event that this thread injected.
+pub(crate) fn note_refused() {
+    REFUSED.with(|r| r.set(true));
+}
+
+/// Whether `inject` ran without the system refusing anything. Not every way of injecting tells:
+/// rdev does, and SendInput on Windows.
+fn accepted(inject: impl FnOnce()) -> bool {
+    REFUSED.with(|r| r.set(false));
+    #[cfg(windows)]
+    enigo::take_refused();
+    inject();
+    #[cfg(windows)]
+    if enigo::take_refused() {
+        note_refused();
+    }
+    !REFUSED.with(|r| r.get())
+}
+
+/// Whether the event only lets go of a key. Text has no key that is held: it is typed in any case.
+/// Neither have the commands of `is_action`: after the end nothing of them is done.
+///
+/// 是否只是松开按键。文字没有“按住”的键，总会输入；`is_action` 的命令也没有，会话结束后一律不执行。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(super) fn qrd_lets_go_of_key(evt: &KeyEvent) -> bool {
+    !evt.down && crate::qrd_held::held_key(evt).is_some() && !crate::qrd_held::is_action(evt)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(super) fn qrd_lets_go_of_button(evt: &MouseEvent) -> bool {
+    evt.mask & MOUSE_TYPE_MASK == MOUSE_TYPE_UP
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static QRD_SESSION: std::cell::RefCell<hbb_common::qrd_hurry::Hurry> = Default::default();
+}
+
+/// This thread does the input of that session from now on.
+#[cfg(target_os = "macos")]
+pub(super) fn qrd_input_thread_of(session: hbb_common::qrd_hurry::Hurry) {
+    QRD_SESSION.with(|s| *s.borrow_mut() = session);
+}
+
+/// Hands the input of a key to the main thread.
+///
+/// 把一次按键处理排到 macOS 主线程执行，避免在非主线程做有线程限制的系统调用。本函数本身不检查会话是否已结束：
+/// 调用者必须把 `work` 包在 `qrd_unless_over`（或同等判断）里，否则会话结束前排队的命令会在轮到时补执行。
+#[cfg(target_os = "macos")]
+fn qrd_key_on_main(work: impl FnOnce() + Send + 'static) {
+    #[cfg(test)]
+    let Some(work) = qrd_stand_in::keep(work) else {
+        return;
+    };
+    QUEUE.exec_async(work);
+}
+
+/// `work` for the main thread. That may be busy, with "stop sharing" itself for one; input whose session
+/// has been ended here by the time its turn comes is dropped, except if it only lets go of something.
+///
+/// 交给主线程执行的输入。主线程可能正忙，例如正在处理“停止共享”；轮到它时会话若已在本机结束，就丢弃，只有松开按键的除外。
+#[cfg(target_os = "macos")]
+fn qrd_unless_over(lets_go: bool, work: impl FnOnce()) -> impl FnOnce() {
+    let session = QRD_SESSION.with(|s| s.borrow().clone());
+    move || {
+        if lets_go || !session.is_now() {
+            work();
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod qrd_unless_over_tests {
+    use super::*;
+
+    #[test]
+    fn qrd_input_that_waits_for_the_main_thread_is_dropped_after_the_end() {
+        let session = hbb_common::qrd_hurry::Hurry::default();
+        qrd_input_thread_of(session.clone());
+        let done = std::cell::Cell::new(0);
+        let add = |n| {
+            let done = &done;
+            move || done.set(done.get() + n)
+        };
+        qrd_unless_over(false, add(1))();
+        let (waits, lets_go) = (
+            qrd_unless_over(false, add(10)),
+            qrd_unless_over(true, add(100)),
+        );
+        session.now();
+        waits();
+        lets_go();
+        assert_eq!(done.get(), 101);
+    }
+
+    /// Doc 89a T3, for what already waits for the main thread, as `handle_key` puts it there.
+    #[test]
+    fn qrd_a_command_that_waits_for_the_main_thread_is_dropped_after_the_end() {
+        let session = hbb_common::qrd_hurry::Hurry::default();
+        qrd_input_thread_of(session.clone());
+        let done = std::cell::RefCell::new(vec![]);
+        let mut waiting = vec![];
+        for k in [
+            ControlKey::CtrlAltDel,
+            ControlKey::LockScreen,
+            ControlKey::Shift,
+        ] {
+            for down in [true, false] {
+                let mut e = KeyEvent {
+                    down,
+                    ..Default::default()
+                };
+                e.set_control_key(k);
+                let done = &done;
+                waiting.push(qrd_unless_over(qrd_lets_go_of_key(&e), move || {
+                    done.borrow_mut().push((k, down))
+                }));
+            }
+        }
+        session.now();
+        waiting.into_iter().for_each(|work| work());
+        assert_eq!(done.into_inner(), vec![(ControlKey::Shift, false)]);
+    }
+}
+
+/// Lets go of a held key or button (doc 63 item 2), unless it was pressed again since. If the
+/// system refuses it, it is tried again later.
+pub fn release_held(
+    input: crate::qrd_held::HeldInput,
+    conn: i32,
+    releases: &crate::qrd_held::Releases,
+) {
+    use crate::qrd_held::HeldInput;
+    let releases = releases.clone();
+    let release = move || {
+        let inject = || {
+            accepted(|| match &input {
+                HeldInput::Key(e) => {
+                    #[cfg(target_os = "macos")]
+                    handle_key_(e);
+                    #[cfg(not(target_os = "macos"))]
+                    handle_key(e);
+                }
+                HeldInput::ButtonUp(button) => {
+                    let evt = MouseEvent {
+                        mask: (*button as i32) << 3 | MOUSE_TYPE_UP,
+                        ..Default::default()
+                    };
+                    // This may look like a click, see `CLICK_TIME`.
+                    if is_left_up(&evt) {
+                        super::connection::CLICK_TIME.store(get_time(), Ordering::SeqCst);
+                    }
+                    #[cfg(target_os = "macos")]
+                    handle_mouse_(&evt, conn, String::new(), 0, true, false);
+                    #[cfg(not(target_os = "macos"))]
+                    handle_mouse(&evt, conn, String::new(), 0, true, false, None);
+                }
+            })
+        };
+        releases.release(&input, inject);
+    };
+    #[cfg(target_os = "macos")]
+    {
+        qrd_key_on_main(release);
+        // As in `handle_key`.
+        key_sleep();
+    }
+    #[cfg(not(target_os = "macos"))]
+    release();
+}
+
 /// Answers a mouse event that carries `qrd_seq` once it was injected (doc 38 A.3.3).
 pub struct QrdEcho {
     pub seq: u32,
@@ -833,14 +1008,16 @@ pub fn handle_mouse(
     #[cfg(target_os = "macos")]
     {
         // having GUI (--server has tray, it is GUI too), run main GUI thread, otherwise crash
+        let lets_go = qrd_lets_go_of_button(evt);
         let evt = evt.clone();
-        QUEUE.exec_async(move || {
+        let work = move || {
             let started = Instant::now();
             handle_mouse_(&evt, conn, username, argb, simulate, show_cursor);
             if let Some(e) = echo {
                 e.reply(started, false);
             }
-        });
+        };
+        QUEUE.exec_async(qrd_unless_over(lets_go, work));
         return;
     }
     let started = Instant::now();
@@ -864,7 +1041,7 @@ pub fn handle_pointer(evt: &PointerDeviceEvent, conn: i32) {
     {
         // having GUI, run main GUI thread, otherwise crash
         let evt = evt.clone();
-        QUEUE.exec_async(move || handle_pointer_(&evt, conn));
+        QUEUE.exec_async(qrd_unless_over(false, move || handle_pointer_(&evt, conn)));
         return;
     }
     #[cfg(windows)]
@@ -1417,6 +1594,13 @@ pub fn is_enter(evt: &KeyEvent) -> bool {
     return false;
 }
 
+/// Counted instead, see `qrd_stand_in`.
+#[cfg(test)]
+pub async fn lock_screen() {
+    qrd_stand_in::carry_out(ControlKey::LockScreen);
+}
+
+#[cfg(not(test))]
 pub async fn lock_screen() {
     cfg_if::cfg_if! {
     if #[cfg(target_os = "linux")] {
@@ -1462,6 +1646,102 @@ pub fn handle_key(evt: &KeyEvent) {
     handle_key_(evt);
 }
 
+/// Runs `work` on the thread that injects input: the main one on macOS, this one elsewhere.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn qrd_inject(work: super::qrd_os_password::Work) {
+    #[cfg(target_os = "macos")]
+    QUEUE.exec_async(qrd_unless_over(false, work));
+    #[cfg(not(target_os = "macos"))]
+    work();
+}
+
+/// Types an OS password and Return, the same way as `KeyEvent.seq` from a controller, wipes what is
+/// ours of it, and tells what became of it. Password and Return are one piece of work, so that they
+/// share one check of the time and nothing comes between them.
+///
+/// 输入系统密码和回车，做法与控制端发来的 `KeyEvent.seq` 相同，清零我们手里的副本，再告知结果。密码和回车
+/// 放在同一份活里：只核对一次时间，中间也插不进别的输入。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(super) fn qrd_type_os_password(
+    password: super::qrd_os_password::Secret,
+    seen: hbb_common::tokio::time::Instant,
+    tell: impl FnOnce(qrd_os_password_result::Result) + Send + 'static,
+) {
+    super::qrd_os_password::type_if_fresh(
+        password,
+        seen,
+        hbb_common::tokio::time::Instant::now,
+        qrd_inject,
+        qrd_type_with_return,
+        tell,
+    );
+}
+
+/// Returns whether the system took it, as far as it tells. No Return after a refused password.
+///
+/// 返回系统是否收下（以系统肯说的为准）。密码被拒收时不再按回车。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn qrd_type_with_return(password: super::qrd_os_password::Secret) -> bool {
+    let press = |evt: &KeyEvent| {
+        #[cfg(target_os = "macos")]
+        {
+            // Already on the main thread; the pause is the one of `handle_key`.
+            handle_key_(evt);
+            key_sleep();
+        }
+        #[cfg(not(target_os = "macos"))]
+        handle_key(evt);
+    };
+    let mut evt = KeyEvent {
+        mode: KeyboardMode::Legacy.into(),
+        ..Default::default()
+    };
+    evt.set_seq(password.to_string());
+    let taken = accepted(|| press(&evt));
+    if let Some(key_event::Union::Seq(seq)) = &mut evt.union {
+        zeroize::Zeroize::zeroize(seq);
+    }
+    if !taken {
+        return false;
+    }
+    let mut enter = KeyEvent {
+        mode: KeyboardMode::Legacy.into(),
+        down: true,
+        ..Default::default()
+    };
+    enter.set_control_key(ControlKey::Return);
+    accepted(|| {
+        press(&enter);
+        enter.down = false;
+        press(&enter);
+    })
+}
+
+/// One step of waking a lock screen for its password. The events of a step go together: a button
+/// that went down always comes up again, however late it is.
+///
+/// 唤醒锁屏密码框的一步。同一步里的事件一起执行：按下的键一定会松开，不会因为超时只做一半。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(super) fn qrd_wake_click(
+    step: Vec<MouseEvent>,
+    seen: hbb_common::tokio::time::Instant,
+    conn: i32,
+    username: String,
+    argb: u32,
+    show_cursor: bool,
+) {
+    let click = move || {
+        for evt in &step {
+            #[cfg(target_os = "macos")]
+            handle_mouse_(evt, conn, username.clone(), argb, true, show_cursor);
+            #[cfg(not(target_os = "macos"))]
+            handle_mouse(evt, conn, username.clone(), argb, true, show_cursor, None);
+        }
+    };
+    let clock = hbb_common::tokio::time::Instant::now;
+    super::qrd_os_password::click_if_fresh(seen, clock, qrd_inject, click);
+}
+
 #[inline]
 #[cfg(target_os = "windows")]
 pub fn handle_key(evt: &KeyEvent) {
@@ -1473,7 +1753,8 @@ pub fn handle_key(evt: &KeyEvent) {
 pub fn handle_key(evt: &KeyEvent) {
     // having GUI, run main GUI thread, otherwise crash
     let evt = evt.clone();
-    QUEUE.exec_async(move || handle_key_(&evt));
+    let lets_go = qrd_lets_go_of_key(&evt);
+    qrd_key_on_main(qrd_unless_over(lets_go, move || handle_key_(&evt)));
     // Key sleep is required for macOS.
     // If we don't sleep, the key press/release events may not take effect.
     //
@@ -1538,7 +1819,9 @@ fn simulate_(event_type: &EventType) {
     unsafe {
         let _lock = VIRTUAL_INPUT_MTX.lock();
         if let Some(input) = VIRTUAL_INPUT_STATE.as_ref() {
-            let _ = input.simulate(&event_type);
+            if input.simulate(&event_type).is_err() {
+                note_refused();
+            }
         }
     }
 }
@@ -1579,7 +1862,13 @@ fn simulate_(event_type: &EventType) {
     match rdev::simulate(&event_type) {
         Ok(()) => (),
         Err(_simulate_error) => {
-            log::error!("Could not send {:?}", &event_type);
+            note_refused();
+            // Not which key: it may be one of a password.
+            let kind = format!("{event_type:?}");
+            log::error!(
+                "Could not send {}",
+                kind.split('(').next().unwrap_or_default()
+            );
         }
     }
 }
@@ -1696,6 +1985,10 @@ fn press_modifiers(en: &mut Enigo, key_event: &KeyEvent, to_release: &mut Vec<Ke
 }
 
 fn sync_modifiers(en: &mut Enigo, key_event: &KeyEvent, _to_release: &mut Vec<Key>) {
+    // It would let go of a modifier that somebody is holding on the real keyboard.
+    if cfg!(test) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     add_flags_to_enigo(en, key_event);
 
@@ -2003,22 +2296,253 @@ fn record_pressed_key(record_key: KeysDown, down: bool) {
     }
 }
 
-fn is_function_key(ck: &EnumOrUnknown<ControlKey>) -> bool {
-    let mut res = false;
-    if ck.value() == ControlKey::CtrlAltDel.value() {
+/// None: an ordinary key. Some: a command of `qrd_held::is_action`, and in it what is to be done
+/// now. That is nothing when it "goes up": every controller sends it going down, and a release may
+/// come long after, when the session ends.
+///
+/// None：普通按键。Some：`qrd_held::is_action` 的命令，里面是现在要做的事。“松开”时什么也不做：控制端都
+/// 会发按下，而松开可能隔很久才来，例如会话结束时。
+fn action_of(ck: &EnumOrUnknown<ControlKey>, down: bool) -> Option<Option<ControlKey>> {
+    match ck.enum_value() {
+        Ok(k @ (ControlKey::CtrlAltDel | ControlKey::LockScreen)) => Some(down.then_some(k)),
+        _ => None,
+    }
+}
+
+fn is_function_key(ck: &EnumOrUnknown<ControlKey>, down: bool) -> bool {
+    let Some(action) = action_of(ck, down) else {
+        return false;
+    };
+    if let Some(command) = action {
+        #[cfg(not(test))]
+        qrd_carry_out(command);
+        #[cfg(test)]
+        qrd_stand_in::carry_out(command);
+    }
+    true
+}
+
+/// Not in the test program at all: a test must never lock the screen of the computer it runs on.
+///
+/// 测试程序里根本没有这个函数：测试绝不能锁住所在电脑的屏幕。
+#[cfg(not(test))]
+fn qrd_carry_out(command: ControlKey) {
+    match command {
         // have to spawn new thread because send_sas is tokio_main, the caller can not be tokio_main.
         #[cfg(windows)]
-        std::thread::spawn(|| {
-            allow_err!(send_sas());
-        });
-        res = true;
-    } else if ck.value() == ControlKey::LockScreen.value() {
-        std::thread::spawn(|| {
-            lock_screen_2();
-        });
-        res = true;
+        ControlKey::CtrlAltDel => {
+            std::thread::spawn(|| {
+                allow_err!(send_sas());
+            });
+        }
+        ControlKey::LockScreen => {
+            std::thread::spawn(|| {
+                lock_screen_2();
+            });
+        }
+        _ => {}
     }
-    return res;
+}
+
+/// What tests have in place of the system. All of it belongs to the thread of the test.
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+pub(super) mod qrd_stand_in {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CARRIED_OUT: RefCell<Vec<ControlKey>> = Default::default();
+    }
+
+    pub(in crate::server) fn carry_out(command: ControlKey) {
+        CARRIED_OUT.with(|c| c.borrow_mut().push(command));
+    }
+
+    /// Whether line `n` is left out of the test program: by an attribute in its function above it, or by
+    /// one of the function. That of the function before does not count.
+    fn is_left_out(lines: &[&str], n: usize) -> bool {
+        const OUT: &str = "#[cfg(not(test))]";
+        let mut above = lines[..n].iter().rev().map(|l| l.trim());
+        for line in above.by_ref() {
+            if line == OUT {
+                return true;
+            }
+            // Not a declaration without a body, as those of a system library are.
+            if line.contains("fn ") && !line.starts_with("//") && !line.ends_with(';') {
+                break;
+            }
+        }
+        above
+            .take_while(|l| l.starts_with("#[") || l.starts_with("//"))
+            .any(|l| l == OUT)
+    }
+
+    #[test]
+    fn qrd_an_attribute_of_another_function_leaves_nothing_out() {
+        for (text, out) in [
+            ("#[cfg(not(test))]\nfn a() {\nlock", true),
+            (
+                "#[cfg(not(test))]\n// More.\n#[inline]\nfn a() {\nlock",
+                true,
+            ),
+            ("fn a() {\n#[cfg(not(test))]\nlock", true),
+            (
+                "#[cfg(not(test))]\nfn a() {\nextern \"C\" {\nfn b();\n}\nlock",
+                true,
+            ),
+            ("#[cfg(not(test))]\nfn a() {}\n\nfn b() {\nlock", false),
+            ("#[cfg(not(test))]\nfn a() {}\nfn b() {\nlock", false),
+            ("fn a() {\nlock", false),
+        ] {
+            let lines: Vec<_> = text.lines().collect();
+            assert_eq!(is_left_out(&lines, lines.len() - 1), out, "{text}");
+        }
+    }
+
+    /// Every known way to lock or unlock a screen, or to press Ctrl+Alt+Del, outside comments, is left out
+    /// of the test program: this looks at the source for what a test must never reach. A new way has to be
+    /// added here.
+    ///
+    /// 查看源代码：凡是真的会锁屏、解锁或按下 Ctrl+Alt+Del 的已知写法，都必须不在测试程序里。新的写法要加进来。
+    #[test]
+    fn qrd_the_test_program_cannot_lock_the_screen() {
+        const WAYS: [&str; 7] = [
+            "LockWorkStation() }",
+            "\"lock-session\"",
+            "\"unlock-session\"",
+            "SendSAS(FALSE);",
+            "\"xdg-screensaver\"",
+            "Resources/CGSession\"",
+            "unsafe { fr_lock_screen() }",
+        ];
+        fn look(dir: &std::path::Path, found: &mut [usize]) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    look(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let lines: Vec<_> = text.lines().collect();
+                    for (n, line) in lines.iter().enumerate() {
+                        let line = line.trim();
+                        let way = WAYS.iter().position(|w| line.contains(w));
+                        // The list above has a comma after each.
+                        let (Some(way), false) = (way, line.starts_with('"') && line.len() < 32)
+                        else {
+                            continue;
+                        };
+                        if line.starts_with("//") {
+                            continue;
+                        }
+                        found[way] += 1;
+                        assert!(
+                            is_left_out(&lines, n),
+                            "{}:{}: {line}",
+                            path.display(),
+                            n + 1
+                        );
+                    }
+                }
+            }
+        }
+        let mut found = [0; WAYS.len()];
+        look(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        // One that is written differently now has to be found again.
+        assert!(found.iter().all(|n| *n > 0), "{found:?}");
+    }
+
+    /// The commands that this thread would have carried out since the last call.
+    pub(in crate::server) fn carried_out() -> Vec<ControlKey> {
+        CARRIED_OUT.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::server) type Work = Box<dyn FnOnce() + Send>;
+
+    #[cfg(target_os = "macos")]
+    thread_local! {
+        static MAIN_THREAD: RefCell<Option<Vec<Work>>> = Default::default();
+    }
+
+    /// From now on this thread keeps the keys it would hand to the main thread. Only for keys that are
+    /// commands: anything else would be real input once it is run.
+    #[cfg(target_os = "macos")]
+    pub(in crate::server) fn keep_for_main_thread() {
+        MAIN_THREAD.with(|m| *m.borrow_mut() = Some(vec![]));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::server) fn kept_for_main_thread() -> Vec<Work> {
+        MAIN_THREAD.with(|m| m.borrow_mut().take().unwrap_or_default())
+    }
+
+    /// Gives `work` back if it is not to be kept.
+    #[cfg(target_os = "macos")]
+    pub(super) fn keep<F: FnOnce() + Send + 'static>(work: F) -> Option<F> {
+        MAIN_THREAD.with(|m| match m.borrow_mut().as_mut() {
+            Some(kept) => {
+                kept.push(Box::new(work));
+                None
+            }
+            None => Some(work),
+        })
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod qrd_action_tests {
+    use super::*;
+    use crate::qrd_held::{HeldGuard, HeldInput};
+
+    /// Doc 89a T2. Only what would be done is looked at; nothing is.
+    #[test]
+    fn qrd_a_command_is_done_when_it_goes_down_only() {
+        for k in [ControlKey::CtrlAltDel, ControlKey::LockScreen] {
+            assert_eq!(action_of(&k.into(), true), Some(Some(k)));
+            assert_eq!(action_of(&k.into(), false), Some(None), "{k:?}");
+        }
+        for k in [ControlKey::Delete, ControlKey::Meta, ControlKey::Unknown] {
+            for down in [true, false] {
+                assert_eq!(action_of(&k.into(), down), None, "{k:?}");
+            }
+        }
+        assert_eq!(action_of(&EnumOrUnknown::from_i32(9_999), true), None);
+    }
+
+    /// From the message of the controller to the end of the session, a command is done once.
+    /// `press`: down and up in one message (browser), or what a Linux host makes of any press.
+    #[test]
+    fn qrd_a_command_is_done_once_in_a_session() {
+        for k in [ControlKey::CtrlAltDel, ControlKey::LockScreen] {
+            for press in [false, true] {
+                let mut guard = HeldGuard::new(-89, true);
+                let mut e = KeyEvent {
+                    down: true,
+                    mode: KeyboardMode::Legacy.into(),
+                    ..Default::default()
+                };
+                e.set_control_key(k);
+                guard.on_key(&e, press);
+                // As the input thread does it.
+                let mut downs = vec![true];
+                if press {
+                    downs.push(false);
+                }
+                for input in guard.drain() {
+                    if let HeldInput::Key(e) = input {
+                        downs.push(e.down);
+                    }
+                }
+                for down in downs {
+                    assert!(is_function_key(&k.into(), down));
+                }
+                assert_eq!(qrd_stand_in::carried_out(), vec![k], "press: {press}");
+            }
+        }
+    }
 }
 
 /// Check if any hotkey modifier (Ctrl/Alt/Meta) is currently pressed.
@@ -2090,7 +2614,7 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
     let down = evt.down;
     match evt.union {
         Some(key_event::Union::ControlKey(ck)) => {
-            if is_function_key(&ck) {
+            if is_function_key(&ck, down) {
                 return;
             }
             let record_key = ck.value() as u64;
@@ -2282,7 +2806,10 @@ fn simulate_win2win_hotkey(code: u32, down: bool) {
 
     let keycode: u16 = ((code >> 16) & 0x0000FFFF) as u16;
     let scan = rdev::vk_to_scancode(keycode as _);
-    allow_err!(rdev::simulate_code(None, Some(scan), down));
+    if let Err(e) = rdev::simulate_code(None, Some(scan), down) {
+        note_refused();
+        log::error!("Could not send a hotkey: {e:?}");
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -2418,12 +2945,13 @@ pub fn handle_key_(evt: &KeyEvent) {
     }
 }
 
+#[cfg(not(test))]
 #[tokio::main(flavor = "current_thread")]
 async fn lock_screen_2() {
     lock_screen().await;
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 #[tokio::main(flavor = "current_thread")]
 async fn send_sas() -> ResultType<()> {
     if crate::platform::is_physical_console_session().unwrap_or(true) {

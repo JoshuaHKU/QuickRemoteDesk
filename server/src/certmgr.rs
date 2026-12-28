@@ -2,11 +2,12 @@
 //! long each has left, the expiry alarms, and (phase 3) renewal of the API
 //! certificate through a CSR signed by the private CA on the release Mac.
 //!
-//! Three certificates are watched:
+//! These certificates are watched:
 //! * `api` -- the CA-issued certificate of the HTTPS API (41120), the one
 //!   clients that connect by name verify;
 //! * `pinned` -- the key-bound certificate (`tls_pinned`), renewed by the
 //!   server itself;
+//! * `web` -- the browser entrance's own certificate, only while `QRD_WEB=Y`;
 //! * `ca` -- the private CA root at the end of the API chain (compiled into
 //!   internal clients as `QRD_API_CA`; never replaced here).
 //!
@@ -93,10 +94,300 @@ pub fn parse(der: &[u8]) -> Option<CertInfo> {
     })
 }
 
+/// The two listeners with a CA-issued certificate of their own (doc 63 §3.6).
+/// Each has its own files, reload signal, load record, accepted CAs and
+/// self-check port, so nothing done for one reaches the other.
+///
+/// 各有一张 CA 签发证书的两个监听端口：文件、重载信号、加载记录、认可的 CA 和自检端口全部分开，
+/// 对一个做的事不会影响另一个。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// The HTTPS API (41120).
+    Api,
+    /// The browser entrance (`QRD_WEB_PORT`).
+    Web,
+}
+
+impl Slot {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Slot::Api => "api",
+            Slot::Web => "web",
+        }
+    }
+
+    /// The directory this server manages the pair in.
+    pub fn dir(self) -> PathBuf {
+        match self {
+            Slot::Api => managed_dir(),
+            Slot::Web => web_dir(),
+        }
+    }
+
+    /// The pair in use.
+    pub fn paths(self) -> (PathBuf, PathBuf) {
+        match self {
+            Slot::Api => crate::listener::tls_paths(),
+            Slot::Web => crate::listener::web_tls_paths(),
+        }
+    }
+
+    /// The paths are fixed by the service file: nothing is published here.
+    ///
+    /// 证书路径由服务文件指定，这里不发布任何证书。
+    pub fn locked(self) -> bool {
+        match self {
+            Slot::Api => api_source(&self.paths().0) == "env",
+            Slot::Web => web_env_locked(),
+        }
+    }
+}
+
+/// `QRD_WEB_TLS_DIR`, else `<data>/tls-web`.
+fn web_dir() -> PathBuf {
+    if let Some(d) = crate::common::get_arg_opt("QRD_WEB_TLS_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("tls-web")
+}
+
+/// Whether the service file names the entrance's certificate itself.
+///
+/// 网页入口的证书是否由服务文件直接指定。
+pub(crate) fn web_env_locked() -> bool {
+    crate::common::get_arg_opt("QRD_WEB_TLS_CERT").is_some()
+        || crate::common::get_arg_opt("QRD_WEB_TLS_KEY").is_some()
+}
+
+/// `p` with every link in it followed, as far as it exists; the rest is kept as
+/// it is written.
+///
+/// 把 `p` 中存在的部分逐级解开符号链接；不存在的部分保持原样。
+fn settled(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    for c in p.components() {
+        match c {
+            Component::CurDir => continue,
+            // `out` has no links left, so its parent is the real one.
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+        if let Ok(real) = out.canonicalize() {
+            out = real;
+        }
+    }
+    out
+}
+
+/// Whether what is written for the entrance's certificate would land among the
+/// API's files: the same directory, or one inside the other, links followed.
+/// `Some` says which. Publishing there would put the entrance's certificate in
+/// the place of the API's, and no client could connect any more. Looked at when
+/// the entrance starts and again before every renewal, since a link can change.
+///
+/// 网页证书的文件会不会落进账号接口的目录：同一个目录，或一个在另一个里面（先解开符号链接）。
+/// 真写进去就会顶掉账号接口的证书，所有客户端都连不上。启动时和每次续签前都要查，因为链接可能
+/// 会变。
+pub(crate) fn web_dir_conflict() -> Option<String> {
+    let web = settled(&Slot::Web.dir());
+    let api = settled(&Slot::Api.dir());
+    let (cert, key) = Slot::Api.paths();
+    let inside = [settled(&cert), settled(&key)]
+        .iter()
+        .any(|p| p.starts_with(&web));
+    (web.starts_with(&api) || api.starts_with(&web) || inside)
+        .then(|| format!("{} / {}", web.display(), api.display()))
+}
+
+/// The part of a host name one owner registers: the last two labels, three
+/// under endings such as `co.uk`. An approximation (no public suffix list). It
+/// refuses too much under an ending it does not know (`a.example.gen.in` and
+/// `b.other.gen.in` count as one owner's), and it cannot know that two different
+/// domains belong to the same person: choosing an unrelated one is up to the admin.
+///
+/// 一个所有者注册的那段域名：最后两段，`co.uk` 这类后缀取三段。只是近似（没有公共后缀表）：遇到不认
+/// 识的后缀会拒绝过多（`a.example.gen.in` 与 `b.other.gen.in` 算同一所有者），也看不出两个不同的域
+/// 名属于同一个人；选一个不相关的域名要靠管理员。
+fn base_domain(name: &str) -> String {
+    let l: Vec<&str> = name.trim_start_matches("*.").split('.').collect();
+    let second = l.len().checked_sub(2).and_then(|i| l.get(i)).copied();
+    let short = l.last().is_some_and(|t| t.len() == 2)
+        && matches!(
+            second,
+            Some("co" | "com" | "net" | "org" | "gov" | "edu" | "ac")
+        );
+    let n = if short { 3 } else { 2 };
+    l[l.len().saturating_sub(n)..].join(".")
+}
+
+/// Whether a certificate for `name` (one `*.` allowed) is good for `host`. A
+/// wildcard stands for exactly one label: `*.example.com` is good for `x.example.com`, not
+/// for `example.com` or `y.x.example.com`.
+///
+/// 名称为 `name` 的证书能不能用于 `host`。通配符只顶一级：`*.example.com` 能用于 `x.example.com`，
+/// 不能用于 `example.com` 和 `y.x.example.com`。
+pub(crate) fn covers(name: &str, host: &str) -> bool {
+    match name.strip_prefix("*.") {
+        Some(base) => host
+            .split_once('.')
+            .is_some_and(|(l, rest)| !l.is_empty() && rest.eq_ignore_ascii_case(base)),
+        None => name.eq_ignore_ascii_case(host),
+    }
+}
+
+/// Why `name` may not be in the certificate of the entrance at `host`, `hosts`
+/// being the names this deployment is reached by otherwise: a code and what to
+/// say. Public certificates are listed in public logs for ever. `host` itself may
+/// be seen there (decided 2026-12-22, doc 63 §3.12), as may a wildcard that
+/// covers it; no other host may. A wildcard gives one away if it is directly
+/// below it, unless that is the bare domain, which `host` shows anyway.
+///
+/// 为什么 `name` 不能写进 `host` 这个网页入口的证书；`hosts` 是本部署其他在用的主机名。公共证书会
+/// 永久留在公开日志里：`host` 本身和能盖住它的通配符可以公开（2026-12-22 定，设计 63 §3.12），
+/// 别的主机名不行。通配符的上一级正好是在用的主机名时也会透露它；上一级就是域名本身时不算，
+/// 因为 `host` 已经带出了它。
+fn gives_away(name: &str, host: &str, hosts: &[String]) -> Option<(&'static str, String)> {
+    if !covers(name, host) {
+        return related(name, hosts).map(|h| ("web_host_related", format!("{name} ~ {h}")));
+    }
+    let base = name.strip_prefix("*.")?;
+    if base == base_domain(base) {
+        return None;
+    }
+    hosts
+        .iter()
+        .find(|h| h.trim_end_matches('.').eq_ignore_ascii_case(base))
+        .map(|h| ("web_wildcard_shows_host", format!("{name} ~ {h}")))
+}
+
+/// [`gives_away`] for the names of a certificate that is about to be served at
+/// `host`, against the API's certificate; one that cannot be read has no say here.
+///
+/// 对即将用在 `host` 上的证书的所有名字做 [`gives_away`] 检查，与账号接口的证书比较；那张证书读不出
+/// 来时在这里不作数。
+pub fn gives_api_away(names: &[String], host: &str) -> Option<String> {
+    let api = api_cert_names().unwrap_or_default();
+    let mut found = names.iter().filter_map(|n| gives_away(n, host, &api));
+    found.next().map(|(code, what)| format!("{code} {what}"))
+}
+
+/// The first of `hosts` with the same owner as `name`, as far as [`base_domain`] tells.
+///
+/// `hosts` 中第一个与 `name` 同属一个所有者的，以 [`base_domain`] 能判断的为准。
+fn related<'a>(name: &str, hosts: &'a [String]) -> Option<&'a String> {
+    let of = |n: &str| base_domain(&n.trim_end_matches('.').to_ascii_lowercase());
+    let base = of(name);
+    hosts
+        .iter()
+        .filter(|h| h.parse::<std::net::IpAddr>().is_err() && h.contains('.'))
+        .find(|h| of(h) == base)
+}
+
+/// The names in the API's certificate; none when no certificate is set up. `Err`
+/// when there is one that cannot be read.
+///
+/// 账号接口证书里的名字；没有设置证书时为空。有证书却读不出来时返回 `Err`。
+fn api_cert_names() -> Result<Vec<String>, String> {
+    let (cert, _) = Slot::Api.paths();
+    let set_up = api_source(&cert) == "env"
+        || !matches!(std::fs::symlink_metadata(&cert),
+                     Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if !set_up {
+        return Ok(Vec::new());
+    }
+    let chain = load_chain(&cert)?;
+    let leaf = chain.first().and_then(|d| parse(d));
+    let leaf = leaf.ok_or_else(|| format!("{}: unreadable", cert.display()))?;
+    let mut names = leaf.names;
+    names.push(leaf.subject);
+    Ok(names)
+}
+
+/// The hosts of the relays (`-r` and the console's list) and backup ID servers.
+///
+/// 各中继（`-r` 和管理台名单）与备用 ID 服务器的主机名。
+async fn listed_hosts(
+    db: &crate::database::Database,
+) -> Result<Vec<String>, (&'static str, String)> {
+    let relays = crate::relays::load(db).await;
+    let ids = crate::cluster::idsrv::list(db).await;
+    let (Ok(relays), Ok(ids)) = (relays, ids) else {
+        return Err(("db", String::new()));
+    };
+    let entries = crate::relays::entries();
+    let addrs = entries
+        .iter()
+        .flat_map(|e| std::iter::once(&e.relay.addr).chain(&e.addr))
+        .chain(relays.iter().map(|r| &r.addr))
+        .chain(ids.iter().map(|s| &s.addr));
+    let mut hosts: Vec<String> = addrs
+        .filter_map(|a| crate::rendezvous_server::WebMatch::endpoint(a))
+        .map(|(host, _)| host)
+        .collect();
+    hosts.extend(
+        ids.iter()
+            .filter_map(|s| s.api_base().parse::<axum::http::Uri>().ok())
+            .filter_map(|u| u.host().map(str::to_owned)),
+    );
+    Ok(hosts)
+}
+
+/// Whether a public certificate for the entrance at `host` may be ordered with
+/// `names`. Once issued it is listed publicly for ever, so nothing but `host` and
+/// wildcards that cover it may be among them, and those must not show a host of
+/// the API's certificate, a relay or a backup ID server ([`gives_away`]). What
+/// cannot be looked at counts as a no.
+///
+/// 能不能用 `names` 为 `host` 这个网页入口申请公共证书。证书一签发就永久公开，所以名单里只能有
+/// `host` 和能盖住它的通配符，而且不能透露账号接口的证书、中继名单（含 `-r`）、备用 ID 服务器里的
+/// 主机名（见 [`gives_away`]）。查不到就当作不行。
+pub(crate) async fn web_names_free(
+    db: &crate::database::Database,
+    names: &[String],
+    host: &str,
+) -> Result<(), (&'static str, String)> {
+    let mut hosts = api_cert_names().map_err(|e| ("web_api_cert_unreadable", e))?;
+    hosts.extend(listed_hosts(db).await?);
+    if let Some(why) = names.iter().find_map(|n| gives_away(n, host, &hosts)) {
+        return Err(why);
+    }
+    match names.iter().find(|n| !covers(n, host)) {
+        Some(n) => Err(("web_host_related", n.clone())),
+        None => Ok(()),
+    }
+}
+
+/// Whether the entrance may use `host` (`QRD_WEB_HOST`). It needs one of its
+/// own: cookies are kept per host, whatever the port, and a name shared with the
+/// API, a relay or a backup server would lead from one to the other.
+///
+/// 网页入口能不能用 `host`。它必须有自己的主机名：Cookie 按主机名区分，不分端口；与账号接口、中继
+/// 或备用服务器同名，还会让人从一个找到另一个。
+pub(crate) async fn web_host_free(
+    db: &crate::database::Database,
+    host: &str,
+) -> Result<(), (&'static str, String)> {
+    // An API certificate that cannot be read keeps orders back, not the entrance.
+    let mut hosts = api_cert_names().unwrap_or_default();
+    hosts.extend(listed_hosts(db).await?);
+    let same = |h: &String| h.trim_end_matches('.').eq_ignore_ascii_case(host);
+    match hosts.iter().any(same) {
+        true => Err(("web_host_taken", host.to_owned())),
+        false => Ok(()),
+    }
+}
+
 /// Which certificate a row is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Api,
+    /// The browser entrance's own (only while it is on).
+    Web,
     Pinned,
     Ca,
 }
@@ -105,6 +396,7 @@ impl Kind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Kind::Api => "api",
+            Kind::Web => "web",
             Kind::Pinned => "pinned",
             Kind::Ca => "ca",
         }
@@ -113,6 +405,8 @@ impl Kind {
     pub fn bands(&self) -> (i64, i64) {
         match self {
             Kind::Api => (30, 7),
+            // Renewed with a third of its life left, 15-30 days before the end.
+            Kind::Web => (14, 3),
             Kind::Pinned => (20, 7),
             Kind::Ca => (365, 30),
         }
@@ -121,6 +415,7 @@ impl Kind {
     pub fn alarm_days(&self) -> &'static [i64] {
         match self {
             Kind::Api => &[30, 14, 7, 3, 1, 0],
+            Kind::Web => &[14, 7, 3, 1, 0],
             Kind::Pinned => &[20, 7, 1],
             Kind::Ca => &[365, 180, 90, 30],
         }
@@ -147,6 +442,11 @@ pub fn alarm_threshold(kind: Kind, days: i64) -> Option<i64> {
         .copied()
         .filter(|t| days <= *t)
         .min()
+}
+
+/// Whether a third of a certificate's life or less is left at `now`.
+pub(crate) fn third_left(not_before: i64, not_after: i64, now: i64) -> bool {
+    not_after - now <= (not_after - not_before) / 3
 }
 
 fn days_left(not_after: i64) -> i64 {
@@ -234,7 +534,7 @@ pub fn managed_dir() -> PathBuf {
         .join("tls")
 }
 
-/// The three certificates with their state, as the console shows them.
+/// The certificates with their state, as the console shows them.
 pub fn inventory(cert: &Path, _key: &Path) -> Vec<Value> {
     let mut out = Vec::new();
     let src = api_source(cert);
@@ -263,6 +563,15 @@ pub fn inventory(cert: &Path, _key: &Path) -> Vec<Value> {
     }
     if let Some(c) = ca {
         out.push(row(Kind::Ca, Some(&c), cert, "chain", None));
+    }
+    if crate::switches::web() {
+        let (c, _) = Slot::Web.paths();
+        let src = if Slot::Web.locked() { "env" } else { "managed" };
+        let (leaf, err) = match load_chain(&c) {
+            Ok(chain) => (chain.first().and_then(|d| parse(d)), None),
+            Err(e) => (None, Some(e)),
+        };
+        out.push(row(Kind::Web, leaf.as_ref(), &c, src, err));
     }
     out
 }
@@ -299,11 +608,27 @@ pub fn worst_level(rows: &[Value]) -> &'static str {
 /// Daily check (doc 34 §4.2): alarm 2001 once per certificate and
 /// threshold, and the API certificate's days for the client caps.
 pub async fn daily_check(state: &crate::qrd::QrdState, cert: &Path, key: &Path) {
-    for r in inventory(cert, key) {
+    check_rows(state, inventory(cert, key)).await
+}
+
+/// [`daily_check`] of the browser entrance's certificate alone, for a server
+/// without the HTTPS API (`QRD_TLS_PORT=0`).
+///
+/// 只对网页入口的证书做 [`daily_check`]，供没有 HTTPS 接口的服务端使用（`QRD_TLS_PORT=0`）。
+pub(crate) async fn daily_check_web(state: &crate::qrd::QrdState) {
+    let (cert, key) = Slot::Api.paths();
+    let mut rows = inventory(&cert, &key);
+    rows.retain(|r| r["cert"] == Kind::Web.as_str());
+    check_rows(state, rows).await
+}
+
+async fn check_rows(state: &crate::qrd::QrdState, rows: Vec<Value>) {
+    for r in rows {
         let kind = match r["cert"].as_str() {
             Some("api") => Kind::Api,
             Some("pinned") => Kind::Pinned,
             Some("ca") => Kind::Ca,
+            Some("web") => Kind::Web,
             _ => continue,
         };
         let Some(days) = r["days_left"].as_i64() else {
@@ -337,6 +662,79 @@ pub async fn daily_check(state: &crate::qrd::QrdState, cert: &Path, key: &Path) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_third_of_the_life_left() {
+        let day = 86400;
+        for life in [90 * day, 45 * day, 6 * day] {
+            let left = |n: i64| third_left(0, life, life - n);
+            assert!(!left(life) && !left(life / 3 + 1));
+            assert!(left(life / 3), "exactly a third");
+            assert!(left(1) && left(0));
+            assert!(left(-day), "expired");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_covers_one_level() {
+        assert!(
+            covers("*.example.com", "x.example.com") && covers("*.EXAMPLE.com", "X.example.COM")
+        );
+        for host in [
+            "example.com",
+            "y.x.example.com",
+            ".example.com",
+            "x.example.net",
+            "notexample.com",
+            "com",
+        ] {
+            assert!(!covers("*.example.com", host), "{host}");
+        }
+        assert!(
+            covers("x.example.com", "x.example.com") && !covers("x.example.com", "y.x.example.com")
+        );
+    }
+
+    #[test]
+    fn what_a_public_log_may_show() {
+        let hosts = ["rd.example.com", "relay.in.example.com", "203.0.113.4"].map(str::to_owned);
+        let why = |n: &str, host: &str| gives_away(n, host, &hosts).map(|(code, _)| code);
+        // The entrance's own host, and a wildcard over it.
+        for n in ["control.example.com", "*.example.com"] {
+            assert_eq!(why(n, "control.example.com"), None, "{n}");
+        }
+        assert_eq!(why("*.x.example.com", "y.x.example.com"), None);
+        for n in [
+            "example.com",
+            "rd.example.com",
+            "x.in.example.com",
+            "*.rd.example.com",
+        ] {
+            assert_eq!(
+                why(n, "control.example.com"),
+                Some("web_host_related"),
+                "{n}"
+            );
+        }
+        let shown = why("*.rd.example.com", "control.rd.example.com");
+        assert_eq!(shown, Some("web_wildcard_shows_host"));
+        // The bare domain is in the host's name anyway, even when the API is there.
+        let bare = ["example.com".to_owned()];
+        assert_eq!(
+            gives_away("*.example.com", "control.example.com", &bare),
+            None
+        );
+    }
+
+    #[test]
+    fn owners_of_names() {
+        let hosts = ["198.51.100.7", "localhost", "RD.example.com."].map(str::to_owned);
+        let hit = |n: &str| related(n, &hosts).is_some();
+        assert!(hit("control.example.com") && hit("Example.COM."));
+        assert!(!hit("control.example.net"));
+        assert!(!hit("control.example.co.uk"));
+        assert!(!hit("7"), "an address is nobody's domain");
+    }
 
     #[test]
     fn levels_and_thresholds() {
@@ -373,5 +771,14 @@ mod tests {
             worst_level(&[json!({"level": "ok"}), json!({"level": "warn"})]),
             "warn"
         );
+    }
+
+    #[test]
+    fn base_domains() {
+        assert_eq!(base_domain("a.b.example.com"), "example.com");
+        assert_eq!(base_domain("*.example.com"), "example.com");
+        assert_eq!(base_domain("example.com"), "example.com");
+        assert_eq!(base_domain("a.example.co.uk"), "example.co.uk");
+        assert_eq!(base_domain("localhost"), "localhost");
     }
 }

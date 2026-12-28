@@ -65,6 +65,12 @@ class FloatingWindowService : Service(), View.OnTouchListener {
 
     override fun onCreate() {
         super.onCreate()
+        // The system restarts this service by itself after its process has ended.
+        // 进程结束后，系统会自行重启本服务。
+        if (!FFI.available) {
+            stopSelf()
+            return
+        }
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         try {
             if (firstCreate) {

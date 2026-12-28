@@ -6,6 +6,13 @@ set -e
 case "$1" in
 	remove|upgrade|deconfigure)
 		if [ -d /run/systemd/system ]; then
+			# Taken away for good, and not replaced by another package: the sessions are ended as with
+			# "stop sharing" first (doc 89a B1), so that the controllers do not try to come back. An
+			# upgrade must not do that.
+			# 真的卸载、不是换成另一个包时，先按“停止共享”结束各会话，控制端就不会反复重连。升级时不能这样做。
+			if [ "$1" = remove ] && [ "$2" != in-favour ]; then
+				timeout 8 /usr/share/qrdesk/qrdesk --qrd-stop-sharing || true
+			fi
 			systemctl stop qrdesk.service || true
 			if [ "$1" = remove ]; then
 				systemctl disable qrdesk.service || true

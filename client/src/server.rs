@@ -68,11 +68,51 @@ pub mod input_service {
     pub const NAME_WINDOW_FOCUS: &'static str = "";
 }
 
+/// What the viewers of a Mac that may not record its screen are told. The text is the translation
+/// key, so that a controller without the translation shows a sentence.
+#[cfg(any(target_os = "macos", test))]
+pub const NO_SCREEN_PERMISSION: &str = "The screen of the remote Mac cannot be shown. Check that QRDesk may record the screen on that Mac.";
+/// While its capture is started again and again.
+#[cfg(any(target_os = "macos", test))]
+pub const SCREEN_PAUSED: &str =
+    "The picture of the remote Mac has stopped for the moment. Trying again.";
+
 mod connection;
 pub mod display_service;
 mod login_failure_check;
 #[cfg(windows)]
 pub mod portable_service;
+#[cfg(target_os = "macos")]
+mod qrd_capture_health;
+mod qrd_capture_rate;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod qrd_display_restore;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod qrd_file_audit;
+mod qrd_file_queue;
+#[cfg(target_os = "macos")]
+mod qrd_h264_size;
+mod qrd_keyframe;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) mod qrd_lock_state;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod qrd_os_password;
+#[cfg(any(target_os = "linux", test))]
+mod qrd_paused_session;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod qrd_static_refine;
+#[cfg(target_os = "macos")]
+mod qrd_stop_guard;
+mod qrd_valve;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod qrd_web_gate;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod qrd_web_link;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod qrd_web_lock;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod qrd_web_requests;
+mod qrd_yield;
 mod service;
 mod video_qos;
 pub mod video_service;
@@ -124,6 +164,11 @@ pub struct ConnectionMeta {
     ///
     /// 会话由代理从另一个图形会话移来，控制端在那边已登录，重放的登录不再询问。只能由代理置位。
     pub qrd_broker_resume: bool,
+    /// Doc 63 §3.6: the controller is a browser, and the server's ticket for it. Then nothing
+    /// above but `controlled_context` counts.
+    ///
+    /// 控制端是浏览器，以及服务器为它签的票据。此时上面各项除 `controlled_context` 外都不算数。
+    pub qrd_web: Option<crate::qrd_web_host::WebOrigin>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -156,45 +201,75 @@ pub type ServerPtrWeak = Weak<RwLock<Server>>;
 
 pub use crate::common::QRD_CLOSE_HOST_RESTARTING;
 
-lazy_static::lazy_static! {
-    /// The host server of this process, for notices sent on the way out.
-    static ref QRD_HOST_SERVER: std::sync::Mutex<Option<ServerPtrWeak>> = Default::default();
-}
-
-/// Remember this process's host server for `qrd_notify_restarting`.
-pub fn qrd_register_host_server(server: &ServerPtr) {
-    if let Ok(mut s) = QRD_HOST_SERVER.lock() {
-        *s = Some(Arc::downgrade(server));
-    }
-}
-
 /// Set once this host process has told its connections it is restarting: from then on it
 /// takes no new connection (doc 36 A.17).
 static QRD_RESTARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether this host process is on its way out to be restarted.
 pub fn qrd_is_restarting() -> bool {
-    QRD_RESTARTING.load(std::sync::atomic::Ordering::Relaxed)
+    QRD_RESTARTING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Tell every connection that this host process is going away to be restarted.
-/// Returns how many were told.
+/// In a test this process goes on afterwards, and takes connections again once this is dropped.
+#[cfg(test)]
+pub(crate) struct QrdRestartOver;
+
+#[cfg(test)]
+impl Drop for QrdRestartOver {
+    fn drop(&mut self) {
+        QRD_RESTARTING.store(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        connection::qrd_agent_stays();
+    }
+}
+
+/// How long this process waits for its controllers to read that it is restarted. The Windows service
+/// gives it half a second in all.
 ///
-/// 告诉所有连接本进程即将重启，返回通知到的数量。之后本进程不再接受新连接。
-pub fn qrd_notify_restarting() -> usize {
-    QRD_RESTARTING.store(true, std::sync::atomic::Ordering::Relaxed);
-    let Some(server) = QRD_HOST_SERVER
-        .lock()
-        .ok()
-        .and_then(|s| s.clone())
-        .and_then(|w| w.upgrade())
-    else {
-        return 0;
-    };
-    let Ok(mut server) = server.write() else {
-        return 0;
-    };
-    server.qrd_send_close_reason(QRD_CLOSE_HOST_RESTARTING)
+/// 本进程被重启前，最多等控制端多久来读取通知。Windows 服务总共只给半秒。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub const QRD_RESTART_LIMIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// This host process is going away to be restarted: ends every session, whatever its kind, and tells the
+/// controllers to come back at once. Waits until they have got that, at most `limit`. From then on no
+/// connection is taken.
+///
+/// 本进程即将被重启：结束所有类型的会话，并通知控制端立即重连。等它们收到，最多等 `limit`。此后不再接受新连接。
+///
+/// Not with the session broker (doc 53): it holds the connections, and a session that has not ended goes
+/// on with the next process, without a new login. So nothing is said, and only tunnels in use end, see
+/// `qrd_agent_leaves`.
+///
+/// 启用会话代理（文档 53）时不这样做：连接由代理持有，没有结束的会话会转给下一个进程继续，不用重新登录。所以这里
+/// 什么都不通知，只结束正在使用的隧道，见 `qrd_agent_leaves`。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub async fn qrd_end_sessions_for_restart(limit: std::time::Duration) {
+    #[cfg(target_os = "macos")]
+    if crate::qrd_broker::is_agent() {
+        return connection::qrd_agent_leaves(limit).await;
+    }
+    // First, so that a connection that begins only now finds it.
+    QRD_RESTARTING.store(true, std::sync::atomic::Ordering::SeqCst);
+    connection::qrd_end_for_restart();
+    connection::qrd_all_told(limit).await;
+}
+
+/// The device takes no sessions now. `stopped`: the service was turned off, and this process goes on, as
+/// a program that was not installed does. Then every kind of session ends, as with "stop sharing", and
+/// the controllers are told why. (Where it is installed, `qrd_stop_service` does that.) Otherwise an
+/// installation is under way, and only those with a picture end, as ever.
+///
+/// 本机此刻不接受会话。`stopped`：服务被关闭，而本进程继续运行（例如没有安装、直接运行的程序）。这时与“停止
+/// 共享”一样，断开所有类型的会话，并告诉控制端原因；已安装时由 `qrd_stop_service` 负责。否则是正在安装，仍
+/// 只断开带画面的会话。
+pub fn qrd_service_is_off(server: &ServerPtr, stopped: bool) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if stopped {
+        qrd_close_stopped_locally();
+        return;
+    }
+    let _ = stopped;
+    server.write().unwrap().close_connections();
 }
 
 /// Doc 53: the session broker's server object: no local services (it never
@@ -208,6 +283,8 @@ pub fn new_empty() -> ServerPtr {
 }
 
 pub fn new() -> ServerPtr {
+    #[cfg(target_os = "macos")]
+    qrd_stop_guard::init();
     let mut server = Server {
         connections: HashMap::new(),
         services: HashMap::new(),
@@ -241,7 +318,8 @@ pub fn new() -> ServerPtr {
     }
     #[cfg(all(target_os = "windows", feature = "flutter"))]
     {
-        match printer_service::init(&crate::get_app_name()) {
+        // The driver's library may ask the print service, which may hang.
+        match crate::platform::windows::qrd_spooler::init_service() {
             Ok(()) => {
                 log::info!("printer service initialized");
                 server.add_service(Box::new(printer_service::new(
@@ -309,6 +387,7 @@ pub async fn create_tcp_connection(
     meta: ConnectionMeta,
 ) -> ResultType<()> {
     let mut stream = stream;
+    let (mut addr, mut meta) = (addr, meta);
     // QRD (doc 29c C-2): until the peer has logged in it may only send small
     // frames (handshake, login, hash, test delay: a few KB). Without a limit a
     // single header announcing ~1 GiB made this process buffer it. Connection
@@ -344,9 +423,12 @@ pub async fn create_tcp_connection(
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                     if let Some(message::Union::PublicKey(pk)) = msg_in.union {
                         if pk.asymmetric_value.len() == box_::PUBLICKEYBYTES {
-                            stream.set_encrypt(crate::common::qrd_accept_session_key(
-                                &signed_id, &pk, &our_sk_b,
-                            )?);
+                            let enc =
+                                crate::common::qrd_accept_session_key(&signed_id, &pk, &our_sk_b)?;
+                            if let Some(web) = meta.qrd_web.as_mut() {
+                                web.transcript = enc.fingerprint();
+                            }
+                            stream.set_encrypt(enc);
                         } else if pk.asymmetric_value.is_empty() {
                             Config::set_key_confirmed(false);
                             log::info!("Force to update pk");
@@ -366,6 +448,17 @@ pub async fn create_tcp_connection(
         }
     }
 
+    // Doc 63 §3.6: a browser's login is tied to T, which only encryption v2 has. All the ways
+    // above to go on with v1 or without encryption end here for it.
+    // 浏览器的登录绑定在 T 上，只有加密 v2 才有。上面能以 v1 或不加密继续的各种情况，对它都到此
+    // 为止。
+    if let Some(web) = meta.qrd_web.as_ref() {
+        if web.transcript.is_none() || stream.enc_version() < tcp::QRD_ENC_VERSION {
+            bail!("Handshake failed: a browser session needs encryption v2");
+        }
+        addr = web.addr();
+    }
+
     wake_macos();
     #[cfg(target_os = "macos")]
     if crate::qrd_broker::is_broker() {
@@ -378,7 +471,7 @@ pub async fn create_tcp_connection(
 
 fn wake_macos() {
     #[cfg(target_os = "macos")]
-    {
+    if !cfg!(test) {
         use std::process::Command;
         if let Ok(task) = Command::new("/usr/bin/caffeinate")
             .arg("-u")
@@ -501,8 +594,8 @@ async fn create_relay_connection_(
         socket_client::connect_tcp(tcp_target, CONNECT_TIMEOUT).await
     };
     // 1.9: the relay leg over KCP when the relay answers over UDP.
-    // `_kcp` keeps that endpoint alive until the session ends below.
-    let (mut stream, _kcp, typ) = crate::qrd_relay::connect_best(&target, tcp).await?;
+    // `kcp` keeps that endpoint alive until the session ends below.
+    let (mut stream, kcp, typ) = crate::qrd_relay::connect_best(&target, tcp).await?;
     log::info!("relay leg: {}", typ);
     let mut msg_out = RendezvousMessage::new();
     let licence_key = crate::get_key(true).await;
@@ -512,8 +605,12 @@ async fn create_relay_connection_(
         ..Default::default()
     });
     stream.send(&msg_out).await?;
-    create_tcp_connection(server, stream, peer_addr, secure, meta).await?;
-    Ok(())
+    let _waiting = kcp.as_ref().map(|_| Waiting::new());
+    let res = create_tcp_connection(server, stream, peer_addr, secure, meta).await;
+    if let Some(kcp) = kcp {
+        kcp.finish().await;
+    }
+    res
 }
 
 /// LOCAL FORK (fast.6): host option `qrd-relay-mss` (536..=1460, unset = off).
@@ -604,12 +701,23 @@ impl Server {
         }
     }
 
+    /// Not for a connection that "stop sharing" has ended. Asked afterwards, because that may
+    /// happen at any moment.
+    ///
+    /// 被“停止共享”断开的连接不能再订阅。它随时可能发生，所以订阅之后再查。
+    fn qrd_subscribe(s: &dyn Service, conn: &ConnInner) {
+        s.on_subscribe(conn.clone());
+        if qrd_ended_here(conn.id()) {
+            s.on_unsubscribe(conn.id());
+        }
+    }
+
     pub fn add_camera_connection(&mut self, conn: ConnInner) {
         if camera::primary_camera_exists() {
             let primary_camera_name =
                 video_service::get_service_name(VideoSource::Camera, camera::PRIMARY_CAMERA_IDX);
             if let Some(s) = self.services.get(&primary_camera_name) {
-                s.on_subscribe(conn.clone());
+                Self::qrd_subscribe(s.as_ref(), &conn);
             }
         }
         self.connections.insert(conn.id(), conn);
@@ -629,7 +737,7 @@ impl Server {
                 continue;
             }
             if !noperms.contains(&(&name as _)) {
-                s.on_subscribe(conn.clone());
+                Self::qrd_subscribe(s.as_ref(), &conn);
             }
         }
         #[cfg(target_os = "macos")]
@@ -646,19 +754,6 @@ impl Server {
         self.update_enable_retina();
     }
 
-    fn qrd_send_close_reason(&mut self, reason: &str) -> usize {
-        let mut n = 0;
-        for c in self.connections.values_mut() {
-            let mut misc = Misc::new();
-            misc.set_close_reason(reason.to_owned());
-            let mut msg = Message::new();
-            msg.set_misc(misc);
-            c.send(Arc::new(msg));
-            n += 1;
-        }
-        n
-    }
-
     pub fn close_connections(&mut self) {
         let conn_inners: Vec<_> = self.connections.values_mut().collect();
         for c in conn_inners {
@@ -666,6 +761,7 @@ impl Server {
             misc.set_stop_service(true);
             let mut msg = Message::new();
             msg.set_misc(misc);
+            qrd_ends(QrdEnd::Service, |id| id == c.id());
             c.send(Arc::new(msg));
         }
     }
@@ -685,7 +781,7 @@ impl Server {
                 return;
             }
             if sub {
-                s.on_subscribe(conn.clone());
+                Self::qrd_subscribe(s.as_ref(), &conn);
             } else {
                 s.on_unsubscribe(conn.id());
             }
@@ -696,7 +792,7 @@ impl Server {
 
     // get a new unique id
     pub fn get_new_id(&mut self) -> i32 {
-        self.id_count += 1;
+        self.id_count = qrd_next_conn_id(self.id_count);
         self.id_count
     }
 
@@ -838,6 +934,10 @@ pub async fn start_server(is_server: bool, no_server: bool) {
 
     if is_server {
         crate::common::set_server_running(true);
+        #[cfg(target_os = "macos")]
+        crate::qrd_host_exits::agent_started();
+        // Before a connection can be accepted.
+        qrd_display_restore::start();
         std::thread::spawn(move || {
             if let Err(err) = crate::ipc::start("") {
                 log::error!("Failed to start ipc: {}", err);
@@ -845,7 +945,7 @@ pub async fn start_server(is_server: bool, no_server: bool) {
                     log::error!("ipc is occupied by another process, try kill it");
                     std::thread::spawn(stop_main_window_process).join().ok();
                 }
-                std::process::exit(-1);
+                std::process::exit(crate::qrd_host_exits::EXIT_GAVE_UP);
             }
         });
         // Warm the DRM availability cache before any client connects, so the first connection does
@@ -868,6 +968,7 @@ pub async fn start_server(is_server: bool, no_server: bool) {
             log::warn!("drm: could not spawn the availability warm ({err}); skipping it");
         }
         input_service::fix_key_down_timeout_loop();
+        crate::qrd_stay_awake::start_without_service();
         #[cfg(target_os = "macos")]
         crate::platform::macos::hand_over_at_login();
         #[cfg(target_os = "linux")]
@@ -885,13 +986,13 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         crate::platform::try_kill_broker();
         #[cfg(feature = "hwcodec")]
         scrap::hwcodec::start_check_process();
+        #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+        scrap::vtenc::h264::warm_up();
         // Doc 53: with the session broker, the root service owns the network;
         // this process serves the sessions it hands over.
         #[cfg(target_os = "macos")]
         if crate::qrd_broker::enabled() {
-            let server = new();
-            qrd_register_host_server(&server);
-            crate::qrd_broker::run_agent_side(server).await;
+            crate::qrd_broker::run_agent_side(new()).await;
             return;
         }
         crate::RendezvousMediator::start_all().await;

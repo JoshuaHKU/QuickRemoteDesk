@@ -19,9 +19,6 @@ pub(crate) use ipc_drm::DrmConn;
 #[cfg(all(target_os = "linux", feature = "drm"))]
 pub use ipc_drm::{start_drm, DmabufDesc, DrmDisplayInfo};
 
-#[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-use crate::plugin::ipc::Plugin;
 use crate::{
     common::{is_server, CheckTestNatType},
     privacy_mode,
@@ -48,6 +45,14 @@ use hbb_common::{
     tokio_util::codec::Framed,
     ResultType,
 };
+#[cfg(all(
+    feature = "flutter",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+#[cfg(windows)]
+pub(crate) use ipc_auth::authorize_connection_manager;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use ipc_auth::authorize_power_switch;
 #[cfg(target_os = "macos")]
 use ipc_auth::authorize_user_server_process;
 #[cfg(windows)]
@@ -56,12 +61,11 @@ pub(crate) use ipc_auth::authorize_windows_portable_service_ipc_connection;
 pub(crate) use ipc_auth::ensure_peer_executable_matches_current_by_pid_opt;
 #[cfg(windows)]
 pub(crate) use ipc_auth::log_rejected_windows_ipc_connection;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) use ipc_auth::qrd_server_in_other_session;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ipc_auth::{active_uid, authorize_service_scoped_ipc_connection};
-#[cfg(all(
-    feature = "flutter",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(crate) use ipc_auth::{authorize_mcp, authorize_mcp_server, authorize_same_app};
 #[cfg(windows)]
 use ipc_auth::{
@@ -174,6 +178,27 @@ impl Drop for Secret {
     }
 }
 
+/// What is shown at the computer before it restarts or shuts down (doc 72 §7.5).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct QrdPowerNotice {
+    pub restart: bool,
+    /// The device that asked: its name, and the id the server vouched for.
+    pub name: String,
+    pub id: String,
+    /// Unix time in ms at which it happens.
+    pub until_ms: i64,
+}
+
+/// See `Data::QrdDiagLogs`. Anything more in it, a path for example, makes it invalid.
+///
+/// 见 `Data::QrdDiagLogs`。多出任何内容（例如路径）都算无效请求。
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct QrdDiagLogsRequest {
+    pub days: u8,
+    pub known: Secret,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum FS {
@@ -184,6 +209,9 @@ pub enum FS {
     ReadDir {
         dir: String,
         include_hidden: bool,
+        /// Doc 89e §2.2: the user's Downloads folder instead of `dir`.
+        #[serde(default)]
+        qrd_downloads: bool,
     },
     RemoveDir {
         path: String,
@@ -207,6 +235,10 @@ pub enum FS {
         overwrite_detection: bool,
         total_size: u64,
         conn_id: i32,
+        /// Doc 89e §2.2: never replace a file; this tells the parts of the job from others. Empty:
+        /// an ordinary transfer.
+        #[serde(default)]
+        qrd_keep: String,
     },
     CancelWrite {
         id: i32,
@@ -271,6 +303,10 @@ pub enum FS {
         id: i32,
         include_hidden: bool,
         conn_id: i32,
+    },
+    /// Enough is read for now, or no longer (`server::qrd_file_queue`).
+    PauseRead {
+        paused: bool,
     },
 }
 
@@ -381,6 +417,16 @@ pub enum Data {
         /// 对方设备名称（LoginRequest.qrd_device_name），旧控制端为空。
         #[serde(default)]
         peer_device_name: String,
+        /// 0: a native controller, 1: a browser. A number, not text: see the size limit in the
+        /// tests.
+        #[serde(default)]
+        source: u8,
+        /// Doc 71 §6.3: this browser session may also move files (`Misc.qrd_web_file`); the
+        /// prompt has to say so.
+        ///
+        /// 这个浏览器会话还能传文件，弹窗必须写明。
+        #[serde(default)]
+        web_files: bool,
     },
     /// Server -> CM: what a connection was used for in the last second (bits of
     /// `qrd_cm::ACT_*`), at most one a second for each connection.
@@ -442,6 +488,53 @@ pub enum Data {
         ok: bool,
         error: String,
     },
+    /// Doc 71 §6.6, `--server` <-> connection manager, both ways on the connection of that
+    /// session: one `QrdWebFile` message as bytes. The manager reads and writes the files as the
+    /// signed-in user; `--server` only checks and passes on. The manager must check names, keys,
+    /// offsets and sizes itself.
+    ///
+    /// `--server` 与连接管理进程之间双向传一条 `QrdWebFile`（字节）。连接管理进程以登录用户身份读
+    /// 写文件，并自己核对文件名、编号、偏移和大小；`--server` 只核对权限并转发。
+    ///
+    /// `raw`: the content of the file follows as a frame of its own (like `FS::WriteBlock`).
+    ///
+    /// `raw`：文件内容随后另作一帧（与 `FS::WriteBlock` 一样）。
+    QrdWebFs {
+        head: Vec<u8>,
+        #[serde(skip)]
+        data: bytes::Bytes,
+        raw: bool,
+    },
+    /// Doc 72 §5, `--status` -> `--server`: asked with None, answered with JSON
+    /// (`qrd_status`). Only reads. Never an address, key, password, token or account name.
+    ///
+    /// `--status` 向 `--server` 查询，应答为 JSON。只读；绝不含地址、密钥、密码、令牌、账号名。
+    QrdStatus(Option<String>),
+    /// Doc 72 §4.3: the process that may read the logs is asked for them, already scrubbed. macOS /
+    /// Linux: the root service on `_service`; Windows: `--server` on its main channel. Takes no
+    /// path. `known` is JSON (`qrd_diag_pack`): the salt and the names to replace, hence a
+    /// `Secret`. Answered with any number of `QrdDiagLogsPart`.
+    ///
+    /// 向有权限读日志的进程要日志，由它自己脱敏后分块返回。请求里没有路径；`known` 含盐和要替换的
+    /// 名称，所以用 `Secret`，不进调试输出。
+    QrdDiagLogs(QrdDiagLogsRequest),
+    QrdDiagLogsPart {
+        /// `<process>/<date>.log`, as in the package.
+        name: String,
+        /// Scrubbed already; the next piece of that file.
+        text: String,
+        /// The last part of the answer.
+        done: bool,
+        /// Why this file is missing, a few fixed words.
+        error: String,
+    },
+    /// Doc 74 A6, `--server` or `--status` -> the service that starts `--server` (Windows,
+    /// Linux): asked with None, answered with JSON (`qrd_host_exits::Report`): how the ones before
+    /// ended. Only reads; codes and times, no text from elsewhere.
+    ///
+    /// `--server` 或 `--status` 向启动 `--server` 的服务（Windows、Linux）查询之前几个是怎么退出
+    /// 的，应答为 JSON。只读；只有代码和时间，没有外来文字。
+    QrdHostExits(Option<String>),
     /// Session-menu log out (macOS): user `--server` -> root service, log out the console user
     /// (qrd_logout.rs). Only accepted on `_service`.
     ///
@@ -466,10 +559,63 @@ pub enum Data {
     /// while this connection stays open (qrd_reboot_linux::SleepBlock). Answered with
     /// QrdRebootResult. Only accepted on `_service`.
     QrdSleepBlock,
+    /// Doc 70 §4: main window -> root / SYSTEM service (portable: the program itself), what came
+    /// of "stay awake when nobody is connected". Asked with None, answered with
+    /// `qrd_stay_awake::state()`. Only reads.
+    QrdStayAwake(Option<String>),
+    /// Doc 72 §7.3: the switch for restart and shutdown without a session. Some: change it, None:
+    /// what is it. From the settings page or the command line to `--server`, and from there to
+    /// `_service` where only root may write it. Answered with `QrdPowerState`.
+    ///
+    /// 免会话重启、关机的开关。Some 表示修改，None 表示查询。由设置页或命令行发给 `--server`；只有 root
+    /// 能写的系统上再由它转给 `_service`。应答是 `QrdPowerState`。
+    QrdPowerSwitch(Option<bool>),
+    /// `on` is read back, whatever was asked for.
+    QrdPowerState {
+        on: bool,
+        supported: bool,
+        error: String,
+        /// How many sessions the answering `--server` has now. None from `_service`.
+        #[serde(default)]
+        sessions: Option<usize>,
+    },
+    /// `--server` -> `_service`: restart or shut down now. Holds no command, and the service looks
+    /// at the switch itself. Only accepted on `_service`.
+    ///
+    /// `--server` -> `_service`：现在重启或关机。不含命令文字，服务自己再核对开关。只在 `_service` 上接受。
+    QrdPowerRun {
+        restart: bool,
+        request_id: Vec<u8>,
+        creds: Option<(Secret, Secret)>,
+    },
+    QrdPowerRunResult {
+        error: String,
+    },
+    /// Main window -> `--server`: sign this power request with the device key. Only its fields are
+    /// sent, the signed text is made by the signer. Answered with `sig` filled in.
+    ///
+    /// 主窗口 -> `--server`：用设备密钥给电源请求签名。只传字段，被签名的文本由签名方自己拼。应答里填好
+    /// `sig`。
+    QrdPowerSig {
+        target: String,
+        challenge: String,
+        /// `QrdPower` without the login data, which only counts as there or not there.
+        request: Vec<u8>,
+        sig: Vec<u8>,
+    },
+    /// `--server` -> connection manager: a countdown to show, None: it is over.
+    QrdPowerNotice(Option<QrdPowerNotice>),
+    /// Connection manager -> `--server`: the user here stops it.
+    QrdPowerStop,
     QrdRebootResult {
         ok: bool,
         error: String,
     },
+    /// "Stop service" was chosen and authorised here: `--server` ends every session as with "stop
+    /// sharing", then answers how many. Asked with None. See `qrd_stop_service`.
+    ///
+    /// 本机用户选择了“停止服务”并已授权：`--server` 按“停止共享”结束所有会话，再回答数量。
+    QrdStopSharing(Option<usize>),
     /// legacy 1.7.0: main window -> `--server`: "state" | "check" |
     /// "install" | "skip" (qrd_update::ipc_command). Answered with QrdUpdateState.
     QrdUpdate(String),
@@ -487,6 +633,9 @@ pub enum Data {
         challenge: String,
         sig: Vec<u8>,
     },
+    /// Any window -> `--server`: how a session's path began and ended, for the server's count
+    /// (design 66 §3). Not answered.
+    QrdPathStat(crate::qrd_path_stat::Stat),
     /// legacy 1.7.0 (macOS): user `--server` -> root service, install a
     /// downloaded release. The root side re-verifies everything
     /// (qrd_update::install_as_root). Only accepted on `_service`.
@@ -521,6 +670,7 @@ pub enum Data {
     },
     /// legacy 1.8 (signed device binding): main window -> `--server`, bind / unbind this
     /// device to the signed-in account (qrd_api::bind). Answered with QrdBindResult.
+    /// Also `rekey` (doc 72 §6.4, qrd_api::rekey): the account releases this device's new key.
     ///
     /// 主窗口 -> `--server`：把本设备绑定到当前登录的账号，或解除绑定。
     QrdBind {
@@ -569,9 +719,6 @@ pub enum Data {
     StartVoiceCall,
     VoiceCallResponse(bool),
     CloseVoiceCall(String),
-    #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    Plugin(Plugin),
     #[cfg(windows)]
     SyncWinCpuUsage(Option<f64>),
     FileTransferLog((String, String)),
@@ -790,8 +937,22 @@ pub async fn start(postfix: &str) -> ResultType<()> {
                                     // 输入。
                                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                                     if postfix == crate::POSTFIX_SERVICE {
-                                        if matches!(&data, Data::SyncConfig(_)) {
+                                        if matches!(
+                                            &data,
+                                            Data::SyncConfig(_)
+                                                | Data::QrdStayAwake(_)
+                                                | Data::QrdHostExits(None)
+                                        ) {
                                             handle(data, &mut stream).await;
+                                        } else if let Data::QrdDiagLogs(r) = data {
+                                            // Doc 72 §4.3: same peer checks as SyncConfig. Holds
+                                            // no path; reads our own log folder only.
+                                            crate::qrd_diag_pack::send_logs(
+                                                r.days,
+                                                r.known,
+                                                &mut stream,
+                                            )
+                                            .await;
                                         } else if cfg!(any(
                                             target_os = "macos",
                                             target_os = "linux"
@@ -885,6 +1046,39 @@ pub async fn start(postfix: &str) -> ResultType<()> {
                                                         .await
                                                 );
                                             }
+                                        } else if let Data::QrdPowerSwitch(Some(on)) = data {
+                                            // Doc 72 §7.3: same peer checks as SyncConfig.
+                                            let r = crate::qrd_power::switch::write(on);
+                                            allow_err!(
+                                                stream
+                                                    .send(&Data::QrdPowerState {
+                                                        on: *r.as_ref().unwrap_or(&false),
+                                                        supported: true,
+                                                        error: r.err().unwrap_or_default(),
+                                                        sessions: None,
+                                                    })
+                                                    .await
+                                            );
+                                        } else if let Data::QrdPowerRun { restart, creds, .. } =
+                                            data
+                                        {
+                                            // Doc 72 §7.6: same peer checks as above, and the
+                                            // switch is looked at again inside.
+                                            // 身份核对同上，里面会再次核对开关。
+                                            let r = hbb_common::tokio::task::spawn_blocking(
+                                                move || {
+                                                    crate::qrd_power::exec::as_root(restart, creds)
+                                                },
+                                            )
+                                            .await
+                                            .unwrap_or_else(|e| Err(e.to_string()));
+                                            allow_err!(
+                                                stream
+                                                    .send(&Data::QrdPowerRunResult {
+                                                        error: r.err().unwrap_or_default(),
+                                                    })
+                                                    .await
+                                            );
                                         } else if cfg!(target_os = "linux")
                                             && matches!(&data, Data::QrdReboot)
                                         {
@@ -909,8 +1103,9 @@ pub async fn start(postfix: &str) -> ResultType<()> {
                                             // the peer closes the connection.
                                             #[cfg(target_os = "linux")]
                                             {
-                                                let r =
-                                                    crate::qrd_reboot_linux::sleep_block_as_root();
+                                                let r = crate::qrd_reboot_linux::sleep_block(
+                                                    "remote session in progress",
+                                                );
                                                 match &r {
                                                     Ok(_) => log::info!(
                                                         "sleep block: taken for a remote session"
@@ -1231,6 +1426,77 @@ async fn handle(data: Data, stream: &mut Connection) {
                     .await
             );
         }
+        // Doc 72 §7.3. Reading is free; changing it is for this program only.
+        // 查询不限；修改只接受本程序。
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::QrdPowerSwitch(to) => {
+            use crate::qrd_power::switch;
+            let (on, error) = match to {
+                None => (switch::is_on(), String::new()),
+                Some(_) if !authorize_power_switch(stream) => {
+                    (switch::is_on(), "refused".to_owned())
+                }
+                Some(on) => switch::change(on, crate::server::qrd_open_sessions()).await,
+            };
+            allow_err!(
+                stream
+                    .send(&Data::QrdPowerState {
+                        on,
+                        supported: switch::supported(),
+                        error,
+                        sessions: Some(crate::server::qrd_open_sessions()),
+                    })
+                    .await
+            );
+        }
+        // Doc 72 §7.4: like `QrdSameSig`, and for this program only: with this signature a device
+        // restarts.
+        // 与 `QrdSameSig` 相同，但只接受本程序：有了这个签名就能让设备重启。
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::QrdPowerSig {
+            target,
+            challenge,
+            request,
+            ..
+        } => {
+            let sig = if authorize_power_switch(stream) {
+                crate::qrd_power::controller::sign_here(&target, &challenge, &request)
+            } else {
+                None
+            };
+            allow_err!(
+                stream
+                    .send(&Data::QrdPowerSig {
+                        target,
+                        challenge,
+                        request,
+                        sig: sig.unwrap_or_default(),
+                    })
+                    .await
+            );
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::QrdStayAwake(_) => {
+            let state = crate::qrd_stay_awake::state();
+            allow_err!(stream.send(&Data::QrdStayAwake(Some(state))).await);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::QrdPathStat(stat) => {
+            tokio::spawn(crate::qrd_path_stat::send(stat));
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::QrdBind { action, token, .. } if action == "rekey" => {
+            // Doc 72 §6.4: the account releases this device's new key; `error` is a code.
+            let r = crate::hbbs_http::qrd_api::rekey(&token.0).await;
+            drop(token);
+            let answer = Data::QrdBindResult {
+                ok: r.is_ok(),
+                bound: false,
+                stored: 0,
+                error: r.err().unwrap_or_default().to_owned(),
+            };
+            allow_err!(stream.send(&answer).await);
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Data::QrdBind { action, token, seq } => {
             let r = crate::hbbs_http::qrd_api::bind(&action, &token.0, seq).await;
@@ -1250,6 +1516,25 @@ async fn handle(data: Data, stream: &mut Connection) {
                     .await
             );
         }
+        // Doc 72 §4, §5, doc 74 A6. An older build does not answer these; the asker must say so
+        // instead of waiting for ever.
+        // 旧版本不会应答这几种；得不到应答的一方要如实说明，不能一直等。
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::QrdStatus(None) => {
+            let status = crate::qrd_status::answer().await;
+            allow_err!(stream.send(&Data::QrdStatus(Some(status))).await);
+        }
+        #[cfg(windows)]
+        Data::QrdDiagLogs(r) => {
+            // Doc 72 §4.3: only the service's `--server` has the logs of SYSTEM; the caller was
+            // checked by `authorize_windows_main_ipc_connection`.
+            crate::qrd_diag_pack::send_logs(r.days, r.known, stream).await;
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::QrdHostExits(None) => {
+            let report = crate::qrd_host_exits::report_json();
+            allow_err!(stream.send(&Data::QrdHostExits(Some(report))).await);
+        }
         Data::ClickTime(_) => {
             let t = crate::server::CLICK_TIME.load(Ordering::SeqCst);
             allow_err!(stream.send(&Data::ClickTime(t)).await);
@@ -1263,15 +1548,16 @@ async fn handle(data: Data, stream: &mut Connection) {
             log::info!("Receive close message");
             if EXIT_RECV_CLOSE.load(Ordering::SeqCst) {
                 // Silent reconnect: the service is restarting this host process (session
-                // change, upgrade). Say so before going: over KCP the viewer
-                // gets no close signal and would sit on a frozen frame until
-                // its receive timeout.
+                // change, upgrade). Say so before going, to every kind of session: over
+                // KCP a controller gets no close signal and would sit on a frozen frame,
+                // a transfer or a tunnel until its receive timeout. The service gives this
+                // process half a second.
+                // 静默重连：服务正在重启本进程（会话切换、升级）。退出前要告诉所有类型的会话：KCP 上
+                // 控制端收不到关闭信号，画面、传文件或隧道会一直停着，直到接收超时。服务只给本进程半秒。
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if is_server() {
-                    let n = crate::server::qrd_notify_restarting();
-                    if n > 0 {
-                        log::info!("told {n} connection(s) the host is restarting");
-                        hbb_common::sleep(0.3).await;
-                    }
+                    let limit = crate::server::QRD_RESTART_LIMIT;
+                    crate::server::qrd_end_sessions_for_restart(limit).await;
                 }
                 #[cfg(not(target_os = "android"))]
                 crate::server::input_service::fix_key_down_timeout_at_exit();
@@ -1315,8 +1601,17 @@ async fn handle(data: Data, stream: &mut Connection) {
                     #[cfg(not(all(target_os = "linux", feature = "flutter")))]
                     crate::platform::quit_gui();
                 }
+                // Doc 74 A6: told to close, not a failure.
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                crate::qrd_host_exits::leaving(crate::qrd_host_exits::Kind::Closed);
                 std::process::exit(-1); // to make sure --server luauchagent process can restart because SuccessfulExit used
             }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::QrdStopSharing(None) => {
+            let n = crate::server::qrd_stop_sharing(crate::qrd_stop_service::WAIT).await;
+            log::info!("the service is being stopped: {n} connection(s) ended");
+            allow_err!(stream.send(&Data::QrdStopSharing(Some(n))).await);
         }
         Data::OnlineStatus(_) => {
             let x = config::get_online_state();
@@ -1365,7 +1660,7 @@ async fn handle(data: Data, stream: &mut Connection) {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|x| x.conn_type == crate::server::AuthConnType::Remote)
+                .filter(|x| x.conn_type.controls_screen())
                 .count();
             allow_err!(stream.send(&Data::VideoConnCount(Some(n))).await);
         }
@@ -1414,6 +1709,9 @@ async fn handle(data: Data, stream: &mut Connection) {
                     } else {
                         None
                     };
+                } else if name == "qrd-key-pending" {
+                    // Doc 72 §1.7: the administrator has to allow this device's new key.
+                    value = Some(crate::qrd_reg_client::pending_state());
                 } else if name == "voice-call-input" {
                     value = crate::audio_service::get_voice_call_input_device();
                 } else if name == "unlock-pin" {
@@ -1459,6 +1757,8 @@ async fn handle(data: Data, stream: &mut Connection) {
                     allow_err!(stream.send(&Data::Config((name.clone(), Some(ack)))).await);
                 } else if name == "salt" {
                     Config::set_salt(&value);
+                } else if name == "qrd-key-pending" {
+                    crate::qrd_reg_client::pending_choice(&value);
                 } else if name == "voice-call-input" {
                     crate::audio_service::set_voice_call_input_device(Some(value), true);
                 } else if name == "unlock-pin" {
@@ -1544,9 +1844,6 @@ async fn handle(data: Data, stream: &mut Connection) {
                     .await
             );
         }
-        #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        Data::Plugin(plugin) => crate::plugin::ipc::handle_plugin(plugin, stream).await,
         #[cfg(windows)]
         Data::ControlledSessionCount(_) => {
             allow_err!(
@@ -1869,6 +2166,9 @@ fn running_server_uids_for_current_exe() -> ResultType<Vec<u32>> {
         if process_path != current_exe_path {
             continue;
         }
+        if !crate::platform::is_own_process(process.pid().as_u32()) {
+            continue;
+        }
         let Some(uid) = process.user_id().map(|uid| **uid as u32) else {
             // Root CLI management commands need a stable matching `--server` target.
             // If this key process races during enumeration, failing the command is clearer
@@ -1930,6 +2230,16 @@ pub async fn connect_for_uid(
     Ok(conn)
 }
 
+/// The main channel of every running `--server` of this executable.
+#[cfg(target_os = "linux")]
+pub async fn qrd_connect_servers() -> Vec<ConnectionTmpl<ConnClient>> {
+    let mut servers = vec![];
+    for uid in running_server_uids_for_current_exe().unwrap_or_default() {
+        servers.extend(connect_for_uid(500, uid, "").await);
+    }
+    servers
+}
+
 /// QRDesk (doc 36 A.17): asks every running `--server` of this executable to close, the way
 /// the Windows service does before it restarts one: each tells its connections the host is
 /// restarting (`QRD_CLOSE_HOST_RESTARTING`), so the controller reconnects at once instead of
@@ -1937,15 +2247,10 @@ pub async fn connect_for_uid(
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 pub async fn qrd_close_servers_for_restart() -> usize {
-    let Ok(uids) = running_server_uids_for_current_exe() else {
-        return 0;
-    };
     let mut n = 0;
-    for uid in uids {
-        if let Ok(mut c) = connect_for_uid(500, uid, "").await {
-            if c.send(&Data::Close).await.is_ok() {
-                n += 1;
-            }
+    for mut c in qrd_connect_servers().await {
+        if c.send(&Data::Close).await.is_ok() {
+            n += 1;
         }
     }
     if n > 0 {
@@ -1988,7 +2293,7 @@ pub async fn start_pa() {
                                 channels: 2,
                                 rate: crate::platform::PA_SAMPLE_RATE,
                             };
-                            log::info!("pa monitor: {:?}", device);
+                            log::info!("pa monitor found");
                             // systemctl --user status pulseaudio.service
                             let mut buf: Vec<u8> = vec![0; AUDIO_DATA_SIZE_U8];
                             match psimple::Simple::new(
@@ -2171,6 +2476,229 @@ pub async fn qrd_same_sig(target: &str, challenge: &str) -> Option<Vec<u8>> {
     .ok()?;
     match c.next_timeout(1000).await.ok()? {
         Some(Data::QrdSameSig { sig, .. }) if !sig.is_empty() => Some(sig),
+        _ => None,
+    }
+}
+
+/// The power switch of `--server` (doc 72 §7.3): `Some` changes it. (on, supported, error), all
+/// from what was read back. None: `--server` does not answer, or is too old.
+///
+/// `--server` 的电源开关；`Some` 表示修改。返回（是否打开、本机能否使用、原因），都以回读为准。None 表示
+/// `--server` 没有应答或版本太旧。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::main(flavor = "current_thread")]
+pub async fn qrd_power_switch(to: Option<bool>) -> Option<(bool, bool, String)> {
+    let mut c = connect(1000, "").await.ok()?;
+    c.send(&Data::QrdPowerSwitch(to)).await.ok()?;
+    // Longer than `--server` waits for the service.
+    match c.next_timeout(6000).await.ok()? {
+        Some(Data::QrdPowerState {
+            on,
+            supported,
+            error,
+            ..
+        }) => Some((on, supported, error)),
+        _ => None,
+    }
+}
+
+/// What one place where a `--server` may listen says about its sessions.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum QrdSessions {
+    Number(usize),
+    /// Certain that nobody listens there.
+    Nobody,
+    /// Anything else: no answer, another program, an error.
+    Unknown,
+}
+
+/// For root: how many remote sessions this computer has now, over every `--server` of this
+/// executable, and over the active user's window, which takes connections itself when there is
+/// no `--server`. None: nobody knows.
+///
+/// 供 root 使用：本机现在有多少远程会话。询问本程序的每个 `--server`，以及当前用户的主窗口（没有
+/// `--server` 时由它接受连接）。None 表示不知道。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub async fn qrd_all_sessions() -> Option<usize> {
+    let servers = qrd_running_servers()?;
+    let mut said = vec![];
+    for &uid in &servers {
+        said.push(qrd_sessions_of(uid).await);
+    }
+    let window = match active_uid().filter(|uid| !servers.contains(uid)) {
+        Some(uid) => qrd_sessions_of(uid).await,
+        None => QrdSessions::Nobody,
+    };
+    qrd_total_sessions(&said, window)
+}
+
+/// `servers`: those seen running, so each of them has to say. Only the window may be absent.
+///
+/// `servers` 是确实在运行的，所以每个都必须给出数目；只有主窗口可以不存在。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn qrd_total_sessions(servers: &[QrdSessions], window: QrdSessions) -> Option<usize> {
+    let window = match window {
+        QrdSessions::Nobody => QrdSessions::Number(0),
+        w => w,
+    };
+    servers
+        .iter()
+        .chain([&window])
+        .map(|s| match s {
+            QrdSessions::Number(n) => Some(*n),
+            _ => None,
+        })
+        .sum()
+}
+
+/// The users with a running `--server` of this program; None when that is not certain.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn qrd_running_servers() -> Option<std::collections::BTreeSet<u32>> {
+    let current = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let mut sys = hbb_common::sysinfo::System::new();
+    sys.refresh_processes();
+    let servers = sys
+        .processes()
+        .values()
+        .filter(|p| p.cmd().get(1).is_some_and(|arg| arg == "--server"))
+        .filter(|p| crate::platform::is_own_process(p.pid().as_u32()))
+        .map(|p| {
+            // The link itself: only there can one see that the file is gone.
+            // 直接读链接：只有这样才看得出文件已不在。
+            #[cfg(target_os = "linux")]
+            let exe = std::fs::read_link(format!("/proc/{}/exe", p.pid())).ok();
+            #[cfg(not(target_os = "linux"))]
+            let exe = std::fs::canonicalize(p.exe()).ok();
+            (exe, p.user_id().map(|uid| **uid as u32))
+        });
+    let uids = qrd_server_uids(servers, &current);
+    if uids.is_none() {
+        log::warn!("ipc: a --server runs that cannot be asked, or was replaced on disk");
+    }
+    uids
+}
+
+/// From the (program, user) of every process with `--server`: the users to ask. Another program
+/// does not matter. None: one whose program cannot be read, or whose file was replaced by an
+/// upgrade, which is ours but not this version.
+///
+/// 从每个带 `--server` 的进程的（程序，用户）得出要询问哪些用户。别的程序不管。返回 None 的情况：读不出是
+/// 什么程序，或程序文件已被升级替换（是本程序，但不是这个版本）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn qrd_server_uids(
+    processes: impl Iterator<Item = (Option<std::path::PathBuf>, Option<u32>)>,
+    current: &std::path::Path,
+) -> Option<std::collections::BTreeSet<u32>> {
+    let mut gone = current.as_os_str().to_owned();
+    gone.push(" (deleted)");
+    let mut uids = std::collections::BTreeSet::new();
+    for (exe, uid) in processes {
+        let exe = exe?;
+        if exe.as_os_str() == gone {
+            return None;
+        }
+        if exe == current {
+            uids.insert(uid?);
+        }
+    }
+    Some(uids)
+}
+
+/// Asks the program that listens for this user, when it is that user's and this program. The
+/// folder of the socket is in `/tmp`, so somebody else may have made it. A program that was
+/// replaced on disk is not recognised, and so counts as unknown too.
+///
+/// 询问替该用户监听的程序，前提是它属于该用户并且就是本程序。套接字的目录在 `/tmp` 下，可能是别人建的。
+/// 程序文件已被替换的认不出来，也算不知道。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn qrd_sessions_of(uid: u32) -> QrdSessions {
+    let mut c = match connect_for_uid(1000, uid, "").await {
+        Ok(c) => c,
+        Err(e) if qrd_nobody_listens(&e) => return QrdSessions::Nobody,
+        Err(e) => {
+            log::warn!("ipc: cannot ask uid {uid} for its sessions: {e}");
+            return QrdSessions::Unknown;
+        }
+    };
+    let program = ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(c.peer_pid(), "");
+    if !qrd_may_believe(uid, c.peer_uid(), &program) {
+        log::warn!("ipc: not asked for its sessions: uid {uid}, {program:?}");
+        return QrdSessions::Unknown;
+    }
+    qrd_ask_sessions(&mut c)
+        .await
+        .map_or(QrdSessions::Unknown, QrdSessions::Number)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn qrd_may_believe(uid: u32, peer_uid: Option<u32>, program: &ResultType<()>) -> bool {
+    peer_uid == Some(uid) && program.is_ok()
+}
+
+/// No socket, or one left behind. A timeout or a refusal of access is not that.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn qrd_nobody_listens(e: &hbb_common::anyhow::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| matches!(e.kind(), NotFound | ConnectionRefused))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn qrd_ask_sessions<T>(c: &mut ConnectionTmpl<T>) -> Option<usize>
+where
+    T: AsyncRead + AsyncWrite + std::marker::Unpin,
+{
+    c.send(&Data::QrdPowerSwitch(None)).await.ok()?;
+    match c.next_timeout(2000).await.ok()? {
+        Some(Data::QrdPowerState { sessions, .. }) => sessions,
+        _ => None,
+    }
+}
+
+/// `--server` -> `_service`, where root writes the switch.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(test, allow(dead_code))]
+pub async fn qrd_power_switch_at_service(on: bool) -> ResultType<()> {
+    let mut c = connect_service(2000).await?;
+    c.send(&Data::QrdPowerSwitch(Some(on))).await?;
+    match c.next_timeout(3000).await? {
+        Some(Data::QrdPowerState { error, .. }) if error.is_empty() => Ok(()),
+        Some(Data::QrdPowerState { error, .. }) => bail!("{error}"),
+        _ => bail!("no answer, or an older service"),
+    }
+}
+
+/// `QrdPowerSig` from `--server`; None when it does not answer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub async fn qrd_power_sig(target: &str, challenge: &str, request: &[u8]) -> Option<Vec<u8>> {
+    let mut c = connect(1000, "").await.ok()?;
+    c.send(&Data::QrdPowerSig {
+        target: target.to_owned(),
+        challenge: challenge.to_owned(),
+        request: request.to_vec(),
+        sig: Vec::new(),
+    })
+    .await
+    .ok()?;
+    match c.next_timeout(1000).await.ok()? {
+        Some(Data::QrdPowerSig { sig, .. }) if !sig.is_empty() => Some(sig),
+        _ => None,
+    }
+}
+
+/// `Data::QrdStayAwake` of the service, or of the program that runs without one.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::main(flavor = "current_thread")]
+pub async fn qrd_stay_awake_state(service: bool) -> Option<String> {
+    let mut c = if service {
+        connect_service(1000).await.ok()?
+    } else {
+        connect(1000, "").await.ok()?
+    };
+    c.send(&Data::QrdStayAwake(None)).await.ok()?;
+    match c.next_timeout(1000).await.ok()? {
+        Some(Data::QrdStayAwake(state)) => state,
         _ => None,
     }
 }
@@ -2433,6 +2961,55 @@ pub fn set_option(key: &str, value: &str) {
     set_options(options).ok();
 }
 
+/// What became of a setting given on the command line.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QrdWritten {
+    /// `--server` has taken it.
+    Confirmed,
+    /// Only written down, as no `--server` runs; the next one reads it.
+    ForTheNextStart,
+    /// A `--server` runs, but did not say that it has taken it.
+    Unconfirmed,
+}
+
+/// Hands the settings to `--server`; writes nothing itself.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) async fn qrd_hand_over_options(options: HashMap<String, String>) -> QrdWritten {
+    let mut c = match connect(1000, "").await {
+        Ok(c) => c,
+        Err(e) if crate::qrd_status::nobody_runs(&e) => return QrdWritten::ForTheNextStart,
+        Err(_) => return QrdWritten::Unconfirmed,
+    };
+    if c.send(&Data::Options(Some(options))).await.is_err() {
+        return QrdWritten::Unconfirmed;
+    }
+    match c.next_timeout(1000).await {
+        Ok(Some(Data::Options(None))) => QrdWritten::Confirmed,
+        _ => QrdWritten::Unconfirmed,
+    }
+}
+
+/// Like `set_option`, for the command line: tells whether `--server` confirmed the change.
+///
+/// 与 `set_option` 相同，供命令行使用：说明 `--server` 有没有确认。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::main(flavor = "current_thread")]
+pub async fn qrd_set_option_confirmed(key: &str, value: &str) -> QrdWritten {
+    let mut options = get_options_async().await;
+    if value.is_empty() {
+        options.remove(key);
+    } else {
+        options.insert(key.to_owned(), value.to_owned());
+    }
+    let _nat = CheckTestNatType::new();
+    let written = qrd_hand_over_options(options.clone()).await;
+    // As before: also into this process's own configuration, which is what counts while no
+    // `--server` runs.
+    Config::set_options(options);
+    written
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn set_options(value: HashMap<String, String>) -> ResultType<()> {
     let _nat = CheckTestNatType::new();
@@ -2583,13 +3160,13 @@ pub async fn get_port_forward_session_count(ms_timeout: u64) -> ResultType<usize
 #[cfg(feature = "hwcodec")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tokio::main(flavor = "current_thread")]
-pub async fn get_hwcodec_config_from_server() -> ResultType<()> {
+pub async fn get_hwcodec_config_from_server(ms_timeout: u64) -> ResultType<()> {
     if !scrap::codec::enable_hwcodec_option() || scrap::hwcodec::HwCodecConfig::already_set() {
         return Ok(());
     }
-    let mut c = connect(50, "").await?;
+    let mut c = connect(ms_timeout, "").await?;
     c.send(&Data::HwCodecConfig(None)).await?;
-    if let Some(Data::HwCodecConfig(v)) = c.next_timeout(50).await? {
+    if let Some(Data::HwCodecConfig(v)) = c.next_timeout(ms_timeout).await? {
         match v {
             Some(v) => {
                 scrap::hwcodec::HwCodecConfig::set(v);
@@ -2616,23 +3193,66 @@ pub fn client_get_hwcodec_config_thread(wait_sec: u64) {
     ONCE.call_once(move || {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(1));
-            let mut intervals: Vec<u64> = vec![wait_sec, 3, 3, 6, 9];
-            for i in intervals.drain(..) {
+            let mut waited: u64 = 1;
+            for i in qrd_hwcodec_retry_schedule(wait_sec).drain(..) {
                 if i > 0 {
                     std::thread::sleep(std::time::Duration::from_secs(i));
+                    waited += i;
                 }
-                if get_hwcodec_config_from_server().is_ok() {
-                    break;
+                // No answer for as long as one check may take: ask the service to check, in case
+                // the first request was lost while it was starting. It does nothing if a check is
+                // running or was tried often enough.
+                // 一次检测的时间都过了还没有答案，就再请服务检测一次：第一次请求可能在服务启动时丢了。
+                // 正在检测或已经试够次数时，服务不会再做。
+                if waited >= 30 {
+                    crate::ipc::notify_server_to_check_hwcodec().ok();
+                }
+                // 500 ms: the service can be busy starting up, and this thread can wait.
+                // 500 毫秒：服务可能正忙着启动，而这个线程等得起。
+                if get_hwcodec_config_from_server(500).is_ok() {
+                    return;
                 }
             }
+            // Not what a computer without a usable GPU looks like: there the check succeeds, and
+            // its result names only the software decoders. No result at all means that the check
+            // crashed, hung or could not hand its result over (doc 89h §6); the log of the service
+            // says which. A session that starts later asks once more.
+            // 这不是“没有可用显卡”的表现：那种电脑检测也会成功，结果里只有软件解码器。完全没有结果，说明检测
+            // 崩溃、卡住或交不出结果，具体看服务的日志。以后新开的会话还会再问一次。
+            log::warn!(
+                "the service has no result of its hwcodec check after {waited} s (see its log); decoding stays on software codecs"
+            );
         });
     });
 }
 
+/// The pauses between two attempts to get the hwcodec config from the service.
+/// The service checks up to three times, up to 30 s each (`scrap::qrd_hwcodec_check`), and the
+/// polling has to outlast all of them, or a result that comes late is missed. Bounded as well: a
+/// service whose check never succeeds must not be polled without end.
+///
+/// 两次向服务要硬件编解码检测结果之间的间隔。服务最多检测三次，每次最多 30 秒，轮询必须比它们加起来更久，
+/// 否则来得晚的结果就错过了；同时有上限：检测总不成功时，不能没完没了地问。
+#[cfg(any(feature = "hwcodec", test))]
+fn qrd_hwcodec_retry_schedule(wait_sec: u64) -> Vec<u64> {
+    // wait_sec is the caller's own head start (the server path passes 0, the UI 3).
+    // wait_sec 是调用方自己先等的秒数（服务端路径传 0，界面传 3）。
+    vec![wait_sec, 3, 3, 6, 9, 15, 15, 30, 30]
+}
+
+/// The check process (`CHECK_ARG`): checks `scope` and hands the result to the service. Exits
+/// with `CHECK_NOT_SENT` when the check went well but the result could not be handed over, so
+/// that the waiting process does not take it for a crash and narrow the next run.
+///
+/// 检测进程（`CHECK_ARG`）：检测 `scope` 并把结果交给服务。检测正常、结果却交不出去时以
+/// `CHECK_NOT_SENT` 退出，让等着的进程不把它当成崩溃而缩小下一次的范围。
 #[cfg(feature = "hwcodec")]
 #[tokio::main(flavor = "current_thread")]
-pub async fn hwcodec_process() {
-    let s = scrap::hwcodec::check_available_hwcodec();
+pub async fn hwcodec_process(scope: Option<String>) {
+    use scrap::qrd_hwcodec_check::{CheckScope, CHECK_NOT_SENT};
+    hbb_common::platform::CRASH_KEEPS_HWCODEC.store(true, std::sync::atomic::Ordering::Relaxed);
+    let scope = CheckScope::from_arg(scope.as_deref());
+    let s = scrap::hwcodec::check_available_hwcodec_in(scope);
     for _ in 0..5 {
         match crate::ipc::connect(1000, "").await {
             Ok(mut conn) => {
@@ -2642,7 +3262,7 @@ pub async fn hwcodec_process() {
                 {
                     Ok(()) => {
                         log::info!("send ok");
-                        break;
+                        return;
                     }
                     Err(e) => {
                         log::error!("send failed: {e:?}");
@@ -2655,6 +3275,9 @@ pub async fn hwcodec_process() {
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
+    // So that the process that waits knows: the check went well, only the result was lost.
+    // 让等着的进程知道：检测本身没问题，只是结果没交出去。
+    std::process::exit(CHECK_NOT_SENT);
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -2785,6 +3408,138 @@ pub async fn set_install_option(k: String, v: String) -> ResultType<()> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// A result of the last run the service may make must still be fetched.
+    /// 服务最后一次检测才得到的结果，也要能取到。
+    #[test]
+    fn qrd_hwcodec_polling_outlasts_the_service_check() {
+        for wait in [0u64, 3] {
+            let schedule = qrd_hwcodec_retry_schedule(wait);
+            let total: u64 = 1 + schedule.iter().sum::<u64>();
+            let longest = scrap::qrd_hwcodec_check::longest_check_secs();
+            assert!(
+                total > longest,
+                "polling gives up after {total} s but the checks may take {longest} s: {schedule:?}"
+            );
+            assert!(total <= 120, "polling drags on for {total} s: {schedule:?}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn qrd_power_every_server_has_to_say() {
+        use QrdSessions::*;
+        assert_eq!(qrd_total_sessions(&[], Nobody), Some(0));
+        assert_eq!(qrd_total_sessions(&[Number(0), Number(2)], Nobody), Some(2));
+        assert_eq!(qrd_total_sessions(&[Number(1)], Number(1)), Some(2));
+        assert_eq!(qrd_total_sessions(&[], Unknown), None);
+        assert_eq!(qrd_total_sessions(&[Number(0), Unknown], Nobody), None);
+        // It runs, so silence at its socket is not "no sessions".
+        assert_eq!(qrd_total_sessions(&[Nobody], Nobody), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn qrd_power_servers_to_ask() {
+        let ours = std::path::Path::new("/usr/share/qrdesk/qrdesk");
+        let uids = |list: &[(&str, Option<u32>)]| {
+            let list = list.iter().map(|(exe, uid)| {
+                let exe = (!exe.is_empty()).then(|| std::path::PathBuf::from(exe));
+                (exe, *uid)
+            });
+            qrd_server_uids(list, ours).map(|uids| uids.into_iter().collect::<Vec<_>>())
+        };
+        let me = "/usr/share/qrdesk/qrdesk";
+        assert_eq!(uids(&[]), Some(vec![]));
+        assert_eq!(
+            uids(&[(me, Some(1000)), (me, Some(0)), (me, Some(1000))]),
+            Some(vec![0, 1000])
+        );
+        // Another program, there or gone.
+        assert_eq!(
+            uids(&[("/opt/x", Some(1)), ("/opt/x (deleted)", None)]),
+            Some(vec![])
+        );
+        // Replaced by an upgrade, whoever runs it; not readable; no user.
+        let old = "/usr/share/qrdesk/qrdesk (deleted)";
+        assert_eq!(uids(&[(me, Some(1000)), (old, Some(1001))]), None);
+        assert_eq!(uids(&[("", Some(1001))]), None);
+        assert_eq!(uids(&[(me, None)]), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn qrd_power_only_this_program_of_that_user_is_believed() {
+        assert!(qrd_may_believe(1000, Some(1000), &Ok(())));
+        assert!(!qrd_may_believe(1000, Some(1001), &Ok(())));
+        assert!(!qrd_may_believe(1000, None, &Ok(())));
+        let other = Err(hbb_common::anyhow::anyhow!("another program"));
+        assert!(!qrd_may_believe(1000, Some(1000), &other));
+    }
+
+    /// With real sockets of this test alone: none, one left behind, one that is not reachable.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn qrd_power_nobody_listens_only_when_that_is_certain() {
+        // Short: the path of a socket has a limit.
+        let path = std::path::PathBuf::from(format!("/tmp/qrd-t{}", std::process::id()));
+        let connect = || async {
+            let r = connect_with_path(1000, path.to_str().unwrap()).await;
+            r.map(|_| ()).unwrap_err()
+        };
+        assert!(qrd_nobody_listens(&connect().await));
+        // Bound but never listened on. One that did listen may still do so after it was dropped
+        // here: a program that another test starts just then holds a copy until its `exec`.
+        // 只绑定、从不监听。曾经监听过的套接字在这里关闭后仍可能有效：别的测试此刻启动的程序，在 `exec`
+        // 之前持有一份副本。
+        let left = hbb_common::tokio::net::UnixSocket::new_stream().unwrap();
+        left.bind(&path).unwrap();
+        assert!(qrd_nobody_listens(&connect().await));
+        // Such a copy that still listens is somebody who does not answer, never "nobody".
+        let silent = left.listen(1).unwrap();
+        assert!(connect_with_path(1000, path.to_str().unwrap())
+            .await
+            .is_ok());
+        drop(silent);
+        std::fs::remove_file(&path).unwrap();
+        let late = timeout(1, std::future::pending::<()>()).await.unwrap_err();
+        assert!(!qrd_nobody_listens(&late.into()));
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(!qrd_nobody_listens(&denied.into()));
+    }
+
+    /// Doc 72 §7.3: only a number that was really given counts; no answer is not "no session".
+    ///
+    /// 只有对方真正给出的数目才算；没有应答不等于没有会话。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn qrd_power_sessions_are_what_the_server_says() {
+        async fn ask(answer: Option<&'static str>) -> Option<usize> {
+            let (a, b) = hbb_common::tokio::io::duplex(4096);
+            let (mut a, mut b) = (ConnectionTmpl::new(a), ConnectionTmpl::new(b));
+            let server = async move {
+                // It is a question, and changes nothing.
+                assert!(matches!(
+                    b.next().await.unwrap(),
+                    Some(Data::QrdPowerSwitch(None))
+                ));
+                if let Some(answer) = answer {
+                    b.send_raw(Bytes::from_static(answer.as_bytes()))
+                        .await
+                        .unwrap();
+                }
+            };
+            hbb_common::tokio::join!(qrd_ask_sessions(&mut a), server).0
+        }
+        let state =
+            r#"{"t":"QrdPowerState","c":{"on":false,"supported":true,"error":"","sessions":2}}"#;
+        assert_eq!(ask(Some(state)).await, Some(2));
+        // An older program does not say.
+        let old = r#"{"t":"QrdPowerState","c":{"on":false,"supported":true,"error":""}}"#;
+        assert_eq!(ask(Some(old)).await, None);
+        assert_eq!(ask(Some("{}")).await, None);
+        assert_eq!(ask(None).await, None);
+    }
 
     /// Only the process that made a listener may remove its files.
     #[test]

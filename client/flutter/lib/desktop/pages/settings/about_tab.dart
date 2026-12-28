@@ -82,6 +82,13 @@ class _AboutState extends State<_About> {
                     translate('qrd_copy_diagnostics'),
                     style: linkStyle,
                   ).marginSymmetric(vertical: 4.0)),
+              if (isDesktop)
+                InkWell(
+                    onTap: showQrdDiagPackDialog,
+                    child: Text(
+                      translate('qrd_diagpack_export'),
+                      style: linkStyle,
+                    ).marginSymmetric(vertical: 4.0)),
               Container(
                 decoration: const BoxDecoration(color: MyTheme.accent),
                 padding:
@@ -145,7 +152,10 @@ String _qrdHostOnly(String s) {
 }
 
 /// Version, platform, server and connection state for a bug report. Never the
-/// Key, passwords or tokens.
+/// Key, passwords or tokens; IDs and addresses become codes, as in the package (doc 72 §4).
+///
+/// 供报告问题用的版本、平台、服务器和连接状态。绝不含 Key、密码和令牌；编号和地址换成代号，与诊断包
+/// 相同（文档 72 §4）。
 Future<void> _copyDiagnostics(String version, String myId) async {
   String opt(String k) => bind.mainGetOptionSync(key: k);
   final status = await bind.mainGetConnectStatus();
@@ -162,6 +172,9 @@ Future<void> _copyDiagnostics(String version, String myId) async {
     'websocket: ${opt(kOptionAllowWebSocket)} disable-udp: ${opt(kOptionDisableUdp)} path-prefer: ${opt(kOptionQrdPathPrefer)}',
     'service stopped: ${opt('stop-service')}',
   ];
-  await Clipboard.setData(ClipboardData(text: lines.join('\n')));
-  showToast(translate('Copied'));
+  final copied = await qrdCopyScrubbed(
+      lines.join('\n'),
+      (text) => bind.mainGetCommon(key: 'qrd-diagpack-scrub-text:$text'),
+      (text) => Clipboard.setData(ClipboardData(text: text)));
+  showToast(translate(copied ? 'Copied' : 'Failed'));
 }

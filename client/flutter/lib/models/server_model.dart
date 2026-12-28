@@ -13,6 +13,7 @@ import 'package:window_manager/window_manager.dart';
 import '../common.dart';
 import '../common/formatter/id_formatter.dart';
 import '../desktop/pages/qrd_cm_window.dart';
+import '../desktop/pages/qrd_power_notice.dart';
 import '../desktop/pages/server_page.dart' as desktop;
 import '../desktop/widgets/tabbar_widget.dart';
 import '../mobile/pages/server_page.dart';
@@ -165,7 +166,9 @@ class ServerModel with ChangeNotifier {
           debugPrint("clients not match!");
           updateClientState(res);
         } else {
-          if (_clients.isEmpty) {
+          if (_clients.isEmpty && qrdPowerNoticeShown) {
+            _zeroClientLengthCounter = 0;
+          } else if (_clients.isEmpty) {
             hideCmWindow();
             if (_zeroClientLengthCounter++ == 12) {
               // 6 second
@@ -556,6 +559,7 @@ class ServerModel with ChangeNotifier {
         } else {
           if (_clients[index].authorized) {
             _clients[index].privacyMode = client.privacyMode;
+            _clients[index].webFiles = client.webFiles;
             notifyListeners();
             return;
           }
@@ -657,6 +661,21 @@ class ServerModel with ChangeNotifier {
   void cancelQrdAutoHide() {
     cmHiddenTimer?.cancel();
     cmHiddenTimer = null;
+  }
+
+  /// The computer is about to restart or shut down (doc 72 §7.5); "": not any more.
+  ///
+  /// 本机即将重启或关机（文档 72 §7.5）；空表示已经没有了。
+  Future<void> onQrdPowerNotice(String json) async {
+    qrdPowerNotice.value = QrdPowerNotice.parse(json);
+    if (desktopType != DesktopType.cm) return;
+    if (qrdPowerNoticeShown) {
+      _zeroClientLengthCounter = 0;
+      await showCmWindow();
+      await qrdShowClient(0);
+    } else if (_clients.isEmpty) {
+      hideCmWindow();
+    }
   }
 
   /// The tray menu or a controller asks for the window.
@@ -967,6 +986,14 @@ class Client {
   // 认证方式（same_account / password / otp / approve / switch_sides）、
   // 对方设备名称、“正在使用”指示、授权时刻（多连接列表里显示时长）。
   String authKind = "";
+  // 0: a native controller, 1: a browser (doc 63 §3.6).
+  int source = 0;
+  bool get fromBrowser => source == 1;
+
+  /// A browser's session that may send files as well (doc 71 §6.3), and whether it was let in with
+  /// that: only then can it be given back.
+  bool webFiles = false;
+  bool webFilesOffered = false;
   String peerDeviceName = "";
   final QrdCmActivity activity = QrdCmActivity();
   DateTime? connectedAt;
@@ -1003,6 +1030,9 @@ class Client {
     inVoiceCall = json['in_voice_call'];
     incomingVoiceCall = json['incoming_voice_call'];
     authKind = json['auth_kind'] ?? '';
+    source = json['source'] ?? 0;
+    webFiles = json['web_files'] ?? false;
+    webFilesOffered = json['web_files_offered'] ?? webFiles;
     peerDeviceName = json['peer_device_name'] ?? '';
     if (authorized) {
       final ms = json['connected_ms'] ?? 0;
@@ -1035,6 +1065,9 @@ class Client {
     data['in_voice_call'] = inVoiceCall;
     data['incoming_voice_call'] = incomingVoiceCall;
     data['auth_kind'] = authKind;
+    data['source'] = source;
+    data['web_files'] = webFiles;
+    data['web_files_offered'] = webFilesOffered;
     data['peer_device_name'] = peerDeviceName;
     return data;
   }

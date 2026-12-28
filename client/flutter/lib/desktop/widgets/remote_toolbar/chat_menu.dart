@@ -193,12 +193,72 @@ class _CloseMenu extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final alias = bind.mainGetPeerOptionSync(id: id, key: 'alias');
+    final hostname = ffi.ffiModel.pi.hostname;
     return _IconMenuButton(
       assetName: 'assets/close.svg',
-      tooltip: 'Close',
+      tooltip: 'qrd_disconnect',
+      spoken: translate('qrd_say_disconnect').replaceAll(
+          '{name}',
+          alias.isNotEmpty
+              ? alias
+              : hostname.isNotEmpty
+                  ? hostname
+                  : id),
       onPressed: () => closeConnection(id: id),
-      color: _ToolbarTheme.redColor,
-      hoverColor: _ToolbarTheme.hoverRedColor,
+      color: QrdTokens.danger,
+      hoverColor: QrdTokens.dangerHover,
+    );
+  }
+}
+
+/// The arrow next to "Disconnect" (doc 75b §4.4): the same once more, and with a request to lock
+/// the host.
+class QrdCloseMoreMenu extends StatelessWidget {
+  final FFI ffi;
+  final bool isHorizontal;
+  const QrdCloseMoreMenu(
+      {Key? key, required this.ffi, required this.isHorizontal})
+      : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    return _IconSubmenuButton(
+      tooltip: 'qrd_disconnect_more',
+      // As large as what can be clicked: the red goes by the size of the icon.
+      icon: SizedBox(
+          width: isHorizontal ? 16 : _ToolbarTheme.buttonSize,
+          height: _ToolbarTheme.buttonSize,
+          child:
+              const Icon(Icons.arrow_drop_down, color: Colors.white, size: 16)),
+      color: QrdTokens.danger,
+      hoverColor: QrdTokens.dangerHover,
+      width: isHorizontal ? 16 : null,
+      ffi: ffi,
+      menuChildrenGetter: (_) => [
+        MenuButton(
+            child: Text(translate('qrd_disconnect')),
+            ffi: ffi,
+            onPressed: () => closeConnection(id: ffi.id)),
+        QrdDisconnectAndLockItem(ffi: ffi),
+        const Divider(),
+        // Built when the menu opens, so the tick is the current one.
+        ListenableBuilder(
+            listenable: ffi.ffiModel,
+            builder: (context, _) {
+              final on = bind.sessionGetToggleOptionSync(
+                  sessionId: ffi.sessionId, arg: 'lock-after-session-end');
+              return CkbMenuButton(
+                  value: on,
+                  onChanged: qrdMayToggleLockAfter(ffi.ffiModel, on)
+                      ? (_) => bind.sessionToggleOption(
+                          sessionId: ffi.sessionId,
+                          value: 'lock-after-session-end')
+                      : null,
+                  ffi: ffi,
+                  child: Text(translate('qrd_lock_after_disconnect')));
+            }),
+      ],
     );
   }
 }

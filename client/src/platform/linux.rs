@@ -1,4 +1,9 @@
-use super::{gtk_sudo, CursorData, ResultType};
+use super::{
+    gtk_sudo,
+    qrd_linux_pace::{restart_due, Env, Kind, Proof, Restart, Watch, LOGIND},
+    qrd_relock::{Owed, Relock, Screen},
+    CursorData, ResultType,
+};
 use desktop::Desktop;
 pub use hbb_common::platform::linux::*;
 use hbb_common::{
@@ -9,6 +14,7 @@ use hbb_common::{
     libc::{c_char, c_int, c_long, c_uint, c_ulong, c_void},
     log,
     message_proto::{DisplayInfo, Resolution},
+    qrd_linux_procs,
     regex::{Captures, Regex},
     users::{get_user_by_name, os::unix::UserExt},
 };
@@ -33,6 +39,29 @@ static mut UNMODIFIED: bool = true;
 struct ActiveUserLookupCache {
     uid: String,
     username: String,
+    proof: Proof,
+}
+
+impl ActiveUserLookupCache {
+    /// `None` too while the user is only assumed to be still there: what goes by this, as the local
+    /// channels do, then asks by itself.
+    ///
+    /// 只是假定用户还在时，也返回 `None`：据此放行的地方（例如本机通道）这时会自己去问。
+    fn of(desktop: &Desktop, watch: &Watch) -> Option<Self> {
+        if desktop.uid.is_empty() || desktop.username.is_empty() {
+            return None;
+        }
+        Some(Self {
+            uid: desktop.uid.clone(),
+            username: desktop.username.clone(),
+            proof: watch.proof(&desktop.sid)?,
+        })
+    }
+
+    fn id_name(&self) -> Option<(String, String)> {
+        let holds = self.proof.holds(Instant::now());
+        holds.then(|| (self.uid.clone(), self.username.clone()))
+    }
 }
 
 const INVALID_TERM_VALUES: [&str; 3] = ["", "unknown", "dumb"];
@@ -91,24 +120,16 @@ lazy_static::lazy_static! {
 }
 
 #[inline]
-fn update_active_user_lookup_cache(desktop: &Desktop) {
+fn update_active_user_lookup_cache(desktop: &Desktop, watch: &Watch) {
     if let Ok(mut cache) = ACTIVE_USER_LOOKUP_CACHE.lock() {
-        if desktop.uid.is_empty() || desktop.username.is_empty() {
-            *cache = None;
-        } else {
-            *cache = Some(ActiveUserLookupCache {
-                uid: desktop.uid.clone(),
-                username: desktop.username.clone(),
-            });
-        }
+        *cache = ActiveUserLookupCache::of(desktop, watch);
     }
 }
 
 #[inline]
 fn get_active_user_id_name_from_cache() -> Option<(String, String)> {
     let cache = ACTIVE_USER_LOOKUP_CACHE.lock().ok()?;
-    let entry = cache.as_ref()?;
-    Some((entry.uid.clone(), entry.username.clone()))
+    cache.as_ref()?.id_name()
 }
 
 thread_local! {
@@ -669,6 +690,10 @@ fn get_all_term_values(uid: &str) -> Vec<String> {
             continue;
         }
 
+        if !qrd_linux_procs::is_own(Path::new(qrd_linux_procs::PROC), pid_str) {
+            continue;
+        }
+
         // Read environ and extract TERM
         let environ_path = proc_path.join("environ");
         let Ok(environ) = std::fs::read(&environ_path) else {
@@ -748,7 +773,12 @@ fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
 #[inline]
 fn start_server(desktop: Option<&Desktop>, server: &mut Option<Child>) {
     match try_start_server_(desktop) {
-        Ok(ps) => *server = ps,
+        Ok(ps) => {
+            if ps.is_some() {
+                crate::qrd_host_exits::launched();
+            }
+            *server = ps;
+        }
         Err(err) => {
             log::error!("Failed to start server: {}", err);
         }
@@ -774,6 +804,7 @@ fn server_survived_grace(server: &mut Option<Child>) -> bool {
         match ps.try_wait() {
             Ok(Some(status)) => {
                 log::warn!("--server exited {status} within {GRACE:?} of starting");
+                crate::qrd_host_exits::ended(status.into());
                 *server = None;
                 return false;
             }
@@ -802,15 +833,29 @@ fn close_servers_for_restart(server: &Option<Child>) {
     }
 }
 
+/// Doc 74 A6: `--server` is about to be ended on purpose; one that is gone already ended by itself.
+///
+/// 文档 74 A6：即将有意结束 `--server`；已经不在的那个是自己结束的。
+fn note_server_stop(server: &mut Option<Child>) {
+    if let Some(ps) = server.as_mut() {
+        if matches!(ps.try_wait(), Ok(None)) {
+            crate::qrd_host_exits::expect(crate::qrd_host_exits::Kind::Restarted);
+        }
+    }
+}
+
 fn stop_server(server: &mut Option<Child>) {
+    note_server_stop(server);
     close_servers_for_restart(server);
     if let Some(mut ps) = server.take() {
         allow_err!(ps.kill());
         sleep_millis(30);
         match ps.try_wait() {
-            Ok(Some(_status)) => {}
+            Ok(Some(status)) => crate::qrd_host_exits::ended(status.into()),
             Ok(None) => {
-                let _res = ps.wait();
+                if let Ok(status) = ps.wait() {
+                    crate::qrd_host_exits::ended(status.into());
+                }
             }
             Err(e) => log::error!("error attempting to wait: {e}"),
         }
@@ -828,24 +873,44 @@ fn set_x11_env(desktop: &Desktop) {
     }
 }
 
+/// Sends `signal` to every process of ours (not of a container, see `qrd_linux_procs`) whose command
+/// line fits `pat`.
+///
+/// 向命令行符合 `pat` 的所有自己的进程（不含容器里的，见 `qrd_linux_procs`）发送 `signal`。
+fn signal_own(pat: &str, signal: c_int) {
+    let Ok(re) = Regex::new(pat) else {
+        return;
+    };
+    for p in qrd_linux_procs::own(Path::new(qrd_linux_procs::PROC), |p| re.is_match(&p.line())) {
+        // SAFETY: `kill` only takes numbers; `pid` is a positive one read from /proc.
+        unsafe { hbb_common::libc::kill(p.pid, signal) };
+    }
+}
+
 #[inline]
 fn stop_rustdesk_servers() {
-    let _ = run_cmds(&format!(
-        r##"ps -ef | grep -E '{} +--server' | awk '{{print $2}}' | xargs -r kill -9"##,
-        crate::get_app_name().to_lowercase(),
-    ));
+    signal_own(&server_pattern(), hbb_common::libc::SIGKILL);
+}
+
+fn server_pattern() -> String {
+    format!("{} +--server", crate::get_app_name().to_lowercase())
+}
+
+/// The new `--server` starts its own tray.
+pub fn stop_trays() {
+    let app = crate::get_app_name().to_lowercase();
+    signal_own(&format!("{app} --tray"), hbb_common::libc::SIGTERM);
 }
 
 #[inline]
 fn stop_subprocess() {
-    let _ = run_cmds(&format!(
-        r##"ps -ef | grep '/etc/{}/xorg.conf' | grep -v grep | awk '{{print $2}}' | xargs -r kill -9"##,
-        crate::get_app_name().to_lowercase(),
-    ));
-    let _ = run_cmds(&format!(
-        r##"ps -ef | grep -E '{} +--cm-no-ui' | grep -v grep | awk '{{print $2}}' | xargs -r kill -9"##,
-        crate::get_app_name().to_lowercase(),
-    ));
+    let app = crate::get_app_name().to_lowercase();
+    for pat in [
+        format!("/etc/{app}/xorg.conf"),
+        format!("{app} +--cm-no-ui"),
+    ] {
+        signal_own(&pat, hbb_common::libc::SIGKILL);
+    }
 }
 
 fn should_start_server(
@@ -853,11 +918,12 @@ fn should_start_server(
     is_display_changed: bool,
     uid: &mut String,
     desktop: &Desktop,
+    watch: &mut Watch,
     cm0: &mut bool,
     last_restart: &mut Instant,
     server: &mut Option<Child>,
 ) -> bool {
-    let cm = get_cm();
+    let mut cm = get_cm(watch);
     let mut start_new = false;
     let mut should_kill = false;
 
@@ -875,25 +941,30 @@ fn should_start_server(
         should_kill = true;
     }
 
-    if !should_kill
-        && !cm
-        && ((*cm0 && last_restart.elapsed().as_secs() > 60)
-            || last_restart.elapsed().as_secs() > 3600)
-    {
-        let terminal_session_count = crate::ipc::get_terminal_session_count().unwrap_or(0);
-        if terminal_session_count > 0 {
+    if !should_kill && !cm {
+        let terminals = || crate::ipc::get_terminal_session_count().unwrap_or(0);
+        let since = last_restart.elapsed();
+        match restart_due(*cm0, since, terminals, || {
+            watch.look_again(Instant::now());
+            get_cm(watch)
+        }) {
             // There are terminal sessions, so we don't restart the server.
             // We also need to keep `cm0` unchanged, so that we can reach this branch the next time.
-            return false;
+            Restart::Terminals => return false,
+            Restart::Connected => cm = true,
+            Restart::No => {}
+            Restart::Yes => {
+                // restart server if new connections all closed, or every one hour,
+                // as a workaround to resolve "SpotUdp" (dns resolve)
+                // and x server get displays failure issue
+                should_kill = true;
+                log::info!("restart server");
+            }
         }
-        // restart server if new connections all closed, or every one hour,
-        // as a workaround to resolve "SpotUdp" (dns resolve)
-        // and x server get displays failure issue
-        should_kill = true;
-        log::info!("restart server");
     }
 
     if should_kill {
+        note_server_stop(server);
         close_servers_for_restart(server);
         if let Some(ps) = server.as_mut() {
             allow_err!(ps.kill());
@@ -904,7 +975,8 @@ fn should_start_server(
 
     if let Some(ps) = server.as_mut() {
         match ps.try_wait() {
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
+                crate::qrd_host_exits::ended(status.into());
                 *server = None;
                 start_new = true;
             }
@@ -929,6 +1001,8 @@ pub fn start_os_service() {
     stop_rustdesk_servers();
     stop_subprocess();
     start_uinput_service();
+    crate::qrd_stay_awake::start_in_service();
+    crate::qrd_host_exits::service_started();
 
     std::thread::spawn(|| {
         allow_err!(crate::ipc::start(crate::POSTFIX_SERVICE));
@@ -961,6 +1035,8 @@ pub fn start_os_service() {
     let r = running.clone();
     let (mut display, mut xauth): (String, String) = ("".to_owned(), "".to_owned());
     let mut desktop = Desktop::default();
+    let mut watch = Watch::new(Path::new(qrd_linux_procs::PROC), Path::new(LOGIND));
+    let server_re = Regex::new(&server_pattern()).ok();
     let mut sid = "".to_owned();
     let mut uid = "".to_owned();
     let mut server: Option<Child> = None;
@@ -978,8 +1054,8 @@ pub fn start_os_service() {
     let mut headless_greeter = crate::qrd_gdm_greeter::Manager::new();
     while running.load(Ordering::SeqCst) {
         headless_greeter.tick();
-        desktop.refresh();
-        update_active_user_lookup_cache(&desktop);
+        desktop.refresh(&mut watch);
+        update_active_user_lookup_cache(&desktop, &watch);
 
         // Duplicate logic here with should_start_server
         // Login wayland will try to start a headless --server.
@@ -993,6 +1069,7 @@ pub fn start_os_service() {
                 false,
                 &mut uid,
                 &desktop,
+                &mut watch,
                 &mut cm0,
                 &mut last_restart,
                 &mut server,
@@ -1016,8 +1093,7 @@ pub fn start_os_service() {
                 if desktop.username != "root" && !desktop.uid.is_empty() && !desktop.dbus.is_empty()
                 {
                     log::info!(
-                        "greeter: starting --server as {} (uid {}) for the login screen",
-                        desktop.username,
+                        "greeter: starting --server as uid {} for the login screen",
                         desktop.uid
                     );
                     start_server(Some(&desktop), &mut server);
@@ -1066,6 +1142,7 @@ pub fn start_os_service() {
                 is_display_changed,
                 &mut uid,
                 &desktop,
+                &mut watch,
                 &mut cm0,
                 &mut last_restart,
                 &mut user_server,
@@ -1075,7 +1152,18 @@ pub fn start_os_service() {
                 start_server(Some(&desktop), &mut user_server);
             }
         } else {
-            force_stop_server();
+            note_server_stop(&mut user_server);
+            note_server_stop(&mut server);
+            // Nothing is served: usually there is no `--server`, and no need to look for one twice a
+            // second.
+            let is_server = |p: &qrd_linux_procs::Proc| {
+                server_re.as_ref().map_or(true, |re| re.is_match(&p.line()))
+            };
+            if watch.look().own(is_server).is_empty() {
+                sleep_millis(super::SERVICE_INTERVAL);
+            } else {
+                force_stop_server();
+            }
             stop_server(&mut user_server);
             stop_server(&mut server);
         }
@@ -1093,11 +1181,17 @@ pub fn start_os_service() {
         }
     }
 
-    if let Some(ps) = user_server.take().as_mut() {
+    for mut ps in user_server.take().into_iter().chain(server.take()) {
+        // Doc 74 A6: unless it ended by itself just now.
+        if let Ok(Some(status)) = ps.try_wait() {
+            crate::qrd_host_exits::ended(status.into());
+            continue;
+        }
+        crate::qrd_host_exits::expect(crate::qrd_host_exits::Kind::Stopped);
         allow_err!(ps.kill());
-    }
-    if let Some(ps) = server.take().as_mut() {
-        allow_err!(ps.kill());
+        if let Ok(status) = ps.wait() {
+            crate::qrd_host_exits::ended(status.into());
+        }
     }
     headless_greeter.shutdown();
     log::info!("Exit");
@@ -1139,21 +1233,9 @@ pub fn get_active_userid_cached() -> Option<u32> {
     get_active_user_id_name_from_cache().and_then(|(uid, _)| uid.parse::<u32>().ok())
 }
 
-fn get_cm() -> bool {
-    // We use `CMD_PS` instead of `ps` to suppress some audit messages on some systems.
-    if let Ok(output) = Command::new(CMD_PS.as_str()).args(vec!["aux"]).output() {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if line.contains(&format!(
-                "{} --cm",
-                std::env::current_exe()
-                    .unwrap_or("".into())
-                    .to_string_lossy()
-            )) {
-                return true;
-            }
-        }
-    }
-    false
+fn get_cm(watch: &Watch) -> bool {
+    let exe = std::env::current_exe().unwrap_or_default();
+    watch.look().has_cm(exe)
 }
 
 pub fn is_login_wayland() -> bool {
@@ -1479,14 +1561,78 @@ pub fn served_session_id() -> Option<String> {
 }
 
 lazy_static::lazy_static! {
-    /// Session unlocked for a remote session, to lock again when the last one ends.
-    static ref RELOCK_SESSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    /// Held while unlocking or locking, so that a login and the end of the last session
-    /// do not undo each other.
-    static ref LOCK_CHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static ref RELOCK: Relock = Default::default();
 }
 
-/// `RELOCK_SESSION` on disk, in the user's own runtime directory: a `--server` that was
+struct LogindScreen {
+    marker: PathBuf,
+}
+
+impl LogindScreen {
+    fn new() -> Self {
+        Self {
+            marker: relock_marker(),
+        }
+    }
+}
+
+impl Screen for LogindScreen {
+    fn session(&self) -> Option<String> {
+        // Once for as long as there is none: it is asked again and again after a logout.
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let sid = served_session_id();
+        let said = SAID.swap(sid.is_none(), std::sync::atomic::Ordering::SeqCst);
+        if sid.is_none() && !said {
+            log::info!(
+                "remote session: no served session of this user; nothing to unlock; sessions: {}",
+                run_cmds("loginctl list-sessions --no-legend | awk '{print $1, $2, $4, $5}'; for s in $(loginctl list-sessions --no-legend | awk '{print $1}'); do echo \"$s: $(loginctl show-session $s -p State -p LockedHint -p Seat -p Type --value | tr '\\n' ' ')\"; done")
+                    .unwrap_or_default()
+                    .replace('\n', " | ")
+            );
+        }
+        sid
+    }
+    fn is_locked(&self, session: &str) -> Option<bool> {
+        crate::server::qrd_lock_state::session_is_locked(session)
+    }
+    #[cfg(not(test))]
+    fn lock(&self, session: &str) -> bool {
+        loginctl("lock-session", session)
+    }
+    /// A test must never lock the screen of the computer it runs on.
+    #[cfg(test)]
+    fn lock(&self, _: &str) -> bool {
+        false
+    }
+    #[cfg(not(test))]
+    fn unlock(&self, session: &str) -> bool {
+        loginctl("unlock-session", session)
+    }
+    #[cfg(test)]
+    fn unlock(&self, _: &str) -> bool {
+        false
+    }
+    fn is_controlled(&self) -> bool {
+        crate::server::has_remote_connection()
+    }
+    fn marker(&self) -> &Path {
+        &self.marker
+    }
+    fn wait(&self, ms: u64) {
+        sleep_millis(ms);
+    }
+}
+
+#[cfg(not(test))]
+fn loginctl(what: &str, session: &str) -> bool {
+    Command::new("loginctl")
+        .args([what, session])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// The session to lock again, on disk in the user's own runtime directory: a `--server` that was
 /// killed leaves it to the next one (`adopt_relock_session`).
 ///
 /// 把“结束后要重新锁屏”的会话写到用户自己的运行时目录：`--server` 被强行结束时，由下一个
@@ -1502,18 +1648,32 @@ fn relock_marker() -> std::path::PathBuf {
 ///
 /// 接管上一个进程解了锁却没来得及锁回去的会话：下一个远程会话结束时锁上；60 秒内没有人
 /// 连回来就直接锁上。
+///
+/// If it was told to lock while it was being unlocked, that is checked first, see
+/// `Relock::check_adopted`.
+///
+/// 如果锁屏命令是在桌面正被解锁时发出的，先核对是否已锁上，见 `Relock::check_adopted`。
 pub fn adopt_relock_session() {
-    let Ok(sid) = std::fs::read_to_string(relock_marker()) else {
+    let Ok(text) = std::fs::read_to_string(relock_marker()) else {
         return;
     };
-    let sid = sid.trim().to_owned();
     // A session that is not ours any more (logged out since) needs nothing.
-    if sid.is_empty() || served_session_id().as_deref() != Some(sid.as_str()) {
+    let ours = served_session_id();
+    let Some(owed) = Owed::read(&text).filter(|o| ours.as_deref() == Some(o.session())) else {
         std::fs::remove_file(relock_marker()).ok();
+        return;
+    };
+    let sid = owed.session().to_owned();
+    let settled = owed.is_settled();
+    RELOCK.adopt(owed);
+    if !settled {
+        log::info!(
+            "remote session: the previous process could not see whether session {sid} locked"
+        );
+        std::thread::spawn(|| RELOCK.check_adopted(&LogindScreen::new()));
         return;
     }
     log::info!("remote session: session {sid} was left unlocked by the previous process");
-    RELOCK_SESSION.lock().unwrap().get_or_insert(sid);
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(60));
         relock_after_remote_sessions();
@@ -1526,18 +1686,29 @@ pub fn adopt_relock_session() {
 ///
 /// 退出前把解过锁的会话重新锁上，并恢复显示器分辨率。最多等 1 秒，调用方随后就会退出。
 pub fn end_remote_sessions_before_exit() {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(1000);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        if let Some(sid) = RELOCK_SESSION.lock().unwrap().take() {
-            lock_session_again(&sid);
-        }
-        if crate::server::has_remote_connection() {
-            scrap::wayland::pipewire::try_close_session();
-            crate::server::display_service::restore_resolutions();
-        }
+        let closed = tx.clone();
+        RELOCK.exit(&LogindScreen::new(), move || {
+            // Beside each other: closing the capture may get stuck, and the lock is looked after meanwhile.
+            // 同时进行：关闭采集可能卡住，期间仍要核对锁屏。
+            std::thread::spawn(move || {
+                if crate::server::has_remote_connection() {
+                    scrap::wayland::pipewire::try_close_session();
+                    crate::server::display_service::restore_resolutions();
+                }
+                closed.send(()).ok();
+            });
+        });
         tx.send(()).ok();
     });
-    rx.recv_timeout(std::time::Duration::from_millis(1000)).ok();
+    for _ in 0..2 {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if rx.recv_timeout(left).is_err() {
+            break;
+        }
+    }
 }
 
 /// systemd ends the whole control group with SIGTERM, `--server` included. Must be called
@@ -1551,6 +1722,11 @@ pub fn exit_cleanly_on_sigterm() {
             hbb_common::tokio::spawn(async move {
                 term.recv().await;
                 log::info!("SIGTERM");
+                // An upgrade of the package, or the service is restarted. If sharing was stopped,
+                // the sessions know that already.
+                // 软件包升级，或服务被重启。如果是停止共享，各会话此前已经知道。
+                let limit = crate::server::QRD_RESTART_LIMIT;
+                crate::server::qrd_end_sessions_for_restart(limit).await;
                 let _ = hbb_common::tokio::task::spawn_blocking(|| {
                     end_remote_sessions_before_exit();
                     crate::server::input_service::fix_key_down_timeout_at_exit();
@@ -1575,90 +1751,14 @@ pub fn exit_cleanly_on_sigterm() {
 /// 用不了；最后一个远程会话结束时再锁回去。只能在认证成功之后调用，否则等于替陌生人
 /// 解锁。会阻塞，最长约 3.5 秒；返回是否真的解了锁。
 pub fn unlock_for_remote_session() -> bool {
-    let _change = LOCK_CHANGE.lock().unwrap();
-    let Some(sid) = served_session_id() else {
-        log::info!(
-            "remote session: no served session of this user; nothing to unlock; sessions: {}",
-            run_cmds("loginctl list-sessions --no-legend; for s in $(loginctl list-sessions --no-legend | awk '{print $1}'); do echo \"$s: $(loginctl show-session $s -p State -p LockedHint -p Seat -p Type --value | tr '\\n' ' ')\"; done")
-                .unwrap_or_default()
-                .replace('\n', " | ")
-        );
-        return false;
-    };
-    let props = run_cmds(&format!(
-        "loginctl show-session {sid} -p LockedHint -p State -p IdleHint"
-    ))
-    .unwrap_or_default()
-    .replace('\n', " ");
-    if !is_session_locked(&sid) {
-        log::info!(
-            "remote session: session {sid} not locked ({})",
-            props.trim()
-        );
-        return false;
-    }
-    let ok = Command::new("loginctl")
-        .args(["unlock-session", &sid])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok {
-        log::warn!("remote session: loginctl unlock-session {sid} failed; screen stays locked");
-        return false;
-    }
-    for _ in 0..30 {
-        if !is_session_locked(&sid) {
-            break;
-        }
-        sleep_millis(100);
-    }
-    // The shield's unlock animation ends before Mutter lifts its inhibition of new sessions.
-    sleep_millis(500);
-    log::info!("remote session: unlocked session {sid}; it is locked again when the last remote session ends");
-    if let Err(e) = std::fs::write(relock_marker(), &sid) {
-        log::warn!("remote session: {}: {e}", relock_marker().display());
-    }
-    *RELOCK_SESSION.lock().unwrap() = Some(sid);
-    true
+    RELOCK.unlock(&LogindScreen::new())
 }
 
 /// Lock again a session `unlock_for_remote_session` unlocked (the last remote session ended).
 ///
 /// 最后一个远程会话结束后，把由我们解锁的会话重新锁上；期间又有人连上时留给那个会话。
 pub fn relock_after_remote_sessions() {
-    let _change = LOCK_CHANGE.lock().unwrap();
-    // Somebody connected meanwhile: the end of that session locks it.
-    if crate::server::has_remote_connection() {
-        return;
-    }
-    let Some(sid) = RELOCK_SESSION.lock().unwrap().take() else {
-        return;
-    };
-    if lock_session_again(&sid) {
-        // LockedHint follows a moment later; a login must not see the old value.
-        for _ in 0..20 {
-            if is_session_locked(&sid) {
-                break;
-            }
-            sleep_millis(100);
-        }
-    }
-}
-
-fn lock_session_again(sid: &str) -> bool {
-    let ok = Command::new("loginctl")
-        .args(["lock-session", sid])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    log::info!(
-        "remote session: locking session {sid} again: {}",
-        if ok { "ok" } else { "failed" }
-    );
-    if ok {
-        std::fs::remove_file(relock_marker()).ok();
-    }
-    ok
+    RELOCK.after_sessions(&LogindScreen::new());
 }
 
 /// Lock the current graphical session.
@@ -1666,6 +1766,7 @@ fn lock_session_again(sid: &str) -> bool {
 /// QRDesk (doc 36 §5.2): `loginctl lock-session` asks logind, which works on GNOME
 /// Wayland where `xdg-screensaver` (X11 screensaver protocol) may do nothing.
 /// Falls back to `xdg-screensaver` only when logind refuses or is absent.
+#[cfg(not(test))]
 pub fn lock_screen() {
     let mut cmd = Command::new("loginctl");
     cmd.arg("lock-session");
@@ -1716,148 +1817,7 @@ pub fn is_installed() -> bool {
     }
 }
 
-/// Get multiple environment variables from a process matching the given criteria.
-/// This version reads /proc directly instead of spawning shell commands.
-///
-/// # Arguments
-/// * `uid` - User ID to filter processes
-/// * `process_pat` - Regex pattern to match process cmdline
-/// * `names` - Environment variable names to retrieve. **Must be <= 64 elements** due to
-///   the internal bitmask used for tie-breaking.
-///
-/// # Panics (debug builds)
-/// Panics if `names.len() > 64`.
-///
-/// # Implementation notes
-/// - Returns values from a *single* best-matching process_pat (for consistency).
-/// - Avoids repeated scanning by parsing `environ` once per process.
-fn get_envs<'a>(
-    uid: &str,
-    process_pat: &str,
-    names: &[&'a str],
-) -> std::collections::HashMap<&'a str, String> {
-    // The tie-breaking logic uses a u64 bitmask, limiting us to 64 variables.
-    debug_assert!(
-        names.len() <= 64,
-        "get_envs: names.len() must be <= 64, got {}",
-        names.len()
-    );
-
-    let empty: std::collections::HashMap<&'a str, String> =
-        names.iter().map(|&n| (n, String::new())).collect();
-
-    let Ok(uid_num) = uid.parse::<u32>() else {
-        return empty;
-    };
-    let Ok(re) = Regex::new(process_pat) else {
-        return empty;
-    };
-
-    // Used for stable tie-breaking when multiple processes match.
-    // Higher bits correspond to earlier entries in `names`.
-    let name_indices: std::collections::HashMap<&'a str, usize> =
-        names.iter().enumerate().map(|(i, &n)| (n, i)).collect();
-
-    let mut best = empty.clone();
-    let mut best_count = 0usize;
-    let mut best_mask: u64 = 0;
-
-    // Iterate /proc to find matching processes
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return best;
-    };
-
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(pid_str) = file_name.to_str() else {
-            continue;
-        };
-        if !pid_str.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-
-        let proc_path = entry.path();
-
-        // Check if process belongs to the specified uid
-        if let Ok(meta) = std::fs::metadata(&proc_path) {
-            use std::os::unix::fs::MetadataExt;
-            if meta.uid() != uid_num {
-                continue;
-            }
-        } else {
-            continue;
-        }
-
-        // Check cmdline matches process pattern
-        let cmdline_path = proc_path.join("cmdline");
-        let Ok(cmdline) = std::fs::read(&cmdline_path) else {
-            continue;
-        };
-        let cmdline_str = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-        if !re.is_match(&cmdline_str) {
-            continue;
-        }
-
-        // Read environ and extract matching variables
-        let environ_path = proc_path.join("environ");
-        let Ok(environ) = std::fs::read(&environ_path) else {
-            continue;
-        };
-
-        let mut found = empty.clone();
-        let mut found_count = 0usize;
-        let mut found_mask: u64 = 0;
-
-        for part in environ.split(|&b| b == 0) {
-            if part.is_empty() {
-                continue;
-            }
-            let Some(eq) = part.iter().position(|&b| b == b'=') else {
-                continue;
-            };
-            let key_bytes = &part[..eq];
-            let val_bytes = &part[eq + 1..];
-
-            let Ok(key) = std::str::from_utf8(key_bytes) else {
-                continue;
-            };
-            if let Some(slot) = found.get_mut(key) {
-                if slot.is_empty() {
-                    *slot = String::from_utf8_lossy(val_bytes).into_owned();
-                    found_count += 1;
-
-                    if let Some(&idx) = name_indices.get(key) {
-                        let total = names.len();
-                        if total <= 64 {
-                            let bit = 1u64 << (total - 1 - idx);
-                            found_mask |= bit;
-                        }
-                    }
-
-                    if found_count == names.len() {
-                        return found;
-                    }
-                }
-            }
-        }
-
-        if found_count > best_count || (found_count == best_count && found_mask > best_mask) {
-            best = found;
-            best_count = found_count;
-            best_mask = found_mask;
-        }
-    }
-
-    best
-}
-
-/// Deprecated: Use `get_envs` instead.
-///
-/// https://github.com/rustdesk/rustdesk/discussions/11959
-///
-/// **Note**: This function is retained for conservative migration. The plan is to gradually
-/// transition all callers to `get_envs` after it proves stable and reliable. Once `get_envs`
-/// is confirmed to work correctly across all use cases, this function will be removed entirely.
+/// Looks at all processes anew; what the service loop asks for in every round comes from its `Watch`.
 ///
 /// # Arguments
 /// * `name` - Environment variable name to retrieve
@@ -1868,12 +1828,13 @@ fn get_envs<'a>(
 /// The environment variable value, or empty string if not found
 #[inline]
 fn get_env(name: &str, uid: &str, process: &str) -> String {
-    let cmd = format!("ps -u {} -f | grep -E '{}' | grep -v 'grep' | tail -1 | awk '{{print $2}}' | xargs -I__ cat /proc/__/environ 2>/dev/null | tr '\\0' '\\n' | grep '^{}=' | tail -1 | sed 's/{}=//g'", uid, process, name, name);
-    if let Ok(x) = run_cmds(&cmd) {
-        x.trim_end().to_string()
-    } else {
-        "".to_owned()
-    }
+    let (Ok(uid), Ok(re)) = (uid.parse(), Regex::new(process)) else {
+        return String::new();
+    };
+    let proc = Path::new(qrd_linux_procs::PROC);
+    qrd_linux_procs::env_of_last(proc, name, uid, |line| {
+        re.is_match(line) && !line.contains("grep")
+    })
 }
 
 #[inline]
@@ -2130,10 +2091,17 @@ pub fn change_resolution_directly(name: &str, width: usize, height: usize) -> Re
 
 #[inline]
 pub fn is_xwayland_running() -> bool {
-    if let Ok(output) = run_cmds("pgrep -a Xwayland") {
-        return output.contains("Xwayland");
-    }
-    false
+    !xwaylands().is_empty()
+}
+
+/// Our Xwayland servers, the oldest first in general.
+pub fn xwaylands() -> Vec<qrd_linux_procs::Proc> {
+    qrd_linux_procs::named(Path::new(qrd_linux_procs::PROC), "Xwayland")
+}
+
+/// Whether `pid` is a process of ours and not of a container, see `qrd_linux_procs`.
+pub fn is_own_process(pid: u32) -> bool {
+    qrd_linux_procs::is_own(Path::new(qrd_linux_procs::PROC), &pid.to_string())
 }
 
 mod desktop {
@@ -2142,17 +2110,12 @@ mod desktop {
     pub const XFCE4_PANEL: &str = "xfce4-panel";
     pub const SDDM_GREETER: &str = "sddm-greeter";
 
-    // xdg-desktop-portal runs on all Wayland desktops (GNOME, KDE, wlroots, etc.)
-    const XDG_DESKTOP_PORTAL: &str = "xdg-desktop-portal";
     const XWAYLAND: &str = "Xwayland";
     const IBUS_DAEMON: &str = "ibus-daemon";
     const PLASMA_KDED: &str = "kded[0-9]+";
     const GNOME_GOA_DAEMON: &str = "goa-daemon";
 
     const ENV_KEY_DISPLAY: &str = "DISPLAY";
-    const ENV_KEY_XAUTHORITY: &str = "XAUTHORITY";
-    const ENV_KEY_WAYLAND_DISPLAY: &str = "WAYLAND_DISPLAY";
-    const ENV_KEY_DBUS_SESSION_BUS_ADDRESS: &str = "DBUS_SESSION_BUS_ADDRESS";
 
     #[derive(Debug, Clone, Default)]
     pub struct Desktop {
@@ -2184,58 +2147,55 @@ mod desktop {
             self.sid.is_empty() || self.is_rustdesk_subprocess
         }
 
-        fn get_display_xauth_wayland(&mut self) {
-            for _ in 1..=10 {
-                // Prefer Wayland-related variables first when multiple portal processes match.
-                let mut envs = get_envs(
-                    &self.uid,
-                    XDG_DESKTOP_PORTAL,
-                    &[
-                        ENV_KEY_WAYLAND_DISPLAY,
-                        ENV_KEY_DBUS_SESSION_BUS_ADDRESS,
-                        ENV_KEY_DISPLAY,
-                        ENV_KEY_XAUTHORITY,
-                    ],
-                );
-                self.display = envs.remove(ENV_KEY_DISPLAY).unwrap_or_default();
-                self.xauth = envs.remove(ENV_KEY_XAUTHORITY).unwrap_or_default();
-                self.wl_display = envs.remove(ENV_KEY_WAYLAND_DISPLAY).unwrap_or_default();
-                self.dbus = envs
-                    .remove(ENV_KEY_DBUS_SESSION_BUS_ADDRESS)
-                    .unwrap_or_default();
-                // For pure Wayland sessions, prefer `WAYLAND_DISPLAY`.
-                // NOTE: On some systems (e.g. Ubuntu 25.10), `DISPLAY`/`XAUTHORITY` may exist even when XWayland
-                // is not running, so do NOT treat them as a success condition here.
-                let has_wayland = !self.wl_display.is_empty();
-                let has_dbus = !self.dbus.is_empty();
-                if has_wayland && has_dbus {
-                    return;
-                }
-                sleep_millis(300);
+        fn env(&self) -> Env {
+            Env {
+                display: self.display.clone(),
+                xauth: self.xauth.clone(),
+                wl_display: self.wl_display.clone(),
+                dbus: self.dbus.clone(),
             }
         }
 
-        fn get_display_xauth_xwayland(&mut self) {
-            let tray = format!("{} +--tray", crate::get_app_name().to_lowercase());
-            for _ in 1..=10 {
-                let display_proc = vec![
-                    XDG_DESKTOP_PORTAL,
-                    XWAYLAND,
-                    IBUS_DAEMON,
-                    GNOME_GOA_DAEMON,
-                    PLASMA_KDED,
-                    tray.as_str(),
-                ];
-                for proc in display_proc {
-                    self.display = get_env(ENV_KEY_DISPLAY, &self.uid, proc);
-                    self.xauth = get_env(ENV_KEY_XAUTHORITY, &self.uid, proc);
-                    self.wl_display = get_env(ENV_KEY_WAYLAND_DISPLAY, &self.uid, proc);
-                    self.dbus = get_env(ENV_KEY_DBUS_SESSION_BUS_ADDRESS, &self.uid, proc);
-                    if !self.display.is_empty() && !self.xauth.is_empty() {
-                        return;
-                    }
+        fn set_env(&mut self, env: Env) {
+            self.display = env.display;
+            self.xauth = env.xauth;
+            self.wl_display = env.wl_display;
+            self.dbus = env.dbus;
+        }
+
+        /// What of the running session is looked up again and again, `None` if nothing is.
+        fn kind(&self, watch: &Watch) -> Option<Kind> {
+            // No portal runs in a greeter session: the lookup of the others would blank the bus the
+            // greeter `--server` needs (doc 36 A.15).
+            if self.is_login_wayland() {
+                return cfg!(not(feature = "drm")).then_some(Kind::Greeter);
+            }
+            if !watch.look().named(XWAYLAND).is_empty() {
+                return Some(Kind::Xwayland);
+            }
+            self.is_wayland().then_some(Kind::Wayland)
+        }
+
+        fn tray() -> String {
+            format!("{} +--tray", crate::get_app_name().to_lowercase())
+        }
+
+        /// The variables of a session that has just begun. They may not be available in a short time
+        /// after login, so they are waited for, 3 s at most.
+        ///
+        /// 刚开始的会话的变量。登录后短时间内可能还没有，所以会等，最多 3 秒。
+        fn wait_for_env(&mut self, watch: &mut Watch, kind: Kind) {
+            let tray = Self::tray();
+            for n in 0..10 {
+                if n > 0 {
+                    sleep_millis(300);
+                    watch.look_again(Instant::now());
                 }
-                sleep_millis(300);
+                let (env, complete) = watch.read(Instant::now(), kind, &self.uid, &tray);
+                self.set_env(env);
+                if complete || kind == Kind::Greeter {
+                    return;
+                }
             }
         }
 
@@ -2273,23 +2233,6 @@ mod desktop {
                 .replace("localhost", "");
         }
 
-        /// The greeter session's environment (doc 36 A.15): the bus is systemd's per-user one,
-        /// the Wayland socket is read from its gnome-shell.
-        #[cfg(not(feature = "drm"))]
-        fn get_greeter_env(&mut self) {
-            self.get_home();
-            let bus = format!("/run/user/{}/bus", self.uid);
-            self.dbus = if std::path::Path::new(&bus).exists() {
-                format!("unix:path={bus}")
-            } else {
-                "".to_owned()
-            };
-            self.wl_display = get_env(ENV_KEY_WAYLAND_DISPLAY, &self.uid, "gnome-shell");
-            if self.wl_display.is_empty() && !self.dbus.is_empty() {
-                self.wl_display = "wayland-0".to_owned();
-            }
-        }
-
         fn get_home(&mut self) {
             self.home = "".to_string();
 
@@ -2301,49 +2244,40 @@ mod desktop {
         }
 
         fn get_xauth_from_xorg(&mut self) {
-            if let Ok(output) = run_cmds(&format!(
-                "ps -u {} -f | grep 'Xorg' | grep -v 'grep'",
-                &self.uid
-            )) {
-                for line in output.lines() {
-                    let mut auth_found = false;
-
-                    for v in line.split_whitespace() {
-                        if v == "-auth" {
-                            auth_found = true;
-                        } else if auth_found {
-                            if std::path::Path::new(v).is_absolute()
-                                && std::path::Path::new(v).exists()
-                            {
-                                self.xauth = v.to_string();
-                            } else {
-                                if let Some(pid) = line.split_whitespace().nth(1) {
-                                    let mut base_dir: String = String::from("/home"); // default pattern
-                                    let home_dir = get_env_from_pid("HOME", pid);
-                                    if home_dir.is_empty() {
-                                        if let Some(home) = get_user_home_by_name(&self.username) {
-                                            base_dir = home.as_path().to_string_lossy().to_string();
-                                        };
-                                    } else {
-                                        base_dir = home_dir;
-                                    }
-                                    if Path::new(&base_dir).exists() {
-                                        self.xauth = format!("{}/{}", base_dir, v);
-                                    };
-                                } else {
-                                    // unreachable!
-                                }
-                            }
-                            return;
-                        }
+            let Ok(uid) = self.uid.parse::<u32>() else {
+                return;
+            };
+            let proc = Path::new(qrd_linux_procs::PROC);
+            let servers = qrd_linux_procs::own(proc, |p| {
+                p.uid == uid && p.line().contains("Xorg") && !p.line().contains("grep")
+            });
+            for server in servers {
+                let line = server.line();
+                let mut args = line.split_whitespace();
+                let Some(auth) = args.find(|a| *a == "-auth").and_then(|_| args.next()) else {
+                    continue;
+                };
+                if Path::new(auth).is_absolute() && Path::new(auth).exists() {
+                    self.xauth = auth.to_owned();
+                } else {
+                    let mut base_dir = String::from("/home"); // default pattern
+                    let home_dir = get_env_from_pid("HOME", &server.pid.to_string());
+                    if !home_dir.is_empty() {
+                        base_dir = home_dir;
+                    } else if let Some(home) = get_user_home_by_name(&self.username) {
+                        base_dir = home.to_string_lossy().to_string();
+                    }
+                    if Path::new(&base_dir).exists() {
+                        self.xauth = format!("{base_dir}/{auth}");
                     }
                 }
+                return;
             }
         }
 
         fn get_xauth_x11(&mut self) {
             // try by direct access to window manager process by name
-            let tray = format!("{} +--tray", crate::get_app_name().to_lowercase());
+            let tray = Self::tray();
             for _ in 1..=10 {
                 let display_proc = vec![
                     XWAYLAND,
@@ -2439,16 +2373,10 @@ mod desktop {
         }
 
         fn set_is_subprocess(&mut self) {
-            self.is_rustdesk_subprocess = false;
-            let cmd = format!(
-                "ps -ef | grep '{}/xorg.conf' | grep -v grep | wc -l",
-                crate::get_app_name().to_lowercase()
-            );
-            if let Ok(res) = run_cmds(&cmd) {
-                if res.trim() != "0" {
-                    self.is_rustdesk_subprocess = true;
-                }
-            }
+            let conf = format!("{}/xorg.conf", crate::get_app_name().to_lowercase());
+            let proc = Path::new(qrd_linux_procs::PROC);
+            self.is_rustdesk_subprocess =
+                !qrd_linux_procs::own(proc, |p| p.line().contains(&conf)).is_empty();
         }
 
         /// QRDesk (doc 36 A.13): the session to serve. seat0's active session as upstream,
@@ -2490,34 +2418,71 @@ mod desktop {
             Self::pick_session()[0] == self.sid
         }
 
-        pub fn refresh(&mut self) {
+        /// The session to serve, its display server and whether it has a seat, `None` if it is the one
+        /// already picked.
+        fn other_session(&self) -> Option<(Vec<String>, String, bool)> {
             if self.still_current() {
-                // Xwayland display and xauth may not be available in a short time after login.
-                if is_xwayland_running() && !self.is_login_wayland() {
-                    self.get_display_xauth_xwayland();
-                    self.is_rustdesk_subprocess = false;
-                } else if self.is_login_wayland() {
-                    // No portal runs in a greeter session: the lookup below would wait 3 s and
-                    // blank the bus the greeter `--server` needs (doc 36 A.15).
-                    #[cfg(not(feature = "drm"))]
-                    self.get_greeter_env();
-                } else if self.is_wayland() {
-                    self.get_display_xauth_wayland();
+                return None;
+            }
+            let values = Self::pick_session();
+            let (protocol, seated) = if values[0].is_empty() {
+                (String::new(), false)
+            } else {
+                let sid = &values[0];
+                (get_display_server_of_session(sid), is_active_and_seat0(sid))
+            };
+            Some((values, protocol, seated))
+        }
+
+        /// One round of the service loop. How much is asked again is up to `watch` (doc 89b §1).
+        ///
+        /// 服务循环的一轮。要重问多少由 `watch` 决定（文档 89b §1）。
+        pub fn refresh(&mut self, watch: &mut Watch) {
+            let greeter = (
+                crate::qrd_gdm_greeter::greeter_values().swap_remove(0),
+                crate::qrd_gdm_greeter::waiting(),
+            );
+            let need = watch.round(Instant::now(), greeter, &self.xauth);
+            let other = need.sessions.then(|| {
+                let answer = asking_logind(|| self.other_session());
+                let nobody = || (vec![String::new(); 3], String::new(), false);
+                watch.answered(answer, Instant::now(), &self.sid, nobody)
+            });
+            let Some((seat0_values, protocol, seated)) = other.flatten() else {
+                if self.sid.is_empty() {
+                    return;
+                }
+                if !need.look {
+                    return;
+                }
+                match self.kind(watch) {
+                    Some(kind) => {
+                        let (now, tray) = (Instant::now(), Self::tray());
+                        let env = watch.env(now, kind, &self.uid, &tray, &self.env());
+                        self.set_env(env);
+                        if kind == Kind::Xwayland {
+                            self.is_rustdesk_subprocess = false;
+                        }
+                    }
+                    None => watch.nothing_missing(),
                 }
                 return;
-            }
+            };
 
-            let seat0_values = Self::pick_session();
             if seat0_values[0].is_empty() {
+                if !self.sid.is_empty() {
+                    watch.session_changed(Instant::now(), seated);
+                }
                 *self = Self::default();
                 self.is_rustdesk_subprocess = false;
                 return;
             }
 
+            watch.session_changed(Instant::now(), seated);
             self.sid = seat0_values[0].clone();
             self.uid = seat0_values[1].clone();
             self.username = seat0_values[2].clone();
-            self.protocol = get_display_server_of_session(&self.sid).into();
+            self.protocol = protocol;
             if self.is_login_wayland() {
                 self.display = "".to_owned();
                 self.xauth = "".to_owned();
@@ -2541,16 +2506,17 @@ mod desktop {
                 // QRDesk (doc 36 A.15): the greeter `--server` talks to the greeter's Mutter over
                 // its session bus, so it needs that bus, its Wayland socket and a HOME.
                 #[cfg(not(feature = "drm"))]
-                self.get_greeter_env();
+                {
+                    self.get_home();
+                    self.wait_for_env(watch, Kind::Greeter);
+                }
                 return;
             }
 
             self.get_home();
             if self.is_wayland() {
-                if is_xwayland_running() {
-                    self.get_display_xauth_xwayland();
-                } else {
-                    self.get_display_xauth_wayland();
+                if let Some(kind) = self.kind(watch) {
+                    self.wait_for_env(watch, kind);
                 }
                 self.is_rustdesk_subprocess = false;
             } else {
@@ -2564,11 +2530,107 @@ mod desktop {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::platform::qrd_linux_pace::tests::Fake;
+
+        #[test]
+        fn qrd_pace_a_failing_loginctl_and_a_switched_user() {
+            let f = Fake::new("refresh");
+            let script = r#"
+                cd "$0"
+                [ -e hang ] && exec sleep 60
+                [ -e fail ] && exit 1
+                for a; do case $a in [0-9]*) sid=$a;; esac; done
+                case "$*" in
+                "") cat list;;
+                *Type*) echo Type=wayland;;
+                *) [ "$sid" = "$(cat active)" ] && s=active || s=online
+                   printf 'Id=%s\nSeat=seat0\nState=%s\n' "$sid" $s;;
+                esac"#;
+            let fake = ["sh", "-c", script, f.0.to_str().unwrap()].map(str::to_owned);
+            use_fake_loginctl(fake.to_vec(), f.0.join("run/sessions"));
+            let put = |name: &str, text: &str| std::fs::write(f.0.join(name), text).unwrap();
+            let uid = f.uid();
+            let list =
+                format!("SESSION UID USER SEAT TTY\n2 {uid} dev seat0 -\n3 {uid} eve seat0 -\n");
+            put("list", &list);
+            // As logind does it: the session of the one before goes on.
+            let show = |sid: &str| {
+                put("active", sid);
+                f.session("2", "");
+                f.session("3", "");
+                f.seat(sid);
+            };
+            let env = "WAYLAND_DISPLAY=wayland-0\0DBUS_SESSION_BUS_ADDRESS=unix:b\0";
+            f.process(9, &["/usr/libexec/xdg-desktop-portal"], env);
+            let (mut d, mut w) = (Desktop::default(), f.watch());
+            let user = |d: &Desktop, w: &Watch| {
+                let cache = ActiveUserLookupCache::of(d, w);
+                cache.and_then(|c| c.id_name()).map(|c| c.1)
+            };
+            show("2");
+            d.refresh(&mut w);
+            assert_eq!((&*d.sid, &*d.dbus), ("2", "unix:b"));
+            assert_eq!(user(&d, &w).as_deref(), Some("dev"));
+
+            // It fails, and nothing has changed.
+            put("fail", "");
+            f.session("5", "");
+            let start = Instant::now();
+            while start.elapsed().as_secs() < 5 {
+                d.refresh(&mut w);
+                assert_eq!(d.sid, "2", "{:?}", start.elapsed());
+                assert_eq!(user(&d, &w).as_deref(), Some("dev"));
+                sleep_millis(500);
+            }
+
+            // It still fails, and another user is switched to.
+            let cache = ActiveUserLookupCache::of(&d, &w).unwrap();
+            show("3");
+            sleep_millis(600);
+            assert!(cache.id_name().is_none(), "without the service loop too");
+            let start = Instant::now();
+            while !d.sid.is_empty() {
+                d.refresh(&mut w);
+                assert_eq!(user(&d, &w), None);
+                assert!(
+                    start.elapsed().as_secs() < 5,
+                    "the one before is still served"
+                );
+                sleep_millis(500);
+            }
+
+            // It answers again.
+            std::fs::remove_file(f.0.join("fail")).unwrap();
+            d.refresh(&mut w);
+            assert_eq!(d.sid, "3");
+            assert_eq!(user(&d, &w).as_deref(), Some("eve"));
+
+            // It hangs once, just when the seat or the lock has changed.
+            for seat in [true, false] {
+                if seat {
+                    f.seat("3");
+                }
+                f.session("3", "LOCKED=1");
+                put("hang", "");
+                let start = Instant::now();
+                d.refresh(&mut w);
+                assert!(start.elapsed().as_secs() < 10, "it is waited for");
+                assert_eq!(d.sid, "3", "one slow answer");
+                assert_eq!(user(&d, &w).is_none(), seat);
+                std::fs::remove_file(f.0.join("hang")).unwrap();
+                d.refresh(&mut w);
+                assert_eq!(d.sid, "3");
+                assert_eq!(user(&d, &w).as_deref(), Some("eve"));
+            }
+        }
 
         #[test]
         fn test_desktop_env() {
             let mut d = Desktop::default();
-            d.refresh();
+            d.refresh(&mut Watch::new(
+                Path::new(qrd_linux_procs::PROC),
+                Path::new(LOGIND),
+            ));
             if d.username == "root" {
                 assert_eq!(d.home, "/root");
             } else {
@@ -2831,9 +2893,12 @@ pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
     log::info!("Uninstalling service...");
     let cp = switch_service(true);
     let app_name = crate::get_app_name().to_lowercase();
+    // This program itself, so it knows the argument; nothing if an upgrade has replaced it.
+    let exe = std::env::current_exe().unwrap_or_default();
+    let exe = shell_quote(&exe.to_string_lossy());
     // systemctl kill rustdesk --tray, execute cp first
-    if !run_cmds_privileged(&format!(
-        "{cp} systemctl disable {app_name}; systemctl stop {app_name};"
+    if !run_cmds_privileged(&crate::qrd_stop_service::linux_commands(
+        &cp, &exe, &app_name,
     )) {
         Config::set_option("stop-service".into(), "".into());
         return true;

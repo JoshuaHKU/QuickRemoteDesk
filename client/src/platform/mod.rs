@@ -17,6 +17,19 @@ pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+#[cfg(any(target_os = "linux", test))]
+mod qrd_relock;
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+pub(crate) mod qrd_linux_pace;
+
+// For the tests of `qrd_linux_pace` on a Mac: hbb_common has this module on Linux only, except in its
+// own tests.
+#[cfg(all(test, target_os = "macos"))]
+#[allow(dead_code)]
+#[path = "../../libs/hbb_common/src/qrd_linux_procs.rs"]
+mod qrd_linux_procs;
+
 #[cfg(target_os = "linux")]
 pub mod linux_desktop_manager;
 
@@ -141,6 +154,13 @@ pub fn is_prelogin() -> bool {
     false
 }
 
+/// Processes in containers on this computer are listed like our own only on Linux.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
+#[inline]
+pub fn is_own_process(_pid: u32) -> bool {
+    true
+}
+
 // Note: This method is inefficient on Windows. It will get all the processes.
 // It should only be called when performance is not critical.
 // If we wanted to get the command line ourselves, there would be a lot of new code.
@@ -164,12 +184,13 @@ fn get_pids_of_process_with_args<S1: AsRef<str>, S2: AsRef<str>>(
         system
             .processes()
             .iter()
-            .filter(|(_, process)| {
+            .filter(|(pid, process)| {
                 process.name().to_lowercase() == name
                     && process.cmd().len() == args.len() + 1
                     && args.iter().enumerate().all(|(i, arg)| {
                         process.cmd()[i + 1].to_lowercase() == arg.as_ref().to_lowercase()
                     })
+                    && is_own_process(pid.as_u32())
             })
             .map(|(&pid, _)| pid)
             .collect()
@@ -197,10 +218,11 @@ pub fn get_pids_of_process_with_first_arg<S1: AsRef<str>, S2: AsRef<str>>(
         system
             .processes()
             .iter()
-            .filter(|(_, process)| {
+            .filter(|(pid, process)| {
                 process.name().to_lowercase() == name
                     && process.cmd().len() >= 2
                     && process.cmd()[1].to_lowercase() == arg.as_ref().to_lowercase()
+                    && is_own_process(pid.as_u32())
             })
             .map(|(&pid, _)| pid)
             .collect()

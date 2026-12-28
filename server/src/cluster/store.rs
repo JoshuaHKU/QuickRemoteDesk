@@ -28,10 +28,10 @@ use std::ops::DerefMut;
 
 /// Now in unix milliseconds, as SQL.
 const NOW: &str = "cast((julianday('now') - 2440587.5) * 86400000 as integer)";
-/// This node's origin letter, as SQL.
 /// How far ahead of our clock a peer's change time may be (doc 29, cluster
 /// audit F2/F4); also caps the trigger's `old.updated_at + 1`.
 pub(crate) const AT_AHEAD_MS: i64 = 600_000;
+/// This node's origin letter, as SQL.
 const ORIGIN: &str = "coalesce((select v from qrd_cluster_meta where k='origin'), 'P')";
 /// Triggers fire only for local writes.
 const GUARD: &str = "not exists (select 1 from qrd_repl_ctx)";
@@ -71,7 +71,7 @@ pub struct Table {
 
 /// The tables mirrored between the two servers, with how each is keyed and
 /// which rows stay local (web sessions, expired tokens).
-pub const TABLES: [Table; 8] = [
+pub const TABLES: [Table; 11] = [
     Table {
         name: "user",
         kind: Kind::Account,
@@ -85,10 +85,10 @@ pub const TABLES: [Table; 8] = [
         kind: Kind::Account,
         pk_sql: "{r}.token",
         conflict: "token",
-        // Web-console sessions belong to one server.
-        cond: Some("{r}.kind <> 'web'"),
+        // Browser sessions (console and browser controller) belong to one server.
+        cond: Some("{r}.kind not in ('web', 'webctl')"),
         // Expired tokens are purged on each side by itself.
-        del_cond: Some("old.kind <> 'web' and old.expires_at > current_timestamp"),
+        del_cond: Some("old.kind not in ('web', 'webctl') and old.expires_at > current_timestamp"),
     },
     Table {
         name: "peer",
@@ -133,6 +133,38 @@ pub const TABLES: [Table; 8] = [
     },
     Table {
         name: "qrd_idsrv",
+        kind: Kind::Config,
+        pk_sql: "cast({r}.id as text)",
+        conflict: "id",
+        cond: None,
+        del_cond: None,
+    },
+    Table {
+        // Temporary limits (doc 66 §4): set on the primary, in force on both.
+        name: "qrd_temp_limit",
+        kind: Kind::Config,
+        pk_sql: "cast({r}.id as text)",
+        conflict: "id",
+        cond: None,
+        del_cond: None,
+    },
+    Table {
+        // Which accounts have two-step verification on the primary (doc 70 §7): the fact, never
+        // the secret. The primary alone writes it.
+        // 哪些账号在主服务器上开启了两步验证（设计 70 §7）：只有这个事实，没有密钥。只由主服务器写。
+        name: "qrd_totp_mark",
+        kind: Kind::Config,
+        pk_sql: "hex({r}.user_guid)",
+        conflict: "user_guid",
+        cond: None,
+        del_cond: None,
+    },
+    Table {
+        // Keys the administrator or the owner released (doc 72 §6.5): without it the backup
+        // would take the new key for another machine under the same ID.
+        // 管理员或原账号放行过的换密钥（设计 72 §6.5）。没有它，备用服务器会把新密钥当成同一编号的
+        // 另一台机器。
+        name: "qrd_rekey_ok",
         kind: Kind::Config,
         pk_sql: "cast({r}.id as text)",
         conflict: "id",
@@ -423,6 +455,19 @@ pub async fn meta_get(db: &Database, k: &str) -> ResultType<Option<String>> {
     .await
 }
 
+/// Whether this database is a backup server's, read inside the caller's transaction. The command
+/// line and the migration ask too, which do not know the service's configuration.
+///
+/// 本库是否属于备用服务器，在调用者的事务里读取。命令行和数据库升级也要问，它们不知道服务的配置。
+pub(crate) async fn is_backup_db(c: &mut DbConn) -> Result<bool, sqlx::Error> {
+    Ok(
+        sqlx::query("select 1 from qrd_cluster_meta where k='origin' and v='B'")
+            .fetch_optional(c.deref_mut())
+            .await?
+            .is_some(),
+    )
+}
+
 /// Sets a `qrd_cluster_meta` value (insert or replace).
 pub async fn meta_set(db: &Database, k: &str, v: &str) -> ResultType<()> {
     let (k, v) = (k.to_owned(), v.to_owned());
@@ -496,6 +541,7 @@ fn key_where(t: &Table, pk: &str) -> Option<(String, Vec<KeyBind>)> {
     match t.name {
         "user" => Some(("guid=?".into(), vec![KeyBind::Blob(unhex(pk)?)])),
         "user_token" => Some(("token=?".into(), vec![KeyBind::Text(pk.to_owned())])),
+        "qrd_totp_mark" => Some(("user_guid=?".into(), vec![KeyBind::Blob(unhex(pk)?)])),
         "peer" => Some(("id=?".into(), vec![KeyBind::Text(pk.to_owned())])),
         _ if t.kind == Kind::Audit => {
             let (d, n) = pk.split_once('\n')?;
@@ -762,6 +808,32 @@ pub struct Applied {
     /// Device IDs whose `peer` row was written or deleted (the rendezvous
     /// cache reloads them, doc 29 cluster audit F14).
     pub peers: Vec<String>,
+    /// Devices whose key the backup tried to change or which it deleted: kept as they are here,
+    /// and sent back to it (doc 72 §6.5).
+    pub refused: Vec<Refused>,
+    /// Devices whose key was replaced here by a release made on the primary.
+    pub released: Vec<String>,
+}
+
+/// A change of the backup's that was not taken.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Refused {
+    pub id: String,
+    /// The key the backup has for the device; empty: it deleted the device.
+    pub pk: Vec<u8>,
+}
+
+/// Doc 72 §6.5: which devices' keys the primary defends against the backup's rows.
+///
+/// 设计 72 §6.5：主服务器对哪些设备的密钥，不接受备用服务器的改动。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guard {
+    /// None (`QRD_REG_PROOF=record`).
+    Off,
+    /// Those that have proved their key.
+    Proven,
+    /// All: who has proved its key could not be read.
+    All,
 }
 
 fn note_peer(t: &Table, ch: &Change, out: &mut Applied) {
@@ -784,9 +856,14 @@ pub fn remote_wins(r_at: i64, r_o: &str, l_at: i64, l_o: &str) -> bool {
 pub async fn apply(
     db: &Database,
     me: Role,
-    changes: Vec<Change>,
+    guard: Guard,
+    mut changes: Vec<Change>,
     cursor: Option<(String, String)>,
 ) -> ResultType<Applied> {
+    // Releases first: they explain the new keys among the rows of the same batch. In the log they
+    // come first too; the order among themselves stays.
+    // 放行记录先处理，同一批里的新密钥才有依据。它们在日志里本来就在前面；彼此的先后不变。
+    changes.sort_by_key(|c| c.tbl != "qrd_rekey_ok");
     db.with_conn_detached(move |mut c| async move {
         sqlx::query("begin immediate").execute(c.deref_mut()).await?;
         let r = async {
@@ -803,7 +880,7 @@ pub async fn apply(
                 if !cols.contains_key(t.name) {
                     cols.insert(t.name.to_owned(), columns(&mut c, t.name).await?);
                 }
-                match apply_one(&mut c, me, t, ch, &cols[t.name], &mut out).await {
+                match apply_one(&mut c, me, guard, t, ch, &cols[t.name], &mut out).await {
                     Ok(()) => {}
                     Err(e) => {
                         // A constraint failure aborts that statement only.
@@ -835,6 +912,36 @@ fn short(pk: &str) -> String {
     pk.chars().take(12).collect::<String>().replace('\n', "/")
 }
 
+/// Every account's admin flag, to compare after rows from the peer are written.
+///
+/// 所有账号的管理员标志，用来在写入对端的数据后做对比。
+async fn admin_flags(c: &mut DbConn) -> Result<HashMap<Vec<u8>, bool>, sqlx::Error> {
+    sqlx::query("select guid, is_admin from user")
+        .fetch_all(c.deref_mut())
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+        .collect()
+}
+
+/// A mirrored change of the admin flag has the same effect on this server's own
+/// two-step data as one made here (`totp::admin_flag_changed`); otherwise what
+/// was set up here before a change of roles would outlive a promotion.
+///
+/// 从对端同步来的管理员标志变化，对本机的两步验证数据与本机修改有同样效果；否则换主备之前在本机
+/// 设好的绑定，会在提升为管理员后继续有效。
+async fn note_admin_changes(
+    c: &mut DbConn,
+    before: HashMap<Vec<u8>, bool>,
+) -> Result<(), sqlx::Error> {
+    for (guid, now) in admin_flags(c).await? {
+        if matches!(before.get(&guid), Some(b) if *b != now) {
+            crate::totp::admin_flag_changed(c, &guid, now).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Applies one change from the peer inside the apply transaction: skips
 /// what this role must not take (configuration from the backup, account
 /// creation or protected columns from the backup, older versions), and
@@ -845,6 +952,7 @@ fn short(pk: &str) -> String {
 async fn apply_one(
     c: &mut DbConn,
     me: Role,
+    guard: Guard,
     t: &Table,
     ch: &Change,
     cols: &[(String, bool)],
@@ -940,6 +1048,13 @@ async fn apply_one(
                     out.skipped += 1;
                     return Ok(());
                 }
+                if t.name == "peer" && me == Role::Primary && ch.origin == "B" {
+                    if own_key(c, guard, ch).await?.is_some() {
+                        send_back(c, ch, *l_at, out).await?;
+                        out.skipped += 1;
+                        return Ok(());
+                    }
+                }
                 bind_keys(
                     sqlx::query(&format!("delete from {} where {wh}", t.name)),
                     &keys,
@@ -978,15 +1093,32 @@ async fn apply_one(
                 return Ok(());
             }
         }
+        if t.name == "peer" && me == Role::Primary && ch.origin == "B" {
+            if let Some(own) = own_key(c, guard, ch).await? {
+                // The rest of the row (address, name, note) is taken as ever.
+                // 该行的其余内容（地址、名称、备注）照常接受。
+                let mut row = ch.row.clone().unwrap_or_default();
+                if let Some(m) = row.as_object_mut() {
+                    m.extend(own);
+                    upsert(c, t, m, cols).await?;
+                }
+                let l_at = local.as_ref().map_or(0, |l| l.0);
+                send_back(c, ch, l_at, out).await?;
+                out.written += 1;
+                out.tables.push(t.name.to_owned());
+                note_peer(t, ch, out);
+                return Ok(());
+            }
+        }
         if t.name == "peer" {
-            if let Some(skip) = peer_conflict(c, ch, out).await? {
+            if let Some(skip) = peer_conflict(c, guard, ch, out).await? {
                 if skip {
                     out.skipped += 1;
                     return Ok(());
                 }
             }
         }
-        if t.name == "user_token" && ch.row.as_ref().map(|r| r["kind"] == "web").unwrap_or(false) {
+        if t.name == "user_token" && ch.row.as_ref().map(is_local_token).unwrap_or(false) {
             out.skipped += 1;
             return Ok(());
         }
@@ -1006,7 +1138,15 @@ async fn apply_one(
         out.skipped += 1;
         return Ok(());
     };
+    let before = if t.name == "user" {
+        admin_flags(c).await?
+    } else {
+        Default::default()
+    };
     upsert(c, t, row, cols).await?;
+    if t.name == "user" {
+        note_admin_changes(c, before).await?;
+    }
     if t.kind != Kind::Audit {
         sqlx::query("delete from qrd_tombstone where tbl=? and pk=?")
             .bind(t.name)
@@ -1017,6 +1157,153 @@ async fn apply_one(
     out.written += 1;
     out.tables.push(t.name.to_owned());
     note_peer(t, ch, out);
+    if t.name == "qrd_rekey_ok" {
+        follow_release(c, row, out).await?;
+    }
+    Ok(())
+}
+
+/// Doc 72 §6.5, on the primary: the key, uuid and account (as JSON columns) that device `ch.pk`
+/// keeps although the backup's change says otherwise; `None` when the change may be applied. Kept
+/// are those of a device `guard` covers, and a key that was released here while the backup still
+/// had the one before it. For a deletion the columns do not matter.
+///
+/// 设计 72 §6.5，主服务器上：备用服务器的改动与本地不一致时，设备 `ch.pk` 应保留的公钥、uuid 和账号（JSON
+/// 列）；返回 `None` 表示可以照改。保留的有两种：`guard` 覆盖的设备；以及已在本机放行、而备用服务器还停在
+/// 上一把密钥的设备。对删除来说列值无所谓。
+async fn own_key(
+    c: &mut DbConn,
+    guard: Guard,
+    ch: &Change,
+) -> Result<Option<Map<String, Value>>, sqlx::Error> {
+    type Row = (String, String, Option<String>, bool, Option<String>);
+    let local: Option<Row> = sqlx::query_as(
+        "select hex(p.pk), hex(p.uuid), case when p.user is null then null else hex(p.user) end,
+           exists(select 1 from qrd_device_proof d where d.device_id = p.id and d.pk = p.pk),
+           (select hex(k.old_pk) from qrd_rekey_ok k
+             where k.device_id = p.id and k.new_pk = p.pk order by k.id desc limit 1)
+         from peer p where p.id = ?",
+    )
+    .bind(&ch.pk)
+    .fetch_optional(c.deref_mut())
+    .await?;
+    let Some((pk, uuid, user, proven, released_from)) = local else {
+        return Ok(None);
+    };
+    let guarded = match guard {
+        Guard::Off => false,
+        Guard::Proven => proven,
+        Guard::All => !pk.is_empty(),
+    };
+    let theirs = |k: &str| {
+        ch.row
+            .as_ref()
+            .and_then(|r| r[k].as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase()
+    };
+    let keep = if ch.op == "D" {
+        guarded || (guard != Guard::Off && released_from.is_some())
+    } else if theirs("pk") == pk && theirs("uuid") == uuid {
+        false
+    } else {
+        guarded || released_from.is_some_and(|old| old == theirs("pk"))
+    };
+    if !keep {
+        return Ok(None);
+    }
+    let mut own = Map::new();
+    own.insert("pk".to_owned(), json!(pk));
+    own.insert("uuid".to_owned(), json!(uuid));
+    own.insert("user".to_owned(), json!(user));
+    Ok(Some(own))
+}
+
+/// Makes the primary's row of device `ch.pk` newer than the backup's change `ch`, so that it goes
+/// back there. The triggers are quiet during [`apply`]: the log entry is made here.
+///
+/// 让主服务器上设备 `ch.pk` 的记录比备用服务器的改动 `ch` 更新，从而同步回去。[`apply`] 期间触发器不工作，
+/// 所以日志在这里写。
+async fn send_back(
+    c: &mut DbConn,
+    ch: &Change,
+    l_at: i64,
+    out: &mut Applied,
+) -> Result<(), sqlx::Error> {
+    let at = crate::qrd::now_ms().max(ch.at + 1).max(l_at + 1);
+    sqlx::query("update peer set updated_at = ?, origin = 'P' where id = ?")
+        .bind(at)
+        .bind(&ch.pk)
+        .execute(c.deref_mut())
+        .await?;
+    sqlx::query(
+        "insert into qrd_changelog(tbl, pk, op, at, origin) values('peer', ?, 'U', ?, 'P')",
+    )
+    .bind(&ch.pk)
+    .bind(at)
+    .execute(c.deref_mut())
+    .await?;
+    let pk = ch.row.as_ref().and_then(|r| r["pk"].as_str());
+    out.refused.push(Refused {
+        id: ch.pk.clone(),
+        pk: pk.and_then(unhex).unwrap_or_default(),
+    });
+    Ok(())
+}
+
+/// Doc 72 §6.5, on the backup: does what a release did on the primary, if the device still has the
+/// key that was replaced. The row then counts as older than the release, so that the primary's
+/// row, with the account the device is bound to since, wins whatever was changed here meanwhile.
+///
+/// 设计 72 §6.5，备用服务器上：设备还是被换下的那把密钥时，照主服务器的放行去做。之后这一行算作早于
+/// 放行，所以不管本机期间改过什么，都以主服务器的那一行（包括之后重新绑定的账号）为准。
+async fn follow_release(
+    c: &mut DbConn,
+    row: &Map<String, Value>,
+    out: &mut Applied,
+) -> Result<(), sqlx::Error> {
+    let blob = |k: &str| row.get(k).and_then(|v| v.as_str()).and_then(unhex);
+    let (Some(id), Some(old), Some(new), Some(uuid), Some(at)) = (
+        row.get("device_id").and_then(|v| v.as_str()),
+        blob("old_pk"),
+        blob("new_pk"),
+        blob("new_uuid"),
+        row.get("at").and_then(|v| v.as_i64()),
+    ) else {
+        return Ok(());
+    };
+    let n = sqlx::query(
+        "update peer set pk = ?, uuid = ?, user = null, updated_at = ?, origin = 'P'
+         where id = ? and pk = ?",
+    )
+    .bind(new)
+    .bind(uuid)
+    .bind(at.saturating_mul(1000) - 1)
+    .bind(id)
+    .bind(old)
+    .execute(c.deref_mut())
+    .await?
+    .rows_affected();
+    // The device's new row may have come first (read when an earlier change was sent): then only
+    // what went with the old key is cleared.
+    // 设备的新记录可能先到（发送更早的改动时读到的就是新内容）：这时只清掉跟着旧密钥的那些。
+    for sql in [
+        "delete from qrd_device_owner where device_id = ?1
+           and user_guid is not (select user from peer where id = ?1)",
+        "delete from qrd_device_proof where device_id = ?1
+           and pk is not (select pk from peer where id = ?1)",
+    ] {
+        sqlx::query(sql).bind(id).execute(c.deref_mut()).await?;
+    }
+    if n > 0 {
+        sqlx::query("update qrd_update_status set bind_seq = null where device_id = ?")
+            .bind(id)
+            .execute(c.deref_mut())
+            .await?;
+        out.tables.push("peer".to_owned());
+        out.peers.push(id.to_owned());
+        out.released.push(id.to_owned());
+    }
     Ok(())
 }
 
@@ -1097,6 +1384,7 @@ pub(crate) fn change_sane(t: &Table, ch: &Change, now_ms: i64) -> Result<(), Str
 /// sides: the one registered first stays. `Some(true)`: keep the local row.
 async fn peer_conflict(
     c: &mut DbConn,
+    guard: Guard,
     ch: &Change,
     out: &mut Applied,
 ) -> Result<Option<bool>, sqlx::Error> {
@@ -1125,7 +1413,24 @@ async fn peer_conflict(
     if l_uuid.eq_ignore_ascii_case(r_uuid) || l_pk.eq_ignore_ascii_case(r_pk) || l_uuid.is_empty() {
         return Ok(None);
     }
+    // Another uuid and key by a release on the primary: the same device, no conflict.
+    // 主服务器放行造成的 uuid 和公钥变化：是同一台设备，不算冲突。
+    let released: i64 = sqlx::query_scalar(
+        "select count(*) from qrd_rekey_ok where device_id = ? and hex(new_pk) = upper(?)",
+    )
+    .bind(&ch.pk)
+    .bind(r_pk)
+    .fetch_one(c.deref_mut())
+    .await?;
+    if released > 0 && ch.origin == "P" {
+        return Ok(None);
+    }
     let r_created = row["created_at"].as_str().unwrap_or("");
+    if guard != Guard::Off && ch.origin == "P" && l_created == r_created {
+        // Not registered twice but one row, changed here: the primary's stands (doc 72 §6.5).
+        // 不是各登记了一次，而是同一行在本机改过：以主服务器为准（设计 72 §6.5）。
+        return Ok(None);
+    }
     out.conflicts.push(ch.pk.clone());
     Ok(Some(
         !r_created.is_empty() && l_created.as_str() <= r_created,
@@ -1259,6 +1564,16 @@ pub async fn snapshot(db: &Database) -> ResultType<Value> {
     Ok(json!({"seq": last, "tables": tables, "tombstones": tombs}))
 }
 
+/// A `user_token` row that never crosses to the other server: a browser
+/// session (doc 63 §3.7). The sender leaves these out; a row that arrives all
+/// the same is not written, so a peer cannot plant a session here.
+///
+/// 不跨服务器的会话行（浏览器会话）。发送方本来就不发；万一收到也不写入，对端不能借此在本机
+/// 放进一个会话。
+fn is_local_token(row: &Value) -> bool {
+    matches!(row["kind"].as_str(), Some("web" | "webctl"))
+}
+
 /// Rows of a snapshot table that pass the same checks as single changes
 /// (doc 29 cluster audit F2, F13: done before the write transaction, so the
 /// backup's write lock is held for the writes only).
@@ -1286,7 +1601,9 @@ fn sane_snapshot_rows(t: &Table, rows: &[Value], now_ms: i64) -> Vec<Map<String,
                 .to_owned(),
             row: Some(row.clone()),
         };
-        if change_sane(t, &ch, now_ms).is_ok() {
+        if t.name == "user_token" && is_local_token(row) {
+            bad += 1;
+        } else if change_sane(t, &ch, now_ms).is_ok() {
             out.push(o.clone());
         } else {
             bad += 1;
@@ -1339,6 +1656,7 @@ pub async fn apply_snapshot(
                 .execute(c.deref_mut())
                 .await?;
             let mut n = 0usize;
+            let admins = admin_flags(&mut c).await?;
             for (t, rows) in &checked {
                 let wh = t.cond.map(|w| format!(" where {}", w.replace("{r}.", ""))).unwrap_or_default();
                 sqlx::query(&format!("delete from {}{wh}", t.name))
@@ -1350,9 +1668,10 @@ pub async fn apply_snapshot(
                     n += 1;
                 }
             }
-            sqlx::query("delete from user_token where kind='web' and user_guid not in (select guid from user)")
+            sqlx::query("delete from user_token where kind in ('web', 'webctl') and user_guid not in (select guid from user)")
                 .execute(c.deref_mut())
                 .await?;
+            note_admin_changes(&mut c, admins).await?;
             sqlx::query("delete from qrd_tombstone").execute(c.deref_mut()).await?;
             for tb in &tombs {
                 if let (Some(t), Some(pk), Some(at), Some(o)) =
@@ -1420,7 +1739,29 @@ pub async fn log_stats(db: &Database) -> ResultType<(i64, i64)> {
     .await
 }
 
-/// Writes this node's origin letter (read by the triggers).
+/// Writes this node's origin letter (read by the triggers). When the role
+/// changed since the last start, the browser-controller sessions of this server
+/// end first: what they were based on (accounts, two-step state) was the other
+/// role's. Then the missing two-step marks are made (`totp::fill_marks`).
+///
+/// 写入本机角色字母（触发器要读）。与上次启动相比角色变了时，先清空本机的浏览器控制端会话。最后补上
+/// 缺少的两步验证标记。
 pub async fn set_origin(db: &Database, me: Role) -> ResultType<()> {
-    meta_set(db, "origin", me.letter()).await
+    if matches!(meta_get(db, "origin").await?, Some(o) if o != me.letter()) {
+        let n = db
+            .with_conn(|mut c| async move {
+                Ok(sqlx::query("delete from user_token where kind = 'webctl'")
+                    .execute(c.deref_mut())
+                    .await?
+                    .rows_affected())
+            })
+            .await?;
+        log::info!("cluster: the role changed; {n} browser session(s) ended");
+    }
+    meta_set(db, "origin", me.letter()).await?;
+    let n = crate::totp::fill_marks(db).await?;
+    if n > 0 {
+        log::info!("two-step verification: {n} account(s) marked for the backup server");
+    }
+    Ok(())
 }

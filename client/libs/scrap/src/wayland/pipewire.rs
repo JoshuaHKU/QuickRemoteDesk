@@ -86,14 +86,31 @@ pub fn is_rdp_session_hold() -> bool {
 ///
 /// 当前会话属于 Mutter 时，它的状态如何。
 pub fn mutter_session_state() -> super::mutter::SessionState {
-    let (conn, nodes) = match &*RDP_SESSION_INFO.lock().unwrap() {
+    let (conn, nodes, session) = match &*RDP_SESSION_INFO.lock().unwrap() {
         Some(i) if super::mutter::is_mutter_session(&i.session) => (
             i.conn.clone(),
             i.streams.iter().map(|s| s.path as u32).collect::<Vec<_>>(),
+            i.session.to_string(),
         ),
         _ => return super::mutter::SessionState::Alive,
     };
-    super::mutter::session_state(&conn, &nodes)
+    let state = super::mutter::session_state(&conn, &nodes);
+    // We may have closed it ourselves meanwhile, which looks like the user's "stop sharing".
+    // 查的时候会话可能刚被我们自己关掉，那看起来与用户按“停止共享”一样，不能算。
+    if mutter_session().map_or(true, |(now, _)| now != session) {
+        return super::mutter::SessionState::Alive;
+    }
+    state
+}
+
+/// QRDesk: the name of the current session and how many displays it has, when it is Mutter's.
+pub fn mutter_session() -> Option<(String, usize)> {
+    match &*RDP_SESSION_INFO.lock().unwrap() {
+        Some(i) if super::mutter::is_mutter_session(&i.session) => {
+            Some((i.session.to_string(), i.streams.len()))
+        }
+        _ => None,
+    }
 }
 
 pub fn try_close_session() {

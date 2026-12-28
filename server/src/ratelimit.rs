@@ -1,7 +1,7 @@
 //! In-memory rate limits and the
 //! password-hash gate.
 //!
-//! Since legacy server 1.8.0 (before 1.0); current as of 1.0 b71.
+//! Since legacy server 1.8.0 (before 1.0); current as of 1.0 b77.
 //!
 //! Everything here is per process and forgotten on restart, which is fine: the
 //! point is to make online guessing and request floods expensive, not to keep a
@@ -53,6 +53,44 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Most keys one counting table holds. Keys can be chosen by a stranger (a
+/// user name, an IPv6 /64), so the tables must not grow with the requests.
+pub const TABLE_MAX: usize = 20_000;
+
+/// Makes room for `key` in a full table: first drops entries that carry no
+/// state any more (`live` false), then an eighth of the rest, lowest `rank`
+/// first. Entries ranked `None` (locked, or out of budget) are never dropped,
+/// so filling a table does not lift anybody's lock. False when nothing could
+/// go; the new key is then not stored.
+///
+/// 表满时为新键腾位置：先删已无状态的，再按 `rank` 从低到高删八分之一。`rank` 为 `None` 的
+/// （已锁定或额度用尽）绝不删，所以把表塞满并不能解除任何锁定。一个都删不掉时返回 false，
+/// 新键不存。
+fn make_room<V, K: Ord>(
+    m: &mut HashMap<String, V>,
+    max: usize,
+    key: &str,
+    live: impl Fn(&V) -> bool,
+    rank: impl Fn(&V) -> Option<K>,
+) -> bool {
+    if m.len() < max || m.contains_key(key) {
+        return true;
+    }
+    m.retain(|_, v| live(v));
+    if m.len() < max {
+        return true;
+    }
+    let mut order: Vec<(K, String)> = m
+        .iter()
+        .filter_map(|(k, v)| rank(v).map(|r| (r, k.clone())))
+        .collect();
+    order.sort_unstable();
+    for (_, k) in order.iter().take((max / 8).max(1)) {
+        m.remove(k);
+    }
+    m.len() < max
+}
+
 // ------------------------------------------------------------------ token bucket
 
 struct Bucket {
@@ -64,6 +102,7 @@ struct Bucket {
 pub struct RateLimiter {
     cap: f64,
     per: Duration,
+    max: usize,
     map: Mutex<HashMap<String, Bucket>>,
 }
 
@@ -73,8 +112,29 @@ impl RateLimiter {
         Self {
             cap: cap.max(1) as f64,
             per,
+            max: TABLE_MAX,
             map: Default::default(),
         }
+    }
+
+    /// Room for `key` (see [`make_room`]): buckets that refilled carry no state,
+    /// empty ones stay. When every bucket is empty a new key is refused.
+    ///
+    /// 给 `key` 腾位置（见 [`make_room`]）：已回满的桶不含状态，可以丢；用空的要留着。所有桶都空时
+    /// 拒绝新的 key。
+    fn room(&self, m: &mut HashMap<String, Bucket>, key: &str, now: Instant) -> bool {
+        let rate = self.cap / self.per.as_secs_f64().max(0.001);
+        let left = |b: &Bucket| {
+            let dt = now.saturating_duration_since(b.last).as_secs_f64();
+            (b.tokens + dt * rate).min(self.cap)
+        };
+        make_room(
+            m,
+            self.max,
+            key,
+            |b| left(b) < self.cap,
+            |b| (left(b) >= 1.0).then(|| ((self.cap - left(b)) as u64, b.last)),
+        )
     }
 
     /// Adds the tokens earned since `b.last` (a full bucket per `per`), capped
@@ -96,6 +156,9 @@ impl RateLimiter {
     pub fn allow_n(&self, key: &str, n: u32) -> bool {
         let now = Instant::now();
         let mut m = lock(&self.map);
+        if !self.room(&mut m, key, now) {
+            return false;
+        }
         let b = m.entry(key.to_owned()).or_insert(Bucket {
             tokens: self.cap,
             last: now,
@@ -109,9 +172,20 @@ impl RateLimiter {
         }
     }
 
+    /// Until the next request `key` earns nothing, however slow the machine is.
+    #[cfg(test)]
+    pub(crate) fn hold(&self, key: &str) {
+        if let Some(b) = lock(&self.map).get_mut(key) {
+            b.last = Instant::now() + Duration::from_secs(3600);
+        }
+    }
+
     /// [`Self::allow`] at a given instant (testable).
     fn allow_at(&self, key: &str, now: Instant) -> bool {
         let mut m = lock(&self.map);
+        if !self.room(&mut m, key, now) {
+            return false;
+        }
         let b = m.entry(key.to_owned()).or_insert(Bucket {
             tokens: self.cap,
             last: now,
@@ -241,7 +315,11 @@ pub fn account_lock_for(level: u32) -> Duration {
 /// per-account progressive lockout, per-name slowdown.
 ///
 /// 登录防穷举：按 IP 限速、按（账号, IP）锁定、按账号递增锁定、按账号减速。
+///
+/// Every table is capped at [`TABLE_MAX`]; callers refuse over-long names
+/// (`account::name_too_long`) before counting them.
 pub struct LoginGuard {
+    max: usize,
     per_ip: RateLimiter,
     pairs: Mutex<HashMap<String, Window>>,
     names: Mutex<HashMap<String, Window>>,
@@ -255,6 +333,7 @@ pub struct LoginGuard {
 impl Default for LoginGuard {
     fn default() -> Self {
         Self {
+            max: TABLE_MAX,
             per_ip: RateLimiter::new(IP_MAX_LOGINS, IP_WINDOW),
             pairs: Default::default(),
             names: Default::default(),
@@ -316,6 +395,11 @@ impl LoginGuard {
             .unwrap_or(false)
     }
 
+    /// Whether `ip` signed in to `name` here successfully before.
+    pub fn trusted(&self, name: &str, ip: IpAddr) -> bool {
+        self.trusted_at(name, ip, Instant::now())
+    }
+
     /// Whether `ip` signed in to `name` successfully within `TRUSTED_TTL`.
     fn trusted_at(&self, name: &str, ip: IpAddr, now: Instant) -> bool {
         lock(&self.trusted)
@@ -332,9 +416,17 @@ impl LoginGuard {
 
     /// [`Self::note_failure`] at a given instant (testable).
     fn note_failure_at(&self, name: &str, ip: IpAddr, now: Instant) {
-        {
-            let mut m = lock(&self.pairs);
-            let w = m.entry(pair_key(name, ip)).or_insert(Window::new(now));
+        let locked = |t: Option<Instant>| t.map(|t| now < t).unwrap_or(false);
+        let key = pair_key(name, ip);
+        let mut m = lock(&self.pairs);
+        if make_room(
+            &mut m,
+            self.max,
+            &key,
+            |w| now.saturating_duration_since(w.start) <= PAIR_WINDOW || locked(w.locked_until),
+            |w| (!locked(w.locked_until)).then_some((w.count, w.start)),
+        ) {
+            let w = m.entry(key).or_insert(Window::new(now));
             if now.saturating_duration_since(w.start) > PAIR_WINDOW {
                 *w = Window {
                     locked_until: w.locked_until,
@@ -348,15 +440,34 @@ impl LoginGuard {
                 w.start = now;
             }
         }
-        {
-            let mut m = lock(&self.names);
+        drop(m);
+        let mut m = lock(&self.names);
+        if make_room(
+            &mut m,
+            self.max,
+            name,
+            |w| now.saturating_duration_since(w.start) <= NAME_WINDOW,
+            |w| (w.count < NAME_MAX_FAILS).then_some((w.count, w.start)),
+        ) {
             let w = m.entry(name.to_owned()).or_insert(Window::new(now));
             if now.saturating_duration_since(w.start) > NAME_WINDOW {
                 *w = Window::new(now);
             }
             w.count += 1;
         }
+        drop(m);
         let mut m = lock(&self.accounts);
+        if !make_room(
+            &mut m,
+            self.max,
+            name,
+            |a| {
+                now.saturating_duration_since(a.last_fail) <= ACCOUNT_CALM || locked(a.locked_until)
+            },
+            |a| (a.level == 0 && !locked(a.locked_until)).then_some((a.count, a.last_fail)),
+        ) {
+            return;
+        }
         let a = m.entry(name.to_owned()).or_insert(AccountLock {
             count: 0,
             start: now,
@@ -428,6 +539,13 @@ impl LoginGuard {
         let now = Instant::now();
         let key = ip_key(ip);
         let mut m = lock(&self.logged);
+        make_room(
+            &mut m,
+            self.max,
+            &key,
+            |(at, _)| now.saturating_duration_since(*at) < Duration::from_secs(60),
+            |(at, _)| Some(*at),
+        );
         match m.get_mut(&key) {
             Some((at, folded)) if now.saturating_duration_since(*at) < Duration::from_secs(60) => {
                 *folded += 1;
@@ -444,6 +562,12 @@ impl LoginGuard {
                 Some(0)
             }
         }
+    }
+
+    /// Entries in the failure tables together (tests).
+    #[cfg(test)]
+    pub(crate) fn tracked(&self) -> usize {
+        lock(&self.pairs).len() + lock(&self.names).len() + lock(&self.accounts).len()
     }
 
     /// Drops expired windows.
@@ -477,6 +601,10 @@ pub const HASH_WORKERS: usize = 2;
 /// How long a request waits for a hash worker before it is answered 429.
 pub const HASH_WAIT: Duration = Duration::from_secs(3);
 
+/// Of those, how many browser sign-ins may use (doc 63 item 25): a flood of
+/// them must leave a worker for the native clients.
+pub const WEB_HASH_WORKERS: usize = 1;
+
 /// No hash worker became free within the wait.
 #[derive(Debug, PartialEq, Eq)]
 pub struct HashBusy;
@@ -486,6 +614,14 @@ pub struct HashBusy;
 pub struct HashGate {
     sem: Arc<Semaphore>,
     wait: Duration,
+    /// Of a [`HashGate::group`]: its own permits, taken before a shared one.
+    group: Option<Arc<Semaphore>>,
+}
+
+/// Permits a [`HashGate`] hands out for one run; all are returned on drop.
+pub struct HashPermit {
+    _group: Option<OwnedSemaphorePermit>,
+    _shared: OwnedSemaphorePermit,
 }
 
 impl Default for HashGate {
@@ -500,12 +636,40 @@ impl HashGate {
         Self {
             sem: Arc::new(Semaphore::new(workers.max(1))),
             wait,
+            group: None,
+        }
+    }
+
+    /// A gate that shares this one's workers but uses at most `workers` of
+    /// them itself. Its callers queue for the group's own permit first, so
+    /// however many wait there, at most `workers` compete for a shared one.
+    ///
+    /// 与本闸门共用名额、但自己最多占 `workers` 个的子闸门。调用者先排子闸门自己的队，
+    /// 所以排队的再多，争抢共用名额的也不超过 `workers` 个。
+    pub fn group(&self, workers: usize) -> Self {
+        Self {
+            sem: self.sem.clone(),
+            wait: self.wait,
+            group: Some(Arc::new(Semaphore::new(workers.max(1)))),
         }
     }
 
     /// Waits for a permit, or gives up with [`HashBusy`].
-    pub async fn permit(&self) -> Result<OwnedSemaphorePermit, HashBusy> {
-        match tokio::time::timeout(self.wait, self.sem.clone().acquire_owned()).await {
+    ///
+    /// 等待名额；等太久就放弃，返回 [`HashBusy`]。
+    pub async fn permit(&self) -> Result<HashPermit, HashBusy> {
+        let both = async {
+            let group = match &self.group {
+                Some(g) => Some(g.clone().acquire_owned().await?),
+                None => None,
+            };
+            let shared = self.sem.clone().acquire_owned().await?;
+            Ok::<_, tokio::sync::AcquireError>(HashPermit {
+                _group: group,
+                _shared: shared,
+            })
+        };
+        match tokio::time::timeout(self.wait, both).await {
             Ok(Ok(p)) => Ok(p),
             _ => Err(HashBusy),
         }
@@ -526,6 +690,98 @@ impl HashGate {
         })
         .await
         .map_err(|_| HashBusy)
+    }
+}
+
+// ------------------------------------------------------------------ two-step codes
+
+/// Wrong two-step codes per account within [`TOTP_WINDOW`]; after that only
+/// recovery codes are accepted (doc 63 §3.7).
+pub const TOTP_MAX_FAILS: usize = 10;
+/// See [`TOTP_MAX_FAILS`].
+pub const TOTP_WINDOW: Duration = Duration::from_secs(24 * 3600);
+
+/// Counts wrong authenticator codes per enrolment.
+///
+/// An attempt is counted before the code is checked and taken back when it was
+/// right, so parallel guesses cannot all slip in under the limit. A successful
+/// sign-in does not clear earlier failures: someone who knows the password
+/// must not get ten more guesses each time the owner signs in.
+///
+/// 按每次绑定统计错误的验证码。先计数、再核对，对了才退还，所以并发猜测不能一起挤过上限。
+/// 登录成功不清掉之前的错误：否则知道密码的人可以在机主每次登录后再猜十次。
+#[derive(Default)]
+pub struct TotpGuard {
+    fails: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl TotpGuard {
+    /// Counts one attempt; false when the account is over the limit (the code
+    /// must then not be checked at all).
+    ///
+    /// 计一次尝试；账号已超限时返回 false，这时绝不能再核对验证码。
+    pub fn begin(&self, key: &str) -> bool {
+        self.begin_at(key, Instant::now())
+    }
+
+    fn begin_at(&self, key: &str, now: Instant) -> bool {
+        let mut m = lock(&self.fails);
+        let v = m.entry(key.to_owned()).or_default();
+        v.retain(|t| now.saturating_duration_since(*t) < TOTP_WINDOW);
+        if v.len() >= TOTP_MAX_FAILS {
+            return false;
+        }
+        v.push(now);
+        true
+    }
+
+    /// Takes one counted attempt back: the code was right, or was not judged.
+    ///
+    /// 退回一次计数：码是对的，或没有真正核对。
+    pub fn undo(&self, key: &str) {
+        let mut m = lock(&self.fails);
+        if let Some(v) = m.get_mut(key) {
+            v.pop();
+            if v.is_empty() {
+                m.remove(key);
+            }
+        }
+    }
+
+    /// How long the account stays over the limit; `None` when it is not. Counts nothing.
+    ///
+    /// 账号还要多久才不再超限；没有超限则为 `None`。不计数。
+    pub fn locked(&self, key: &str) -> Option<Duration> {
+        self.locked_at(key, Instant::now())
+    }
+
+    fn locked_at(&self, key: &str, now: Instant) -> Option<Duration> {
+        let m = lock(&self.fails);
+        let live: Vec<Duration> = m
+            .get(key)?
+            .iter()
+            .map(|t| now.saturating_duration_since(*t))
+            .filter(|age| *age < TOTP_WINDOW)
+            .collect();
+        // It opens when the oldest one is too old to count.
+        let oldest = live.iter().max()?;
+        (live.len() >= TOTP_MAX_FAILS).then(|| TOTP_WINDOW - *oldest)
+    }
+
+    /// Forgets the wrong codes of the account: an admin unlocked it.
+    ///
+    /// 清除该账号的错误计数：由管理员解除锁定。
+    pub fn forget(&self, key: &str) {
+        lock(&self.fails).remove(key);
+    }
+
+    /// Drops attempts older than the window.
+    pub fn prune(&self) {
+        let now = Instant::now();
+        lock(&self.fails).retain(|_, v| {
+            v.retain(|t| now.saturating_duration_since(*t) < TOTP_WINDOW);
+            !v.is_empty()
+        });
     }
 }
 
@@ -650,6 +906,11 @@ impl ReplayCache {
 
 // ------------------------------------------------------------------ all of it
 
+/// Alarms 2007 stored and pushed per account and reason in an hour; the log has
+/// every one.
+pub const WEB_ALARMS_PER_HOUR: u32 = 20;
+/// The same over all accounts.
+pub const WEB_ALARMS_ALL_PER_HOUR: u32 = 200;
 /// Bearer calls per token per minute.
 pub const BEARER_PER_MIN: u32 = 120;
 /// Device-signed calls per device per minute.
@@ -666,14 +927,54 @@ pub const NOTIFY_PER_DEVICE_PER_MIN: u32 = 20;
 /// (Bearer and ListPeers alike); counted before the database is asked.
 pub const BAD_TOKEN_PER_MIN: u32 = 20;
 
+/// API tokens given out for a password and a two-step code, for as long as such a sign-in may
+/// release a device key (`rekey::self_release`). Only in memory: a token it does not know, from
+/// before a restart or an older program, counts as signed in with the password alone.
+///
+/// 凭密码加动态码换得的 API 令牌，保留到这次登录还能放行设备密钥为止（`rekey::self_release`）。只在内存里：
+/// 不认识的令牌（重启之前的，或旧程序发的）都按只用密码登录算。
+#[derive(Default)]
+pub struct CodedTokens(Mutex<HashMap<String, Instant>>);
+
+impl CodedTokens {
+    const KEEP: Duration = Duration::from_secs(crate::rekey::SIGNED_IN_SECS as u64);
+
+    pub fn add(&self, token: &str) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, at| at.elapsed() < Self::KEEP);
+        m.insert(crate::database::token_hash(token), Instant::now());
+    }
+
+    pub fn has(&self, token: &str) -> bool {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(&crate::database::token_hash(token))
+            .is_some_and(|at| at.elapsed() <= Self::KEEP)
+    }
+}
+
 /// All rate limiters of the API, shared by its handlers.
 pub struct Limits {
     pub login: LoginGuard,
+    /// Failed browser sign-ins, counted apart from `login`: a stranger at the
+    /// browser entrance must not lock an account's native sign-in.
+    /// 网页登录的失败单独计数：陌生人不能借网页入口锁住账号的原生登录。
+    pub web_login: LoginGuard,
+    /// Unknown browser sessions, keyed by client IP; apart from `bearer_fail`.
+    pub web_fail: RateLimiter,
+    /// Alarms about browser sign-ins refused after the right password: per
+    /// account and reason, and altogether (key "").
+    pub web_alarm: RateLimiter,
+    pub web_alarm_all: RateLimiter,
     pub bearer: RateLimiter,
     /// Unknown Bearer tokens, keyed by client IP.
     pub bearer_fail: RateLimiter,
     pub device: RateLimiter,
     pub hash: HashGate,
+    /// Browser sign-ins: at most `WEB_HASH_WORKERS` of the workers of `hash`.
+    pub web_hash: HashGate,
+    /// Wrong two-step codes per enrolment.
+    pub totp: TotpGuard,
+    pub coded: CodedTokens,
     pub replay: ReplayCache,
     /// (device id, nonce) of accepted QRD2Q requests.
     pub device_nonce: ReplayCache,
@@ -681,12 +982,20 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
+        let hash = HashGate::default();
         Self {
             login: LoginGuard::default(),
+            web_login: LoginGuard::default(),
+            web_fail: RateLimiter::new(BAD_TOKEN_PER_MIN, Duration::from_secs(60)),
+            web_alarm: RateLimiter::new(WEB_ALARMS_PER_HOUR, Duration::from_secs(3600)),
+            web_alarm_all: RateLimiter::new(WEB_ALARMS_ALL_PER_HOUR, Duration::from_secs(3600)),
             bearer: RateLimiter::new(BEARER_PER_MIN, Duration::from_secs(60)),
             bearer_fail: RateLimiter::new(BAD_TOKEN_PER_MIN, Duration::from_secs(60)),
             device: RateLimiter::new(DEVICE_PER_MIN, Duration::from_secs(60)),
-            hash: HashGate::default(),
+            web_hash: hash.group(WEB_HASH_WORKERS),
+            hash,
+            totp: TotpGuard::default(),
+            coded: CodedTokens::default(),
             replay: ReplayCache::default(),
             device_nonce: ReplayCache::with_ttl_and_cap(DEVICE_NONCE_TTL, DEVICE_NONCE_MAX),
         }
@@ -697,14 +1006,20 @@ impl Limits {
     /// Drops expired entries from every limiter (called periodically).
     pub fn prune(&self) {
         self.login.prune();
+        self.web_login.prune();
+        self.web_fail.prune();
+        self.web_alarm.prune();
+        self.web_alarm_all.prune();
         self.bearer.prune();
         self.bearer_fail.prune();
         self.device.prune();
+        self.totp.prune();
         self.replay.prune();
         self.device_nonce.prune();
         LISTPEERS.prune();
         LISTPEERS_FAIL.prune();
         NOTIFY_TEST.prune();
+        NOTIFY_CHANGED.prune();
         NOTIFY_PER_DEVICE.prune();
         RDV_PROOFS.prune();
         RDV_PROOFS_PER_KID.prune();
@@ -726,6 +1041,9 @@ lazy_static::lazy_static! {
         RateLimiter::new(RDV_PROOFS_PER_KID_PER_MIN, Duration::from_secs(60));
     /// legacy 1.8 (webhook SSRF guard): notify/test, keyed by account.
     pub static ref NOTIFY_TEST: RateLimiter =
+        RateLimiter::new(NOTIFY_TEST_PER_MIN, Duration::from_secs(60));
+    /// "Settings changed" messages to the previous channels, keyed by account.
+    pub static ref NOTIFY_CHANGED: RateLimiter =
         RateLimiter::new(NOTIFY_TEST_PER_MIN, Duration::from_secs(60));
     /// Doc 46 S-08: pushed notifications, keyed by device ID.
     pub static ref NOTIFY_PER_DEVICE: RateLimiter =
@@ -1125,5 +1443,129 @@ mod tests {
         assert_eq!(g.permit().await.err(), Some(HashBusy));
         drop(held);
         assert_eq!(g.run(|| 7).await, Ok(7));
+    }
+
+    /// Doc 63 item 25: a group uses one worker however many wait in it.
+    #[hbb_common::tokio::test]
+    async fn hash_group_leaves_a_worker() {
+        let g = HashGate::new(2, Duration::from_millis(100));
+        let web = g.group(1);
+        let held = web.permit().await.unwrap();
+        assert_eq!(web.permit().await.err(), Some(HashBusy));
+        let other = g.permit().await.unwrap();
+        // The total stays 2.
+        assert_eq!(g.permit().await.err(), Some(HashBusy));
+        drop(held);
+        // Both workers taken by others: the group waits, and gives its own
+        // permit back when it gives up.
+        let third = g.permit().await.unwrap();
+        assert_eq!(web.permit().await.err(), Some(HashBusy));
+        drop((other, third));
+        assert_eq!(web.run(|| 7).await, Ok(7));
+    }
+
+    #[test]
+    fn totp_guard_window() {
+        let g = TotpGuard::default();
+        let t0 = Instant::now();
+        for _ in 0..TOTP_MAX_FAILS {
+            assert!(g.begin_at("a", t0));
+        }
+        assert!(!g.begin_at("a", t0 + TOTP_WINDOW - Duration::from_secs(1)));
+        assert!(g.begin_at("b", t0));
+        // A right code does not count.
+        g.undo("a");
+        assert!(g.begin_at("a", t0));
+        assert!(!g.begin_at("a", t0));
+        assert!(g.begin_at("a", t0 + TOTP_WINDOW));
+    }
+
+    /// The same with the real cap: one lock among more names than fit.
+    #[test]
+    fn the_real_cap_keeps_a_lock() {
+        let g = LoginGuard::default();
+        let t0 = Instant::now();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        for _ in 0..ACCOUNT_MAX_FAILS {
+            g.note_failure_at("alice", ip, t0);
+        }
+        for i in 0..TABLE_MAX + 5000 {
+            g.note_failure_at(&format!("x{i}"), ip, t0);
+        }
+        assert!(lock(&g.pairs).len() <= TABLE_MAX && lock(&g.accounts).len() <= TABLE_MAX);
+        assert!(g.locked_at("alice", "198.51.100.1".parse().unwrap(), t0));
+        assert!(lock(&g.pairs)[&pair_key("alice", ip)]
+            .locked_until
+            .is_some());
+    }
+
+    /// A flood of failures from many IPv6 networks fills no table beyond its
+    /// cap and lifts no lock that is in force.
+    #[test]
+    fn a_full_table_keeps_its_locks() {
+        let g = LoginGuard {
+            max: 64,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let victim: IpAddr = "192.0.2.1".parse().unwrap();
+        for _ in 0..ACCOUNT_MAX_FAILS {
+            g.note_failure_at("alice", victim, t0);
+        }
+        // Nine of ten: not locked yet, but worth more than a single failure.
+        for i in 0..ACCOUNT_MAX_FAILS - 1 {
+            let ip = format!("192.0.2.{}", 10 + i).parse().unwrap();
+            g.note_failure_at("bob", ip, t0);
+        }
+        let later = t0 + Duration::from_secs(30);
+        for i in 0..5000u32 {
+            let ip = format!("2001:db8:{:x}:{:x}::1", i >> 8, i & 0xff);
+            g.note_failure_at(&format!("x{i}"), ip.parse().unwrap(), later);
+        }
+        for n in [
+            lock(&g.pairs).len(),
+            lock(&g.names).len(),
+            lock(&g.accounts).len(),
+        ] {
+            assert!(n <= 64, "{n}");
+        }
+        let other: IpAddr = "198.51.100.1".parse().unwrap();
+        assert!(g.locked_at("alice", other, later));
+        assert!(lock(&g.pairs)[&pair_key("alice", victim)]
+            .locked_until
+            .is_some());
+        g.note_failure_at("bob", other, later);
+        assert!(g.locked_at("bob", other, later));
+        // Filled with locks alone, it still drops none of them.
+        for i in 0..200 {
+            for _ in 0..ACCOUNT_MAX_FAILS {
+                g.note_failure_at(&format!("y{i}"), other, later);
+            }
+        }
+        assert!(lock(&g.accounts).len() <= 64);
+        assert!(g.locked_at("alice", other, later));
+    }
+
+    #[test]
+    fn a_full_limiter_keeps_the_exhausted() {
+        let mut l = RateLimiter::new(2, Duration::from_secs(60));
+        l.max = 16;
+        let t0 = Instant::now();
+        assert!(l.allow_at("spent", t0) && l.allow_at("spent", t0));
+        for i in 0..500 {
+            assert!(l.allow_at(&format!("k{i}"), t0));
+        }
+        assert!(l.len() <= 16);
+        assert!(!l.allow_at("spent", t0));
+        // Nothing but exhausted keys: a new one is refused, none is forgotten.
+        for i in 0..40 {
+            for _ in 0..2 {
+                l.allow_at(&format!("z{i}"), t0);
+            }
+        }
+        assert!(l.len() <= 16 && !l.allow_at("spent", t0));
+        assert!(!l.allow_at("new", t0));
+        // They refill with time and make room.
+        assert!(l.allow_at("new", t0 + Duration::from_secs(61)));
     }
 }

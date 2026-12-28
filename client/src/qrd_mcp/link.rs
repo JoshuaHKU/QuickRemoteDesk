@@ -6,7 +6,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Mutex,
     },
     time::{Duration, Instant},
@@ -23,6 +23,8 @@ pub struct Host {
     /// `None`: a version that knows nothing of AI assistants.
     pub allows: Option<bool>,
     pub login_screen: bool,
+    /// It says when it skips a paste.
+    pub tells_paste: bool,
 }
 
 impl Host {
@@ -32,6 +34,9 @@ impl Host {
         Self {
             allows: v["qrd_agent"].as_i64().map(|v| v != 0).or(self.allows),
             login_screen: v["qrd_login_screen"].as_bool().unwrap_or(self.login_screen),
+            tells_paste: v["qrd_paste_told"]
+                .as_i64()
+                .map_or(self.tells_paste, |v| v != 0),
         }
     }
 }
@@ -45,7 +50,22 @@ struct Inner {
     esc_since: Option<Instant>,
     esc_up: Option<Instant>,
     clipboard: Option<String>,
+    /// The paste that is waited for, and what became of it.
+    paste: Option<(u32, Option<Pasted>)>,
 }
+
+/// What became of a paste.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pasted {
+    Done,
+    /// The host left it out: its clipboard was not written in time.
+    Skipped,
+    /// It did not say.
+    Unknown,
+}
+
+/// The `qrd_seq` of our probes; those of `qrd_diag` count up from 1.
+const PASTE_SEQ: u32 = 1 << 31;
 
 #[derive(Default)]
 pub struct Link {
@@ -171,9 +191,77 @@ impl Link {
     }
 }
 
+impl Link {
+    /// A paste is about to be sent. The mouse event that follows it is to carry the result.
+    pub fn paste_starts(&self) -> u32 {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let seq = PASTE_SEQ | NEXT.fetch_add(1, Ordering::Relaxed);
+        self.inner().paste = Some((seq, None));
+        seq
+    }
+
+    /// The host did the mouse event with `seq`, and so everything before it.
+    pub fn input_done(&self, seq: u32) {
+        if let Some((s, result @ None)) = &mut self.inner().paste {
+            if *s == seq {
+                *result = Some(Pasted::Done);
+            }
+        }
+    }
+
+    pub fn paste_skipped(&self) {
+        if let Some((_, result @ None)) = &mut self.inner().paste {
+            *result = Some(Pasted::Skipped);
+        }
+    }
+
+    pub async fn pasted(&self, seq: u32, limit: Duration) -> Pasted {
+        let started = Instant::now();
+        while started.elapsed() < limit {
+            match self.inner().paste {
+                Some((s, None)) if s == seq => {}
+                Some((s, Some(result))) if s == seq => return result,
+                // The approval ended.
+                _ => break,
+            }
+            hbb_common::tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Pasted::Unknown
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hbb_common::tokio;
+
+    #[tokio::test]
+    async fn qrd_mcp_link_paste() {
+        let l = Link::default();
+        let short = Duration::from_millis(50);
+        // The user's own paste, or nobody's.
+        l.paste_skipped();
+        let seq = l.paste_starts();
+        l.input_done(3);
+        assert_eq!(l.pasted(seq, short).await, Pasted::Unknown);
+        l.input_done(seq);
+        assert_eq!(l.pasted(seq, short).await, Pasted::Done);
+
+        // The host says that it skipped it, and then answers the probe.
+        let second = l.paste_starts();
+        assert_ne!(seq, second);
+        l.input_done(seq);
+        l.paste_skipped();
+        l.input_done(second);
+        assert_eq!(l.pasted(second, short).await, Pasted::Skipped);
+
+        let third = l.paste_starts();
+        l.set_on(false);
+        assert_eq!(
+            l.pasted(third, Duration::from_secs(60)).await,
+            Pasted::Unknown
+        );
+    }
 
     #[test]
     fn qrd_mcp_link_host() {
@@ -185,6 +273,8 @@ mod tests {
         assert!(v.allows == Some(true) && v.login_screen);
         assert_eq!(v.update("{}"), v);
         assert!(!v.update(r#"{"qrd_login_screen":false}"#).login_screen);
+        // Older hosts do not say.
+        assert!(!v.tells_paste && h(r#"{"qrd_paste_told":1}"#).update("{}").tells_paste);
     }
 
     #[test]

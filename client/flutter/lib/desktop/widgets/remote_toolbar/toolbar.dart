@@ -454,14 +454,27 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       toolbarItems.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
     }
     if (!isWeb) toolbarItems.add(_RecordMenu());
+    // Docked to a side, the toolbar is too narrow for the words.
+    toolbarItems.add(QrdWatchSwitch(
+        ffi: widget.ffi,
+        label: isHorizontal,
+        margin: const EdgeInsets.symmetric(
+            horizontal: _ToolbarTheme.buttonHMargin,
+            vertical: _ToolbarTheme.buttonVMargin)));
     toolbarItems.add(Padding(
         padding: const EdgeInsets.symmetric(
             horizontal: _ToolbarTheme.buttonHMargin,
             vertical: _ToolbarTheme.buttonVMargin),
         child: _LinkButton.full(
             key: _linkKey, ffi: widget.ffi, flat: isHorizontal)));
+    // Not to be hit by a click meant for its neighbour.
+    toolbarItems.add(const SizedBox.square(dimension: QrdTokens.space4));
     toolbarItems.add(_CloseMenu(id: widget.id, ffi: widget.ffi));
-    final toolbarBorderRadius = BorderRadius.all(Radius.circular(4.0));
+    if (qrdHasLockRequest(widget.ffi)) {
+      toolbarItems
+          .add(QrdCloseMoreMenu(ffi: widget.ffi, isHorizontal: isHorizontal));
+    }
+    final toolbarBorderRadius = BorderRadius.circular(QrdTokens.radiusRow);
     // innerAxis: how the toolbar icons themselves flow.
     // outerAxis: how the toolbar block and the handle stack against each other
     // (perpendicular to the dock edge, so the handle hangs off the interior face).

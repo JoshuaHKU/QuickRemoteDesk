@@ -42,26 +42,32 @@
 use hbb_common::{
     bytes::BytesMut,
     bytes_codec::BytesCodec,
+    futures::task::AtomicWaker,
     log,
     tcp::{DynTcpStream, FramedStream},
     tokio::{
         self,
+        io::{AsyncRead, AsyncWrite, ReadBuf},
         net::UdpSocket,
-        sync::{mpsc, oneshot},
+        sync::{mpsc, oneshot, Notify},
+        time::Sleep,
     },
     tokio_util::codec::Framed,
 };
 use kcp_sys::{
-    endpoint::{KcpEndpoint, KcpPacketReceiver, KcpPakcetSender},
+    endpoint::{ConnId, KcpEndpoint, KcpPacketReceiver, KcpPakcetSender},
     packet_def::KcpPacket,
 };
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex, OnceLock,
     },
+    task::{ready, Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -95,7 +101,7 @@ const PEER_AT: usize = KCP_HDR + 8;
 pub const RTT_UNKNOWN: u32 = u32::MAX;
 const LEG_BURST: u32 = 5;
 const LEG_BURST_GAP: Duration = Duration::from_millis(20);
-const LEG_GAP: Duration = Duration::from_secs(2);
+pub(crate) const LEG_GAP: Duration = Duration::from_secs(2);
 const LEG_SAMPLES: usize = 8;
 
 /// One KCP leg's round-trip time and, once paired, the other leg's.
@@ -227,17 +233,646 @@ pub struct Accepted {
     pub rtt: LegRtt,
 }
 
-/// Keeps a KCP session alive; dropping it stops the session's UDP pump.
+/// Flags of a KCP segment, see `KCP_HDR`.
+const FLAG_AT: usize = 12;
+const F_FIN: u8 = 0x04;
+const F_RST: u8 = 0x10;
+const F_ACK: u8 = 0x02;
+const F_DATA: u8 = 0x08;
+/// After a client's FIN: with nothing more to read for this long, everything has been read.
+const END_QUIET: Duration = Duration::from_millis(100);
+/// What KCP has got but not handed over is waited for so long at most, see [`Came`].
+const END_STUCK: Duration = Duration::from_secs(5);
+/// Far more than the window, so that no datagram can make [`Came`] grow.
+const CAME_AHEAD: u32 = 4096;
+const KCP_PUSH: u8 = 81;
+/// How long a leg that has ended may take to deliver the rest to its client, whose program may pause
+/// for a while. One that is gone is noticed sooner.
+///
+/// 已结束的段最多用这么久把剩余内容送给客户端：客户端的程序可能会暂停一阵。已经不在的客户端会更早发现。
+const LINGER_MAX: Duration = crate::relay_leg::PAUSE_MAX;
+/// It is not kept for a client that has not been heard for this long. One that is there answers our
+/// leg pings every two seconds, however slowly it reads.
+/// 客户端这么久没有动静就不再等：还在的客户端，读得再慢也每两秒应答一次本段的 PING。
+const LINGER_SILENCE: Duration = Duration::from_secs(15);
+/// For the datagrams on their way and their parity.
+const LINGER_LAST: Duration = Duration::from_millis(30);
+
+/// So many legs that have ended may wait at a time whatever they do; above that, those are given up
+/// whose client takes nothing. They stay in the same table as those in use, so a quarter of it:
+/// clients that read nothing cannot keep new sessions out. A leg that waits holds what KCP has not
+/// delivered, 1.5 MB at most (its window of 1024 datagrams).
+///
+/// 同时等待收尾的段，不论有没有进展都可以保留的数量；超过后放弃客户端不收数据的。它们仍留在正在使用的段所在的
+/// 同一张表里，所以取总数的四分之一：不收数据的客户端不能把新会话挡在外面。每个等待中的段占用 KCP 还没送达的
+/// 数据，最多 1.5 MB（窗口 1024 个数据报）。
+const LINGER_SESSIONS: usize = MAX_SESSIONS / 4;
+/// All together, also those that still deliver.
+const LINGER_SESSIONS_HARD: usize = MAX_SESSIONS / 2;
+/// The same as [`LINGER_SESSIONS`] for one source, which may be several devices behind one address.
+/// They normally wait for a fraction of a second, so this is far from what those need. Those that
+/// deliver are limited by `PER_IP_LIVE` only.
+///
+/// 单个来源的同类上限；一个来源可能是同一地址后面的好几台设备。正常情况下每段只等不到一秒，所以远远够用。仍在
+/// 送达的只受 `PER_IP_LIVE` 限制。
+const LINGER_PER_SOURCE: usize = PER_IP_LIVE / 2;
+/// Nothing has got through for so long. A client that reads slowly takes something every now and then.
+const LINGER_STALLED: Duration = Duration::from_secs(5);
+
+/// The legs that wait. When there are too many, those that stand still go first: from the source that
+/// has the most of them, the longest without progress first.
+///
+/// 等待收尾的段。太多时先放弃停住的：从停住最多的来源里取，最久没有进展的先走。
+#[derive(Default)]
+struct Kept(Mutex<Vec<Waits>>);
+
+struct Waits {
+    source: String,
+    line: Arc<Line>,
+    give_up: Arc<Notify>,
+}
+
+impl Waits {
+    fn moved(&self) -> tokio::time::Instant {
+        *self.line.moved.lock().unwrap()
+    }
+}
+
+impl Kept {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Vec<Waits>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Does `work`, the last part of `line`, but may give it up when others come. False: given up.
+    async fn keep(&self, source: String, line: Arc<Line>, work: impl Future<Output = ()>) -> bool {
+        struct Place<'a>(&'a Kept, Arc<Notify>);
+        impl Drop for Place<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .waiting()
+                    .retain(|w| !Arc::ptr_eq(&w.give_up, &self.1));
+            }
+        }
+        let place = Place(self, Default::default());
+        *line.moved.lock().unwrap() = tokio::time::Instant::now();
+        {
+            let mut waiting = self.waiting();
+            waiting.push(Waits {
+                source: source.clone(),
+                line,
+                give_up: place.1.clone(),
+            });
+            while let Some(i) = Self::too_many(&waiting, &source) {
+                waiting.remove(i).give_up.notify_one();
+            }
+        }
+        tokio::select! {
+            _ = work => true,
+            _ = place.1.notified() => false,
+        }
+    }
+
+    /// Which one has to go, now that one of `source` has come. As long as any source has one that
+    /// stands still, none that still delivers.
+    ///
+    /// 来了 `source` 的一段之后，该放弃哪一段。只要还有哪个来源有停住的，就不动仍在送达的。
+    fn too_many(waiting: &[Waits], source: &str) -> Option<usize> {
+        let stalled = |w: &Waits| w.moved().elapsed() >= LINGER_STALLED;
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for w in waiting.iter().filter(|w| stalled(w)) {
+            *counts.entry(&w.source).or_default() += 1;
+        }
+        // The one that has stood still longest.
+        let longest = |of: &dyn Fn(&Waits) -> bool| {
+            let all = waiting.iter().enumerate().filter(|(_, w)| of(w));
+            all.min_by_key(|(_, w)| w.moved()).map(|(i, _)| i)
+        };
+        if waiting.len() > LINGER_SESSIONS {
+            if let Some(most) = counts.values().copied().max() {
+                return longest(&|w| stalled(w) && counts[&*w.source] == most);
+            }
+        }
+        if waiting.len() > LINGER_SESSIONS_HARD {
+            return longest(&|_| true);
+        }
+        let own = waiting.iter().filter(|w| w.source == source).count();
+        if own <= LINGER_PER_SOURCE {
+            return None;
+        }
+        longest(&|w| stalled(w) && w.source == source)
+    }
+}
+
+/// How much of the session has come, counted from the datagrams. When the FIN is here KCP has got
+/// everything, but on a busy machine it may take longer than [`END_QUIET`] to hand that over, and
+/// then the last part was lost.
+///
+/// 会话已到多少内容，按数据报计算。FIN 到达时 KCP 已收齐，但机器忙时，它把内容交上来可能超过
+/// [`END_QUIET`]，以前最后一部分就这样丢了。
+#[derive(Default)]
+struct Came {
+    conn: Option<ConnId>,
+    /// The first segment that is not there, and the sizes of those after it.
+    next: u32,
+    later: HashMap<u32, usize>,
+    /// The size of all before it.
+    bytes: u64,
+}
+
+impl Came {
+    /// `d` is a datagram of `conn` with KCP segments. Another connection starts from nothing.
+    fn note(&mut self, conn: ConnId, d: &[u8]) {
+        if self.conn != Some(conn) {
+            *self = Self {
+                conn: Some(conn),
+                ..Default::default()
+            };
+        }
+        let mut rest = d.get(KCP_HDR..).unwrap_or_default();
+        while let Some(s) = rest.get(..KCP_SEGMENT) {
+            let u32_at = |i: usize| u32::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3]]);
+            let (sn, len) = (u32_at(12), u32_at(20) as usize);
+            let Some(after) = rest.get(KCP_SEGMENT..).and_then(|r| r.get(len..)) else {
+                return;
+            };
+            rest = after;
+            if s[4] == KCP_PUSH && sn.wrapping_sub(self.next) < CAME_AHEAD {
+                self.later.insert(sn, len);
+                while let Some(len) = self.later.remove(&self.next) {
+                    self.bytes += len as u64;
+                    self.next = self.next.wrapping_add(1);
+                }
+            }
+        }
+    }
+}
+
+/// How a session ends, as its pump sees it. The same as `Line` in QRDesk's `kcp_stream.rs`.
+///
+/// kcp-sys sends its FIN once, after the client has acknowledged all data. When a FIN or an RST comes
+/// in it stops reading, even if acknowledged data still waits for the slower leg. So neither is
+/// passed on once the session is up: the relay reads what is there and then sees the end.
+///
+/// An RST means one of two things. A client that has closed answers every PING with one (up to b81;
+/// later ones repeat their FIN), and has sent its FIN before: nothing is missing. One without a FIN
+/// comes from a client that does not know the session (any more), or that left without the last
+/// part, and then the end is not a proper one ([`Line::end`]).
+///
+/// 会话怎样结束，由收发任务记录（与客户端 `kcp_stream.rs` 的 `Line` 相同）。kcp-sys 在对方确认全部数据之后
+/// 发一次 FIN；收到 FIN 或 RST 就停止读取，哪怕已确认的数据还在等较慢的另一段。所以会话建立之后，这两种都
+/// 不交给它：中继先读完已有的数据，再看到结束。
+///
+/// RST 有两种含义。已经关闭的客户端对每个 PING 都回 RST（b81 及以前；之后的版本改为重发 FIN），而它之前发过
+/// FIN：什么都没有少。没有 FIN 的 RST 来自不认识（或不再认识）这条会话、或没发完就离开的客户端，这时不算
+/// 正常结束（[`Line::end`]）。
+struct Line {
+    /// The session, once the handshake is over.
+    conn: OnceLock<ConnId>,
+    /// The connection a FIN came for before that.
+    early_fin: Mutex<Option<ConnId>>,
+    /// Our FIN is out: the client has all the data.
+    fin_sent: AtomicBool,
+    /// The client has got our FIN.
+    end_known: AtomicBool,
+    peer_fin: AtomicBool,
+    /// An RST came, see above.
+    peer_rst: AtomicBool,
+    /// The other leg did not end properly, so this one must not seem to: it ends with an RST.
+    cut: AtomicBool,
+    /// How long the client is waited for, if not for `LINGER_MAX`.
+    linger: Mutex<Option<Duration>>,
+    /// When the last datagram came from the client.
+    heard: Mutex<tokio::time::Instant>,
+    /// When it last said that it has got more, and up to which segment.
+    moved: Mutex<tokio::time::Instant>,
+    una: AtomicU32,
+    came: Mutex<Came>,
+    changed: Notify,
+    reader: AtomicWaker,
+    writer: AtomicWaker,
+}
+
+impl Line {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            conn: OnceLock::new(),
+            early_fin: Default::default(),
+            fin_sent: AtomicBool::new(false),
+            end_known: AtomicBool::new(false),
+            peer_fin: AtomicBool::new(false),
+            peer_rst: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+            linger: Default::default(),
+            heard: Mutex::new(tokio::time::Instant::now()),
+            moved: Mutex::new(tokio::time::Instant::now()),
+            una: AtomicU32::new(0),
+            came: Default::default(),
+            changed: Notify::new(),
+            reader: AtomicWaker::new(),
+            writer: AtomicWaker::new(),
+        })
+    }
+
+    fn set(&self, what: &AtomicBool) {
+        what.store(true, Ordering::SeqCst);
+        self.changed.notify_one();
+        self.reader.wake();
+        self.writer.wake();
+    }
+
+    fn is(&self, what: &AtomicBool) -> bool {
+        what.load(Ordering::SeqCst)
+    }
+
+    /// Which connection a datagram belongs to. One endpoint may see several: a SYN that is answered
+    /// late is sent again as another connection, and what comes for the first must not touch the
+    /// second.
+    ///
+    /// 数据报属于哪条连接。一个端点可能见到几条：SYN 的应答来得太晚时，会以另一条连接重发，发给前一条的内容
+    /// 不能影响后一条。
+    fn conn_of(d: &[u8]) -> Option<ConnId> {
+        let header = d.get(..KCP_HDR)?;
+        Some(ConnId::from(&KcpPacket::from(BytesMut::from(header))))
+    }
+
+    /// The handshake is over, and `conn` is the session.
+    fn begin(&self, conn: ConnId) {
+        let early = self.early_fin.lock().unwrap();
+        self.conn.set(conn).ok();
+        if *early == Some(conn) {
+            self.set(&self.peer_fin);
+        }
+    }
+
+    /// Notes a datagram that came in; false if kcp-sys must not see it.
+    fn note_in(&self, d: &[u8]) -> bool {
+        let flags = d.get(FLAG_AT).copied().unwrap_or_default();
+        let (fin, rst) = (flags & F_FIN != 0, flags & F_RST != 0);
+        if flags == F_PING | F_PONG && d[KCP_HDR..] == *END_KNOWN {
+            if self.conn.get().copied() == Self::conn_of(d) {
+                self.set(&self.end_known);
+            }
+            return false;
+        }
+        if !fin && !rst {
+            self.note_got(d);
+            if let (true, Some(conn)) = (flags & F_DATA != 0, Self::conn_of(d)) {
+                if self.conn.get().map_or(true, |c| *c == conn) {
+                    self.came.lock().unwrap().note(conn, d);
+                }
+            }
+            return true;
+        }
+        let conn = Self::conn_of(d);
+        let mut early = self.early_fin.lock().unwrap();
+        match self.conn.get() {
+            Some(mine) if conn == Some(*mine) => {
+                self.set(if fin { &self.peer_fin } else { &self.peer_rst });
+                false
+            }
+            None if fin => {
+                *early = conn;
+                false
+            }
+            // During the handshake an RST ends that.
+            _ => true,
+        }
+    }
+
+    /// Notes how far the client has got everything.
+    fn note_got(&self, d: &[u8]) {
+        let Some(una) = d.get(KCP_HDR + 16..KCP_HDR + 20) else {
+            return;
+        };
+        if d[FLAG_AT] & F_DATA == 0 || self.conn.get().copied() != Self::conn_of(d) {
+            return;
+        }
+        let una = u32::from_le_bytes([una[0], una[1], una[2], una[3]]);
+        if (una.wrapping_sub(self.una.load(Ordering::Relaxed)) as i32) > 0 {
+            self.una.store(una, Ordering::Relaxed);
+            *self.moved.lock().unwrap() = tokio::time::Instant::now();
+        }
+    }
+
+    /// Whether what kcp-sys sends belongs to the session.
+    fn is_mine(&self, d: &[u8]) -> bool {
+        self.conn
+            .get()
+            .map_or(true, |c| Self::conn_of(d) == Some(*c))
+    }
+
+    /// Nothing more comes from the client.
+    fn is_over(&self) -> bool {
+        self.is(&self.peer_fin) || self.is(&self.peer_rst)
+    }
+
+    /// The session was up, and neither side has ended it properly.
+    fn is_left(&self) -> bool {
+        self.conn.get().is_some() && !self.is(&self.fin_sent) && !self.is_over()
+    }
+
+    /// kcp-sys drops a connection, with all that nobody has read, once nothing has come for a minute. The
+    /// other end leaves when it is done, while the reader here may pause for longer. So then kcp-sys gets
+    /// the answer to its PING from here. True: `d` is that answer now, and is not to go out.
+    ///
+    /// kcp-sys 一分钟收不到任何内容，就丢掉连接和还没读走的部分。对方发完就离开，而本端读的一方可能暂停更久，
+    /// 所以这时由本端应答 kcp-sys 的 PING。返回 true：`d` 已改成这个应答，不要发出去。
+    fn answers(&self, d: &mut [u8]) -> bool {
+        let ping = d.len() == KCP_HDR && d[FLAG_AT] == F_PING;
+        if !ping || !self.is_over() || self.conn.get().copied() != Self::conn_of(d) {
+            return false;
+        }
+        d[FLAG_AT] = F_PING | F_PONG;
+        true
+    }
+
+    /// Whether the reader, which has got so much, must wait for what KCP still has.
+    fn has_more(&self, taken: u64) -> bool {
+        let came = self.came.lock().unwrap();
+        self.is(&self.peer_fin) && came.conn.as_ref() == self.conn.get() && came.bytes > taken
+    }
+
+    /// The end for the reader. If it was not a proper one, something may be missing.
+    fn end(&self, taken: u64) -> std::io::Result<()> {
+        if self.is(&self.peer_fin) && !self.has_more(taken) {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "the client is gone",
+        ))
+    }
+
+    /// Until the client has everything, has closed itself or is gone; `LINGER_MAX` at most, or
+    /// what [`SessionGuard::cut`] says.
+    async fn delivered(&self) {
+        let limit = self.linger.lock().unwrap().unwrap_or(LINGER_MAX);
+        let last = tokio::time::Instant::now() + limit;
+        while !self.is(&self.fin_sent) && !self.is_over() {
+            let until = last.min(*self.heard.lock().unwrap() + LINGER_SILENCE);
+            if tokio::time::Instant::now() >= until {
+                break;
+            }
+            tokio::select! {
+                _ = self.changed.notified() => {}
+                _ = tokio::time::sleep_until(until) => {}
+            }
+        }
+    }
+
+    /// While the pump sends the FIN again and again, see [`END_REPEAT`].
+    async fn repeated(&self) {
+        let last = tokio::time::Instant::now() + END_REPEAT;
+        while self.is(&self.fin_sent) && !self.is(&self.end_known) && !self.is_over() {
+            tokio::select! {
+                _ = self.changed.notified() => {}
+                _ = tokio::time::sleep_until(last) => break,
+            }
+        }
+    }
+}
+
+/// The byte stream of a session, which ends as described at [`Line`].
+struct Ending {
+    inner: kcp_sys::stream::KcpStream,
+    line: Arc<Line>,
+    /// Runs while the client has closed and nothing more has come.
+    quiet: Option<Pin<Box<Sleep>>>,
+    /// How often it has run out while KCP still had something.
+    waited: u32,
+    /// How much has been read.
+    taken: u64,
+}
+
+impl AsyncRead for Ending {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        if let Poll::Ready(res) = Pin::new(&mut self.inner).poll_read(cx, buf) {
+            (self.quiet, self.waited) = (None, 0);
+            self.taken += (buf.filled().len() - before) as u64;
+            // An error if kcp-sys has given up, having heard nothing for a minute.
+            return Poll::Ready(res.or_else(|_| self.line.end(self.taken)));
+        }
+        self.line.reader.register(cx.waker());
+        if !self.line.is_over() {
+            return Poll::Pending;
+        }
+        loop {
+            let quiet = self
+                .quiet
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(END_QUIET)));
+            ready!(quiet.as_mut().poll(cx));
+            if !self.line.has_more(self.taken) || END_QUIET * self.waited >= END_STUCK {
+                return Poll::Ready(self.line.end(self.taken));
+            }
+            self.waited += 1;
+            self.quiet = None;
+        }
+    }
+}
+
+impl AsyncWrite for Ending {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.line.writer.register(cx.waker());
+        if self.line.is(&self.line.peer_fin) {
+            // Nobody reads it, nor makes room for more. The reader is about to see the end.
+            // 已经没有人读，也不会再腾出空间；读取方马上会看到结束。
+            return Poll::Ready(Ok(buf.len()));
+        }
+        if self.line.is_over() {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Keeps a KCP session alive. Dropped after the stream, it lets the client have the rest and the
+/// FIN, for `LINGER_MAX` at most, and then stops the session's UDP pump. Up to b81 it stopped at
+/// once: the last part was lost, and the client noticed the end only after a minute.
+///
+/// 维持一个 KCP 会话。在流之后丢弃时，先让客户端收完剩余数据和 FIN（最多 `LINGER_MAX`），再停止收发任务。
+/// b81 及以前会立即停止：最后一段数据丢失，客户端要一分钟后才发现会话已结束。
 pub struct SessionGuard {
-    _endpoint: KcpEndpoint,
-    stop: Option<oneshot::Sender<()>>,
+    kept: Option<(KcpEndpoint, oneshot::Sender<()>)>,
+    line: Arc<Line>,
+    /// Whose leg it is, see `conngate::source_key`.
+    source: String,
+    /// All of this port that wait.
+    lingering: Arc<Kept>,
+}
+
+impl SessionGuard {
+    /// The client must not take the end of this session for a proper one. It is waited for as long as
+    /// `limit` at most.
+    pub fn cut(&self, limit: Duration) {
+        *self.line.linger.lock().unwrap() = Some(limit);
+        self.line.cut.store(true, Ordering::SeqCst);
+    }
+
+    /// How long nothing has come from the client.
+    pub fn silent_for(&self) -> Duration {
+        self.line.heard.lock().unwrap().elapsed()
+    }
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if let Some(s) = self.stop.take() {
-            let _ = s.send(());
+        let Some((endpoint, stop)) = self.kept.take() else {
+            return;
+        };
+        let (line, lingering) = (self.line.clone(), self.lingering.clone());
+        let source = std::mem::take(&mut self.source);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let delivered = async {
+                    line.delivered().await;
+                    line.repeated().await;
+                    tokio::time::sleep(LINGER_LAST).await;
+                };
+                if !lingering.keep(source, line.clone(), delivered).await {
+                    log::debug!("relay udp: too many legs wait, one that stands still is given up");
+                }
+                let _ = stop.send(());
+                drop(endpoint);
+            });
         }
+    }
+}
+
+/// How the relay's own end goes out.
+///
+/// A client up to b81 stops reading when the FIN comes. So the FIN is held back until the client's
+/// receive window is open again, that is, until its program has read what KCP holds. Meanwhile the
+/// window is asked for, and PINGs are answered as if nothing had ended, where kcp-sys sends an RST.
+/// After the FIN such an RST becomes the FIN once more, in case the first was lost.
+///
+/// 中继这一端怎样结束。b81 及以前的客户端一收到 FIN 就停止读取，所以先压住 FIN，等客户端的接收窗口重新全部
+/// 打开，也就是它的程序读完 KCP 里的内容。期间不断询问窗口，对 PING 照常应答（kcp-sys 会回 RST）。FIN 发出
+/// 之后，这种 RST 改成再发一次 FIN，以防前一个丢失。
+///
+/// The window is also asked for while it is shut, see [`SHUT_GAP`].
+#[derive(Default)]
+struct Closing {
+    /// The latest KCP segment header sent; the question about the window is made from it.
+    segment: Option<[u8; KCP_SEGMENT]>,
+    /// The client's window as last heard, and the largest so far.
+    window: u16,
+    largest: u16,
+    /// Held back until the window is open.
+    fin: Option<Vec<u8>>,
+    ask_at: Option<tokio::time::Instant>,
+    /// While the window is shut: the gap before the next question.
+    gap: Duration,
+}
+
+/// A KCP segment: conv u32, cmd u8, frg u8, wnd u16, ts u32, sn u32, una u32, len u32, all LE.
+const KCP_SEGMENT: usize = 24;
+const KCP_ASK_WINDOW: u8 = 83;
+const ASK_GAP: Duration = Duration::from_millis(20);
+/// While the client's window is shut it is asked for after this long, then after twice as long each
+/// time, up to [`SHUT_GAP_MAX`]. A client says only once that its window is open again; kcp-sys asks
+/// only after 7 s, and the session stood still for so long when that datagram was lost. Every version
+/// answers. At most two small datagrams a second each way, for as long as the client reads nothing.
+/// The client does the same (`kcp_stream.rs`).
+///
+/// 客户端的接收窗口关着时，过这么久询问一次，之后间隔每次加倍，最长 [`SHUT_GAP_MAX`]。窗口重新打开时，客户端
+/// 只通知一次；而 kcp-sys 要 7 秒后才询问，那个数据报一丢，会话就停这么久。所有版本都会应答。客户端一直不读时，
+/// 每个方向每秒最多两个很小的数据报。客户端那边也这样做（`kcp_stream.rs`）。
+const SHUT_GAP: Duration = Duration::from_millis(100);
+const SHUT_GAP_MAX: Duration = Duration::from_millis(500);
+
+impl Closing {
+    /// A datagram that came in.
+    fn note_in(&mut self, d: &[u8]) {
+        if let Some([low, high]) = d.get(KCP_HDR + 6..KCP_HDR + 8) {
+            if d[FLAG_AT] & F_DATA != 0 && d.len() >= KCP_HDR + KCP_SEGMENT {
+                self.window = u16::from_le_bytes([*low, *high]);
+                self.largest = self.largest.max(self.window);
+                if self.fin.is_none() {
+                    self.shut_or_open();
+                }
+            }
+        }
+    }
+
+    fn shut_or_open(&mut self) {
+        if self.window > 0 {
+            self.ask_at = None;
+        } else if self.ask_at.is_none() {
+            self.gap = SHUT_GAP;
+            self.ask_at = Some(tokio::time::Instant::now() + SHUT_GAP);
+        }
+    }
+
+    /// What goes out for `d`, which kcp-sys wants to send.
+    fn out(&mut self, mut d: Vec<u8>, line: &Line) -> Option<Vec<u8>> {
+        let flags = d.get(FLAG_AT).copied().unwrap_or_default();
+        if let Some(s) = d[KCP_HDR.min(d.len())..].first_chunk() {
+            if flags & F_DATA != 0 {
+                self.segment = Some(*s);
+            }
+        }
+        if flags & F_FIN != 0 {
+            if line.is(&line.cut) {
+                d[FLAG_AT] = F_RST;
+            }
+            self.fin = Some(d);
+            self.ask_at = Some(tokio::time::Instant::now());
+            return self.release(false);
+        }
+        if flags & F_RST != 0 {
+            if self.fin.is_some() {
+                d[FLAG_AT] = F_PING | F_PONG;
+            } else if line.is(&line.fin_sent) && !line.is(&line.cut) {
+                d[FLAG_AT] = F_FIN;
+                d.truncate(KCP_HDR);
+            }
+        }
+        Some(d)
+    }
+
+    /// The FIN held back, if it may go now.
+    fn release(&mut self, at_any_rate: bool) -> Option<Vec<u8>> {
+        if self.window < self.largest && !at_any_rate {
+            return None;
+        }
+        self.ask_at = None;
+        self.fin.take()
+    }
+
+    /// The question about the window.
+    fn ask(&mut self, hdr: &[u8; 12]) -> Option<Vec<u8>> {
+        let gap = if self.fin.is_some() {
+            ASK_GAP
+        } else {
+            self.gap = (self.gap * 2).min(SHUT_GAP_MAX);
+            self.gap
+        };
+        self.ask_at = Some(tokio::time::Instant::now() + gap);
+        let mut s = self.segment?;
+        s[4..6].copy_from_slice(&[KCP_ASK_WINDOW, 0]);
+        s[8..16].fill(0);
+        s[20..].fill(0);
+        let mut d = hdr.to_vec();
+        d.extend_from_slice(&[F_DATA | F_ACK, 0]);
+        d.extend_from_slice(&s);
+        Some(d)
     }
 }
 
@@ -575,6 +1210,7 @@ pub async fn serve(
 ) {
     let udp = Arc::new(RelaySocket::new(udp));
     let mut sessions: HashMap<SocketAddr, Entry> = HashMap::new();
+    let lingering = Arc::new(Kept::default());
     let mut buf = vec![0u8; 2048];
     let mut last_sweep = Instant::now();
     let mut last_refusal: Option<Instant> = None;
@@ -654,6 +1290,7 @@ pub async fn serve(
             pkt.to_vec(),
             rx,
             out.clone(),
+            lingering.clone(),
         ));
     }
 }
@@ -673,6 +1310,7 @@ pub(crate) fn kcp_factory() -> kcp_sys::endpoint::KcpConfigFactory {
 /// One KCP leg over UDP: feeds the (FEC-decoded) datagrams into a KCP
 /// endpoint, pumps its output back to `peer`, and hands the resulting
 /// stream to the relay's pairing via `out`.
+#[allow(clippy::too_many_arguments)]
 async fn session(
     udp: Arc<RelaySocket>,
     peer: SocketAddr,
@@ -681,6 +1319,7 @@ async fn session(
     first: Vec<u8>,
     rx: mpsc::Receiver<Vec<u8>>,
     out: mpsc::Sender<Accepted>,
+    lingering: Arc<Kept>,
 ) {
     let mut endpoint = KcpEndpoint::new();
     endpoint.set_kcp_config_factory(kcp_factory());
@@ -697,6 +1336,7 @@ async fn session(
         }
     }
     let rtt = LegRtt::new();
+    let line = Line::new();
     tokio::spawn(pump(
         udp,
         wire,
@@ -707,6 +1347,7 @@ async fn session(
         stop_rx,
         dec,
         rtt.clone(),
+        line.clone(),
     ));
     let conn_id = match tokio::time::timeout(ACCEPT_TIMEOUT, endpoint.accept()).await {
         Ok(Ok(c)) => c,
@@ -716,6 +1357,7 @@ async fn session(
             return;
         }
     };
+    line.begin(conn_id);
     let ok = endpoint
         .conn_data(&conn_id)
         .map(|d| d.len() == 5 && &d[..4] == HELLO && d[4] == fec_k)
@@ -728,6 +1370,13 @@ async fn session(
         let _ = stop_tx.send(());
         return;
     };
+    let stream = Ending {
+        inner: stream,
+        line: line.clone(),
+        quiet: None,
+        waited: 0,
+        taken: 0,
+    };
     let stream = FramedStream(
         Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
         peer,
@@ -735,8 +1384,10 @@ async fn session(
         0,
     );
     let guard = SessionGuard {
-        _endpoint: endpoint,
-        stop: Some(stop_tx),
+        kept: Some((endpoint, stop_tx)),
+        line,
+        source: crate::conngate::source_key(peer.ip()),
+        lingering,
     };
     let _ = out
         .send(Accepted {
@@ -748,6 +1399,80 @@ async fn session(
         })
         .await;
 }
+
+/// The way into kcp-sys. It takes nothing while it waits for room in its output, so whoever waits
+/// for it has to go on emptying that; otherwise both wait for good.
+///
+/// 交给 kcp-sys 的入口。它在等输出队列有空位时不会再收，所以等它的一方必须继续取走输出，否则两边永远互等。
+struct Intake {
+    to: KcpPakcetSender,
+    waiting: VecDeque<KcpPacket>,
+}
+
+impl Intake {
+    fn new(to: KcpPakcetSender) -> Self {
+        Self {
+            to,
+            waiting: VecDeque::new(),
+        }
+    }
+
+    fn give(&mut self, d: &[u8]) {
+        self.waiting.push_back(BytesMut::from(d).into());
+        while let Some(p) = self.waiting.pop_front() {
+            if let Err(mpsc::error::TrySendError::Full(p)) = self.to.try_send(p) {
+                self.waiting.push_front(p);
+                break;
+            }
+        }
+    }
+
+    /// Nothing waits: the socket may be read.
+    fn is_free(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    /// Hands over one that waits, as soon as there is room. May be dropped at any time.
+    async fn pass_on(&mut self) {
+        let Ok(room) = self.to.reserve().await else {
+            self.waiting.clear();
+            return;
+        };
+        if let Some(p) = self.waiting.pop_front() {
+            room.send(p);
+        }
+    }
+}
+
+/// The last datagram of a session, the FIN, is sent again for this long, until the client has said
+/// that it knows ([`END_KNOWN`]). It used to go out twice in a row, and a receive buffer that is full
+/// loses both; the port is closed then, so nobody answers the other end, which noticed only after a
+/// minute. An end up to b81 does not say so, and gets all of these.
+///
+/// 会话最后的数据报（FIN）在这段时间内反复发送，直到对方表示已收到（[`END_KNOWN`]）。原来只是连发两份，
+/// 接收缓冲满时会一起丢；此时端口已关，没有谁再应答，对方要一分钟后才发现。b81 及以前的一端不会表示，会收到全部。
+const END_REPEAT: Duration = Duration::from_secs(1);
+/// The first gap; each is twice the one before.
+const END_GAP: Duration = Duration::from_millis(15);
+/// The answer to a FIN: a PONG, which every version ignores, with this payload.
+const END_KNOWN: &[u8] = b"QEND";
+
+/// How often a session's SYN is answered again, and the least time between two answers. The source
+/// address may be forged until the handshake is done, so the answers must stay few and small. A
+/// client repeats its SYN after 50, 100, 200, ... up to 800 ms: about 15 within `ACCEPT_TIMEOUT`.
+///
+/// 一个会话的 SYN 最多重答几次，以及两次之间至少隔多久。握手完成之前，来源地址可能是伪造的，所以应答要少而小。
+/// 客户端按 50、100、200……最长 800 毫秒的间隔重发 SYN，在 `ACCEPT_TIMEOUT` 之内约 15 次。
+const SYN_AGAIN_MAX: u32 = 20;
+const SYN_AGAIN_GAP: Duration = Duration::from_millis(40);
+
+/// How long sending to a client may go on failing, with nothing coming from it, before its session
+/// is given up. One error means little: a queue that is full for a moment, a route that is gone for
+/// a moment, or an ICMP message about a single datagram. KCP sends again what was lost.
+///
+/// 持续发不出去、又收不到该客户端的任何内容时，多久之后放弃会话。单次错误说明不了什么：发送队列一时满了、路由短暂
+/// 消失，或某一个数据报引来的 ICMP。丢掉的内容 KCP 会重发。
+const FAILING_MAX: Duration = Duration::from_secs(3);
 
 /// Moves datagrams between the shared socket and one session's KCP endpoint,
 /// adding / removing the FEC layer.
@@ -762,6 +1487,7 @@ async fn pump(
     mut stop: oneshot::Receiver<()>,
     mut dec: FecDecoder,
     rtt: LegRtt,
+    line: Arc<Line>,
 ) {
     let fec = fec_k > 0;
     let mut enc = FecEncoder::new(fec_k);
@@ -769,7 +1495,15 @@ async fn pump(
     let mut flush_at: Option<tokio::time::Instant> = None;
     // Leg timing: this leg's KCP header, learnt from our own output, and its timer.
     let mut hdr: Option<[u8; 12]> = None;
+    let mut input = Intake::new(input);
+    // Since when sending has failed, with nothing coming in.
+    let mut failing: Option<tokio::time::Instant> = None;
     let mut timer = LegTimer::new();
+    let mut closing = Closing::default();
+    // The answer to the client's SYN, when it went out last, and how often it went out again.
+    let mut syn_ack: Option<(Vec<u8>, tokio::time::Instant, u32)> = None;
+    // The FIN, or the RST in its place, when it goes out again, and the gap after that.
+    let mut again: Option<(Vec<u8>, tokio::time::Instant, Duration)> = None;
     loop {
         let sleep = async {
             match flush_at {
@@ -780,16 +1514,57 @@ async fn pump(
         // Datagrams this turn wants to send, through the FEC layer.
         let mut send: Vec<Vec<u8>> = Vec::new();
         tokio::select! {
-            _ = &mut stop => break,
+            _ = &mut stop => {
+                // It has waited long enough. Clients after b81 read on.
+                if let Some(fin) = closing.release(true) {
+                    let (pkt, _) = enc.push(&fin);
+                    for _ in 0..2 {
+                        let _ = udp.send_to(&pkt, peer.to, peer.from).await;
+                    }
+                } else if let Some(h) = hdr.filter(|_| line.is_left()) {
+                    // It has not got everything, and must not wait a minute to find out.
+                    // 客户端没有收全，也不该过一分钟才发现。
+                    let mut rst = h.to_vec();
+                    rst.extend_from_slice(&[F_RST, 0]);
+                    let pkt = FecEncoder::alone(&rst, fec_k);
+                    for _ in 0..2 {
+                        let _ = udp.send_to(&pkt, peer.to, peer.from).await;
+                    }
+                }
+                break;
+            }
             Some(data) = output.recv() => {
                 let data: KcpPacket = data;
-                let data = data.inner();
-                if data.len() >= KCP_HDR {
+                let mut data = data.inner();
+                if line.answers(&mut data) {
+                    input.give(&data);
+                    continue;
+                }
+                let mine = line.is_mine(&data);
+                if data.len() >= KCP_HDR && data[FLAG_AT] == SYN_FLAG | F_ACK {
+                    syn_ack = Some((data.to_vec(), tokio::time::Instant::now(), 0));
+                }
+                if data.len() >= KCP_HDR && mine {
                     let mut h = [0u8; 12];
                     h.copy_from_slice(&data[..12]);
                     hdr = Some(h);
                 }
-                send.push(data.to_vec());
+                send.extend(match mine {
+                    true => closing.out(data.to_vec(), &line),
+                    false => Some(data.to_vec()),
+                });
+            }
+            _ = tokio::time::sleep_until(closing.ask_at.unwrap_or(timer.next_at)), if closing.ask_at.is_some() => {
+                send.extend(hdr.and_then(|h| closing.ask(&h)));
+            }
+            _ = tokio::time::sleep_until(again.as_ref().map_or(timer.next_at, |a| a.1)),
+                if again.is_some() && !line.is(&line.end_known) =>
+            {
+                if let Some((end, at, gap)) = again.as_mut() {
+                    send.push(end.clone());
+                    *gap *= 2;
+                    *at = tokio::time::Instant::now() + *gap;
+                }
             }
             _ = tokio::time::sleep_until(timer.next_at), if hdr.is_some() => {
                 if let Some(h) = hdr {
@@ -802,8 +1577,11 @@ async fn pump(
                     let _ = udp.send_to(&p, peer.to, peer.from).await;
                 }
             }
-            r = rx.recv() => {
+            _ = input.pass_on(), if !input.is_free() => {}
+            r = rx.recv(), if input.is_free() => {
                 let Some(pkt) = r else { break };
+                failing = None;
+                *line.heard.lock().unwrap() = tokio::time::Instant::now();
                 for d in dec.push(&pkt, fec) {
                     if d.len() < KCP_HDR {
                         continue;
@@ -815,22 +1593,70 @@ async fn pump(
                         send.push(r);
                         continue;
                     }
-                    let _ = input.send(BytesMut::from(&d[..]).into()).await;
+                    if d[FLAG_AT] == SYN_FLAG && line.conn.get().is_none() {
+                        // Sent again: the answer was lost, and kcp-sys gives none twice. At most
+                        // one datagram for each, without parity and smaller than the SYN, so
+                        // repeating a SYN from a forged address brings no more than was sent. The
+                        // first SYN brings much more: PINGs follow its answer until the handshake
+                        // times out. Measured, for a single SYN: 13 times its bytes, 26 times with
+                        // FEC 4. The same up to b81; only `PER_IP_NEW` limits the total.
+                        // SYN 又来一次，说明应答丢了，而 kcp-sys 不会再答。每个 SYN 最多答一个数据报，不带
+                        // 校验包，也比 SYN 小，所以用伪造的来源地址反复发 SYN，回出的不会比收到的多。首个 SYN
+                        // 引出的多得多：应答之后还会发 PING，直到握手超时。只发 1 个 SYN 时实测回出 13 倍的
+                        // 字节，FEC 4 时 26 倍。b81 及以前相同；总量只靠 `PER_IP_NEW` 限制。
+                        if let Some((a, at, times)) =
+                            syn_ack.as_mut().filter(|(a, ..)| a[..12] == d[..12])
+                        {
+                            if *times < SYN_AGAIN_MAX && at.elapsed() >= SYN_AGAIN_GAP {
+                                *times += 1;
+                                *at = tokio::time::Instant::now();
+                                let pkt = FecEncoder::alone(a, fec_k);
+                                let _ = udp.send_to(&pkt, peer.to, peer.from).await;
+                            }
+                            continue;
+                        }
+                    }
+                    closing.note_in(&d);
+                    if !line.note_in(&d) {
+                        if d[FLAG_AT] & F_FIN != 0 && line.is(&line.peer_fin) {
+                            let mut known = d[..KCP_HDR].to_vec();
+                            known[FLAG_AT] = F_PING | F_PONG;
+                            known.extend_from_slice(END_KNOWN);
+                            send.push(known);
+                        }
+                        continue;
+                    }
+                    input.give(&d);
+                }
+                if closing.fin.is_some() {
+                    send.extend(closing.release(line.is_over()));
                 }
             }
         }
         let mut dead = false;
         for data in send {
             let (pkt, parity) = enc.push(&data);
-            if udp.send_to(&pkt, peer.to, peer.from).await.is_err() {
-                dead = true;
-                break;
+            if let Err(e) = udp.send_to(&pkt, peer.to, peer.from).await {
+                let since = failing.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() >= FAILING_MAX && !line.is(&line.peer_fin) {
+                    log::debug!("relay udp {}: given up: {e}", peer.to);
+                    dead = true;
+                    break;
+                }
             }
             if let Some(p) = parity {
                 let _ = udp.send_to(&p, peer.to, peer.from).await;
                 flush_at = None;
             } else if fec && flush_at.is_none() {
                 flush_at = Some(tokio::time::Instant::now() + flush);
+            }
+            let end =
+                data[FLAG_AT] & F_FIN != 0 || (data[FLAG_AT] & F_RST != 0 && line.is(&line.cut));
+            if end && !line.is(&line.fin_sent) {
+                // Up to b81 nobody asks for it again if it is lost.
+                let _ = udp.send_to(&pkt, peer.to, peer.from).await;
+                again = Some((data, tokio::time::Instant::now() + END_GAP, END_GAP));
+                line.set(&line.fin_sent);
             }
         }
         if dead {
@@ -880,6 +1706,15 @@ impl FecEncoder {
     fn hdr(group: u16, index: u8, count: u8) -> [u8; FEC_HDR] {
         let g = group.to_be_bytes();
         [FEC_MAGIC, g[0], g[1], index, count]
+    }
+
+    /// Frames `data` in a group of its own that never gets a parity. The number is random, to be
+    /// far from the groups of the session.
+    fn alone(data: &[u8], k: u8) -> Vec<u8> {
+        if k == 0 {
+            return data.to_vec();
+        }
+        [&Self::hdr(hbb_common::rand::random(), 0, k), data].concat()
     }
 
     /// Frames `data`; returns it and, when a group completes, its parity datagram.
@@ -1020,6 +1855,273 @@ impl FecDecoder {
 mod tests {
     use super::*;
 
+    /// A leg that has ended waits for a client that is there, not for one that is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_leg_that_has_ended_waits_for_a_client_that_is_there() {
+        let took = |line: Arc<Line>| async move {
+            let start = tokio::time::Instant::now();
+            line.delivered().await;
+            start.elapsed().as_secs()
+        };
+        assert_eq!(took(Line::new()).await, LINGER_SILENCE.as_secs());
+        let line = Line::new();
+        let l = line.clone();
+        let client = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(LEG_GAP).await;
+                *l.heard.lock().unwrap() = tokio::time::Instant::now();
+            }
+        });
+        assert_eq!(took(line).await, LINGER_MAX.as_secs());
+        client.abort();
+        let line = Line::new();
+        line.set(&line.fin_sent);
+        assert_eq!(took(line).await, 0);
+    }
+
+    /// Legs whose clients are there. `moves`: they take something every second.
+    #[derive(Default)]
+    struct Legs {
+        lingering: Arc<Kept>,
+        stops: Vec<(char, oneshot::Receiver<()>)>,
+    }
+
+    impl Legs {
+        async fn end(&mut self, source: char, count: usize, moves: bool) {
+            for _ in 0..count {
+                let (tx, rx) = oneshot::channel();
+                let line = Line::new();
+                let l = line.clone();
+                tokio::spawn(async move {
+                    while Arc::strong_count(&l) > 1 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        *l.heard.lock().unwrap() = tokio::time::Instant::now();
+                        if moves {
+                            *l.moved.lock().unwrap() = tokio::time::Instant::now();
+                        }
+                    }
+                });
+                self.stops.push((source, rx));
+                drop(SessionGuard {
+                    kept: Some((KcpEndpoint::new(), tx)),
+                    line,
+                    source: source.to_string(),
+                    lingering: self.lingering.clone(),
+                });
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        /// How many of a source are still kept.
+        fn left(&mut self, source: char) -> usize {
+            self.stops.retain_mut(|s| s.1.try_recv().is_err());
+            self.stops.iter().filter(|s| s.0 == source).count()
+        }
+    }
+
+    /// Clients that take nothing: one source cannot push out what another waits for, and has a limit
+    /// of its own.
+    #[tokio::test(start_paused = true)]
+    async fn one_source_does_not_push_out_the_last_part_of_another() {
+        let mut legs = Legs::default();
+        // Before all the others, so the oldest.
+        legs.end('a', 3, false).await;
+        legs.end('b', 60, false).await;
+        tokio::time::sleep(LINGER_STALLED).await;
+        legs.end('c', 1, false).await;
+        assert_eq!(['a', 'b', 'c'].map(|s| legs.left(s)), [3, 60, 1]);
+        legs.end('b', 4, false).await;
+        assert_eq!(legs.left('a'), 3);
+        // The last four, and as many of the older ones as it may have.
+        assert_eq!(legs.left('b'), LINGER_PER_SOURCE);
+        // Many sources with a little each: the largest gives way.
+        for source in 'd'..='n' {
+            legs.end(source, 3, false).await;
+        }
+        assert_eq!(legs.left('a'), 3);
+        assert!(legs.left('b') < LINGER_PER_SOURCE);
+        assert!(legs.lingering.waiting().len() <= LINGER_SESSIONS);
+        tokio::time::sleep(LINGER_MAX * 2).await;
+        assert!(legs.lingering.waiting().is_empty());
+    }
+
+    /// Clients that still take the last part keep their place, several devices behind one address
+    /// too, up to half of the table.
+    #[tokio::test(start_paused = true)]
+    async fn a_leg_that_still_delivers_keeps_its_place() {
+        let mut legs = Legs::default();
+        legs.end('a', 60, true).await;
+        tokio::time::sleep(LINGER_STALLED).await;
+        legs.end('b', 60, true).await;
+        assert_eq!(['a', 'b'].map(|s| legs.left(s)), [60, 60]);
+        legs.end('c', 10, true).await;
+        assert_eq!(legs.left('c'), 10);
+        assert_eq!(legs.left('a') + legs.left('b'), LINGER_SESSIONS_HARD - 10);
+    }
+
+    /// Many sources with one leg each that takes nothing cannot push out those of one address that
+    /// still deliver, also when they all come at once.
+    #[tokio::test(start_paused = true)]
+    async fn many_that_stand_still_do_not_push_out_who_delivers() {
+        for wait in [LINGER_STALLED, Duration::ZERO] {
+            for others in [80, 100, 200] {
+                let mut legs = Legs::default();
+                legs.end('a', 40, true).await;
+                for n in 0..others {
+                    // Some time apart, so that what delivers has moved since.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if n == others / 2 {
+                        tokio::time::sleep(wait).await;
+                    }
+                    legs.end(char::from_u32(0x4e00 + n).unwrap(), 1, false)
+                        .await;
+                }
+                assert_eq!(legs.left('a'), 40, "{others}, {wait:?}");
+                assert!(legs.lingering.waiting().len() <= LINGER_SESSIONS_HARD);
+            }
+        }
+    }
+
+    struct Leg {
+        client: kcp_sys::stream::KcpStream,
+        _endpoint: KcpEndpoint,
+        /// The client's way to the network.
+        pump: tokio::task::JoinHandle<()>,
+        relay: FramedStream,
+        guard: SessionGuard,
+    }
+
+    async fn leg() -> Leg {
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = relay.local_addr().unwrap();
+        let (tx, mut legs) = mpsc::channel(1);
+        tokio::spawn(serve(relay, |_| false, tx));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.connect(addr).await.unwrap();
+        let mut endpoint = KcpEndpoint::new();
+        endpoint.set_kcp_config_factory(kcp_factory());
+        endpoint.run().await;
+        let input = endpoint.input_sender();
+        let mut output = endpoint.output_receiver().unwrap();
+        let pump = tokio::spawn(async move {
+            let mut buf = vec![0; 2048];
+            loop {
+                tokio::select! {
+                    Some(d) = output.recv() => { udp.send(&d.inner()).await.ok(); }
+                    Ok(n) = udp.recv(&mut buf) => {
+                        input.send(BytesMut::from(&buf[..n]).into()).await.ok();
+                    }
+                    else => break,
+                }
+            }
+        });
+        let hello = [&HELLO[..], &[0]].concat().into();
+        let conn = endpoint.connect(Duration::from_secs(20), 0, 0, hello);
+        let client = kcp_sys::stream::KcpStream::new(&endpoint, conn.await.unwrap());
+        let Accepted { stream, guard, .. } = legs.recv().await.unwrap();
+        Leg {
+            client: client.unwrap(),
+            _endpoint: endpoint,
+            pump,
+            relay: stream,
+            guard,
+        }
+    }
+
+    /// The client has sent all and left, and the other leg takes nothing for more than a minute: then
+    /// kcp-sys used to drop what waited, and the relay took that for a proper end.
+    #[tokio::test]
+    async fn a_long_pause_after_the_end_loses_nothing() {
+        const ALL: usize = 700;
+        let mut leg = leg().await;
+        // Each a frame of 900 bytes.
+        let frame = [&[0x11, 0x0e][..], &[5; 900]].concat();
+        for _ in 0..ALL {
+            tokio::io::AsyncWriteExt::write_all(&mut leg.client, &frame)
+                .await
+                .unwrap();
+        }
+        tokio::io::AsyncWriteExt::shutdown(&mut leg.client)
+            .await
+            .unwrap();
+        let line = leg.guard.line.clone();
+        let over = async {
+            while !line.is(&line.peer_fin) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), over)
+            .await
+            .unwrap();
+        leg.pump.abort();
+        assert_eq!(leg.relay.next().await.unwrap().unwrap().len(), 900);
+        tokio::time::sleep(Duration::from_secs(75)).await;
+        let mut got = 1;
+        while let Some(b) = leg.relay.next().await {
+            assert_eq!(b.unwrap().len(), 900);
+            got += 1;
+        }
+        assert_eq!(got, ALL);
+    }
+
+    /// A busy machine: the client's FIN is here, and KCP takes longer than usual to hand over what came
+    /// before it. The relay passes that on first; if it never comes, that is no proper end.
+    #[tokio::test]
+    async fn an_end_waits_for_what_kcp_still_has() {
+        let one = |comes: bool| async move {
+            let mut leg = leg().await;
+            // Noted, but KCP has not got it: the first segment, 1 + 60 bytes, and the FIN.
+            let mut d = vec![0; KCP_HDR + KCP_SEGMENT + 61];
+            d[KCP_HDR + 4] = KCP_PUSH;
+            d[KCP_HDR + 20] = 61;
+            let line = leg.guard.line.clone();
+            let conn = *line.conn.get().unwrap();
+            line.came.lock().unwrap().note(conn, &d);
+            line.set(&line.peer_fin);
+            let (first, _) = tokio::join!(leg.relay.next(), async {
+                tokio::time::sleep(END_QUIET * 8).await;
+                if comes {
+                    let frame = [&[60 << 2][..], &[5; 60]].concat();
+                    tokio::io::AsyncWriteExt::write_all(&mut leg.client, &frame)
+                        .await
+                        .unwrap();
+                }
+            });
+            if comes {
+                assert_eq!(first.unwrap().unwrap().len(), 60);
+                assert!(leg.relay.next().await.is_none());
+                assert_eq!(line.came.lock().unwrap().bytes, 61);
+            } else {
+                let kind = first.map(|r| r.unwrap_err().kind());
+                assert_eq!(kind, Some(std::io::ErrorKind::UnexpectedEof));
+            }
+        };
+        tokio::join!(one(true), one(false));
+    }
+
+    /// What counts as progress: the client has got more of the session's own data.
+    #[test]
+    fn progress_is_what_the_client_has_got() {
+        let line = Line::new();
+        let mut d = vec![0; KCP_HDR + KCP_SEGMENT];
+        d[FLAG_AT] = F_DATA | F_ACK;
+        line.begin(Line::conn_of(&d).unwrap());
+        let start = *line.moved.lock().unwrap();
+        let mut says = |una: u32, conn: u8| {
+            d[0] = conn;
+            d[KCP_HDR + 16..KCP_HDR + 20].copy_from_slice(&una.to_le_bytes());
+            assert!(line.note_in(&d));
+            *line.moved.lock().unwrap()
+        };
+        assert_eq!(says(0, 0), start);
+        assert_eq!(says(9, 1), start, "another connection");
+        let first = says(5, 0);
+        assert!(first > start);
+        assert_eq!(says(5, 0), first);
+        assert_eq!(says(4, 0), first);
+        assert!(says(6, 0) > first);
+    }
+
     /// b45 fix: on a wildcard IPv6 socket the destination of each datagram is
     /// learnt, and a reply sent from it reaches a connected client.
     #[tokio::test]
@@ -1050,20 +2152,29 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&buf[..n], b"pong");
-        // IPv4 through the same dual-stack socket: no pinning, plain send.
-        let Ok(c4) = UdpSocket::bind("127.0.0.1:0").await else {
+        // IPv4 through the same dual-stack socket: no pinning, plain send. A Mac also gives out a
+        // port that a socket at 127.0.0.1 has, and then that one gets it all: so several tries.
+        for _ in 0..10 {
+            let srv = RelaySocket::new(Arc::new(UdpSocket::bind("[::]:0").await.unwrap()));
+            let port = srv.udp.local_addr().unwrap().port();
+            let Ok(c4) = UdpSocket::bind("127.0.0.1:0").await else {
+                return;
+            };
+            c4.connect(("127.0.0.1", port)).await.unwrap();
+            c4.send(b"v4").await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(2), srv.recv_from(&mut buf));
+            let Ok(got) = got.await else { continue };
+            let (_, from, local) = got.unwrap();
+            assert!(local.is_none());
+            srv.send_to(b"ok", from, local).await.unwrap();
+            let n = tokio::time::timeout(Duration::from_secs(2), c4.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], b"ok");
             return;
-        };
-        c4.connect(("127.0.0.1", port)).await.unwrap();
-        c4.send(b"v4").await.unwrap();
-        let (_, from, local) = srv.recv_from(&mut buf).await.unwrap();
-        assert!(local.is_none());
-        srv.send_to(b"ok", from, local).await.unwrap();
-        let n = tokio::time::timeout(Duration::from_secs(2), c4.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buf[..n], b"ok");
+        }
+        panic!("nothing arrives over IPv4");
     }
 
     #[test]
