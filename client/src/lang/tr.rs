@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Uzak taraf kare hızını {v} fps ile sınırladı (bant genişliği)"),
         ("qrd_hint_host_res", "Uzak taraf çözünürlüğü {v} değerine düşürdü (bant genişliği)"),
         ("qrd_hint_host_bw", "Uzak taraf bant genişliğini yetersiz buldu; bit hızı {v} kbps ile sınırlandı"),
+        ("qrd_card_limit", "Uzak bilgisayarın ekran kartı çözünürlüğü {v} ile sınırlıyor"),
         ("qrd_hint_path_relay", "Aktarmaya geçildi"),
         ("qrd_hint_path_private", "Özel ağa geçildi"),
         ("qrd_hint_path_direct", "Doğrudan bağlantıya geçildi"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Yapıştırma iptal edildi: pano henüz ulaşmadı. Lütfen tekrar yapıştırın."),
         ("qrd_ws_on_notice", "WebSocket modu açık. Her şey aktarıcı üzerinden gider ve doğrudan bağlantı kurulamaz. Ağınız gerektirmiyorsa kapatın."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Uzak Mac'in sesi gönderilemiyor. O Mac'te QRDesk'in ekranı ve sesi kaydetmesine izin verildiğini denetleyin."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Uzak bilgisayarın sesi gönderilemiyor. O bilgisayarın ses çıkış aygıtını denetleyin."),
         ("qrd_cm_from_browser", "Tarayıcıdan"),
         ("qrd_opt_allow_browser", "Bu cihazın tarayıcıdan denetlenmesine izin ver"),
         ("qrd_opt_allow_browser_tip", "Sunucunun web sayfasında hesabınıza giriş yapabilen herkes, bu cihazı parolası olmadan denetleyebilir. Yalnızca sunucuya güveniyorsanız açın."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Güncelleme başarısız: bu cihazda yeterli depolama alanı yok."),
         ("qrd_update_fail_network", "Güncelleme başarısız: sunucuya ulaşılamıyor. Daha sonra yeniden deneyin."),
         ("qrd_other_session_status", "Arka plan programı şu anda bu bilgisayardaki başka bir oturuma hizmet veriyor. Sıra bu oturuma geldiğinde otomatik olarak geri dönecek."),
+        ("qrd_cm_icon_hint", "Daha sonra bu bağlantıyı görev çubuğundaki QRDesk simgesinden görebilir ve sonlandırabilirsiniz. Simge ^ arkasında olabilir."),
     ].iter().cloned().collect();
 }

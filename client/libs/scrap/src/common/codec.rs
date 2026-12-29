@@ -89,6 +89,14 @@ pub trait EncoderApi {
 
     fn yuvfmt(&self) -> EncodeYuvFormat;
 
+    /// The size of the pictures that come out, if the encoder makes them smaller than it was asked
+    /// to (`qrd_fit_encoder`).
+    ///
+    /// 编码器自己把画面缩小时（`qrd_fit_encoder`），编出来的画面尺寸。
+    fn reduced_size(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     #[cfg(feature = "vram")]
     fn input_texture(&self) -> bool;
 

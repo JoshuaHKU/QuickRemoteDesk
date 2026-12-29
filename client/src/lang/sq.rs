@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Pala në distancë e kufizoi shpejtësinë e kuadrove në {v} fps (brezgjerësia)"),
         ("qrd_hint_host_res", "Pala në distancë e uli rezolucionin në {v} (brezgjerësia)"),
         ("qrd_hint_host_bw", "Pala në distancë zbuloi brezgjerësi të pamjaftueshme; shpejtësia e biteve u kufizua në {v} kbps"),
+        ("qrd_card_limit", "Karta grafike e kompjuterit në distancë e kufizon rezolucionin në {v}"),
         ("qrd_hint_path_relay", "Kaloi në rele"),
         ("qrd_hint_path_private", "Kaloi në rrjet privat"),
         ("qrd_hint_path_direct", "Kaloi në lidhje direkte"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Ngjitja u anulua: kujtesa e fragmenteve nuk ka mbërritur ende. Ngjiteni përsëri."),
         ("qrd_ws_on_notice", "Modaliteti WebSocket është aktiv. Gjithçka kalon përmes releut dhe lidhjet e drejtpërdrejta nuk janë të mundura. Çaktivizojeni nëse rrjeti nuk e kërkon."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Zëri i Mac-ut në distancë nuk mund të dërgohet. Kontrolloni në atë Mac nëse QRDesk lejohet të regjistrojë ekranin dhe audion."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Zëri i kompjuterit në distancë nuk mund të dërgohet. Kontrolloni pajisjen e daljes së zërit të atij kompjuteri."),
         ("qrd_cm_from_browser", "Nga një shfletues"),
         ("qrd_opt_allow_browser", "Lejo kontrollin e kësaj pajisjeje nga një shfletues"),
         ("qrd_opt_allow_browser_tip", "Kushdo që mund të hyjë në llogarinë tuaj në faqen e internetit të serverit mund ta kontrollojë këtë pajisje pa fjalëkalimin e saj. Aktivizojeni vetëm nëse i besoni serverit."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Përditësimi dështoi: nuk ka hapësirë të mjaftueshme në pajisje."),
         ("qrd_update_fail_network", "Përditësimi dështoi: serveri nuk arrihet. Provoni më vonë."),
         ("qrd_other_session_status", "Programi në sfond po i shërben një sesioni tjetër hyrjeje në këtë kompjuter. Do të rikthehet automatikisht kur t'i vijë radha këtij sesioni."),
+        ("qrd_cm_icon_hint", "Më vonë mund ta shihni dhe ta mbyllni këtë lidhje nga ikona e QRDesk në shiritin e detyrave. Mund të jetë pas ^."),
     ].iter().cloned().collect();
 }

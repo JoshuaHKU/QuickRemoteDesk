@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Partea la distanță a limitat rata de cadre la {v} fps (lățime de bandă)"),
         ("qrd_hint_host_res", "Partea la distanță a redus rezoluția la {v} (lățime de bandă)"),
         ("qrd_hint_host_bw", "Legătura părții la distanță nu are suficientă lățime de bandă; rata de biți limitată la {v} kbps"),
+        ("qrd_card_limit", "Placa video a computerului la distanță limitează rezoluția la {v}"),
         ("qrd_hint_path_relay", "Comutat pe releu"),
         ("qrd_hint_path_private", "Comutat pe rețea privată"),
         ("qrd_hint_path_direct", "Comutat pe conexiune directă"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Lipire anulată: clipboardul nu a ajuns încă. Lipiți din nou."),
         ("qrd_ws_on_notice", "Modul WebSocket este activat. Totul trece prin releu, iar conexiunile directe nu sunt posibile. Dezactivați-l dacă rețeaua nu îl cere."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Sunetul Mac-ului la distanță nu poate fi transmis. Verificați pe acel Mac dacă QRDesk are voie să înregistreze ecranul și sunetul."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Sunetul computerului la distanță nu poate fi transmis. Verificați dispozitivul de ieșire audio al acelui computer."),
         ("qrd_cm_from_browser", "Dintr-un browser"),
         ("qrd_opt_allow_browser", "Permite controlul acestui dispozitiv dintr-un browser"),
         ("qrd_opt_allow_browser_tip", "Oricine se poate conecta la contul dvs. pe pagina web a serverului va putea controla acest dispozitiv fără parola lui. Activați numai dacă aveți încredere în server."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Actualizare eșuată: spațiu de stocare insuficient pe dispozitiv."),
         ("qrd_update_fail_network", "Actualizare eșuată: serverul nu poate fi contactat. Încercați mai târziu."),
         ("qrd_other_session_status", "Programul din fundal deservește altă sesiune de conectare de pe acest computer. Va reveni automat când îi vine rândul acestei sesiuni."),
+        ("qrd_cm_icon_hint", "Mai târziu puteți vedea și încheia această conexiune din pictograma QRDesk de pe bara de activități. Aceasta poate fi în spatele semnului ^."),
     ].iter().cloned().collect();
 }

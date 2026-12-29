@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Gegenseite hat zu wenig Bandbreite; Bildrate auf {v} fps begrenzt"),
         ("qrd_hint_host_res", "Gegenseite hat zu wenig Bandbreite; Auflösung auf {v} gesenkt"),
         ("qrd_hint_host_bw", "Die Gegenseite hat zu wenig Bandbreite erkannt; Bitrate auf {v} kbps begrenzt"),
+        ("qrd_card_limit", "Auflösung durch die Grafikkarte des entfernten Computers auf {v} begrenzt"),
         ("qrd_hint_path_relay", "Zu Relay gewechselt"),
         ("qrd_hint_path_private", "Zu privatem Netzwerk gewechselt"),
         ("qrd_hint_path_direct", "Zu Direktverbindung gewechselt"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Einfügen abgebrochen: Die Zwischenablage ist noch nicht angekommen. Bitte erneut einfügen."),
         ("qrd_ws_on_notice", "Der WebSocket-Modus ist aktiv. Alles läuft dann über das Relay, direkte Verbindungen sind nicht möglich. Schalten Sie ihn aus, wenn Ihr Netzwerk ihn nicht benötigt."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Der Ton des entfernten Mac kann nicht übertragen werden. Prüfen Sie auf diesem Mac, ob QRDesk Bildschirm und Ton aufnehmen darf."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Der Ton des entfernten Computers kann nicht übertragen werden. Prüfen Sie das Tonausgabegerät dieses Computers."),
         ("qrd_cm_from_browser", "Aus einem Browser"),
         ("qrd_opt_allow_browser", "Steuerung dieses Geräts aus einem Browser erlauben"),
         ("qrd_opt_allow_browser_tip", "Wer sich auf der Webseite des Servers bei Ihrem Konto anmelden kann, kann dieses Gerät dann ohne dessen Passwort steuern. Schalten Sie dies nur ein, wenn Sie dem Server vertrauen."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Aktualisierung fehlgeschlagen: Nicht genug Speicherplatz auf diesem Gerät."),
         ("qrd_update_fail_network", "Aktualisierung fehlgeschlagen: Der Server ist nicht erreichbar. Versuchen Sie es später erneut."),
         ("qrd_other_session_status", "Der Hintergrunddienst bedient gerade eine andere Anmeldesitzung auf diesem Computer. Sobald diese Sitzung an der Reihe ist, geht es automatisch weiter."),
+        ("qrd_cm_icon_hint", "Später können Sie diese Verbindung über das QRDesk-Symbol in der Taskleiste ansehen und trennen. Es kann hinter dem ^ liegen."),
     ].iter().cloned().collect();
 }

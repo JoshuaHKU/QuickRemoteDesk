@@ -2929,6 +2929,13 @@ pub fn main_get_common(key: String) -> String {
         return crate::qrd_cm_split::tray_status()
             .unwrap_or_else(|| crate::qrd_cm_tray::tray_status().to_owned());
     }
+    // Doc 99 §2: the icon can, but may be behind the arrow of the taskbar.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if key == "qrd-cm-icon-tucked" {
+        let tucked = crate::qrd_cm_split::icon_tucked_away()
+            .unwrap_or_else(crate::qrd_cm_tray::icon_tucked_away);
+        return if tucked { "Y" } else { "" }.to_owned();
+    }
     // Doc 58: the window started on demand, and what it takes over from the backend.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if key == "qrd-cm-split" {
@@ -3564,7 +3571,7 @@ pub fn session_get_common(session_id: SessionID, key: String, param: String) -> 
         } else if key == "qrd-view-size" {
             // 1.9 b108: set, not get; see `qrd_set_view_size`.
             if let Ok(v) = param.parse::<i32>() {
-                s.qrd_set_view_size(v);
+                s.qrd_set_view_size(session_id, v);
             }
             "".to_owned()
         } else {

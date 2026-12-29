@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "La fora flanko limigis la kadrorapidon al {v} fps (bendolarĝo)"),
         ("qrd_hint_host_res", "La fora flanko malaltigis la distingivon al {v} (bendolarĝo)"),
         ("qrd_hint_host_bw", "La fora flanko trovis nesufiĉan bendolarĝon; bitrapido limigita al {v} kbps"),
+        ("qrd_card_limit", "La grafika karto de la fora komputilo limigas la distingivon al {v}"),
         ("qrd_hint_path_relay", "Ŝanĝis al relajso"),
         ("qrd_hint_path_private", "Ŝanĝis al privata reto"),
         ("qrd_hint_path_direct", "Ŝanĝis al rekta konekto"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Algluado nuligita: la tondujo ankoraŭ ne alvenis. Bonvolu alglui denove."),
         ("qrd_ws_on_notice", "La reĝimo WebSocket estas ŝaltita. Ĉio iras tra la relajso kaj rektaj konektoj ne eblas. Malŝaltu ĝin, se via reto ne bezonas ĝin."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "La sono de la fora Mac ne povas esti sendita. Kontrolu en tiu Mac, ĉu QRDesk rajtas registri la ekranon kaj la sonon."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "La sono de la fora komputilo ne povas esti sendita. Kontrolu la sonan eligan aparaton de tiu komputilo."),
         ("qrd_cm_from_browser", "El retumilo"),
         ("qrd_opt_allow_browser", "Permesi regi ĉi tiun aparaton el retumilo"),
         ("qrd_opt_allow_browser_tip", "Ĉiu, kiu povas ensaluti en vian konton en la retpaĝo de la servilo, tiam povas regi ĉi tiun aparaton sen ĝia pasvorto. Ŝaltu ĉi tion nur se vi fidas la servilon."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Ĝisdatigo malsukcesis: ne sufiĉas stokspaco en la aparato."),
         ("qrd_update_fail_network", "Ĝisdatigo malsukcesis: la servilo ne estas atingebla. Reprovu poste."),
         ("qrd_other_session_status", "La fona programo nun servas alian ensalutan seancon de ĉi tiu komputilo. Ĝi revenos aŭtomate, kiam estos la vico de ĉi tiu seanco."),
+        ("qrd_cm_icon_hint", "Poste vi povas vidi kaj fini ĉi tiun konekton per la bildsimbolo de QRDesk en la taskobreto. Ĝi eble estas malantaŭ ^."),
     ].iter().cloned().collect();
 }

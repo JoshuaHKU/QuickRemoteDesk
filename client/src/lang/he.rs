@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "רוחב הפס בצד המרוחק אינו מספיק; קצב הפריימים הוגבל ל-{v} fps"),
         ("qrd_hint_host_res", "רוחב הפס בצד המרוחק אינו מספיק; הרזולוציה הורדה ל-{v}"),
         ("qrd_hint_host_bw", "הצד המרוחק זיהה רוחב פס לא מספיק; קצב הסיביות הוגבל ל-{v} kbps"),
+        ("qrd_card_limit", "כרטיס המסך של המחשב המרוחק מגביל את הרזולוציה ל-{v}"),
         ("qrd_hint_path_relay", "עבר לממסר"),
         ("qrd_hint_path_private", "עבר לרשת פרטית"),
         ("qrd_hint_path_direct", "עבר לחיבור ישיר"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "ההדבקה בוטלה: תוכן הלוח עדיין לא הגיע. הדבק שוב."),
         ("qrd_ws_on_notice", "מצב WebSocket פעיל. הכול עובר דרך הממסר ואין חיבורים ישירים. כבה אותו אם הרשת שלך אינה זקוקה לו."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "לא ניתן לשלוח את הצליל של ה-Mac המרוחק. בדקו באותו Mac אם QRDesk מורשה להקליט את המסך ואת השמע."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "לא ניתן לשלוח את הצליל של המחשב המרוחק. בדקו את התקן פלט השמע של אותו מחשב."),
         ("qrd_cm_from_browser", "מדפדפן"),
         ("qrd_opt_allow_browser", "אפשר שליטה במכשיר זה מדפדפן"),
         ("qrd_opt_allow_browser_tip", "כל מי שיכול להתחבר לחשבון שלך בדף האינטרנט של השרת יוכל לשלוט במכשיר זה ללא הסיסמה שלו. יש להפעיל רק אם השרת מהימן עליך."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "העדכון נכשל: אין מספיק מקום אחסון במכשיר."),
         ("qrd_update_fail_network", "העדכון נכשל: לא ניתן להגיע לשרת. נסו שוב מאוחר יותר."),
         ("qrd_other_session_status", "תוכנית הרקע משרתת כעת הפעלת כניסה אחרת במחשב הזה. היא תחזור אוטומטית כשיגיע תורה של ההפעלה הזו."),
+        ("qrd_cm_icon_hint", "מאוחר יותר אפשר לראות ולסיים את החיבור הזה דרך סמל QRDesk בשורת המשימות. ייתכן שהוא מאחורי ^."),
     ].iter().cloned().collect();
 }

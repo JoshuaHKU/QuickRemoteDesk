@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Bandwidth pihak jarak jauh kurang; frame rate dibatasi ke {v} fps"),
         ("qrd_hint_host_res", "Bandwidth pihak jarak jauh kurang; resolusi diturunkan ke {v}"),
         ("qrd_hint_host_bw", "Pihak jarak jauh mendeteksi bandwidth kurang; bitrate dibatasi ke {v} kbps"),
+        ("qrd_card_limit", "Kartu grafis komputer jarak jauh membatasi resolusi hingga {v}"),
         ("qrd_hint_path_relay", "Beralih ke relay"),
         ("qrd_hint_path_private", "Beralih ke jaringan pribadi"),
         ("qrd_hint_path_direct", "Beralih ke koneksi langsung"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Tempel dibatalkan: isi papan klip belum tiba. Silakan tempel lagi."),
         ("qrd_ws_on_notice", "Mode WebSocket aktif. Semua koneksi melewati relay dan koneksi langsung tidak dapat dilakukan. Matikan jika jaringan Anda tidak memerlukannya."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Suara Mac jarak jauh tidak dapat dikirim. Periksa di Mac tersebut apakah QRDesk diizinkan merekam layar dan audio."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Suara komputer jarak jauh tidak dapat dikirim. Periksa perangkat keluaran suara di komputer tersebut."),
         ("qrd_cm_from_browser", "Dari browser"),
         ("qrd_opt_allow_browser", "Izinkan kendali perangkat ini dari browser"),
         ("qrd_opt_allow_browser_tip", "Siapa pun yang dapat masuk ke akun Anda di halaman web server dapat mengendalikan perangkat ini tanpa kata sandinya. Aktifkan hanya jika Anda memercayai server."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Pembaruan gagal: ruang penyimpanan perangkat ini tidak cukup."),
         ("qrd_update_fail_network", "Pembaruan gagal: server tidak dapat dijangkau. Coba lagi nanti."),
         ("qrd_other_session_status", "Program latar belakang sedang melayani sesi login lain di komputer ini. Akan pulih otomatis saat tiba giliran sesi ini."),
+        ("qrd_cm_icon_hint", "Nanti, lihat dan akhiri koneksi ini dari ikon QRDesk di bilah tugas. Ikon mungkin berada di balik ^."),
     ].iter().cloned().collect();
 }

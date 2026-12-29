@@ -156,6 +156,76 @@ void main() {
     expect(qrdParseFps(''), null);
   });
 
+  test('limited by the graphics card is not a slow link (doc 98)', () {
+    QrdQualitySample at((int, int) frame,
+            {(int, int)? view,
+            List<(int, int)> cards = const [(3072, 1728)],
+            int delay = 20}) =>
+        QrdQualitySample(
+            delayMs: delay,
+            fps: 30,
+            speedKBs: active,
+            frame: frame,
+            display: (5120, 2880),
+            viewSize: view,
+            cardSizes: cards);
+    const text = 'qrd_card_limit|3072x1728';
+    expect(qrdLink(at((3072, 1728))),
+        const QrdLink(QrdQualityLevel.good, 'qrd_link_good', text));
+    // A decoder gives whole blocks.
+    expect(qrdLink(at((3072, 1744), view: (3840, 2160))).reason, text);
+    // The link has the say about its own state.
+    expect(qrdLink(at((3072, 1728), delay: 99)).reason, 'qrd_link_r_delay');
+    // An old host, and a size that has another reason.
+    for (final s in [
+      at((3072, 1728), cards: const []),
+      at((1536, 864)),
+    ]) {
+      expect(qrdLink(s).reason, 'qrd_hint_res_lowered');
+    }
+    // As large as the window: nothing to say.
+    expect(qrdLink(at((3072, 1728), view: (3000, 1688))).reason, '');
+
+    final d = QrdDegradeDetector();
+    final t0 = DateTime(2026, 1, 1);
+    DateTime t(int s) => t0.add(Duration(seconds: s));
+    expect(d.feed(at((5120, 2880)), t(0)), isEmpty);
+    expect(d.feed(at((3072, 1728)), t(1)), [text]);
+    expect(d.feed(at((3072, 1728)), t(2)), isEmpty);
+    expect(d.feed(at((3072, 1728)), t(200)), isEmpty);
+    const both = [(3072, 1728), (2560, 1440)];
+    expect(d.feed(at((2560, 1440), cards: both), t(201)),
+        ['qrd_card_limit|2560x1440']);
+    // Up again, though not all the way.
+    expect(d.feed(at((3072, 1728), cards: both), t(300)), isEmpty);
+    // The event alone, of a host that names a reason not known here.
+    final u = QrdDegradeDetector();
+    for (final reason in ['gpu', 'later']) {
+      expect(
+          u.feed(
+              QrdQualitySample(
+                  delayMs: 20, hostEvent: '$reason|scale|$reason|9x9'),
+              t(0)),
+          isEmpty);
+    }
+  });
+
+  test('when the host hears of another view size', () {
+    int size(int w, int h) => w << 16 | h;
+    bool sent(int old, int v, {bool first = false}) =>
+        qrdViewSizeChanged(old, v, first: first);
+    expect(sent(-1, -1), false);
+    // Another window of the connection may have asked for less.
+    expect(sent(-1, -1, first: true), true);
+    expect(sent(-2, -1), true);
+    expect(sent(-1, size(1600, 900)), true);
+    expect(sent(size(1600, 900), -1), true);
+    expect(sent(size(1600, 900), size(1640, 922)), false);
+    expect(sent(size(1600, 900), size(1700, 956)), true);
+    // 16:9 to 16:10 in the same window.
+    expect(sent(size(1600, 900), size(1600, 1000)), true);
+  });
+
   test('host-reported reasons replace the guess (D2)', () {
     final d = QrdDegradeDetector();
     final t0 = DateTime(2026, 1, 1);

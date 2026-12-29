@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Nuotolinė pusė apribojo kadrų dažnį iki {v} fps (pralaidumas)"),
         ("qrd_hint_host_res", "Nuotolinė pusė sumažino skyrą iki {v} (pralaidumas)"),
         ("qrd_hint_host_bw", "Nuotolinės pusės ryšiui trūksta pralaidumo; sparta apribota iki {v} kbps"),
+        ("qrd_card_limit", "Nuotolinio kompiuterio vaizdo plokštė riboja skyrą iki {v}"),
         ("qrd_hint_path_relay", "Perjungta į perdavimo serverį"),
         ("qrd_hint_path_private", "Perjungta į privatų tinklą"),
         ("qrd_hint_path_direct", "Perjungta į tiesioginį ryšį"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Įklijavimas atšauktas: iškarpinė dar negauta. Įklijuokite dar kartą."),
         ("qrd_ws_on_notice", "WebSocket režimas įjungtas. Viskas eina per retransliatorių, tiesioginiai ryšiai negalimi. Išjunkite, jei tinklui jo nereikia."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Nuotolinio „Mac“ garso perduoti nepavyksta. Tame „Mac“ patikrinkite, ar QRDesk leidžiama įrašyti ekraną ir garsą."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Nuotolinio kompiuterio garso perduoti nepavyksta. Patikrinkite to kompiuterio garso išvesties įrenginį."),
         ("qrd_cm_from_browser", "Iš naršyklės"),
         ("qrd_opt_allow_browser", "Leisti valdyti šį įrenginį iš naršyklės"),
         ("qrd_opt_allow_browser_tip", "Kiekvienas, kas serverio tinklalapyje gali prisijungti prie jūsų paskyros, galės valdyti šį įrenginį be jo slaptažodžio. Įjunkite tik jei pasitikite serveriu."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Atnaujinti nepavyko: įrenginyje nepakanka vietos."),
         ("qrd_update_fail_network", "Atnaujinti nepavyko: serveris nepasiekiamas. Bandykite vėliau."),
         ("qrd_other_session_status", "Foninė programa šiuo metu aptarnauja kitą šio kompiuterio prisijungimo seansą. Atėjus šio seanso eilei, ryšys atsikurs automatiškai."),
+        ("qrd_cm_icon_hint", "Vėliau šį ryšį galėsite peržiūrėti ir nutraukti naudodami QRDesk piktogramą užduočių juostoje. Ji gali būti už ^."),
     ].iter().cloned().collect();
 }

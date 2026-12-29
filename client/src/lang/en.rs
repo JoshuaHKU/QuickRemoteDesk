@@ -660,6 +660,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "The remote side is short of bandwidth; frame rate capped at {v} fps"),
         ("qrd_hint_host_res", "The remote side is short of bandwidth; resolution lowered to {v}"),
         ("qrd_hint_host_bw", "The remote side detected low bandwidth; bitrate capped at {v} kbps"),
+        ("qrd_card_limit", "Resolution limited to {v} by the remote computer's graphics card"),
         ("qrd_hint_path_relay", "Switched to relay"),
         ("qrd_hint_path_private", "Switched to private network"),
         ("qrd_hint_path_direct", "Switched to direct connection"),
@@ -1080,5 +1081,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Update failed: not enough storage on this device."),
         ("qrd_update_fail_network", "Update failed: the server could not be reached. Try again later."),
         ("qrd_other_session_status", "QRDesk on this computer is serving another login session. It returns to this one by itself when it is its turn."),
+        ("qrd_cm_icon_hint", "Later, see and end this connection from the QRDesk icon on the taskbar. It may be behind the ^."),
     ].iter().cloned().collect();
 }

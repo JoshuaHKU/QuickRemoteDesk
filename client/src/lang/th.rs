@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "ฝั่งปลายทางแบนด์วิดท์ไม่พอ จำกัดอัตราเฟรมไว้ที่ {v} fps"),
         ("qrd_hint_host_res", "ฝั่งปลายทางแบนด์วิดท์ไม่พอ ลดความละเอียดเป็น {v}"),
         ("qrd_hint_host_bw", "ฝั่งปลายทางตรวจพบว่าแบนด์วิดท์ไม่พอ จำกัดบิตเรตไว้ที่ {v} kbps"),
+        ("qrd_card_limit", "การ์ดจอของคอมพิวเตอร์ปลายทางจำกัดความละเอียดไว้ที่ {v}"),
         ("qrd_hint_path_relay", "สลับไปใช้รีเลย์แล้ว"),
         ("qrd_hint_path_private", "สลับไปใช้เครือข่ายส่วนตัวแล้ว"),
         ("qrd_hint_path_direct", "สลับไปใช้การเชื่อมต่อโดยตรงแล้ว"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "ยกเลิกการวาง: เนื้อหาคลิปบอร์ดยังมาไม่ถึง โปรดวางอีกครั้ง"),
         ("qrd_ws_on_notice", "เปิดโหมด WebSocket อยู่ ทุกการเชื่อมต่อจะผ่านรีเลย์และเชื่อมต่อโดยตรงไม่ได้ ปิดได้หากเครือข่ายไม่จำเป็นต้องใช้"),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "ไม่สามารถส่งเสียงของ Mac ระยะไกลได้ โปรดตรวจสอบบน Mac เครื่องนั้นว่าอนุญาตให้ QRDesk บันทึกหน้าจอและเสียงหรือไม่"),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "ไม่สามารถส่งเสียงของคอมพิวเตอร์ระยะไกลได้ โปรดตรวจสอบอุปกรณ์เอาต์พุตเสียงของคอมพิวเตอร์เครื่องนั้น"),
         ("qrd_cm_from_browser", "จากเบราว์เซอร์"),
         ("qrd_opt_allow_browser", "อนุญาตให้ควบคุมอุปกรณ์นี้จากเบราว์เซอร์"),
         ("qrd_opt_allow_browser_tip", "ผู้ที่ลงชื่อเข้าใช้บัญชีของคุณบนหน้าเว็บของเซิร์ฟเวอร์ได้ จะควบคุมอุปกรณ์นี้ได้โดยไม่ต้องใช้รหัสผ่านของอุปกรณ์ เปิดใช้เฉพาะเมื่อคุณเชื่อถือเซิร์ฟเวอร์"),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "อัปเดตไม่สำเร็จ: พื้นที่เก็บข้อมูลบนอุปกรณ์นี้ไม่พอ"),
         ("qrd_update_fail_network", "อัปเดตไม่สำเร็จ: ติดต่อเซิร์ฟเวอร์ไม่ได้ โปรดลองอีกครั้งภายหลัง"),
         ("qrd_other_session_status", "โปรแกรมเบื้องหลังกำลังให้บริการเซสชันการเข้าสู่ระบบอื่นบนคอมพิวเตอร์นี้ เมื่อถึงคิวของเซสชันนี้จะกลับมาใช้งานได้โดยอัตโนมัติ"),
+        ("qrd_cm_icon_hint", "ภายหลังคุณสามารถดูและสิ้นสุดการเชื่อมต่อนี้ได้จากไอคอน QRDesk บนแถบงาน ไอคอนอาจอยู่หลัง ^"),
     ].iter().cloned().collect();
 }

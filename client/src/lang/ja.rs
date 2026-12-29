@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "相手側の帯域不足のため、フレームレートを {v} fps に制限しました"),
         ("qrd_hint_host_res", "相手側の帯域不足のため、解像度を {v} に下げました"),
         ("qrd_hint_host_bw", "相手側で帯域不足を検出したため、ビットレートを {v} kbps に制限しました"),
+        ("qrd_card_limit", "相手側コンピューターのグラフィックカードの性能により、解像度は {v} に制限されています"),
         ("qrd_hint_path_relay", "中継に切り替えました"),
         ("qrd_hint_path_private", "プライベートネットワークに切り替えました"),
         ("qrd_hint_path_direct", "直接接続に切り替えました"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "クリップボードの内容がまだ届いていないため、貼り付けを中止しました。もう一度貼り付けてください。"),
         ("qrd_ws_on_notice", "WebSocket モードがオンです。すべての通信が中継を経由し、直接接続はできません。ネットワークに必要でなければオフにしてください。"),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "リモートの Mac の音声を送信できません。その Mac で QRDesk に画面とオーディオの録音が許可されているか確認してください。"),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "リモートのコンピューターの音声を送信できません。そのコンピューターのサウンド出力デバイスを確認してください。"),
         ("qrd_cm_from_browser", "ブラウザーから"),
         ("qrd_opt_allow_browser", "ブラウザーからこのデバイスの操作を許可"),
         ("qrd_opt_allow_browser_tip", "有効にすると、サーバーの Web ページであなたのアカウントにログインできる人は、このデバイスのパスワードなしで操作できます。サーバーを信頼できる場合のみ有効にしてください。"),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "更新に失敗しました：このデバイスの空き容量が不足しています。"),
         ("qrd_update_fail_network", "更新に失敗しました：サーバーに接続できません。後でもう一度お試しください。"),
         ("qrd_other_session_status", "バックグラウンドのプログラムは、このコンピューターの別のログインセッションに対応中です。このセッションの番になると自動的に復帰します。"),
+        ("qrd_cm_icon_hint", "後でこの接続を確認・切断するには、タスクバーの QRDesk アイコンを使います。^ の中に隠れている場合があります。"),
     ].iter().cloned().collect();
 }

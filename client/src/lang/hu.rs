@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "A távoli fél {v} fps-re korlátozta a képkockasebességet (sávszélesség)"),
         ("qrd_hint_host_res", "A távoli fél {v} értékre csökkentette a felbontást (sávszélesség)"),
         ("qrd_hint_host_bw", "A távoli fél kapcsolatán kevés a sávszélesség; a bitráta {v} kbps-re korlátozva"),
+        ("qrd_card_limit", "A távoli számítógép videokártyája korlátozza a felbontást: {v}"),
         ("qrd_hint_path_relay", "Átváltva továbbítóra"),
         ("qrd_hint_path_private", "Átváltva magánhálózatra"),
         ("qrd_hint_path_direct", "Átváltva közvetlen kapcsolatra"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Beillesztés megszakítva: a vágólap még nem érkezett meg. Illessze be újra."),
         ("qrd_ws_on_notice", "A WebSocket mód be van kapcsolva. Minden a továbbítón megy át, közvetlen kapcsolat nem lehetséges. Kapcsolja ki, ha a hálózatnak nincs rá szüksége."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "A távoli Mac hangja nem továbbítható. Ellenőrizze azon a Macen, hogy a QRDesk rögzítheti-e a képernyőt és a hangot."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "A távoli számítógép hangja nem továbbítható. Ellenőrizze annak a számítógépnek a hangkimeneti eszközét."),
         ("qrd_cm_from_browser", "Böngészőből"),
         ("qrd_opt_allow_browser", "Az eszköz böngészőből való vezérlésének engedélyezése"),
         ("qrd_opt_allow_browser_tip", "Bárki, aki a kiszolgáló weboldalán be tud jelentkezni a fiókjába, ezután a jelszava nélkül vezérelheti ezt az eszközt. Csak akkor kapcsolja be, ha megbízik a kiszolgálóban."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "A frissítés sikertelen: nincs elég tárhely az eszközön."),
         ("qrd_update_fail_network", "A frissítés sikertelen: a kiszolgáló nem érhető el. Próbálja újra később."),
         ("qrd_other_session_status", "A háttérprogram jelenleg a számítógép egy másik bejelentkezési munkamenetét szolgálja ki. Ha ez a munkamenet kerül sorra, automatikusan helyreáll."),
+        ("qrd_cm_icon_hint", "Később ezt a kapcsolatot a tálcán lévő QRDesk ikonnal tekintheti meg és bonthatja. Az ikon a ^ mögött is lehet."),
     ].iter().cloned().collect();
 }

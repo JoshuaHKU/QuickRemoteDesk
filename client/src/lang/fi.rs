@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Etäpuoli rajoitti kuvataajuuden {v} fps:ään (kaista)"),
         ("qrd_hint_host_res", "Etäpuoli laski tarkkuuden {v}:ään (kaista)"),
         ("qrd_hint_host_bw", "Etäpuolen yhteydellä ei ole riittävästi kaistaa; bittinopeus rajoitettu {v} kbps:ään"),
+        ("qrd_card_limit", "Etätietokoneen näytönohjain rajoittaa tarkkuutta: {v}"),
         ("qrd_hint_path_relay", "Vaihdettu välityspalvelimeen"),
         ("qrd_hint_path_private", "Vaihdettu yksityiseen verkkoon"),
         ("qrd_hint_path_direct", "Vaihdettu suoraan yhteyteen"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Liittäminen peruttu: leikepöytä ei ole vielä saapunut. Liitä uudelleen."),
         ("qrd_ws_on_notice", "WebSocket-tila on käytössä. Kaikki kulkee välityspalvelimen kautta, eivätkä suorat yhteydet ole mahdollisia. Poista se käytöstä, jos verkko ei vaadi sitä."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Etä-Macin ääntä ei voi lähettää. Tarkista kyseisestä Macista, että QRDesk saa tallentaa näyttöä ja ääntä."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Etätietokoneen ääntä ei voi lähettää. Tarkista kyseisen tietokoneen äänentoistolaite."),
         ("qrd_cm_from_browser", "Selaimesta"),
         ("qrd_opt_allow_browser", "Salli tämän laitteen ohjaus selaimesta"),
         ("qrd_opt_allow_browser_tip", "Kuka tahansa, joka voi kirjautua tilillesi palvelimen verkkosivulla, voi tällöin ohjata tätä laitetta ilman sen salasanaa. Ota tämä käyttöön vain, jos luotat palvelimeen."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Päivitys epäonnistui: laitteessa ei ole tarpeeksi tallennustilaa."),
         ("qrd_update_fail_network", "Päivitys epäonnistui: palvelimeen ei saada yhteyttä. Yritä myöhemmin uudelleen."),
         ("qrd_other_session_status", "Taustaohjelma palvelee tämän tietokoneen toista kirjautumisistuntoa. Yhteys palautuu automaattisesti, kun on tämän istunnon vuoro."),
+        ("qrd_cm_icon_hint", "Myöhemmin voit tarkastella tätä yhteyttä ja katkaista sen tehtäväpalkin QRDesk-kuvakkeesta. Se voi olla ^-merkin takana."),
     ].iter().cloned().collect();
 }

@@ -21,6 +21,8 @@ pub struct QualityStatus {
     pub encode_ms: Option<String>,
     /// Latest host quality event, "seq|kind|reason|value".
     pub host_event: Option<String>,
+    /// Picture sizes that the host's graphics card is the reason for, "WxH WxH".
+    pub card_sizes: Option<String>,
     /// Time to first picture: connect click (or session start) to first decoded frame, in ms.
     pub ttff_ms: Option<u64>,
 }

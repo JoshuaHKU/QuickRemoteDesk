@@ -109,6 +109,7 @@ pub mod qrd_power;
 pub mod qrd_secure_dir;
 pub mod qrd_spooler;
 mod qrd_update_host;
+pub mod sound_output;
 pub(crate) use acl::current_process_user_sid_string;
 pub use acl::{
     set_path_permission, set_path_permission_for_portable_service_shmem_dir,

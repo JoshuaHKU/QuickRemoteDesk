@@ -803,6 +803,7 @@ impl InvokeUiSession for FlutterHandler {
                 ("decode_ms", &status.decode_ms.map_or(NULL, |it| it)),
                 ("encode_ms", &status.encode_ms.map_or(NULL, |it| it)),
                 ("host_event", &status.host_event.map_or(NULL, |it| it)),
+                ("card_sizes", &status.card_sizes.map_or(NULL, |it| it)),
                 ("ttff_ms", &status.ttff_ms.map_or(NULL, |it| it.to_string())),
             ],
             &[],
@@ -2803,6 +2804,7 @@ pub mod sessions {
             if last {
                 remove_peer_key = Some(peer_key.clone());
             } else {
+                s.qrd_view_closed(id);
                 qrd_update_capture(s, Why::Removed);
             }
             break;

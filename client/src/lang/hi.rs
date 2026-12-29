@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "रिमोट पक्ष की बैंडविड्थ कम है; फ़्रेम दर {v} fps तक सीमित की गई"),
         ("qrd_hint_host_res", "रिमोट पक्ष की बैंडविड्थ कम है; रिज़ॉल्यूशन घटाकर {v} किया गया"),
         ("qrd_hint_host_bw", "रिमोट पक्ष ने बैंडविड्थ की कमी पाई; बिटरेट {v} kbps तक सीमित किया गया"),
+        ("qrd_card_limit", "रिमोट कंप्यूटर के ग्राफ़िक्स कार्ड के कारण रिज़ॉल्यूशन {v} तक सीमित है"),
         ("qrd_hint_path_relay", "रिले पर स्विच किया"),
         ("qrd_hint_path_private", "निजी नेटवर्क पर स्विच किया"),
         ("qrd_hint_path_direct", "सीधे कनेक्शन पर स्विच किया"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "पेस्ट रद्द: क्लिपबोर्ड की सामग्री अभी नहीं पहुँची। कृपया फिर से पेस्ट करें।"),
         ("qrd_ws_on_notice", "WebSocket मोड चालू है। सब कुछ रिले से होकर जाता है और सीधे कनेक्शन संभव नहीं हैं। यदि नेटवर्क को इसकी ज़रूरत नहीं है तो इसे बंद करें।"),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "दूरस्थ Mac की ध्वनि नहीं भेजी जा सकती। उस Mac पर जाँचें कि QRDesk को स्क्रीन और ऑडियो रिकॉर्ड करने की अनुमति है।"),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "दूरस्थ कंप्यूटर की ध्वनि नहीं भेजी जा सकती। उस कंप्यूटर का ध्वनि आउटपुट डिवाइस जाँचें।"),
         ("qrd_cm_from_browser", "ब्राउज़र से"),
         ("qrd_opt_allow_browser", "ब्राउज़र से इस डिवाइस के नियंत्रण की अनुमति दें"),
         ("qrd_opt_allow_browser_tip", "इसके बाद जो भी सर्वर के वेब पेज पर आपके खाते में साइन इन कर सकता है, वह इस डिवाइस को इसके पासवर्ड के बिना नियंत्रित कर सकता है। केवल तभी चालू करें जब आपको सर्वर पर भरोसा हो।"),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "अपडेट विफल: इस डिवाइस पर पर्याप्त संग्रहण नहीं है।"),
         ("qrd_update_fail_network", "अपडेट विफल: सर्वर तक नहीं पहुँचा जा सका। बाद में फिर कोशिश करें।"),
         ("qrd_other_session_status", "बैकग्राउंड प्रोग्राम अभी इस कंप्यूटर के दूसरे लॉगिन सत्र को सेवा दे रहा है। इस सत्र की बारी आने पर यह अपने आप वापस आ जाएगा।"),
+        ("qrd_cm_icon_hint", "बाद में आप टास्कबार पर QRDesk आइकन से इस कनेक्शन को देख और समाप्त कर सकते हैं। यह ^ के पीछे हो सकता है।"),
     ].iter().cloned().collect();
 }

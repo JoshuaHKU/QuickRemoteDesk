@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Udaljenoj strani nedostaje propusni opseg: brzina kadrova ograničena na {v} fps"),
         ("qrd_hint_host_res", "Udaljenoj strani nedostaje propusni opseg: rezolucija smanjena na {v}"),
         ("qrd_hint_host_bw", "Udaljena strana je otkrila nedovoljan propusni opseg: protok ograničen na {v} kbps"),
+        ("qrd_card_limit", "Grafička kartica udaljenog računara ograničava rezoluciju na {v}"),
         ("qrd_hint_path_relay", "Prebačeno na posrednika"),
         ("qrd_hint_path_private", "Prebačeno na privatnu mrežu"),
         ("qrd_hint_path_direct", "Prebačeno na direktnu vezu"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Lepljenje otkazano: klipbord još nije stigao. Nalepite ponovo."),
         ("qrd_ws_on_notice", "Režim WebSocket je uključen. Sve ide preko releja i direktne veze nisu moguće. Isključite ga ako mreži nije potreban."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Zvuk udaljenog Mac računara ne može da se prenese. Na tom Mac računaru proverite da li QRDesk sme da snima ekran i zvuk."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Zvuk udaljenog računara ne može da se prenese. Proverite uređaj za izlaz zvuka na tom računaru."),
         ("qrd_cm_from_browser", "Iz pregledača"),
         ("qrd_opt_allow_browser", "Dozvoli upravljanje ovim uređajem iz pregledača"),
         ("qrd_opt_allow_browser_tip", "Svako ko na veb-stranici servera može da se prijavi na vaš nalog tada može da upravlja ovim uređajem bez njegove lozinke. Uključite samo ako verujete serveru."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Ažuriranje nije uspelo: nema dovoljno prostora na ovom uređaju."),
         ("qrd_update_fail_network", "Ažuriranje nije uspelo: server nije dostupan. Pokušajte kasnije."),
         ("qrd_other_session_status", "Pozadinski program trenutno opslužuje drugu sesiju prijave na ovom računaru. Automatski će se vratiti kada na red dođe ova sesija."),
+        ("qrd_cm_icon_hint", "Kasnije ovu vezu možete da pogledate i prekinete preko ikone QRDesk na traci zadataka. Možda je iza ^."),
     ].iter().cloned().collect();
 }

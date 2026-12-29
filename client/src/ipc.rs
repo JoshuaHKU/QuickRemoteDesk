@@ -3227,17 +3227,17 @@ pub fn client_get_hwcodec_config_thread(wait_sec: u64) {
 }
 
 /// The pauses between two attempts to get the hwcodec config from the service.
-/// The service checks up to three times, up to 30 s each (`scrap::qrd_hwcodec_check`), and the
-/// polling has to outlast all of them, or a result that comes late is missed. Bounded as well: a
-/// service whose check never succeeds must not be polled without end.
+/// The service checks up to four times, up to 30 s each (`scrap::qrd_hwcodec_check`), and the
+/// polling has to outlast all of them by at least 10 s, or a result that comes late is missed.
+/// Bounded as well: a service whose check never succeeds must not be polled without end.
 ///
-/// 两次向服务要硬件编解码检测结果之间的间隔。服务最多检测三次，每次最多 30 秒，轮询必须比它们加起来更久，
+/// 两次向服务要硬件编解码检测结果之间的间隔。服务最多检测四次，每次最多 30 秒，轮询必须比它们加起来至少多 10 秒，
 /// 否则来得晚的结果就错过了；同时有上限：检测总不成功时，不能没完没了地问。
 #[cfg(any(feature = "hwcodec", test))]
 fn qrd_hwcodec_retry_schedule(wait_sec: u64) -> Vec<u64> {
     // wait_sec is the caller's own head start (the server path passes 0, the UI 3).
     // wait_sec 是调用方自己先等的秒数（服务端路径传 0，界面传 3）。
-    vec![wait_sec, 3, 3, 6, 9, 15, 15, 30, 30]
+    vec![wait_sec, 3, 3, 6, 9, 15, 15, 30, 30, 30, 15]
 }
 
 /// The check process (`CHECK_ARG`): checks `scope` and hands the result to the service. Exits
@@ -3418,10 +3418,10 @@ mod test {
             let total: u64 = 1 + schedule.iter().sum::<u64>();
             let longest = scrap::qrd_hwcodec_check::longest_check_secs();
             assert!(
-                total > longest,
+                total >= longest + 10,
                 "polling gives up after {total} s but the checks may take {longest} s: {schedule:?}"
             );
-            assert!(total <= 120, "polling drags on for {total} s: {schedule:?}");
+            assert!(total <= 165, "polling drags on for {total} s: {schedule:?}");
         }
     }
 

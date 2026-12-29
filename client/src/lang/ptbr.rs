@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Largura de banda insuficiente no lado remoto; taxa de quadros limitada a {v} fps"),
         ("qrd_hint_host_res", "Largura de banda insuficiente no lado remoto; resolução reduzida para {v}"),
         ("qrd_hint_host_bw", "O lado remoto detectou largura de banda insuficiente; taxa de bits limitada a {v} kbps"),
+        ("qrd_card_limit", "A placa de vídeo do computador remoto limita a resolução a {v}"),
         ("qrd_hint_path_relay", "Mudou para relay"),
         ("qrd_hint_path_private", "Mudou para rede privada"),
         ("qrd_hint_path_direct", "Mudou para conexão direta"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Colagem cancelada: a área de transferência ainda não chegou. Cole novamente."),
         ("qrd_ws_on_notice", "O modo WebSocket está ativado. Tudo passa pelo relay e não há conexões diretas. Desative-o se sua rede não precisar dele."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Não é possível enviar o som do Mac remoto. Verifique nesse Mac se o QRDesk pode gravar a tela e o áudio."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Não é possível enviar o som do computador remoto. Verifique o dispositivo de saída de som desse computador."),
         ("qrd_cm_from_browser", "De um navegador"),
         ("qrd_opt_allow_browser", "Permitir controlar este dispositivo de um navegador"),
         ("qrd_opt_allow_browser_tip", "Quem puder entrar na sua conta na página web do servidor poderá controlar este dispositivo sem a senha dele. Ative isto somente se confiar no servidor."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Falha na atualização: espaço de armazenamento insuficiente neste dispositivo."),
         ("qrd_update_fail_network", "Falha na atualização: não foi possível acessar o servidor. Tente mais tarde."),
         ("qrd_other_session_status", "O programa em segundo plano está atendendo outra sessão de login neste computador. Ele voltará automaticamente quando for a vez desta sessão."),
+        ("qrd_cm_icon_hint", "Mais tarde, você pode ver e encerrar esta conexão pelo ícone do QRDesk na barra de tarefas. Ele pode estar atrás de ^."),
     ].iter().cloned().collect();
 }

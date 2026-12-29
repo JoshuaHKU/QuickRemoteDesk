@@ -87,6 +87,12 @@ mod qrd_capture_health;
 mod qrd_capture_rate;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod qrd_display_restore;
+#[cfg(any(windows, test))]
+mod qrd_encode_speed;
+#[cfg(any(windows, target_os = "macos", test))]
+mod qrd_encode_target;
+#[cfg(any(windows, test))]
+mod qrd_encoded_size;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod qrd_file_audit;
 mod qrd_file_queue;

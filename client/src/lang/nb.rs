@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Den eksterne siden begrenset bildefrekvensen til {v} fps (båndbredde)"),
         ("qrd_hint_host_res", "Den eksterne siden senket oppløsningen til {v} (båndbredde)"),
         ("qrd_hint_host_bw", "Den eksterne siden har for lite båndbredde; bithastigheten begrenset til {v} kbps"),
+        ("qrd_card_limit", "Grafikkortet i den eksterne datamaskinen begrenser oppløsningen til {v}"),
         ("qrd_hint_path_relay", "Byttet til relé"),
         ("qrd_hint_path_private", "Byttet til privat nettverk"),
         ("qrd_hint_path_direct", "Byttet til direkte tilkobling"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Innliming avbrutt: utklippstavlen har ikke kommet fram ennå. Lim inn på nytt."),
         ("qrd_ws_on_notice", "WebSocket-modus er på. Alt går via reléet, og direkte tilkoblinger er ikke mulige. Slå den av hvis nettverket ikke trenger den."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Lyden fra den eksterne Mac-en kan ikke sendes. Kontroller på den Mac-en at QRDesk har lov til å ta opp skjerm og lyd."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Lyden fra den eksterne datamaskinen kan ikke sendes. Kontroller lydutgangsenheten på den datamaskinen."),
         ("qrd_cm_from_browser", "Fra en nettleser"),
         ("qrd_opt_allow_browser", "Tillat styring av denne enheten fra en nettleser"),
         ("qrd_opt_allow_browser_tip", "Alle som kan logge på kontoen din på serverens nettside, kan da styre denne enheten uten passordet. Slå bare på dette hvis du stoler på serveren."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Oppdatering mislyktes: ikke nok lagringsplass på enheten."),
         ("qrd_update_fail_network", "Oppdatering mislyktes: serveren kan ikke nås. Prøv igjen senere."),
         ("qrd_other_session_status", "Bakgrunnsprogrammet betjener en annen påloggingsøkt på denne datamaskinen. Det kommer tilbake automatisk når det er denne øktens tur."),
+        ("qrd_cm_icon_hint", "Senere kan du se og avslutte denne tilkoblingen fra QRDesk-ikonet på oppgavelinjen. Det kan ligge bak ^."),
     ].iter().cloned().collect();
 }

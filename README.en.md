@@ -60,20 +60,23 @@ QRDesk has **no built-in public server**: deploy your own before using it. The s
   - remote log-out;
   - from macOS 13 on, the other side hears what the Mac is playing, with no virtual sound card to install;
   - the first launch walks you through granting Screen Recording and Accessibility permissions.
-- **Windows hosts:** run as a system service, so the lock screen, the sign-in screen and UAC prompts can all be controlled.
+- **Windows hosts:**
+  - run as a system service, so the lock screen, the sign-in screen and UAC prompts can all be controlled;
+  - the encoded size follows the viewer's window, and with hardware encoding it is also limited by the measured speed of the graphics card to keep about 30 frames per second (the viewer says it is limited by the remote computer's graphics card); a screen larger than the card's encoder accepts (such as 5K on some AMD cards) is scaled down on the card and still encoded in hardware;
+  - the other side hears what the computer is playing: it follows the default playback device (headphones in or out, another speaker), recovers by itself when recording breaks off, and mixes multi-channel speakers down to stereo without losing volume.
 - **Linux host** (Ubuntu 24.04 / 26.04, GNOME on Wayland):
   - picture and input go straight through GNOME's Mutter interfaces, with no "choose what to share" prompt;
   - with no monitor attached, a virtual monitor is created that follows the controlling side's size and scale; with a monitor, its resolution can be changed during the session and is restored afterwards;
   - you can sign in remotely at the login screen; a locked session is unlocked when you connect and locked again when you disconnect;
   - the remote pointer shape is shown; remote log-out and restart work.
 - **Controlled-side connection window:**
-  - there is always something visible during a connection, the tray icon or the window, for same-account connections too;
+  - there is always something visible during a connection, the tray icon (with a small dot in its corner while someone is connected) or the window, for same-account connections too; on Windows the window hides completely after authorization whenever the tray program runs, also when the icon is behind the "^" on the taskbar;
   - after authorization the window steps aside; the tray menu shows who is connected, reopens the window and disconnects everyone; permissions and chat are in the window;
   - shows the remote account, the device name, the authentication method and the input types in use (keyboard, mouse, clipboard, files).
 - **Stop sharing:** the stop button of the system's own sharing indicator, in the macOS menu bar or the Ubuntu top bar, ends every connection, and the other side does not reconnect by itself.
 - **Files:**
   - drag files or folders from your computer straight into the remote picture and they land in the other side's Downloads folder: nothing is overwritten (a taken name becomes "name (1)"), a lost connection resumes by itself, and the progress is shown in a corner of the picture;
-  - files copied on a Mac or Linux computer can be pasted on Windows (between Windows computers both ways); pasting on a Mac or Linux computer is not supported yet.
+  - copying and pasting files works only between Windows computers (both ways); when either side is a Mac or Linux computer, use the file transfer window or drop the files into the remote picture.
 
 ## 2. macOS host: CPU cut to one fifth of upstream
 
@@ -121,7 +124,7 @@ QRDesk addresses this in five ways.
 - **Frame-rate ladder:** when bandwidth runs short, the frame rate steps down: 30 → 20 → 15 → 10 → 5 (from a higher setting, 60 and 45 come first). Fewer frames means more bits per frame, so text stays sharp.
 - **Resolution last:** only if the lowest rung is still too much does the capture shrink to 2/3, then 1/2. Stepping back up needs measured bandwidth as evidence, so it does not flap.
 - **Keep resolution (optional):** lower only the frame rate and never the capture resolution. Good for reading documents and code.
-- **Encode at the viewer's window size:** when the viewer's window shows the remote screen scaled down, the host encodes at the window's actual pixel size instead of sending resolution nobody sees.
+- **Encode at the viewer's window size:** when the viewer's window shows the remote screen scaled down, Mac and Windows hosts encode at the window's actual pixel size instead of sending resolution nobody sees.
 - **Say why:** every time it steps down, the host tells the controlling side why (bandwidth, frame rate or resolution). The hint in the session gives the actual reason, not a vague "poor network".
 
 ### 4. Better transport paths

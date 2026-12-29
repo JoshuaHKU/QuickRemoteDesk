@@ -1130,6 +1130,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", ""),
         ("qrd_hint_host_res", ""),
         ("qrd_hint_host_bw", ""),
+        ("qrd_card_limit", ""),
         ("qrd_hint_path_relay", ""),
         ("qrd_hint_path_private", ""),
         ("qrd_hint_path_direct", ""),
@@ -1353,6 +1354,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", ""),
         ("qrd_ws_on_notice", ""),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", ""),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", ""),
         ("qrd_cm_from_browser", ""),
         ("qrd_opt_allow_browser", ""),
         ("qrd_opt_allow_browser_tip", ""),
@@ -1577,5 +1579,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", ""),
         ("qrd_update_fail_network", ""),
         ("qrd_other_session_status", ""),
+        ("qrd_cm_icon_hint", ""),
     ].iter().cloned().collect();
 }

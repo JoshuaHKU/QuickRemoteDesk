@@ -11,7 +11,7 @@
 //! （`--cm --on-demand`）只在有东西要显示时由后台启动，经 `_cm_ui` 通道与它通信，随时可以结束。
 //! 选项 `qrd-cm-split` = `N` 恢复单进程。
 //!
-//! 因此窗口崩溃或被结束不影响会话：有人等待接受，或托盘图标看不到时，后台会重新启动窗口，每分钟
+//! 因此窗口崩溃或被结束不影响会话：有人等待接受，或没有托盘图标时，后台会重新启动窗口，每分钟
 //! 最多三次；重启不了就只记日志，等待中的请求保持未授权。窗口的命令可以放行连接，所以 `_cm_ui`
 //! 只接受本用户、同一程序的连接。
 
@@ -45,7 +45,8 @@ const WINDOW: [&str; 2] = ["--cm", "--on-demand"];
 const KEEP_ENDED: Duration = Duration::from_secs(10);
 /// The backend ends this long after the last connection.
 const IDLE_EXIT: Duration = Duration::from_secs(300);
-/// The tray needs a moment to say that its icon can be seen.
+/// The tray needs a moment to say that its icon is there.
+/// 托盘需要一点时间才能报告图标已加上。
 const ICON_GRACE: Duration = Duration::from_secs(4);
 /// A window that has not connected by then is not coming.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -146,7 +147,8 @@ pub struct Start {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Reason {
-    /// The tray icon cannot be seen: only a bar.
+    /// There is no tray icon to go by: only a bar.
+    /// 没有可依靠的托盘图标：只留小条。
     #[default]
     Bar,
     /// Somebody connected; gone after a few seconds.
@@ -172,6 +174,10 @@ enum Msg {
     Snapshot {
         clients: Vec<Value>,
         tray: String,
+        /// `icon_tucked_away`; not sent before b89.
+        /// `icon_tucked_away`；b89 之前不发送。
+        #[serde(default)]
+        tucked: bool,
         /// For Dart, as it is.
         start: Value,
     },
@@ -182,6 +188,8 @@ enum Msg {
     },
     Tray {
         status: String,
+        #[serde(default)]
+        tucked: bool,
     },
     ClickTime {
         ms: i64,
@@ -415,14 +423,19 @@ fn wanted(name: &str, f: &Map<String, Value>, known: &mut HashMap<i32, bool>) ->
     }
 }
 
-/// What is left of a reason once the window is up: the request may be answered or gone, and
-/// then the window is only a notice.
+/// What is left of a reason once the window is up: the request may be answered or gone, or the
+/// caller has hung up (`calls`: who still waits), and then the window is only a notice.
 ///
-/// 窗口起来之后，原先的理由还剩什么：请求可能已被处理或已消失，那时窗口只作提示。
-fn still_due(start: Start, connections: &[(i32, String, bool, bool)]) -> Start {
+/// 窗口起来之后，原先的理由还剩什么：请求可能已被处理或已消失，来电可能已挂断（`calls`：仍在等待
+/// 接听的连接），那时窗口只作提示。
+fn still_due(start: Start, connections: &[(i32, String, bool, bool)], calls: &[i32]) -> Start {
     let moot = start.id != 0
         && match connections.iter().find(|c| c.0 == start.id) {
-            Some(c) => start.reason == Reason::Answer && c.3,
+            Some(c) => match start.reason {
+                Reason::Answer => c.3,
+                Reason::Voice => !calls.contains(&c.0),
+                _ => false,
+            },
             None => true,
         };
     if moot {
@@ -442,6 +455,24 @@ fn still_due(start: Start, connections: &[(i32, String, bool, bool)]) -> Start {
 /// 数。
 fn icon_is_enough(status: &str, was: bool, macos: bool) -> bool {
     status == "visible" || (macos && was && status == "alive")
+}
+
+/// The window that has to be there now: for `waiting`, a request or a call nobody has answered, or
+/// as a bar once there has been no icon to go by for `no_icon`. None: the tray icon is enough.
+///
+/// 此刻必须有的窗口：有未答复的请求或来电（`waiting`）时用来答复；没有可依靠的托盘图标已达 `no_icon`
+/// 之久时是小条。None 表示有托盘图标就够了。
+fn needed(waiting: Option<(Reason, i32)>, no_icon: Option<Duration>) -> Option<Start> {
+    match waiting {
+        Some((reason, id)) => Some(Start {
+            reason,
+            id,
+            at: None,
+        }),
+        None => no_icon
+            .filter(|t| *t > ICON_GRACE)
+            .map(|_| Start::default()),
+    }
 }
 
 /// At most three restarts a minute, in case the window keeps failing.
@@ -493,6 +524,7 @@ struct Backend {
     moved: Vec<String>,
     ended: HashMap<i32, Instant>,
     tray: &'static str,
+    tucked: bool,
     icon_ok: bool,
     no_icon: Option<Instant>,
     idle: Instant,
@@ -515,6 +547,7 @@ async fn run_backend(mut notes: mpsc::UnboundedReceiver<Note>) {
         moved: vec![],
         ended: Default::default(),
         tray: "",
+        tucked: false,
         icon_ok: false,
         no_icon: None,
         idle: Instant::now(),
@@ -693,10 +726,11 @@ impl Backend {
                     reason: Reason::Show,
                     ..Default::default()
                 });
-                let start = still_due(start, &cm::qrd_connections());
+                let start = still_due(start, &cm::qrd_connections(), &cm::qrd_incoming_calls());
                 let snapshot = Msg::Snapshot {
                     clients: cm::qrd_clients(),
                     tray: self.tray.to_owned(),
+                    tucked: self.tucked,
                     start: self.history.take(&start, self.elevation),
                 };
                 OPEN.store(start.reason != Reason::Bar, Ordering::SeqCst);
@@ -782,10 +816,13 @@ impl Backend {
         let status = qrd_cm_tray::tray_status();
         self.icon_ok = icon_is_enough(status, self.icon_ok, cfg!(target_os = "macos"));
         let status = if self.icon_ok { "visible" } else { status };
-        if status != self.tray {
+        let tucked = qrd_cm_tray::icon_tucked_away();
+        if (status, tucked) != (self.tray, self.tucked) {
             self.tray = status;
+            self.tucked = tucked;
             self.send(Msg::Tray {
                 status: status.to_owned(),
+                tucked,
             });
         }
 
@@ -797,17 +834,13 @@ impl Backend {
             self.no_icon.get_or_insert(now);
         }
         // A window that must be there and is not: it crashed, or was ended.
-        let start = match connections.iter().find(|c| c.2 && !c.3) {
-            Some(c) => Some(Start {
-                reason: Reason::Answer,
-                id: c.0,
-                at: None,
-            }),
-            None => self
-                .no_icon
-                .filter(|t| now.duration_since(*t) > ICON_GRACE)
-                .map(|_| Start::default()),
-        };
+        let request = connections.iter().find(|c| c.2 && !c.3).map(|c| c.0);
+        let waiting = request.map(|id| (Reason::Answer, id)).or_else(|| {
+            cm::qrd_incoming_calls()
+                .first()
+                .map(|id| (Reason::Voice, *id))
+        });
+        let start = needed(waiting, self.no_icon.map(|t| now.duration_since(t)));
         if let (Some(start), None, None) = (start, &self.window, &self.pending) {
             if self.restarts.allow(now) {
                 self.warned = false;
@@ -904,6 +937,7 @@ enum Out {
 struct Mirror {
     clients: Vec<Value>,
     tray: String,
+    tucked: bool,
     click_ms: i64,
     start: Option<Value>,
     /// Events that came before Dart took the snapshot; None once it did.
@@ -950,11 +984,12 @@ async fn window_loop(ready: std::sync::mpsc::Sender<()>) -> ResultType<()> {
             r = c.next() => {
                 let Some(Data::QrdCmUi(s)) = r? else { continue };
                 match serde_json::from_str(&s)? {
-                    Msg::Snapshot { clients, tray, start } => {
+                    Msg::Snapshot { clients, tray, tucked, start } => {
                         {
                             let mut m = MIRROR.lock().unwrap();
                             m.clients = clients;
                             m.tray = tray;
+                            m.tucked = tucked;
                             m.start = Some(start);
                         }
                         ready.send(()).ok();
@@ -971,7 +1006,11 @@ async fn window_loop(ready: std::sync::mpsc::Sender<()>) -> ResultType<()> {
                             }
                         }
                     }
-                    Msg::Tray { status } => MIRROR.lock().unwrap().tray = status,
+                    Msg::Tray { status, tucked } => {
+                        let mut m = MIRROR.lock().unwrap();
+                        m.tray = status;
+                        m.tucked = tucked;
+                    }
                     Msg::ClickTime { ms } => MIRROR.lock().unwrap().click_ms = ms,
                     Msg::Quit => return Ok(()),
                     Msg::Cmd { .. } => {}
@@ -1034,6 +1073,12 @@ pub fn click_time() -> Option<i64> {
 
 pub fn tray_status() -> Option<String> {
     is_window().then(|| MIRROR.lock().unwrap().tray.clone())
+}
+
+/// `qrd_cm_tray::icon_tucked_away` of the backend; None in any other process.
+/// 后台的 `qrd_cm_tray::icon_tucked_away`；在其他进程里为 None。
+pub fn icon_tucked_away() -> Option<bool> {
+    is_window().then(|| MIRROR.lock().unwrap().tucked)
 }
 
 /// The countdown the window was started with (doc 72 §7.5). It is asked for before anything is
@@ -1118,15 +1163,20 @@ mod tests {
         let list = [
             (1, "A".to_owned(), true, true),
             (2, "B".into(), true, false),
+            (4, "C".into(), true, true),
         ];
         let now = |reason, id| {
             let at = None;
-            let s = still_due(Start { reason, id, at }, &list);
+            let s = still_due(Start { reason, id, at }, &list, &[4]);
             (s.reason, s.id)
         };
         assert_eq!(now(Reason::Answer, 2), (Reason::Answer, 2));
         assert_eq!(now(Reason::Answer, 3), (Reason::Notice, 0));
         assert_eq!(now(Reason::Answer, 1), (Reason::Notice, 0));
+        assert_eq!(now(Reason::Voice, 4), (Reason::Voice, 4));
+        // The caller hung up, or is gone altogether, while another one still waits.
+        assert_eq!(now(Reason::Voice, 1), (Reason::Notice, 0));
+        assert_eq!(now(Reason::Voice, 3), (Reason::Notice, 0));
         assert_eq!(now(Reason::Chat, 1), (Reason::Chat, 1));
         assert_eq!(now(Reason::Bar, 0), (Reason::Bar, 0));
     }
@@ -1138,6 +1188,84 @@ mod tests {
         assert!(icon_is_enough("alive", true, true));
         assert!(!icon_is_enough("alive", false, true));
         assert!(!icon_is_enough("", true, true));
+    }
+
+    /// Doc 99 §2: tray state x platform x somebody waits for an answer.
+    #[test]
+    fn when_a_window_is_needed() {
+        use qrd_cm_tray::{icon_report, windows_place, Place, WindowsIcons};
+        let w10 = WindowsIcons::default();
+        let w11 = WindowsIcons {
+            windows_11: true,
+            ..w10
+        };
+        let no_arrow = WindowsIcons {
+            arrow: Some(0),
+            ..w11
+        };
+        let long = ICON_GRACE + Duration::from_secs(1);
+        // The tray (None: it does not run; whether its icon is up; where), on a Mac, a bar.
+        for (what, tray, macos, bar) in [
+            ("stopped", None, false, true),
+            ("stopped, Mac", None, true, true),
+            // `qrd_tray_icon::IconWatch` has not found it, or it was taken down.
+            (
+                "lost, Windows 10",
+                Some((false, windows_place(w10))),
+                false,
+                true,
+            ),
+            (
+                "lost, Windows 11",
+                Some((false, windows_place(w11))),
+                false,
+                true,
+            ),
+            (
+                "could not be made, Linux",
+                Some((false, Place::Nowhere)),
+                false,
+                true,
+            ),
+            (
+                "hidden by a setting, Mac",
+                Some((false, Place::Nowhere)),
+                true,
+                true,
+            ),
+            ("Windows 10", Some((true, windows_place(w10))), false, false),
+            ("Windows 11", Some((true, windows_place(w11))), false, false),
+            (
+                "Windows 11, no arrow",
+                Some((true, windows_place(no_arrow))),
+                false,
+                true,
+            ),
+            (
+                "Linux, no tray icons",
+                Some((true, Place::Nowhere)),
+                false,
+                true,
+            ),
+            ("Linux", Some((true, Place::InSight)), false, false),
+            ("Mac", Some((true, Place::InSight)), true, false),
+        ] {
+            let status = match tray {
+                None => "",
+                Some((there, place)) if icon_report(there, place).0 => "visible",
+                Some(_) => "alive",
+            };
+            let no_icon = (!icon_is_enough(status, false, macos)).then_some(long);
+            let want = bar.then_some(Reason::Bar);
+            assert_eq!(reason(needed(None, no_icon)), want, "{what}");
+            // Whoever waits is shown whatever the tray says.
+            for why in [Reason::Answer, Reason::Voice] {
+                let start = needed(Some((why, 7)), no_icon).unwrap();
+                assert_eq!((start.reason, start.id), (why, 7), "{what}");
+            }
+        }
+        // A tray that is only slow does not bring up a bar.
+        assert_eq!(needed(None, Some(ICON_GRACE)), None);
     }
 
     #[test]
@@ -1201,5 +1329,11 @@ mod tests {
             panic!()
         };
         assert!(matches!(serde_json::from_str(&s).unwrap(), Msg::Quit));
+        // As sent before b89.
+        let old = r#"{"t":"Tray","status":"visible"}"#;
+        assert!(matches!(
+            serde_json::from_str(old).unwrap(),
+            Msg::Tray { status, tucked: false } if status == "visible"
+        ));
     }
 }

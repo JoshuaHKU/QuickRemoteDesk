@@ -1146,10 +1146,13 @@ class _ViewStyleUpdater extends StatefulWidget {
 
 class _ViewStyleUpdaterState extends State<_ViewStyleUpdater> {
   Size? _lastSize;
+  double? _lastRatio;
   bool _callbackScheduled = false;
 
   @override
   Widget build(BuildContext context) {
+    // A move to a monitor with another scale may leave the size as it is.
+    final ratio = MediaQuery.maybeDevicePixelRatioOf(context);
     return LayoutBuilder(
       builder: (context, constraints) {
         final maxWidth = constraints.maxWidth;
@@ -1159,8 +1162,9 @@ class _ViewStyleUpdaterState extends State<_ViewStyleUpdater> {
           return widget.child;
         }
         final newSize = Size(maxWidth, maxHeight);
-        if (_lastSize != newSize) {
+        if (_lastSize != newSize || _lastRatio != ratio) {
           _lastSize = newSize;
+          _lastRatio = ratio;
           // Schedule the update for after the current frame to avoid setState during build.
           // Use _callbackScheduled flag to prevent accumulating multiple callbacks
           // when size changes rapidly before any callback executes.

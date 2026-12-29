@@ -43,6 +43,8 @@ pub mod qrd_pathfinder;
 pub mod qrd_pause;
 mod qrd_port_map;
 mod qrd_repunch;
+// Doc 99: when sound is recorded or played again after it stopped.
+mod qrd_sound;
 // b29: interface list without blocking on Windows gateway ARP.
 pub mod qrd_ifaces;
 mod qrd_relay;
@@ -133,6 +135,8 @@ pub mod qrd_cm_split;
 /// The host's connection window inside the tray menu (doc 45).
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod qrd_cm_tray;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qrd_tray_icon;
 
 /// "Test connection" for the first-run wizard and Network settings.
 pub mod qrd_server_test;

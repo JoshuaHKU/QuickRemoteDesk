@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Urruneko aldeak irudi-abiadura {v} fps-ra mugatu du (banda-zabalera)"),
         ("qrd_hint_host_res", "Urruneko aldeak bereizmena {v} arte jaitsi du (banda-zabalera)"),
         ("qrd_hint_host_bw", "Urruneko aldeak banda-zabalera nahikoa ez dagoela detektatu du; bit-tasa {v} kbps-ra mugatu da"),
+        ("qrd_card_limit", "Urruneko ordenagailuaren txartel grafikoak bereizmena mugatzen du: {v}"),
         ("qrd_hint_path_relay", "Errelera aldatu da"),
         ("qrd_hint_path_private", "Sare pribatura aldatu da"),
         ("qrd_hint_path_direct", "Konexio zuzenera aldatu da"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Itsastea bertan behera utzi da: arbela ez da oraindik iritsi. Itsatsi berriro."),
         ("qrd_ws_on_notice", "WebSocket modua aktibatuta dago. Dena errelearen bidez doa eta ezin da zuzeneko konexiorik egin. Desaktibatu sareak behar ez badu."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Ezin da urruneko Mac-aren soinua bidali. Egiaztatu Mac horretan QRDesk-ek pantaila eta audioa graba ditzakeen."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Ezin da urruneko ordenagailuaren soinua bidali. Egiaztatu ordenagailu horren soinu-irteerako gailua."),
         ("qrd_cm_from_browser", "Nabigatzaile batetik"),
         ("qrd_opt_allow_browser", "Baimendu gailu hau nabigatzaile batetik kontrolatzea"),
         ("qrd_opt_allow_browser_tip", "Zerbitzariaren web-orrian zure kontuan saioa has dezakeen edonork gailu hau kontrolatu ahal izango du haren pasahitzik gabe. Aktibatu zerbitzariaz fidatzen bazara bakarrik."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Eguneratzeak huts egin du: ez dago behar adina leku gailuan."),
         ("qrd_update_fail_network", "Eguneratzeak huts egin du: ezin da zerbitzariarekin konektatu. Saiatu berriro geroago."),
         ("qrd_other_session_status", "Atzeko planoko programa ordenagailu honetako beste saio bat zerbitzatzen ari da. Automatikoki itzuliko da saio honen txanda iristean."),
+        ("qrd_cm_icon_hint", "Geroago, konexio hau ikusi eta amaitu dezakezu ataza-barrako QRDesk ikonotik. Baliteke ^ atzean egotea."),
     ].iter().cloned().collect();
 }

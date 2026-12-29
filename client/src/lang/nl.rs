@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Weinig bandbreedte aan de externe kant; framerate beperkt tot {v} fps"),
         ("qrd_hint_host_res", "Weinig bandbreedte aan de externe kant; resolutie verlaagd naar {v}"),
         ("qrd_hint_host_bw", "De externe kant heeft te weinig bandbreedte gedetecteerd; bitrate beperkt tot {v} kbps"),
+        ("qrd_card_limit", "De grafische kaart van de externe computer beperkt de resolutie tot {v}"),
         ("qrd_hint_path_relay", "Overgeschakeld naar relay"),
         ("qrd_hint_path_private", "Overgeschakeld naar privénetwerk"),
         ("qrd_hint_path_direct", "Overgeschakeld naar directe verbinding"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Plakken geannuleerd: het klembord is nog niet aangekomen. Plak opnieuw."),
         ("qrd_ws_on_notice", "WebSocket-modus staat aan. Alles loopt dan via de relay en directe verbindingen zijn niet mogelijk. Zet hem uit als uw netwerk hem niet nodig heeft."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Het geluid van de externe Mac kan niet worden verzonden. Controleer op die Mac of QRDesk scherm en audio mag opnemen."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Het geluid van de externe computer kan niet worden verzonden. Controleer het geluidsuitvoerapparaat van die computer."),
         ("qrd_cm_from_browser", "Vanuit een browser"),
         ("qrd_opt_allow_browser", "Bediening van dit apparaat vanuit een browser toestaan"),
         ("qrd_opt_allow_browser_tip", "Iedereen die op de webpagina van de server bij uw account kan inloggen, kan dit apparaat dan zonder het wachtwoord ervan bedienen. Schakel dit alleen in als u de server vertrouwt."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Bijwerken mislukt: onvoldoende opslagruimte op dit apparaat."),
         ("qrd_update_fail_network", "Bijwerken mislukt: de server is niet bereikbaar. Probeer het later opnieuw."),
         ("qrd_other_session_status", "Het achtergrondprogramma bedient nu een andere aanmeldsessie op deze computer. Het herstelt automatisch zodra deze sessie aan de beurt is."),
+        ("qrd_cm_icon_hint", "Later kunt u deze verbinding bekijken en verbreken via het QRDesk-pictogram op de taakbalk. Het kan achter ^ staan."),
     ].iter().cloned().collect();
 }

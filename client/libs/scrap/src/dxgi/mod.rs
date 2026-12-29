@@ -2,6 +2,7 @@ use std::{io, mem, ptr, slice};
 pub mod gdi;
 pub use gdi::CapturerGDI;
 pub mod mag;
+pub mod qrd_scaler;
 
 use winapi::{
     shared::{
@@ -22,8 +23,10 @@ use winapi::{
 
 use crate::RotationMode::*;
 
-use crate::{AdapterDevice, Frame, PixelBuffer};
-use std::ffi::c_void;
+use crate::{common::qrd_output_size, AdapterDevice, Frame, PixelBuffer};
+use hbb_common::log;
+use qrd_scaler::{Scaler, Scaling, Small, Tried};
+use std::{ffi::c_void, time::Instant};
 
 // What Windows fills in begins as all-zero here (`mem::zeroed`), never as
 // `MaybeUninit::uninit().assume_init()`: that is undefined, and the compiler may put a trap in
@@ -32,9 +35,9 @@ use std::ffi::c_void;
 // 交给 Windows 填写的结构一律先清零，绝不用 `MaybeUninit::uninit().assume_init()`：那是未定义行为，
 // 编译器可以把后面的代码整段换成一条陷阱指令。b72、b81 的 DXGI_MAPPED_RECT 就是这样，而且只在优化构建里。
 
-pub struct ComPtr<T>(*mut T);
+pub struct ComPtr<T>(pub(crate) *mut T);
 impl<T> ComPtr<T> {
-    fn is_null(&self) -> bool {
+    pub(crate) fn is_null(&self) -> bool {
         self.0.is_null()
     }
 }
@@ -83,6 +86,10 @@ pub struct Capturer {
     rotate: Rotate,
     /// The display has another size than when this was made, see `check_size`.
     outdated: bool,
+    /// The pictures of the duplication are made smaller, see `set_output_size`. GDI knows nothing of it.
+    /// 桌面复制的画面要先缩小，见 `set_output_size`；GDI 不管这个。
+    small: Option<Small>,
+    scaling: Scaling,
     #[cfg(feature = "vram")]
     kept: Kept,
 }
@@ -292,6 +299,8 @@ impl Capturer {
             adapter_desc1,
             rotate,
             outdated: false,
+            small: None,
+            scaling: Scaling::Quality,
             #[cfg(feature = "vram")]
             kept: Kept::new(false),
         })
@@ -306,13 +315,7 @@ impl Capturer {
         let mut video_device: *mut ID3D11VideoDevice = ptr::null_mut();
         let mut video_processor_enum: *mut ID3D11VideoProcessorEnumerator = ptr::null_mut();
         let mut video_processor: *mut ID3D11VideoProcessor = ptr::null_mut();
-        let processor_rotation = match display.rotation() {
-            DXGI_MODE_ROTATION_ROTATE90 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_90),
-            DXGI_MODE_ROTATION_ROTATE180 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_180),
-            DXGI_MODE_ROTATION_ROTATE270 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_270),
-            _ => None,
-        };
-        if let Some(processor_rotation) = processor_rotation {
+        if let Some(processor_rotation) = processor_rotation(display) {
             println!("create rotations");
             if !device.is_null() && !context.is_null() {
                 unsafe {
@@ -440,7 +443,25 @@ impl Capturer {
     }
 
     /// False when GDI cannot be used; what captured until now goes on then.
+    ///
+    /// The host then begins anew if the pictures were to be smaller. So if none ever came at that size,
+    /// it counts as a failure of the card, or it would go on like that without end. So does a card that
+    /// hung (`hung`), also after good pictures.
+    ///
+    /// 不能用 GDI 时返回 false，原来的采集方式继续。
+    ///
+    /// 如果本来要的是小画面，被控端随后会重新开始。所以那个尺寸一张都没给出来时，要给显卡记一次失败，否则会没完
+    /// 没了地循环。显卡卡死（`hung`）也要记，哪怕之前有过正常画面。
     pub fn set_gdi(&mut self) -> bool {
+        let failed = match self.small.as_ref().map(|s| s.tried) {
+            Some(Tried::NoPicture) => Some("no picture came"),
+            Some(Tried::Worked) if hung(self.removed()) => Some("the card hung"),
+            _ => None,
+        };
+        if let Some(why) = failed {
+            self.tried(Tried::Counted);
+            self.count_failure(why);
+        }
         if let Some(gdi) = self.display.create_gdi() {
             self.gdi_capturer = Some(gdi);
         }
@@ -450,6 +471,136 @@ impl Capturer {
     pub fn cancel_gdi(&mut self) {
         self.gdi_buffer = Vec::new();
         self.gdi_capturer.take();
+    }
+
+    /// See `common::dxgi::Capturer::set_scaling`.
+    /// 见 `common::dxgi::Capturer::set_scaling`。
+    pub fn set_scaling(&mut self, scaling: Scaling) {
+        self.scaling = scaling;
+    }
+
+    /// See `TraitCapturer::output_size`. It depends on GDI being used now and on nothing else, so it is
+    /// right as well after `cancel_gdi`.
+    ///
+    /// 见 `TraitCapturer::output_size`。只取决于现在是不是在用 GDI，所以 `cancel_gdi` 之后也是对的。
+    pub fn output_size(&self) -> Option<(usize, usize)> {
+        self.small
+            .as_ref()
+            .filter(|_| !self.is_gdi())
+            .map(|s| s.size())
+    }
+
+    /// See `TraitCapturer::set_output_size`. A graphics card that fails is left alone for a while, see
+    /// `qrd_output_size::Failures`.
+    ///
+    /// 见 `TraitCapturer::set_output_size`。屡次失败的显卡会停用一段时间，见 `qrd_output_size::Failures`。
+    pub fn set_output_size(&mut self, size: Option<(usize, usize)>) -> bool {
+        if size.is_none() && self.small.is_none() {
+            return true;
+        }
+        self.unmap();
+        self.surface = ComPtr(ptr::null_mut());
+        self.small = None;
+        #[cfg(feature = "vram")]
+        {
+            self.kept = Kept::new(self.kept.wanted);
+        }
+        let Some(size) = size else {
+            return true;
+        };
+        let display = (self.width, self.height);
+        if size == display {
+            return true;
+        }
+        if self.is_gdi() || self.duplication.is_null() || self.device.is_null() {
+            return false;
+        }
+        if !qrd_output_size::possible(size, display) {
+            log::warn!("pictures of {size:?} are not possible for a display of {display:?}");
+            return false;
+        }
+        if self.scaling_paused() {
+            return false;
+        }
+        // SAFETY: `device` is held by `self`, and not null.
+        // SAFETY：`device` 由 `self` 持有，且不为空。
+        let scaler = unsafe {
+            Scaler::new(
+                self.device.0 as _,
+                self.native_size(),
+                size,
+                processor_rotation(&self.display),
+                self.scaling,
+            )
+        };
+        match scaler {
+            Ok(scaler) => {
+                self.small = Some(Small::new(scaler));
+                log::info!("pictures of {display:?} are given out as {size:?}");
+                true
+            }
+            Err(e) => {
+                self.count_failure(&e.to_string());
+                false
+            }
+        }
+    }
+
+    /// See `common::dxgi::Capturer::scaling_paused`.
+    /// 见 `common::dxgi::Capturer::scaling_paused`。
+    pub fn scaling_paused(&self) -> bool {
+        !qrd_output_size::failures().may_try(self.device().luid, Instant::now())
+    }
+
+    /// Why the device is gone; `S_OK` if it is not.
+    /// 设备消失的原因；没有消失时是 `S_OK`。
+    fn removed(&self) -> HRESULT {
+        if self.device.is_null() {
+            return S_OK;
+        }
+        // SAFETY: held by `self`, and not null.
+        // SAFETY：由 `self` 持有，且不为空。
+        unsafe { (*self.device.0).GetDeviceRemovedReason() }
+    }
+
+    /// Counts that the card gave no smaller pictures. Not when the device is gone for another reason, as
+    /// when the driver is updated: then nothing works, at whatever size.
+    ///
+    /// 给显卡记一次“没给出小画面”。设备因别的原因消失的不算，例如正在更新驱动：那时什么尺寸都不行。
+    fn count_failure(&self, why: &str) {
+        let removed = self.removed();
+        if removed != S_OK && !hung(removed) {
+            return;
+        }
+        let say = qrd_output_size::failures().failed(self.device().luid, Instant::now());
+        match say {
+            qrd_output_size::Say::First => {
+                log::warn!("the graphics card gives no smaller pictures: {why}")
+            }
+            qrd_output_size::Say::Paused => log::warn!(
+                "the graphics card is not asked for smaller pictures for a while, it failed too often: \
+                 {why}"
+            ),
+            qrd_output_size::Say::Nothing => {}
+        }
+    }
+
+    /// The result of making a picture smaller. A failure is counted here, so `set_gdi` does not do it.
+    /// 缩小一张画面的结果。失败在这里记，`set_gdi` 就不再记。
+    fn scaled<T>(&mut self, res: hbb_common::ResultType<T>) -> io::Result<T> {
+        res.map_err(|e| {
+            self.count_failure(&e.to_string());
+            self.tried(Tried::Counted);
+            io::Error::new(io::ErrorKind::Other, e.to_string())
+        })
+    }
+
+    /// Notes how far the smaller pictures have come. It never goes back.
+    /// 记下小画面进展到哪一步，只进不退。
+    fn tried(&mut self, now: Tried) {
+        if let Some(small) = &mut self.small {
+            small.tried = small.tried.max(now);
+        }
     }
 
     #[cfg(feature = "vram")]
@@ -507,8 +658,11 @@ impl Capturer {
     }
 
     /// # Safety
-    /// The memory may be read until the next call of `unmap`. It holds a picture of `native_size` if
-    /// the lines are long enough.
+    /// The memory may be read until the next call of `unmap`. It holds a picture of `native_size`, or the
+    /// smaller one, which is turned already, if the lines are long enough.
+    ///
+    /// 安全性：返回的内存只能读到下次调用 `unmap` 为止。每行够长时，里面是一张 `native_size` 的画面，或已经转正的
+    /// 小画面。
     unsafe fn load_frame(&mut self, timeout: UINT) -> io::Result<(*const u8, i32)> {
         let duplication = self.duplication()?;
         if self.outdated {
@@ -543,6 +697,14 @@ impl Capturer {
         // 下面两条读进内存的途径都要先核对。
         self.check_size(&texture_desc)?;
 
+        if let Some(small) = &mut self.small {
+            let res = if self.context.is_null() {
+                Err(hbb_common::anyhow::anyhow!("no context"))
+            } else {
+                small.read(self.device.0, self.context.0, texture.0 as _)
+            };
+            return self.scaled(res);
+        }
         let mut rect: DXGI_MAPPED_RECT = mem::zeroed();
         if self.fastlane {
             wrap_hresult((*duplication).MapDesktopSurface(&mut rect))?;
@@ -601,8 +763,7 @@ impl Capturer {
         if self.output_texture {
             Ok(Frame::Texture(self.get_texture(timeout)?))
         } else {
-            let width = self.width;
-            let height = self.height;
+            let (width, height) = self.output_size().unwrap_or((self.width, self.height));
             Ok(Frame::PixelBuffer(PixelBuffer::with_BGRA(
                 self.get_pixelbuffer(timeout)?,
                 width,
@@ -632,7 +793,16 @@ impl Capturer {
                     }
                 } else {
                     self.unmap();
+                    self.tried(Tried::NoPicture);
                     let r = self.load_frame(timeout)?;
+                    if let Some(small) = &self.small {
+                        let (w, h) = small.size();
+                        if !crate::frame_time::holds(r.1, w, h) {
+                            return Err(missing("whole line of the smaller frame"));
+                        }
+                        self.tried(Tried::Worked);
+                        return Ok(slice::from_raw_parts(r.0, r.1 as usize * h));
+                    }
                     let rotate = match self.display.rotation() {
                         DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED => kRotate0,
                         DXGI_MODE_ROTATION_ROTATE90 => kRotate90,
@@ -680,6 +850,7 @@ impl Capturer {
     }
 
     fn get_texture(&mut self, timeout: UINT) -> io::Result<(*mut c_void, usize)> {
+        self.tried(Tried::NoPicture);
         unsafe {
             let duplication = self.duplication()?;
             (*duplication).ReleaseFrame();
@@ -706,6 +877,23 @@ impl Capturer {
                 return Err(missing("texture"));
             }
             self.texture = ComPtr(texture);
+
+            if self.small.is_some() {
+                let mut desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
+                (*self.texture.0).GetDesc(&mut desc);
+                self.check_size(&desc)?;
+            }
+            if let Some(small) = &mut self.small {
+                let res = small.texture(self.texture.0 as _);
+                let texture = self.scaled(res)?;
+                self.tried(Tried::Worked);
+                #[cfg(feature = "vram")]
+                // SAFETY: the texture of `small`, which is held by `self` and of its device.
+                // SAFETY：`small` 的那张纹理，由 `self` 持有，也在它的设备上。
+                self.kept
+                    .copy(self.device.0, self.context.0, texture as *mut _, 0);
+                return Ok((texture, 0));
+            }
 
             let mut final_texture = self.texture.0 as *mut c_void;
             let mut rotation = match self.display.rotation() {
@@ -797,12 +985,20 @@ impl Capturer {
         }
     }
 
-    fn unmap(&self) {
+    fn unmap(&mut self) {
+        if let Some(small) = &mut self.small {
+            // SAFETY: what is mapped was mapped with this context, which `self` holds.
+            // SAFETY：映射时用的就是这个上下文，由 `self` 持有。
+            unsafe { small.unmap(self.context.0) };
+        }
         let Ok(duplication) = self.duplication() else {
             return;
         };
         unsafe {
             (*duplication).ReleaseFrame();
+            if self.small.is_some() {
+                return;
+            }
             if self.fastlane {
                 (*duplication).UnMapDesktopSurface();
             } else {
@@ -1038,6 +1234,28 @@ impl Iterator for Displays {
     }
 }
 
+/// Whether a device is gone for what it was told to do, which may have been the scaling. Without counting
+/// that, each new capturer could hang the card again.
+///
+/// 设备是不是因为自己执行的命令而消失，其中可能就有缩放。不记下来，每个新的采集器都可能再次让显卡卡死。
+fn hung(removed: HRESULT) -> bool {
+    matches!(
+        removed,
+        DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// How a picture has to be turned to be as the user sees it.
+/// 画面要怎样旋转，才是用户看到的样子。
+fn processor_rotation(display: &Display) -> Option<D3D11_VIDEO_PROCESSOR_ROTATION> {
+    match display.rotation() {
+        DXGI_MODE_ROTATION_ROTATE90 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_90),
+        DXGI_MODE_ROTATION_ROTATE180 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_180),
+        DXGI_MODE_ROTATION_ROTATE270 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_270),
+        _ => None,
+    }
+}
+
 pub struct Display {
     inner: ComPtr<IDXGIOutput1>,
     adapter: ComPtr<IDXGIAdapter1>,
@@ -1158,7 +1376,7 @@ mod tests {
     /// A screen of 4 x 2 in a system without a graphics card: an object of COM is a pointer to a
     /// table of functions, so one that answers as a real one does can be made here.
     #[repr(C)]
-    struct Fake {
+    pub(super) struct Fake {
         table: *const Table,
         acquired: HRESULT,
         presented: i64,
@@ -1313,7 +1531,7 @@ mod tests {
     }
 
     /// `frame` has to be there as long as the capturer.
-    fn capturer(duplication: *mut Fake, in_system_memory: bool) -> Capturer {
+    pub(super) fn capturer(duplication: *mut Fake, in_system_memory: bool) -> Capturer {
         // SAFETY: all-zero is valid for this plain struct of Windows.
         let mut desc: DXGI_OUTPUT_DESC = unsafe { mem::zeroed() };
         desc.DesktopCoordinates.right = 4;
@@ -1344,6 +1562,8 @@ mod tests {
             adapter_desc1: unsafe { mem::zeroed() },
             rotate: Capturer::create_rotations(ptr::null_mut(), ptr::null_mut(), &display),
             outdated: false,
+            small: None,
+            scaling: Scaling::Quality,
             #[cfg(feature = "vram")]
             kept: Kept::new(false),
             display,

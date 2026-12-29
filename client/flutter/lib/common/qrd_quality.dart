@@ -32,6 +32,9 @@ class QrdQualitySample {
   /// The host's latest quality event, "seq|kind|reason|value", or null.
   final String? hostEvent;
 
+  /// Picture sizes that the host gave its graphics card as the reason for.
+  final List<(int, int)> cardSizes;
+
   /// Since the delay was last reported, and since anything last came in.
   final Duration delayAge;
   final Duration dataAge;
@@ -52,6 +55,7 @@ class QrdQualitySample {
     this.viewSize,
     this.path = '',
     this.hostEvent,
+    this.cardSizes = const [],
     this.delayAge = Duration.zero,
     this.dataAge = Duration.zero,
     this.heard = false,
@@ -68,6 +72,15 @@ class QrdQualitySample {
   /// No picture at all is not a low frame rate: the bytes are something else
   /// then, such as a file being pasted.
   bool get fpsLow => videoActive && (fps ?? 0) > 0 && fps! < targetFps * 0.8;
+
+  /// The picture is smaller than the window could show.
+  bool get _lowered => qrdBandwidthDownscaled(frame, display, viewSize);
+
+  (int, int)? get cardLimited =>
+      qrdCardLimited(frame, display, viewSize, cardSizes);
+
+  /// Smaller because of the link, as far as one can tell.
+  bool get linkLowered => _lowered && cardLimited == null;
 }
 
 /// Below this the stream counts as idle (cursor blink, static screen).
@@ -82,9 +95,9 @@ const Duration kQrdLowFpsHold = Duration(seconds: 3);
 /// Quality badge colour; [unknown] until there is enough data.
 enum QrdQualityLevel { unknown, good, warn, bad }
 
-/// The host lowered the resolution because of the link, not because the
-/// viewer's window is small (compares with the requested view size, not with
-/// the display).
+/// The host lowered the resolution for another reason than that the viewer's
+/// window is small (compares with the requested view size, not with the
+/// display): the link, unless the host names its graphics card.
 bool qrdBandwidthDownscaled(
     (int, int)? frame, (int, int)? display, (int, int)? viewSize) {
   if (frame == null || display == null) return false;
@@ -93,6 +106,32 @@ bool qrdBandwidthDownscaled(
   if (!smallerThanDisplay) return false;
   if (viewSize == null) return true;
   return frame.$1 < viewSize.$1 * 0.9 && frame.$2 < viewSize.$2 * 0.9;
+}
+
+/// The size of the pictures when they are smaller than the window could show
+/// and the host's graphics card is the reason, null otherwise. A decoder may
+/// round the size up to whole blocks.
+(int, int)? qrdCardLimited((int, int)? frame, (int, int)? display,
+    (int, int)? viewSize, List<(int, int)> cardSizes) {
+  if (!qrdBandwidthDownscaled(frame, display, viewSize)) return null;
+  for (final c in cardSizes) {
+    if ((frame!.$1 - c.$1).abs() <= 16 && (frame.$2 - c.$2).abs() <= 16) {
+      return c;
+    }
+  }
+  return null;
+}
+
+/// Whether the host has to hear of the view size [v] after [old] (both
+/// `w << 16 | h`, -1 = no limit, -2 = not known what it has). The [first]
+/// report of a window always goes out: another window of the same connection
+/// may have asked for less. Both sides count, since another shape of the
+/// display can change only one of them.
+bool qrdViewSizeChanged(int old, int v, {required bool first}) {
+  if (first) return true;
+  if (v <= 0 || old <= 0) return v != old;
+  bool far(int a, int b) => (a - b).abs() > a * 0.05;
+  return far(old >> 16, v >> 16) || far(old & 0xffff, v & 0xffff);
 }
 
 /// What the status button and the panel say about the link (doc 41 §6.3).
@@ -140,14 +179,17 @@ QrdLink qrdLink(QrdQualitySample s) {
   if (s.delayStale) {
     return const QrdLink(warn, 'qrd_link_fair', 'qrd_link_r_no_delay');
   }
-  if (qrdBandwidthDownscaled(s.frame, s.display, s.viewSize)) {
+  if (s.linkLowered) {
     return const QrdLink(warn, 'qrd_link_fair', 'qrd_hint_res_lowered');
   }
   if (low) {
     return const QrdLink(warn, 'qrd_link_fair', 'qrd_link_r_fps');
   }
   if (d >= 60) return const QrdLink(warn, 'qrd_link_fair', 'qrd_link_r_delay');
-  return const QrdLink(QrdQualityLevel.good, 'qrd_link_good');
+  // Worth knowing, but nothing is wrong with the link.
+  final c = s.cardLimited;
+  return QrdLink(QrdQualityLevel.good, 'qrd_link_good',
+      c == null ? '' : 'qrd_card_limit|${c.$1}x${c.$2}');
 }
 
 /// Turns the stream of samples into hint keys (translation keys), at most one
@@ -162,6 +204,7 @@ class QrdDegradeDetector {
   DateTime? _lowSince;
   bool _lowReported = false;
   (int, int)? _lastFrame;
+  (int, int)? _lastCard;
   String _lastPath = '';
   String _lastHostSeq = '';
   final Map<String, DateTime> _shown = {};
@@ -208,14 +251,23 @@ class QrdDegradeDetector {
       _lowReported = false;
     }
 
+    // Limited by the host's graphics card, or more so than before.
+    final card = s.cardLimited;
+    if (card != null) {
+      if (_lastCard == null || card.$1 < _lastCard!.$1) {
+        hint('res', 'qrd_card_limit|${card.$1}x${card.$2}');
+      }
+      _lastCard = card;
+    }
+
     // Received resolution got smaller.
     final f = s.frame;
     final lf = _lastFrame;
     if (f != null) {
       if (lf != null && f.$1 < lf.$1 * 0.95) {
-        if (qrdBandwidthDownscaled(f, s.display, s.viewSize)) {
+        if (s.linkLowered) {
           hint('res', 'qrd_hint_res_lowered');
-        } else if (s.viewSize != null) {
+        } else if (s.viewSize != null && card == null) {
           hint('res', 'qrd_hint_res_window');
         }
       }

@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Stronie zdalnej brakuje przepustowości: liczba klatek ograniczona do {v} fps"),
         ("qrd_hint_host_res", "Stronie zdalnej brakuje przepustowości: rozdzielczość obniżona do {v}"),
         ("qrd_hint_host_bw", "Strona zdalna wykryła niewystarczającą przepustowość: przepływność ograniczona do {v} kbps"),
+        ("qrd_card_limit", "Karta graficzna zdalnego komputera ogranicza rozdzielczość do {v}"),
         ("qrd_hint_path_relay", "Przełączono na przekaźnik"),
         ("qrd_hint_path_private", "Przełączono na sieć prywatną"),
         ("qrd_hint_path_direct", "Przełączono na połączenie bezpośrednie"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Wklejanie anulowane: schowek jeszcze nie dotarł. Wklej ponownie."),
         ("qrd_ws_on_notice", "Tryb WebSocket jest włączony. Wszystko przechodzi przez przekaźnik, a połączenia bezpośrednie nie są możliwe. Wyłącz go, jeśli sieć go nie wymaga."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Nie można przesłać dźwięku zdalnego Maca. Sprawdź na tym Macu, czy QRDesk może nagrywać ekran i dźwięk."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Nie można przesłać dźwięku zdalnego komputera. Sprawdź urządzenie wyjściowe dźwięku na tym komputerze."),
         ("qrd_cm_from_browser", "Z przeglądarki"),
         ("qrd_opt_allow_browser", "Zezwól na sterowanie tym urządzeniem z przeglądarki"),
         ("qrd_opt_allow_browser_tip", "Każdy, kto może zalogować się na Twoje konto na stronie internetowej serwera, będzie mógł sterować tym urządzeniem bez jego hasła. Włącz tylko, jeśli ufasz serwerowi."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Aktualizacja nie powiodła się: za mało miejsca na tym urządzeniu."),
         ("qrd_update_fail_network", "Aktualizacja nie powiodła się: serwer jest nieosiągalny. Spróbuj później."),
         ("qrd_other_session_status", "Program w tle obsługuje teraz inną sesję logowania na tym komputerze. Połączenie wróci automatycznie, gdy przyjdzie kolej na tę sesję."),
+        ("qrd_cm_icon_hint", "Później możesz zobaczyć i zakończyć to połączenie za pomocą ikony QRDesk na pasku zadań. Może być ukryta pod ^."),
     ].iter().cloned().collect();
 }

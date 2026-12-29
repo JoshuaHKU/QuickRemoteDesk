@@ -203,6 +203,16 @@ class ConnectionManagerState extends State<ConnectionManager>
             : QrdPowerNoticeBanner(notice: notice);
       });
 
+  Widget _iconHint() => Obx(() {
+        final shown = qrdCmIconHint.value;
+        return shown == null
+            ? const SizedBox.shrink()
+            : QrdCmIconHint(
+                text: translate('qrd_cm_icon_hint'),
+                shown: shown,
+                onHeight: qrdOnIconHintHeight);
+      });
+
   @override
   Widget build(BuildContext context) {
     final serverModel = Provider.of<ServerModel>(context);
@@ -240,6 +250,7 @@ class ConnectionManagerState extends State<ConnectionManager>
           children: [
             _buildQrdTitleBar(serverModel),
             _powerNotice(),
+            _iconHint(),
             Expanded(
               child: LayoutBuilder(
                 builder: (context, constrains) {

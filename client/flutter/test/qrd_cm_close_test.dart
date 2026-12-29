@@ -33,6 +33,43 @@ void main() {
         QrdCmCloseAction.collapse);
   });
 
+  test('what is left of a window that makes way (doc 99 §2)', () {
+    // What counts as "visible" on each platform is tested in Rust.
+    for (final (tray, waits, gone) in [
+      ('visible', false, true),
+      ('visible', true, false),
+      ('alive', false, false),
+      ('alive', true, false),
+      ('', false, false),
+      ('', true, false),
+    ]) {
+      expect(qrdCmLeavesNoBar(tray: tray, needsAnswer: waits), gone,
+          reason: '"$tray", somebody waits: $waits');
+    }
+  });
+
+  test('the window says where the icon is only when it is about to go', () {
+    bool f(
+            {bool timer = true,
+            bool chat = false,
+            String tray = 'visible',
+            bool tucked = true,
+            bool waits = false}) =>
+        qrdCmTellsWhereIconIs(
+            timerRuns: timer,
+            chatOpen: chat,
+            tray: tray,
+            tucked: tucked,
+            needsAnswer: waits);
+    expect(f(), isTrue);
+    expect(f(timer: false), isFalse, reason: 'a click keeps the window');
+    expect(f(chat: true), isFalse, reason: 'an open chat keeps it');
+    expect(f(waits: true), isFalse, reason: 'so does a request');
+    expect(f(tucked: false), isFalse, reason: 'the icon is in sight');
+    expect(f(tray: 'alive'), isFalse, reason: 'the bar stays');
+    expect(f(tray: ''), isFalse, reason: 'there is no icon');
+  });
+
   test('only the own account may use the switches from afar', () {
     expect(qrdOnlyOwnDevices(['same_account', 'same_account']), isTrue);
     expect(qrdOnlyOwnDevices(['same_account', 'password']), isFalse);

@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "El lado remoto tiene poco ancho de banda; tasa de fotogramas limitada a {v} fps"),
         ("qrd_hint_host_res", "El lado remoto tiene poco ancho de banda; resolución reducida a {v}"),
         ("qrd_hint_host_bw", "El lado remoto detectó poco ancho de banda; tasa de bits limitada a {v} kbps"),
+        ("qrd_card_limit", "La tarjeta gráfica del equipo remoto limita la resolución a {v}"),
         ("qrd_hint_path_relay", "Cambiado a relay"),
         ("qrd_hint_path_private", "Cambiado a red privada"),
         ("qrd_hint_path_direct", "Cambiado a conexión directa"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Pegado cancelado: el portapapeles aún no ha llegado. Pegue de nuevo."),
         ("qrd_ws_on_notice", "El modo WebSocket está activado. Todo pasa por el relé y no hay conexiones directas. Desactívelo si su red no lo necesita."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "No se puede enviar el sonido del Mac remoto. Compruebe en ese Mac que QRDesk puede grabar la pantalla y el audio."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "No se puede enviar el sonido del equipo remoto. Compruebe el dispositivo de salida de sonido de ese equipo."),
         ("qrd_cm_from_browser", "Desde un navegador"),
         ("qrd_opt_allow_browser", "Permitir controlar este dispositivo desde un navegador"),
         ("qrd_opt_allow_browser_tip", "Quien pueda iniciar sesión en su cuenta en la página web del servidor podrá controlar este dispositivo sin su contraseña. Actívelo solo si confía en el servidor."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Error de actualización: no hay espacio suficiente en este dispositivo."),
         ("qrd_update_fail_network", "Error de actualización: no se puede contactar con el servidor. Inténtelo más tarde."),
         ("qrd_other_session_status", "El programa en segundo plano está atendiendo otra sesión de este equipo. Se restablecerá automáticamente cuando le toque a esta sesión."),
+        ("qrd_cm_icon_hint", "Más tarde podrá ver y finalizar esta conexión desde el icono de QRDesk en la barra de tareas. Puede estar detrás de ^."),
     ].iter().cloned().collect();
 }

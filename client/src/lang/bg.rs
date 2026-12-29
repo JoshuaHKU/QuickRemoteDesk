@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Отдалечената страна няма достатъчно честотна лента: кадровата честота е ограничена до {v} fps"),
         ("qrd_hint_host_res", "Отдалечената страна няма достатъчно честотна лента: резолюцията е намалена до {v}"),
         ("qrd_hint_host_bw", "Отдалечената страна откри недостиг на честотна лента: битрейтът е ограничен до {v} kbps"),
+        ("qrd_card_limit", "Видеокартата на отдалечения компютър ограничава резолюцията до {v}"),
         ("qrd_hint_path_relay", "Превключено към релей"),
         ("qrd_hint_path_private", "Превключено към частна мрежа"),
         ("qrd_hint_path_direct", "Превключено към директна връзка"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Поставянето е отменено: клипбордът още не е пристигнал. Поставете отново."),
         ("qrd_ws_on_notice", "Режимът WebSocket е включен. Всичко минава през препредаващия сървър и директни връзки не са възможни. Изключете го, ако мрежата не го изисква."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Звукът от отдалечения Mac не може да се предаде. Проверете на онзи Mac дали QRDesk има право да записва екрана и звука."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Звукът от отдалечения компютър не може да се предаде. Проверете устройството за извеждане на звук на онзи компютър."),
         ("qrd_cm_from_browser", "От браузър"),
         ("qrd_opt_allow_browser", "Разрешаване на управление на това устройство от браузър"),
         ("qrd_opt_allow_browser_tip", "Всеки, който може да влезе в акаунта ви на уеб страницата на сървъра, ще може да управлява това устройство без паролата му. Включете само ако имате доверие на сървъра."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Неуспешно обновяване: няма достатъчно място на устройството."),
         ("qrd_update_fail_network", "Неуспешно обновяване: сървърът е недостъпен. Опитайте по-късно."),
         ("qrd_other_session_status", "Фоновата програма обслужва друга потребителска сесия на този компютър. Връзката ще се възстанови автоматично, когато дойде ред на тази сесия."),
+        ("qrd_cm_icon_hint", "По-късно можете да видите и прекратите тази връзка от иконата на QRDesk в лентата на задачите. Тя може да е зад ^."),
     ].iter().cloned().collect();
 }

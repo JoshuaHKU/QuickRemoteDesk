@@ -127,6 +127,12 @@ fn make_tray() -> hbb_common::ResultType<()> {
         }
     };
     let mut _tray_icon: Arc<Mutex<Option<TrayIcon>>> = Default::default();
+    // Doc 99 §2: whether the icon really is on the taskbar, and what belongs on it.
+    // 文档 99 §2：图标是否真的在任务栏上，以及它上面应有的内容。
+    #[cfg(windows)]
+    let mut icon_watch = crate::qrd_tray_icon::IconWatch::new();
+    #[cfg(windows)]
+    let mut icon_text = tooltip(0);
     // QRDesk: "Virtual displays" submenu (macOS virtual displays).
     #[cfg(target_os = "macos")]
     let mut vd_tray = vd_tray::VdTray::new();
@@ -248,10 +254,26 @@ fn make_tray() -> hbb_common::ResultType<()> {
         {
             let changed = cm_menu.tick(&tray_menu);
             if let Some(tray) = _tray_icon.lock().unwrap().as_ref() {
+                let n = cm_menu.count();
+                let picture = if n > 0 { &connected_icon } else { &icon };
+                #[cfg(windows)]
+                {
+                    if changed {
+                        icon_watch.changed();
+                    }
+                    let text = icon_text.as_str();
+                    let ours = crate::qrd_tray_icon::Icon {
+                        tray,
+                        picture,
+                        text,
+                    };
+                    let report = |there| cm_menu.set_icon_visible(there);
+                    icon_watch.check(std::time::Instant::now, &ours, report);
+                }
+                #[cfg(not(windows))]
                 cm_menu.set_icon_visible(icon_visible(tray));
                 if changed {
-                    let n = cm_menu.count();
-                    let picture = if n > 0 { &connected_icon } else { &icon };
+                    // Does nothing on Windows, where `icon_watch` sets the picture.
                     tray.set_icon_with_as_template(
                         Some(picture.clone()),
                         cfg!(target_os = "macos"),
@@ -316,6 +338,11 @@ fn make_tray() -> hbb_common::ResultType<()> {
                     // Remove the icon first: on success `uninstall_service()` ends
                     // this process with `std::process::exit`, which skips the
                     // destructor that would remove it, leaving a ghost icon behind.
+                    // The UAC prompt keeps this thread waiting, so say first that it is gone.
+                    #[cfg(windows)]
+                    icon_watch.take_down();
+                    #[cfg(all(windows, feature = "flutter"))]
+                    cm_menu.set_icon_visible(false);
                     #[cfg(windows)]
                     let _ = _tray_icon
                         .lock()
@@ -333,6 +360,8 @@ fn make_tray() -> hbb_common::ResultType<()> {
                         .unwrap()
                         .as_mut()
                         .map(|t| t.set_visible(true));
+                    #[cfg(windows)]
+                    icon_watch.put_back();
                 } else if event.id == open_i.id() {
                     open_func();
                 }
@@ -372,11 +401,8 @@ fn make_tray() -> hbb_common::ResultType<()> {
         if let Ok(data) = ipc_receiver.try_recv() {
             match data {
                 Data::ControlledSessionCount(count) => {
-                    _tray_icon
-                        .lock()
-                        .unwrap()
-                        .as_mut()
-                        .map(|t| t.set_tooltip(Some(tooltip(count))));
+                    icon_text = tooltip(count);
+                    icon_watch.changed();
                 }
                 _ => {}
             }
@@ -430,8 +456,8 @@ async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
     }
 }
 
-/// Whether the icon is on the screen. The other platforms are asked in `qrd_cm_tray`.
-#[cfg(all(feature = "flutter", not(target_os = "macos")))]
+/// Whether the icon is there. The desktop is asked for the rest in `qrd_cm_tray`.
+#[cfg(all(feature = "flutter", not(any(windows, target_os = "macos"))))]
 fn icon_visible(_tray: &tray_icon::TrayIcon) -> bool {
     true
 }

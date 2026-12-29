@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Su dispositivu remotu at limitadu sa frequèntzia de fotogrammas a {v} fps (banda)"),
         ("qrd_hint_host_res", "Su dispositivu remotu at abbassadu sa risolutzione a {v} (banda)"),
         ("qrd_hint_host_bw", "Su dispositivu remotu at rilevadu banda insufitziente; tassu de bits limitadu a {v} kbps"),
+        ("qrd_card_limit", "Sa ischeda gràfica de s'elaboradore remotu lìmitat sa risolutzione a {v}"),
         ("qrd_hint_path_relay", "Passadu a sa tràmuda"),
         ("qrd_hint_path_private", "Passadu a sa rete privada"),
         ("qrd_hint_path_direct", "Passadu a sa connessione direta"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Incolladura annullada: sos apuntes no sunt galu arribados. Torra a incollare."),
         ("qrd_ws_on_notice", "Sa modalidade WebSocket est ativa. Totu colat dae su relay e sas connessiones diretas no sunt possìbiles. Istuda·la si sa retza no nde tenet bisòngiu."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Non faghet a imbiare su sonu de su Mac remotu. Averigua in cussu Mac chi QRDesk potzat registrare s'ischermu e s'àudio."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Non faghet a imbiare su sonu de su computer remotu. Averigua su dispositivu de essida de su sonu de cussu computer."),
         ("qrd_cm_from_browser", "Dae unu navigadore"),
         ("qrd_opt_allow_browser", "Permite de controllare custu dispositivu dae unu navigadore"),
         ("qrd_opt_allow_browser_tip", "Chie si siat chi potzat intrare in su contu tuo in sa pàgina web de su servidore at a pòdere controllare custu dispositivu sena sa crae sua. Ativa·lu isceti si ti fidas de su servidore."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Atualizatzione faddida: no b’at ispàtziu bastante in custu dispositivu."),
         ("qrd_update_fail_network", "Atualizatzione faddida: su serbidore no est atzessìbile. Torra a proare prus a tardu."),
         ("qrd_other_session_status", "Su programma in s'isfundu est servende un'àtera sessione de custu elaboradore. At a torrare a sa sola cando at a èssere su tretu de custa sessione."),
+        ("qrd_cm_icon_hint", "Prus a tardu podes bìdere e serrare custa connessione dae s’icona de QRDesk in sa barra de sas atividades. Podet èssere a palas de ^."),
     ].iter().cloned().collect();
 }

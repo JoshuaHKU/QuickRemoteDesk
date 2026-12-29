@@ -759,6 +759,17 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   Widget _transmitResolutionItem() {
     final f = widget.ffi.qualityMonitorModel.downscaledFrame(pi.currentDisplay);
     if (f == null) return Offstage();
+    // Nothing is wrong with the link, so not in its colour.
+    final card =
+        widget.ffi.qualityMonitorModel.cardLimitedFrame(pi.currentDisplay);
+    if (card != null) {
+      return MenuButton(
+        onPressed: null,
+        ffi: widget.ffi,
+        child: Text(translate('qrd_card_limit')
+            .replaceAll('{v}', '${card.$1}x${card.$2}')),
+      );
+    }
     // 1.9 b108: matching the window size we asked for = scaled to the
     // window, not a bandwidth problem.
     final view = widget.ffi.canvasModel.qrdViewSizeSent;

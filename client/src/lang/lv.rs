@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Attālā puse ierobežoja kadru ātrumu līdz {v} fps (joslas platums)"),
         ("qrd_hint_host_res", "Attālā puse samazināja izšķirtspēju līdz {v} (joslas platums)"),
         ("qrd_hint_host_bw", "Attālās puses savienojumam trūkst joslas platuma; bitu ātrums ierobežots līdz {v} kbps"),
+        ("qrd_card_limit", "Attālā datora videokarte ierobežo izšķirtspēju līdz {v}"),
         ("qrd_hint_path_relay", "Pārslēgts uz releju"),
         ("qrd_hint_path_private", "Pārslēgts uz privāto tīklu"),
         ("qrd_hint_path_direct", "Pārslēgts uz tiešo savienojumu"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Ielīmēšana atcelta: starpliktuve vēl nav saņemta. Ielīmējiet vēlreiz."),
         ("qrd_ws_on_notice", "WebSocket režīms ir ieslēgts. Viss iet caur releju, un tiešie savienojumi nav iespējami. Izslēdziet to, ja tīklam tas nav vajadzīgs."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Attālā Mac skaņu nevar pārsūtīt. Pārbaudiet tajā Mac datorā, vai QRDesk drīkst ierakstīt ekrānu un skaņu."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Attālā datora skaņu nevar pārsūtīt. Pārbaudiet tā datora skaņas izvades ierīci."),
         ("qrd_cm_from_browser", "No pārlūka"),
         ("qrd_opt_allow_browser", "Atļaut vadīt šo ierīci no pārlūka"),
         ("qrd_opt_allow_browser_tip", "Ikviens, kas servera tīmekļa lapā var pierakstīties jūsu kontā, tad var vadīt šo ierīci bez tās paroles. Ieslēdziet to tikai tad, ja uzticaties serverim."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Atjaunināšana neizdevās: ierīcē nav pietiekami daudz vietas."),
         ("qrd_update_fail_network", "Atjaunināšana neizdevās: serveris nav sasniedzams. Mēģiniet vēlāk."),
         ("qrd_other_session_status", "Fona programma pašlaik apkalpo citu šī datora pieteikšanās sesiju. Kad pienāks šīs sesijas kārta, savienojums atjaunosies automātiski."),
+        ("qrd_cm_icon_hint", "Vēlāk šo savienojumu varat apskatīt un pārtraukt, izmantojot QRDesk ikonu uzdevumjoslā. Tā var būt aiz ^."),
     ].iter().cloned().collect();
 }

@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Oddaljeni strani primanjkuje pasovne širine: hitrost sličic omejena na {v} fps"),
         ("qrd_hint_host_res", "Oddaljeni strani primanjkuje pasovne širine: ločljivost znižana na {v}"),
         ("qrd_hint_host_bw", "Oddaljena stran je zaznala premalo pasovne širine: bitna hitrost omejena na {v} kbps"),
+        ("qrd_card_limit", "Grafična kartica oddaljenega računalnika omejuje ločljivost na {v}"),
         ("qrd_hint_path_relay", "Preklopljeno na posrednika"),
         ("qrd_hint_path_private", "Preklopljeno na zasebno omrežje"),
         ("qrd_hint_path_direct", "Preklopljeno na neposredno povezavo"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Lepljenje preklicano: odložišče še ni prispelo. Prilepite znova."),
         ("qrd_ws_on_notice", "Način WebSocket je vklopljen. Vse poteka prek releja in neposredne povezave niso mogoče. Izklopite ga, če ga vaše omrežje ne potrebuje."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Zvoka oddaljenega Maca ni mogoče prenesti. Na tistem Macu preverite, ali sme QRDesk snemati zaslon in zvok."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Zvoka oddaljenega računalnika ni mogoče prenesti. Preverite napravo za izhod zvoka na tistem računalniku."),
         ("qrd_cm_from_browser", "Iz brskalnika"),
         ("qrd_opt_allow_browser", "Dovoli upravljanje te naprave iz brskalnika"),
         ("qrd_opt_allow_browser_tip", "Vsakdo, ki se lahko na spletni strani strežnika prijavi v vaš račun, lahko nato upravlja to napravo brez njenega gesla. Vklopite samo, če zaupate strežniku."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Posodobitev ni uspela: na tej napravi ni dovolj prostora."),
         ("qrd_update_fail_network", "Posodobitev ni uspela: strežnik ni dosegljiv. Poskusite pozneje."),
         ("qrd_other_session_status", "Program v ozadju trenutno streže drugi prijavni seji na tem računalniku. Ko bo na vrsti ta seja, se bo samodejno obnovil."),
+        ("qrd_cm_icon_hint", "Pozneje si lahko to povezavo ogledate in jo prekinete z ikono QRDesk v opravilni vrstici. Morda je za znakom ^."),
     ].iter().cloned().collect();
 }

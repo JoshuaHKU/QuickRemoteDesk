@@ -1123,7 +1123,7 @@ impl VideoQoS {
     /// Scale that fits the display into the largest viewer window, 1.0 if any
     /// viewer has not asked for less. Rounded up to 1/20 to avoid restarts on
     /// small window changes.
-    fn view_scale(&self, w: usize, h: usize) -> f32 {
+    pub fn view_scale(&self, w: usize, h: usize) -> f32 {
         if w == 0 || h == 0 || self.users.is_empty() {
             return 1.0;
         }

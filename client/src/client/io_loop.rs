@@ -385,6 +385,7 @@ impl<T: InvokeUiSession> Remote<T> {
             lc.qrd_frame_size.clear();
             lc.qrd_decode_us.clear();
             lc.qrd_encode_us.clear();
+            lc.qrd_card_sizes.clear();
         }
         match Client::start(
             &self.handler.get_id(),
@@ -668,7 +669,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     .collect();
                                 if s.is_empty() { None } else { Some(s.join(" ")) }
                             };
-                            let (decode_ms, encode_ms, ttff_ms, host_event) = {
+                            let (decode_ms, encode_ms, ttff_ms, host_event, card_sizes) = {
                                 let lc = self.handler.lc.read().unwrap();
                                 (
                                     lc.qrd_decode_us
@@ -681,6 +682,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                         .map(|us| format!("{:.1}", *us as f32 / 1000.0)),
                                     lc.qrd_ttff.total_ms(),
                                     lc.qrd_host_event.clone(),
+                                    lc.qrd_card_sizes
+                                        .iter()
+                                        .map(|(w, h)| format!("{w}x{h}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" "),
                                 )
                             };
                             self.handler.update_quality_status(QualityStatus {
@@ -693,6 +699,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 encode_ms,
                                 ttff_ms,
                                 host_event,
+                                card_sizes: Some(card_sizes),
                                 ..Default::default()
                             });
                         }
@@ -2447,6 +2454,17 @@ impl<T: InvokeUiSession> Remote<T> {
                             _ => String::new(),
                         };
                         let mut lc = self.handler.lc.write().unwrap();
+                        if e.kind == "scale" {
+                            // The same size may have another reason now.
+                            let size = (e.width, e.height);
+                            lc.qrd_card_sizes.retain(|s| *s != size);
+                            if e.reason == "gpu" {
+                                lc.qrd_card_sizes.push(size);
+                            }
+                            // One for each display and a few old ones are enough.
+                            let old = lc.qrd_card_sizes.len().saturating_sub(16);
+                            lc.qrd_card_sizes.drain(..old);
+                        }
                         lc.qrd_host_event_seq = lc.qrd_host_event_seq.wrapping_add(1);
                         lc.qrd_host_event = Some(format!(
                             "{}|{}|{}|{}",

@@ -1137,6 +1137,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "对方带宽不足，帧率已限制到 {v} fps"),
         ("qrd_hint_host_res", "对方带宽不足，分辨率已降到 {v}"),
         ("qrd_hint_host_bw", "对方检测到带宽不足，码率已限制到 {v} kbps"),
+        ("qrd_card_limit", "受对方电脑显卡性能所限，分辨率为 {v}"),
         ("qrd_hint_path_relay", "已切换到中继"),
         ("qrd_hint_path_private", "已切换到内网"),
         ("qrd_hint_path_direct", "已切换到直连"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "剪贴板内容还没传到，这次粘贴已取消，请再粘贴一次。"),
         ("qrd_ws_on_notice", "WebSocket 模式已打开：所有连接都经中继转发，不能直连。如果网络并不需要它，建议关闭。"),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "无法传送对方 Mac 的声音。请在那台 Mac 上检查是否允许 QRDesk 录制屏幕与音频。"),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "无法传送对方电脑的声音。请检查那台电脑的声音输出设备。"),
         ("qrd_cm_from_browser", "来自浏览器"),
         ("qrd_opt_allow_browser", "允许从浏览器控制本机"),
         ("qrd_opt_allow_browser_tip", "打开后，能在服务器网页上登录你账号的人不用本机密码就能控制本机。只在信任该服务器时打开。"),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "更新失败：本机存储空间不足。"),
         ("qrd_update_fail_network", "更新失败：连不上服务端，请稍后再试。"),
         ("qrd_other_session_status", "后台正在为这台电脑的另一个登录会话服务。轮到本会话时会自动恢复。"),
+        ("qrd_cm_icon_hint", "之后可从任务栏的 QRDesk 图标查看和断开此连接，图标可能收在 ^ 里。"),
     ].iter().cloned().collect();
 }

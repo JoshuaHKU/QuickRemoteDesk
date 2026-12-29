@@ -2742,7 +2742,11 @@ class CanvasModel with ChangeNotifier {
     // ViewStyle fields and is not captured by the equality check. Therefore, we must
     // allow updates to proceed when style == kRemoteViewStyleCustom, even if the
     // rest of the ViewStyle fields are unchanged.
-    if (_lastViewStyle == viewStyle && style != kRemoteViewStyleCustom) {
+    // The same window has another number of physical pixels on a monitor with
+    // another scale.
+    if (_lastViewStyle == viewStyle &&
+        style != kRemoteViewStyleCustom &&
+        _devicePixelRatio == ui.window.devicePixelRatio) {
       return;
     }
     if (_lastViewStyle.style != viewStyle.style) {
@@ -2836,6 +2840,9 @@ class CanvasModel with ChangeNotifier {
       qrdSendViewHint();
       return;
     }
+    // Minimized: it says nothing about what is needed, and "no limit" would
+    // make the host encode the full size for nobody.
+    if (size.width < 1 || size.height < 1) return;
     final pi = ffi.ffiModel.pi;
     var v = -1;
     if (style != kRemoteViewStyleOriginal &&
@@ -2854,13 +2861,9 @@ class CanvasModel with ChangeNotifier {
         ? const Duration(milliseconds: 200)
         : const Duration(milliseconds: 1500);
     _qrdViewSizeTimer = Timer(wait, () {
-      _qrdViewSizeReported = true;
       final old = qrdViewSizeSent;
-      if (v == old) return;
-      if (v > 0 && old > 0) {
-        final ow = old >> 16;
-        if (((v >> 16) - ow).abs() <= ow * 0.05) return;
-      }
+      if (!qrdViewSizeChanged(old, v, first: !_qrdViewSizeReported)) return;
+      _qrdViewSizeReported = true;
       qrdViewSizeSent = v;
       bind.sessionGetCommon(
           sessionId: sessionId, key: 'qrd-view-size', param: v.toString());
@@ -4015,6 +4018,8 @@ class QualityMonitorData {
   Map<int, (int, int)> frameSize = {};
   // Latest host quality event, "seq|kind|reason|value".
   String? hostEvent;
+  // Picture sizes that the host's graphics card is the reason for.
+  List<(int, int)> cardSizes = [];
   // Time to first frame: connect click (or session start) to the first decoded frame, ms.
   int? ttffMs;
 }
@@ -4103,6 +4108,7 @@ class QualityMonitorModel with ChangeNotifier {
       viewSize: view,
       path: path,
       hostEvent: _data.hostEvent,
+      cardSizes: _data.cardSizes,
     );
   }
 
@@ -4211,6 +4217,19 @@ class QualityMonitorModel with ChangeNotifier {
     return null;
   }
 
+  /// The size of the pictures of `display` when the host's graphics card does
+  /// not manage what the window could show, else null.
+  (int, int)? cardLimitedFrame(int display) {
+    final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
+    if (rect == null) return null;
+    final v = parent.target?.canvasModel.qrdViewSizeSent ?? -1;
+    return qrdCardLimited(
+        _data.frameSize[display],
+        (rect.width.toInt(), rect.height.toInt()),
+        v > 0 ? (v >> 16, v & 0xffff) : null,
+        _data.cardSizes);
+  }
+
   /// "960x540" for the quality monitor, with the scale when downscaled.
   String frameSizeText() {
     final pi = parent.target?.ffiModel.pi;
@@ -4313,6 +4332,16 @@ class QualityMonitorModel with ChangeNotifier {
       if (evt.containsKey('host_event') &&
           (evt['host_event'] as String).isNotEmpty) {
         _data.hostEvent = evt['host_event'];
+      }
+      if (evt.containsKey('card_sizes') &&
+          (evt['card_sizes'] as String).isNotEmpty) {
+        _data.cardSizes = [
+          for (final wh in (evt['card_sizes'] as String)
+              .split(' ')
+              .map((s) => s.split('x')))
+            if (wh.length == 2)
+              (int.tryParse(wh[0]) ?? 0, int.tryParse(wh[1]) ?? 0)
+        ];
       }
       if (evt.containsKey('ttff_ms') && (evt['ttff_ms'] as String).isNotEmpty) {
         _data.ttffMs = int.tryParse(evt['ttff_ms']);

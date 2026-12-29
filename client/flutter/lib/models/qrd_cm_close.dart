@@ -15,13 +15,13 @@ enum QrdCmCloseAction {
 /// any other window, closing quits as before.
 ///
 /// [split] (doc 58): the connections are in another process, so the window may
-/// go while the tray icon ([iconVisible]) tells about them and nobody waits
+/// go while the tray icon stands in for it ([iconVisible]) and nobody waits
 /// for an answer ([needsAnswer]).
 ///
 /// 有活动连接时提示窗（[isCm]）不能关，关闭请求改为收起；没有活动连接或是其他窗口时，
 /// 关闭照旧退出。
 ///
-/// [split]（文档 58）：连接在另一个进程里，所以只要托盘图标看得见（[iconVisible]）、
+/// [split]（文档 58）：连接在另一个进程里，所以只要有托盘图标代替它（[iconVisible]）、
 /// 又没有人在等答复（[needsAnswer]），窗口就可以关。
 QrdCmCloseAction qrdCmCloseAction(
     {required bool isCm,
@@ -34,6 +34,33 @@ QrdCmCloseAction qrdCmCloseAction(
       ? QrdCmCloseAction.quit
       : QrdCmCloseAction.collapse;
 }
+
+/// Whether a window that makes way goes completely; else the bar is left. The
+/// tray decides when its icon is enough (icon_report in src/qrd_cm_tray.rs).
+///
+/// 窗口让开时是否完全消失，否则留下小条。图标何时算数由托盘决定
+/// （src/qrd_cm_tray.rs 的 icon_report）。
+bool qrdCmLeavesNoBar({required String tray, required bool needsAnswer}) =>
+    tray == 'visible' && !needsAnswer;
+
+/// Whether the window says where to find the icon: [tucked], it may be behind
+/// the arrow of the taskbar (doc 99 §2). Only while the window is about to go:
+/// [timerRuns], which a click in it stops, and an open chat ([chatOpen]) keeps
+/// it.
+///
+/// 窗口是否说明图标在哪里：[tucked] 表示图标可能收在任务栏的箭头里（文档 99
+/// §2）。只在窗口即将离开时说明：[timerRuns] 表示计时未被点击取消，聊天开着
+/// （[chatOpen]）时窗口不会离开。
+bool qrdCmTellsWhereIconIs(
+        {required bool timerRuns,
+        required bool chatOpen,
+        required String tray,
+        required bool tucked,
+        required bool needsAnswer}) =>
+    timerRuns &&
+    !chatOpen &&
+    tucked &&
+    qrdCmLeavesNoBar(tray: tray, needsAnswer: needsAnswer);
 
 /// Whether every controller is a device of this user's own account ([kinds]:
 /// how each was let in). Only then may a controller's mouse use the switches:

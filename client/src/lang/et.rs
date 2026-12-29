@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Kaugpool piiras kaadrisageduse {v} fps-ni (ribalaius)"),
         ("qrd_hint_host_res", "Kaugpool vähendas eraldusvõime {v}-ni (ribalaius)"),
         ("qrd_hint_host_bw", "Kaugpoole ühendusel napib ribalaiust; bitikiirus piiratud {v} kbps-ni"),
+        ("qrd_card_limit", "Kaugarvuti graafikakaart piirab eraldusvõimet: {v}"),
         ("qrd_hint_path_relay", "Lülitatud releele"),
         ("qrd_hint_path_private", "Lülitatud privaatvõrku"),
         ("qrd_hint_path_direct", "Lülitatud otseühendusele"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Kleepimine tühistati: lõikelaud pole veel saabunud. Kleepige uuesti."),
         ("qrd_ws_on_notice", "WebSocketi režiim on sees. Kõik läheb relee kaudu ja otseühendused pole võimalikud. Lülitage see välja, kui võrk seda ei vaja."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Kaugjuhitava Maci heli ei saa edastada. Kontrollige selles Macis, kas QRDesk tohib ekraani ja heli salvestada."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Kaugarvuti heli ei saa edastada. Kontrollige selle arvuti heliväljundseadet."),
         ("qrd_cm_from_browser", "Brauserist"),
         ("qrd_opt_allow_browser", "Luba selle seadme juhtimine brauserist"),
         ("qrd_opt_allow_browser_tip", "Igaüks, kes saab serveri veebilehel teie kontole sisse logida, saab siis seda seadet juhtida ilma selle paroolita. Lülitage see sisse ainult siis, kui usaldate serverit."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Uuendamine ebaõnnestus: seadmes pole piisavalt ruumi."),
         ("qrd_update_fail_network", "Uuendamine ebaõnnestus: serveriga ei saa ühendust. Proovige hiljem uuesti."),
         ("qrd_other_session_status", "Taustaprogramm teenindab praegu selle arvuti teist sisselogimisseanssi. Kui selle seansi kord on käes, taastub ühendus automaatselt."),
+        ("qrd_cm_icon_hint", "Hiljem saate seda ühendust vaadata ja lõpetada tegumiriba QRDeski ikooni kaudu. See võib olla ^ taga."),
     ].iter().cloned().collect();
 }

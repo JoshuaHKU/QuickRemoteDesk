@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Fjernsiden begrænsede billedfrekvensen til {v} fps (båndbredde)"),
         ("qrd_hint_host_res", "Fjernsiden sænkede opløsningen til {v} (båndbredde)"),
         ("qrd_hint_host_bw", "Fjernsiden har for lidt båndbredde; bithastigheden begrænset til {v} kbps"),
+        ("qrd_card_limit", "Fjerncomputerens grafikkort begrænser opløsningen til {v}"),
         ("qrd_hint_path_relay", "Skiftet til relæ"),
         ("qrd_hint_path_private", "Skiftet til privat netværk"),
         ("qrd_hint_path_direct", "Skiftet til direkte forbindelse"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Indsætning annulleret: udklipsholderen er ikke ankommet endnu. Indsæt igen."),
         ("qrd_ws_on_notice", "WebSocket-tilstand er slået til. Alt går via relæet, og direkte forbindelser er ikke mulige. Slå den fra, hvis dit netværk ikke kræver den."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Lyden fra den eksterne Mac kan ikke sendes. Kontrollér på den Mac, at QRDesk må optage skærm og lyd."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Lyden fra den eksterne computer kan ikke sendes. Kontrollér lydudgangsenheden på den computer."),
         ("qrd_cm_from_browser", "Fra en browser"),
         ("qrd_opt_allow_browser", "Tillad styring af denne enhed fra en browser"),
         ("qrd_opt_allow_browser_tip", "Alle, der kan logge ind på din konto på serverens webside, kan derefter styre denne enhed uden dens adgangskode. Slå kun dette til, hvis du stoler på serveren."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Opdatering mislykkedes: ikke nok lagerplads på enheden."),
         ("qrd_update_fail_network", "Opdatering mislykkedes: serveren kan ikke nås. Prøv igen senere."),
         ("qrd_other_session_status", "Baggrundsprogrammet betjener en anden loginsession på denne computer. Det vender automatisk tilbage, når det er denne sessions tur."),
+        ("qrd_cm_icon_hint", "Senere kan du se og afslutte denne forbindelse via QRDesk-ikonet på proceslinjen. Det kan ligge bag ^."),
     ].iter().cloned().collect();
 }

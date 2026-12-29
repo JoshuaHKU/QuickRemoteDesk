@@ -659,8 +659,21 @@ impl<T: InvokeUiSession> Session<T> {
 
     /// 1.9 b108: tell the host how many physical pixels this window gives the
     /// display (`w << 16 | h`, negative = no limit), so it encodes no larger.
-    /// Kept in `lc` so a reconnect sends it again.
-    pub fn qrd_set_view_size(&self, v: i32) {
+    /// Kept in `lc` so a reconnect sends it again. `window`: which window of this connection.
+    pub fn qrd_set_view_size(&self, window: Uuid, v: i32) {
+        let v = self.lc.write().unwrap().qrd_view_sizes.set(window, v);
+        self.qrd_tell_view_size(v);
+    }
+
+    /// The other windows of this connection may need less.
+    pub fn qrd_view_closed(&self, window: &Uuid) {
+        let v = self.lc.write().unwrap().qrd_view_sizes.closed(window);
+        if let Some(v) = v {
+            self.qrd_tell_view_size(v);
+        }
+    }
+
+    fn qrd_tell_view_size(&self, v: i32) {
         self.lc.write().unwrap().qrd_view_size = v;
         let mut option = OptionMessage::default();
         option.qrd_view_size = v;

@@ -743,20 +743,29 @@ pub fn check_available_hwcodec_in(scope: CheckScope) -> String {
         thread_count: 4,
     };
     #[cfg(feature = "vram")]
-    let vram_encode = if scope == CheckScope::Full {
+    let vram_encode = if scope.texture_encoders() {
         check_part("texture encoders", crate::vram::check_encoders)
     } else {
         vec![]
     };
     #[cfg(feature = "vram")]
-    let vram_decode = if scope != CheckScope::RamDecoders {
+    let vram_decode = if scope.texture_decoders() {
         check_part("texture decoders", crate::vram::check_decoders)
     } else {
         vec![]
     };
-    let ram_encode = if scope == CheckScope::Full {
+    let ram_encode = if scope.ram_encoders() {
+        // hwcodec leaves out every encoder whose card and format have no texture encoder in this list
+        // (all but hevc_amf). If the texture encoders were not checked, the list says nothing: the
+        // empty text makes hwcodec try all, an empty list would leave only hevc_amf.
+        // hwcodec 会跳过在这个列表里没有对应纹理编码器（同一厂商、同一格式）的编码器，只有 hevc_amf 例外。没有测
+        // 纹理编码器时，列表说明不了什么：给空文本，hwcodec 就全部都试；给空列表，就只剩 hevc_amf。
         #[cfg(feature = "vram")]
-        let vram_string = crate::vram::available_string(&vram_encode, &vram_decode);
+        let vram_string = if scope.texture_encoders() {
+            crate::vram::available_string(&vram_encode, &vram_decode)
+        } else {
+            "".to_owned()
+        };
         #[cfg(not(feature = "vram"))]
         let vram_string = "".to_owned();
         check_part("encoders", || {

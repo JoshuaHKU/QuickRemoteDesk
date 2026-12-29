@@ -6,6 +6,8 @@ use std::{
 
 use crate::{
     codec::{enable_vram_option, EncoderApi, EncoderCfg},
+    common::qrd_fit_encoder,
+    dxgi::qrd_scaler::{Scaler, Scaling},
     hwcodec::HwCodecConfig,
     still::{self, SameLength, StillCost},
     AdapterDevice, CodecFormat, EncodeInput, EncodeYuvFormat, Pixfmt,
@@ -47,6 +49,9 @@ pub struct VRamEncoderConfig {
 
 pub struct VRamEncoder {
     encoder: Encoder,
+    /// The encoder does not take the size of the screen, so `ctx` has a smaller one.
+    /// 编码器不收屏幕那么大的画面，`ctx` 里是缩小后的尺寸。
+    scaler: Option<Scaler>,
     pub format: DataFormat,
     ctx: EncodeContext,
     bitrate: u32,
@@ -62,35 +67,51 @@ impl EncoderApi for VRamEncoder {
     {
         match cfg {
             EncoderCfg::VRAM(config) => {
-                let bitrate = Self::bitrate(
-                    config.feature.data_format,
-                    config.width,
-                    config.height,
-                    config.quality,
-                );
                 let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
-                let ctx = EncodeContext {
-                    f: config.feature.clone(),
-                    d: DynamicContext {
-                        device: Some(config.device.device),
-                        width: config.width as _,
-                        height: config.height as _,
-                        kbitrate: bitrate as _,
-                        framerate: 30,
-                        gop,
-                    },
+                let size = (config.width, config.height);
+                let ((encoder, ctx, bitrate), encoded) =
+                    qrd_fit_encoder::create(size, |(width, height)| {
+                        let bitrate = Self::bitrate(
+                            config.feature.data_format,
+                            width,
+                            height,
+                            config.quality,
+                        );
+                        let ctx = EncodeContext {
+                            f: config.feature.clone(),
+                            d: DynamicContext {
+                                device: Some(config.device.device),
+                                width: width as _,
+                                height: height as _,
+                                kbitrate: bitrate as _,
+                                framerate: 30,
+                                gop,
+                            },
+                        };
+                        match Encoder::new(ctx.clone()) {
+                            Ok(encoder) => Ok((encoder, ctx, bitrate)),
+                            Err(_) => Err(anyhow!("Failed to create encoder")),
+                        }
+                    })?;
+                let scaler = if encoded == size {
+                    None
+                } else {
+                    // SAFETY: the device of the capturer, which lives while the encoder is made; the
+                    // encoder was given the same one.
+                    // SAFETY：这是采集器的设备，建编码器期间一直有效；编码器用的也是它。
+                    Some(unsafe {
+                        Scaler::new(config.device.device, size, encoded, None, Scaling::Normal)?
+                    })
                 };
-                match Encoder::new(ctx.clone()) {
-                    Ok(encoder) => Ok(VRamEncoder {
-                        encoder,
-                        ctx,
-                        format: config.feature.data_format,
-                        bitrate,
-                        same_length: Default::default(),
-                        extra: false,
-                    }),
-                    Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
-                }
+                Ok(VRamEncoder {
+                    encoder,
+                    scaler,
+                    ctx,
+                    format: config.feature.data_format,
+                    bitrate,
+                    same_length: Default::default(),
+                    extra: false,
+                })
             }
             _ => Err(anyhow!("encoder type mismatch")),
         }
@@ -107,6 +128,13 @@ impl EncoderApi for VRamEncoder {
             // Both the encoder and display(w,h) information need to be changed.
             bail!("rotation not supported");
         }
+        let texture = match &mut self.scaler {
+            // SAFETY: the picture the capturer gave out last or keeps, of its device, on the thread
+            // that captures.
+            // SAFETY：采集器刚给出或留住的画面，属于它的设备；这里就是采集所在的线程。
+            Some(scaler) => unsafe { scaler.scale(texture)? },
+            None => texture,
+        };
         let mut vf = VideoFrame::new();
         let mut frames = Vec::new();
         for frame in self
@@ -156,6 +184,12 @@ impl EncoderApi for VRamEncoder {
             u: 0,
             v: 0,
         }
+    }
+
+    fn reduced_size(&self) -> Option<(usize, usize)> {
+        self.scaler
+            .as_ref()
+            .map(|_| (self.ctx.d.width as _, self.ctx.d.height as _))
     }
 
     #[cfg(feature = "vram")]

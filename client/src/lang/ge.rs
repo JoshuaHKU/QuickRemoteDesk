@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "დისტანციურმა მხარემ კადრების სიხშირე {v} fps-მდე შეზღუდა (გამტარობა)"),
         ("qrd_hint_host_res", "დისტანციურმა მხარემ გარჩევადობა {v}-მდე შეამცირა (გამტარობა)"),
         ("qrd_hint_host_bw", "დისტანციურმა მხარემ აღმოაჩინა გამტარობის ნაკლებობა; ბიტრეიტი შეიზღუდა {v} kbps-მდე"),
+        ("qrd_card_limit", "დისტანციური კომპიუტერის ვიდეობარათი ზღუდავს გარჩევადობას: {v}"),
         ("qrd_hint_path_relay", "გადაირთო რელეზე"),
         ("qrd_hint_path_private", "გადაირთო კერძო ქსელზე"),
         ("qrd_hint_path_direct", "გადაირთო პირდაპირ კავშირზე"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "ჩასმა გაუქმდა: გაცვლის ბუფერი ჯერ არ მოსულა. ჩასვით ხელახლა."),
         ("qrd_ws_on_notice", "WebSocket რეჟიმი ჩართულია. ყველაფერი რელეს გავლით მიდის და პირდაპირი კავშირი შეუძლებელია. გამორთეთ, თუ ქსელს არ სჭირდება."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "დისტანციური Mac-ის ხმის გადაცემა შეუძლებელია. იმ Mac-ზე შეამოწმეთ, აქვს თუ არა QRDesk-ს ეკრანისა და ხმის ჩაწერის ნებართვა."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "დისტანციური კომპიუტერის ხმის გადაცემა შეუძლებელია. შეამოწმეთ იმ კომპიუტერის ხმის გამომავალი მოწყობილობა."),
         ("qrd_cm_from_browser", "ბრაუზერიდან"),
         ("qrd_opt_allow_browser", "ამ მოწყობილობის ბრაუზერიდან მართვის დაშვება"),
         ("qrd_opt_allow_browser_tip", "ყველა, ვისაც შეუძლია თქვენს ანგარიშში შესვლა სერვერის ვებგვერდზე, შეძლებს ამ მოწყობილობის მართვას მისი პაროლის გარეშე. ჩართეთ მხოლოდ მაშინ, თუ სერვერს ენდობით."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "განახლება ვერ მოხერხდა: მოწყობილობაზე საკმარისი ადგილი არ არის."),
         ("qrd_update_fail_network", "განახლება ვერ მოხერხდა: სერვერთან კავშირი ვერ დამყარდა. სცადეთ მოგვიანებით."),
         ("qrd_other_session_status", "ფონური პროგრამა ამჟამად ამ კომპიუტერის სხვა შესვლის სეანსს ემსახურება. როცა ამ სეანსის ჯერი დადგება, კავშირი ავტომატურად აღდგება."),
+        ("qrd_cm_icon_hint", "მოგვიანებით ამ კავშირის ნახვა და დასრულება შეგიძლიათ ამოცანათა ზოლზე QRDesk-ის ხატულიდან. ის შეიძლება ^-ის უკან იყოს."),
     ].iter().cloned().collect();
 }

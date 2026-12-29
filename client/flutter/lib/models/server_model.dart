@@ -634,11 +634,11 @@ class ServerModel with ChangeNotifier {
         .updateConnIdOfKey(MessageKey(client.peerId, client.id));
   }
 
-  /// Makes way 3 seconds after authorisation: hidden when the tray icon is
-  /// visible, else the bar or minimised (see qrdAutoHideCm). A new connection, a
-  /// call or a message brings the window back.
+  /// Makes way 3 seconds after authorisation: hidden when the tray icon stands
+  /// in, else the bar or minimised (see qrdAutoHideCm). A new connection, a call
+  /// or a message brings the window back.
   ///
-  /// 授权 3 秒后让开提示窗：托盘图标看得见就隐藏，否则收成小条或最小化
+  /// 授权 3 秒后让开提示窗：有托盘图标代替就隐藏，否则收成小条或最小化
   /// （见 qrdAutoHideCm）。新连接、来电、来消息时会自动还原。
   void _scheduleQrdAutoCollapse(Client client) {
     if (!client.authorized || !isDesktop) return;
@@ -656,6 +656,7 @@ class ServerModel with ChangeNotifier {
       if (parent.target?.chatModel.isShowCMSidePage ?? false) return;
       qrdAutoHideCm();
     });
+    qrdCheckIconHint();
   }
 
   void cancelQrdAutoHide() {
@@ -695,6 +696,7 @@ class ServerModel with ChangeNotifier {
   /// 展开窗口并留着，显示连接 [id]（0：原样）；[at] 是要显示在哪块屏幕上的一个点。
   Future<void> qrdShowClient(int id, {bool chat = false, Offset? at}) async {
     cancelQrdAutoHide();
+    qrdCheckIconHint();
     await qrdExpandCm();
     if (at != null) await qrdMoveCmTo(at);
     await windowOnTop(null);

@@ -90,6 +90,18 @@ impl CapturerGDI {
         }
     }
 
+    /// Without a screen: every `frame` fails.
+    #[cfg(test)]
+    pub(super) fn nothing(width: i32, height: i32) -> Self {
+        Self {
+            screen_dc: 0 as _,
+            dc: 0 as _,
+            bmp: 0 as _,
+            width,
+            height,
+        }
+    }
+
     pub fn frame(&self, data: &mut Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
         unsafe {
             let res = BitBlt(

@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "پهنای باند طرف راه دور کافی نیست؛ نرخ فریم به {v} fps محدود شد"),
         ("qrd_hint_host_res", "پهنای باند طرف راه دور کافی نیست؛ وضوح به {v} کاهش یافت"),
         ("qrd_hint_host_bw", "طرف راه دور کمبود پهنای باند را تشخیص داد؛ نرخ بیت به {v} kbps محدود شد"),
+        ("qrd_card_limit", "کارت گرافیک رایانهٔ راه دور وضوح را به {v} محدود می‌کند"),
         ("qrd_hint_path_relay", "به رله تغییر کرد"),
         ("qrd_hint_path_private", "به شبکه خصوصی تغییر کرد"),
         ("qrd_hint_path_direct", "به اتصال مستقیم تغییر کرد"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "چسباندن لغو شد: محتوای کلیپ‌بورد هنوز نرسیده است. دوباره بچسبانید."),
         ("qrd_ws_on_notice", "حالت WebSocket روشن است. همه اتصال‌ها از رله می‌گذرند و اتصال مستقیم ممکن نیست. اگر شبکه به آن نیاز ندارد خاموشش کنید."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "صدای مک راه دور ارسال نمی‌شود. روی آن مک بررسی کنید که QRDesk اجازهٔ ضبط صفحه و صدا را داشته باشد."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "صدای رایانهٔ راه دور ارسال نمی‌شود. دستگاه خروجی صدای آن رایانه را بررسی کنید."),
         ("qrd_cm_from_browser", "از مرورگر"),
         ("qrd_opt_allow_browser", "اجازهٔ کنترل این دستگاه از مرورگر"),
         ("qrd_opt_allow_browser_tip", "هر کسی که بتواند در صفحهٔ وب سرور وارد حساب شما شود، می‌تواند این دستگاه را بدون گذرواژهٔ آن کنترل کند. فقط اگر به سرور اعتماد دارید روشن کنید."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "به‌روزرسانی ناموفق بود: فضای ذخیره‌سازی این دستگاه کافی نیست."),
         ("qrd_update_fail_network", "به‌روزرسانی ناموفق بود: دسترسی به سرور ممکن نیست. بعداً دوباره تلاش کنید."),
         ("qrd_other_session_status", "برنامهٔ پس‌زمینه در حال سرویس‌دهی به نشست ورود دیگری در این رایانه است. وقتی نوبت این نشست برسد، به‌طور خودکار برمی‌گردد."),
+        ("qrd_cm_icon_hint", "بعداً می‌توانید این اتصال را از نماد QRDesk در نوار وظیفه ببینید و قطع کنید. ممکن است پشت ^ باشد."),
     ].iter().cloned().collect();
 }

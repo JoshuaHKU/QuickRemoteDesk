@@ -1,0 +1,188 @@
+amfenc: wait for the output of a frame in short slices, with a limit
+
+This takes the place of 0008-remove-amf-loop-query.patch (doc 97 P1). That one
+removed the second query of the output, because the loop had no limit. But the
+driver of older cards (Radeon Pro 580, AMF 1.4.22) answers the first query after
+the first frame with AMF_REPEAT at once, whatever the QueryTimeout is, and then
+uses up the whole QueryTimeout in the next query. Without a second query the
+first frame came out only with the next one, one frame late; the check of
+hwcodec sends one frame and gives up before. And with QueryTimeout=1000 a second
+query alone would bring it too late for that check.
+
+- H.264, HEVC: QueryTimeout is at most 5 ms (AMF_QUERY_SLICE_MS). A driver that
+  uses up the slice although the data is ready adds no more than that.
+- query_timeout is the limit for the whole wait in one call. The query is
+  repeated only if it is set (> 0) and a frame is still in the encoder. AMF_EOF
+  and errors end the wait.
+- A driver that answers at once is asked again after 1 ms (on Windows up to one
+  timer tick, about 15 ms).
+- query_timeout not set (-1) or 0: one query, as with 0008.
+
+代替 0008-remove-amf-loop-query.patch（文档 97 P1）。那个补丁因为循环没有时限而去掉了
+再次查询。但老显卡（Radeon Pro 580，AMF 1.4.22）的驱动在收到第一帧后，第一次查询总是立即
+返回 AMF_REPEAT，不管 QueryTimeout 设多少；下一次查询又会把 QueryTimeout 等满。不再查一次，
+第一帧要到送下一帧时才出来，晚一帧；而 hwcodec 的检测只送一帧，没等到就放弃了。QueryTimeout
+设 1000 时，只多查一次，拿到时也超过了检测的时限。
+
+- H.264、HEVC：QueryTimeout 最多 5 毫秒（AMF_QUERY_SLICE_MS）。驱动在数据好了以后仍把
+  这一段等满时，最多也只多等这么久。
+- query_timeout 是一次调用里整个等待的上限。只有设了它（> 0）、编码器里还有帧时才反复查；
+  遇到 AMF_EOF 或错误就停。
+- 驱动立即返回时，隔 1 毫秒再查（Windows 上最多一个时钟节拍，约 15 毫秒）。
+- query_timeout 没有设（-1）或为 0：只查一次，与 0008 相同。
+
+diff --git a/libavcodec/amfenc.c b/libavcodec/amfenc.c
+index f70f0109f63b9e73cb8d82a61453569014e67bdd..da94557553e656a65fde273d96d3dd0703e25ec1 100644
+--- a/libavcodec/amfenc.c
++++ b/libavcodec/amfenc.c
+@@ -37,6 +37,9 @@
+ #include "encode.h"
+ #include "internal.h"
+ #include "libavutil/mastering_display_metadata.h"
++#ifdef _WIN32
++#include <windows.h>
++#endif
+ 
+ static int amf_save_hdr_metadata(AVCodecContext *avctx, const AVFrame *frame, AMFHDRMetadata *hdrmeta)
+ {
+@@ -658,6 +661,37 @@ static int reconfig_encoder(AVCodecContext *avctx)
+     return 0;
+ }
+ 
++// A monotonic clock in microseconds. av_gettime_relative() is the wall clock with MSVC: it can be
++// set back, and its steps can be many milliseconds.
++// 单调时钟，单位微秒。用 MSVC 编译时 av_gettime_relative() 是系统时间，可能被往回调，步长也可能有十几毫秒。
++static int64_t amf_clock_us(void)
++{
++#ifdef _WIN32
++    LARGE_INTEGER now, freq;
++    QueryPerformanceFrequency(&freq);
++    QueryPerformanceCounter(&now);
++    return now.QuadPart / freq.QuadPart * 1000000 +
++           now.QuadPart % freq.QuadPart * 1000000 / freq.QuadPart;
++#else
++    return av_gettime_relative();
++#endif
++}
++
++// Whether to query again after a query that brought no data. A frame is in timestamp_list from
++// the moment the encoder takes it until its packet is copied; delayed_surface is a frame that the
++// encoder has not taken yet. Without either there is nothing to wait for. Never without a limit.
++// 一次查询没有拿到数据后，是否再查。编码器收下一帧时它进入 timestamp_list，取出数据时离开；
++// delayed_surface 是编码器还没收下的帧。两者都没有就没什么可等的。任何情况都有时限。
++static int amf_wait_for_output(const AmfContext *ctx, AMF_RESULT res_query, int64_t waited_us)
++{
++    if (ctx->query_timeout <= 0 || waited_us >= ctx->query_timeout * 1000)
++        return 0;
++    // AMF_EOF or an error
++    if (res_query != AMF_OK && res_query != AMF_REPEAT && res_query != AMF_NEED_MORE_INPUT)
++        return 0;
++    return ctx->delayed_surface || av_fifo_can_read(ctx->timestamp_list) > 0;
++}
++
+ int ff_amf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+ {
+     AmfContext *ctx = avctx->priv_data;
+@@ -670,6 +704,9 @@ int ff_amf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+     int         block_and_wait;
+     int         query_output_data_flag = 0;
+     AMF_RESULT  res_resubmit;
++    int64_t     start = amf_clock_us();
++    int64_t     query_start;
++    int64_t     query_time;
+ 
+     reconfig_encoder(avctx);
+ 
+@@ -813,11 +850,21 @@ int ff_amf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+     }
+ 
+ 
++    // Some drivers answer the first query after a frame with AMF_REPEAT at once, whatever the
++    // timeout is, and use up the whole timeout in the next one although the data is ready long
++    // before. So each query is short, and it is repeated here until query_timeout has passed: normally
++    // nobody asks again before the next frame, and this one would come out one frame late.
++    // 有的驱动在收到一帧后的第一次查询总是立即返回 AMF_REPEAT，不管设了多长的超时；第二次查询又会把超时
++    // 等满，尽管数据早就好了。所以每次只查一小段，在这里反复查，直到过了 query_timeout：这次调用返回后，
++    // 到下一帧之前通常没有人会再查，这一帧就要晚一帧才出来。
+     do {
+         block_and_wait = 0;
++        query_time = 0;
+         // poll data
+         if (!avpkt->data && !avpkt->buf) {
++            query_start = amf_clock_us();
+             res_query = ctx->encoder->pVtbl->QueryOutput(ctx->encoder, &data);
++            query_time = amf_clock_us() - query_start;
+             if (data) {
+                 // copy data to packet
+                 AMFBuffer *buffer;
+@@ -881,9 +928,16 @@ int ff_amf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+         }
+ 
+         if (query_output_data_flag == 0) {
+-            if (res_resubmit == AMF_INPUT_FULL || ctx->delayed_drain || (ctx->eof && res_query != AMF_EOF) || (ctx->hwsurfaces_in_queue >= ctx->hwsurfaces_in_queue_max)) {
++            if (amf_wait_for_output(ctx, res_query, amf_clock_us() - start)) {
+                 block_and_wait = 1;
+-                av_usleep(1000);
++                // The driver did not wait: do not spin. On Windows this may take up to one timer
++                // tick (about 15 ms).
++                // 驱动没有等，不能空转。在 Windows 上这一次最多可能睡一个时钟节拍（约 15 毫秒）。
++                if (query_time < 1000)
++                    av_usleep(1000);
++            } else if (ctx->query_timeout <= 0 &&
++                       (res_resubmit == AMF_INPUT_FULL || ctx->delayed_drain || (ctx->eof && res_query != AMF_EOF) || (ctx->hwsurfaces_in_queue >= ctx->hwsurfaces_in_queue_max))) {
++                av_usleep(1000); // without a timeout there is no second query
+             }
+         }
+     } while (block_and_wait);
+diff --git a/libavcodec/amfenc.h b/libavcodec/amfenc.h
+index 481e0fb75d00d3ee1c7830ff1487e2b989da94d8..7fa292f0624ddba72b872ee777136c0eaf9a27bc 100644
+--- a/libavcodec/amfenc.h
++++ b/libavcodec/amfenc.h
+@@ -154,6 +154,21 @@ typedef struct AmfContext {
+ 
+ } AmfContext;
+ 
++/**
++* QRDesk: the longest time in ms that the driver may wait inside one QueryOutput() call.
++* query_timeout is the limit for the whole wait, see ff_amf_receive_packet(). Short, because a
++* driver may use up the slice although the data is ready: that is the most it can add to a frame.
++* A driver that wakes up in time only gets a few more calls.
++* 一次 QueryOutput() 调用里驱动最多等多少毫秒；整个等待的上限是 query_timeout。取得短，是因为有的驱动数据好了
++* 也会把这一段等满，每帧最多就多等这么久；会及时返回的驱动只是多几次调用。
++*/
++#define AMF_QUERY_SLICE_MS 5
++
++static inline int64_t amf_query_slice(const AmfContext *ctx)
++{
++    return FFMIN(ctx->query_timeout, AMF_QUERY_SLICE_MS);
++}
++
+ extern const AVCodecHWConfigInternal *const ff_amfenc_hw_configs[];
+ 
+ /**
+diff --git a/libavcodec/amfenc_h264.c b/libavcodec/amfenc_h264.c
+index 6ad4961b2fab33be1eee6824237a332d8d807145..80c441f91114985a052ce0711f3c492b72ef1bd2 100644
+--- a/libavcodec/amfenc_h264.c
++++ b/libavcodec/amfenc_h264.c
+@@ -230,7 +230,7 @@ FF_ENABLE_DEPRECATION_WARNINGS
+     AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, AMF_VIDEO_ENCODER_FRAMERATE, framerate);
+ 
+     if (ctx->query_timeout >= 0)
+-        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_QUERY_TIMEOUT, ctx->query_timeout);
++        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_QUERY_TIMEOUT, amf_query_slice(ctx));
+ 
+     switch (avctx->profile) {
+     case AV_PROFILE_H264_BASELINE:
+diff --git a/libavcodec/amfenc_hevc.c b/libavcodec/amfenc_hevc.c
+index 22cb95c7ced39147056417a0f68b4a516bb075c9..7ae2e364a21a75f03e7e6c1028673b1613e7a469 100644
+--- a/libavcodec/amfenc_hevc.c
++++ b/libavcodec/amfenc_hevc.c
+@@ -196,7 +196,7 @@ FF_ENABLE_DEPRECATION_WARNINGS
+     AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_FRAMERATE, framerate);
+ 
+     if (ctx->query_timeout >= 0)
+-        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, ctx->query_timeout);
++        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, amf_query_slice(ctx));
+ 
+     switch (avctx->profile) {
+     case AV_PROFILE_HEVC_MAIN:

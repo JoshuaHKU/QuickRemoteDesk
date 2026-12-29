@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Amplada de banda insuficient al costat remot; freqüència d'imatges limitada a {v} fps"),
         ("qrd_hint_host_res", "Amplada de banda insuficient al costat remot; resolució reduïda a {v}"),
         ("qrd_hint_host_bw", "El costat remot ha detectat amplada de banda insuficient; taxa de bits limitada a {v} kbps"),
+        ("qrd_card_limit", "La targeta gràfica de l'ordinador remot limita la resolució a {v}"),
         ("qrd_hint_path_relay", "Canviat a repetidor"),
         ("qrd_hint_path_private", "Canviat a xarxa privada"),
         ("qrd_hint_path_direct", "Canviat a connexió directa"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Enganxament cancel·lat: el porta-retalls encara no ha arribat. Torneu a enganxar."),
         ("qrd_ws_on_notice", "El mode WebSocket està activat. Tot passa pel repetidor i no hi ha connexions directes. Desactiveu-lo si la xarxa no el necessita."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "No es pot enviar el so del Mac remot. Comproveu en aquell Mac que QRDesk pot enregistrar la pantalla i l'àudio."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "No es pot enviar el so de l'ordinador remot. Comproveu el dispositiu de sortida de so d'aquell ordinador."),
         ("qrd_cm_from_browser", "Des d'un navegador"),
         ("qrd_opt_allow_browser", "Permet controlar aquest dispositiu des d'un navegador"),
         ("qrd_opt_allow_browser_tip", "Qui pugui iniciar sessió al vostre compte a la pàgina web del servidor podrà controlar aquest dispositiu sense la seva contrasenya. Activeu-ho només si confieu en el servidor."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Error d’actualització: no hi ha prou espai en aquest dispositiu."),
         ("qrd_update_fail_network", "Error d’actualització: no es pot contactar amb el servidor. Torneu-ho a provar més tard."),
         ("qrd_other_session_status", "El programa en segon pla està atenent una altra sessió d'aquest ordinador. Es restablirà automàticament quan sigui el torn d'aquesta sessió."),
+        ("qrd_cm_icon_hint", "Més tard podeu veure i finalitzar aquesta connexió des de la icona de QRDesk a la barra de tasques. Pot ser darrere de ^."),
     ].iter().cloned().collect();
 }

@@ -45,6 +45,8 @@
 use crate::clipboard::clipboard_listener;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::qrd_clip_read::{describe, part_of, Backoff, Notice, Retry, Watched};
+#[cfg(not(target_os = "linux"))]
+use crate::qrd_sound::{Player, Signals};
 use async_trait::async_trait;
 use bytes::Bytes;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -147,6 +149,7 @@ pub mod qrd_identity;
 mod qrd_relay_only_tests;
 pub mod qrd_relay_wish;
 pub mod qrd_session_only;
+pub mod qrd_view_size;
 pub mod screenshot;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
@@ -2042,7 +2045,39 @@ pub struct AudioHandler {
     device_channel: u16,
     #[cfg(not(target_os = "linux"))]
     ready: Arc<std::sync::Mutex<bool>>,
+    /// What is played now, to start the output again without a word from the host.
+    #[cfg(not(target_os = "linux"))]
+    format: Option<AudioFormat>,
+    #[cfg(not(target_os = "linux"))]
+    output_signals: Arc<Signals>,
+    #[cfg(not(target_os = "linux"))]
+    player: Player<OutputId>,
 }
+
+/// Tells one output device from another. On phones the system moves the sound itself.
+#[cfg(any(windows, target_os = "macos"))]
+struct OutputId(Device);
+#[cfg(any(target_os = "android", target_os = "ios"))]
+type OutputId = ();
+
+#[cfg(any(windows, target_os = "macos"))]
+impl PartialEq for OutputId {
+    fn eq(&self, other: &Self) -> bool {
+        use cpal::platform::DeviceInner::*;
+        match (self.0.as_inner(), other.0.as_inner()) {
+            #[cfg(windows)]
+            (Wasapi(a), Wasapi(b)) => a == b,
+            #[cfg(target_os = "macos")]
+            (CoreAudio(a), CoreAudio(b)) => a == b,
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+}
+
+/// How often the output is looked after.
+#[cfg(not(target_os = "linux"))]
+const OUTPUT_CHECK: Duration = Duration::from_millis(500);
 
 #[cfg(not(target_os = "linux"))]
 struct AudioBuffer(
@@ -2199,6 +2234,12 @@ impl AudioHandler {
     /// Start the audio playback.
     #[cfg(not(target_os = "linux"))]
     fn start_audio(&mut self, format0: AudioFormat) -> ResultType<()> {
+        // The old stream goes first, and each has its own buffer and flags: nothing that waited for
+        // the old one is played late, and a late callback of it does not count.
+        self.audio_stream = None;
+        self.audio_buffer = Default::default();
+        self.ready = Default::default();
+        self.output_signals = Default::default();
         let device = AUDIO_HOST
             .default_output_device()
             .with_context(|| "Failed to get default output device")?;
@@ -2241,7 +2282,48 @@ impl AudioHandler {
             build_output_stream(config)?;
         }
 
+        #[cfg(any(windows, target_os = "macos"))]
+        self.player
+            .started(std::time::Instant::now(), OutputId(device));
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        self.player.started(std::time::Instant::now(), ());
         Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn try_output(&mut self, format: AudioFormat) {
+        if let Err(e) = self.start_audio(format) {
+            self.audio_stream = None;
+            self.player.failed(std::time::Instant::now());
+            log::warn!("the sound output did not start, trying again later: {e}");
+        }
+    }
+
+    /// Starts the output again after an error, or when the default output is another device. Call
+    /// it about every `OUTPUT_CHECK` on the thread that plays.
+    ///
+    /// 播放出错，或默认播放设备变化时，重新开始播放。约每隔 `OUTPUT_CHECK` 在播放线程上调用一次。
+    #[cfg(not(target_os = "linux"))]
+    fn check_output(&mut self, now: std::time::Instant) {
+        let Some(format) = self.format.clone() else {
+            return;
+        };
+        // On phones the system moves the sound itself, and may stop asking for it while the app is
+        // in the background.
+        #[cfg(any(windows, target_os = "macos"))]
+        let act = self.player.check(now, &self.output_signals, true, || {
+            AUDIO_HOST.default_output_device().map(OutputId)
+        });
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let act = self.player.check(now, &self.output_signals, false, || None);
+        if act.forget {
+            let mut lock = self.audio_buffer.0.lock().unwrap();
+            let old = lock.occupied_len();
+            lock.skip(old);
+        }
+        if act.start {
+            self.try_output(format);
+        }
     }
 
     /// Handle audio format and create an audio decoder.
@@ -2255,7 +2337,13 @@ impl AudioHandler {
                 let buffer = vec![0.; f.sample_rate as usize * f.channels as usize];
                 self.audio_decoder = Some((d, buffer));
                 self.channels = f.channels as _;
+                #[cfg(target_os = "linux")]
                 allow_err!(self.start_audio(f));
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.format = Some(f.clone());
+                    self.try_output(f);
+                }
             }
             Err(err) => {
                 log::error!("Failed to create audio decoder: {}", err);
@@ -2267,7 +2355,10 @@ impl AudioHandler {
     #[inline]
     pub fn handle_frame(&mut self, frame: AudioFrame) {
         #[cfg(not(target_os = "linux"))]
-        if self.audio_stream.is_none() || !self.ready.lock().unwrap().clone() {
+        if !self.player.plays()
+            || self.audio_stream.is_none()
+            || !self.ready.lock().unwrap().clone()
+        {
             return;
         }
         #[cfg(target_os = "linux")]
@@ -2321,9 +2412,14 @@ impl AudioHandler {
         device: &Device,
     ) -> ResultType<()> {
         self.device_channel = config.channels;
-        let err_fn = move |err| {
-            // too many errors, will improve later
-            log::trace!("an error occurred on stream: {}", err);
+        let signals = self.output_signals.clone();
+        let report = signals.clone();
+        let err_fn = move |err: cpal::StreamError| {
+            // On Apple systems an error may concern one callback only. If the sound really stops,
+            // the callbacks stop too, and `check_output` sees that.
+            let for_good = cfg!(any(windows, target_os = "android"))
+                || matches!(err, cpal::StreamError::DeviceNotAvailable);
+            report.failed(&err, for_good);
         };
         self.audio_buffer
             .resize(config.sample_rate.0 as _, config.channels as _);
@@ -2333,6 +2429,7 @@ impl AudioHandler {
         let stream = device.build_output_stream(
             config,
             move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                signals.called();
                 if !*ready.lock().unwrap() {
                     *ready.lock().unwrap() = true;
                 }
@@ -2958,6 +3055,11 @@ pub struct LoginConfigHandler {
     /// "seq|kind|reason|value" (value: fps, WxH or kbps), and its counter.
     pub qrd_host_event: Option<String>,
     pub qrd_host_event_seq: u32,
+    /// Sizes that the host said its graphics card is the reason for, the latest last. The event has no
+    /// display, so the viewer goes by the size of the picture.
+    ///
+    /// 被控端说过“因为显卡编不动”的画面尺寸，最新的在最后。事件里没有显示器编号，所以控制端按画面尺寸来对。
+    pub qrd_card_sizes: Vec<(u32, u32)>,
     /// Doc 38 A: the figures of the diagnostics panel.
     pub qrd_diag: Arc<crate::qrd_diag::Diag>,
     /// Doc 38 B: between this session and the hub for AI assistants.
@@ -2968,6 +3070,8 @@ pub struct LoginConfigHandler {
     pub qrd_ttff: crate::qrd_ttff::Ttff,
     /// 1.9 b108: last `qrd_view_size` sent (0 = never).
     pub qrd_view_size: i32,
+    /// What each window of this connection said, see there.
+    pub qrd_view_sizes: qrd_view_size::ViewSizes,
     /// QRDesk 1.0 b10: the window's canvas in physical pixels when the
     /// session started (`w << 16 | h`, 0 = unknown). Sent at login instead of
     /// `qrd_view_size` while that is still unknown, so a macOS host encodes
@@ -3678,6 +3782,7 @@ impl LoginConfigHandler {
             msg.qrd_keep_resolution = BoolOption::Yes.into();
         }
         if self.qrd_view_size > 0 {
+            // Also of several windows, the largest.
             msg.qrd_view_size = self.qrd_view_size;
         } else if self.qrd_view_size == 0 && self.qrd_view_hint > 0 && self.view_style == "adaptive"
         {
@@ -4607,8 +4712,22 @@ pub fn start_audio_thread() -> MediaSender {
     let (audio_sender, audio_receiver) = mpsc::channel::<MediaData>();
     std::thread::spawn(move || {
         let mut audio_handler = AudioHandler::default();
+        #[cfg(not(target_os = "linux"))]
+        let mut checked = std::time::Instant::now();
         loop {
-            if let Ok(data) = audio_receiver.recv() {
+            #[cfg(not(target_os = "linux"))]
+            if checked.elapsed() >= OUTPUT_CHECK {
+                audio_handler.check_output(std::time::Instant::now());
+                checked = std::time::Instant::now();
+            }
+            #[cfg(not(target_os = "linux"))]
+            let received = match audio_receiver.recv_timeout(OUTPUT_CHECK) {
+                Err(RecvTimeoutError::Timeout) => continue,
+                other => other.ok(),
+            };
+            #[cfg(target_os = "linux")]
+            let received = audio_receiver.recv().ok();
+            if let Some(data) = received {
                 match data {
                     MediaData::AudioFrame(af) => {
                         audio_handler.handle_frame(*af);

@@ -26,11 +26,13 @@ vcpkg_from_github(
     patch/0005-mediacodec-changing-bitrate.patch
     patch/0006-dlopen-libva.patch
     patch/0007-fix-linux-configure.patch
-    patch/0008-remove-amf-loop-query.patch
     patch/0009-fix-nvenc-reconfigure-blur.patch
     patch/0010.disable-loading-DLLs-from-app-dir.patch
     patch/0011-android-mediacodec-encode-align-64.patch
     patch/0012-fix-macos-big-sur-CVBufferCopyAttachments.patch
+    # Doc 97 P1: AMF encoders wait for a frame in short slices, up to query_timeout.
+    # Takes the place of 0008-remove-amf-loop-query.patch; needs 0001 and 0002.
+    patch/0013-amfenc-wait-for-output-in-slices.patch
 )
 
 if(SOURCE_PATH MATCHES " ")

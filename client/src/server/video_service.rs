@@ -18,6 +18,8 @@
 // to-do:
 // https://slhck.info/video/2017/03/01/rate-control.html
 
+#[cfg(any(windows, target_os = "macos"))]
+use super::qrd_encode_target;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use super::qrd_static_refine::{self, StaticRefine};
 use super::{
@@ -27,6 +29,12 @@ use super::{
     service::ServiceTmpl,
     video_qos::VideoQoS,
     *,
+};
+#[cfg(windows)]
+use super::{
+    qrd_encode_speed,
+    qrd_encode_target::{Lost, Wanted},
+    qrd_encoded_size,
 };
 #[cfg(target_os = "linux")]
 use crate::common::SimpleCallOnReturn;
@@ -771,6 +779,9 @@ pub(super) struct CapturerInfo {
     // compared against the display list to detect real display changes, and
     // the client keeps mapping the mouse in display coordinates.
     pub enc_override: Option<(usize, usize)>,
+    /// `enc_override` is as small as it is because of the encoder, which the viewers are told.
+    /// `enc_override` 之所以这么小是因为编码器（显卡）编不动，要告诉控制端。
+    pub card_limited: bool,
 }
 
 impl CapturerInfo {
@@ -806,7 +817,7 @@ impl DerefMut for CapturerInfo {
 }
 
 /// Whether the resolution must stay as it is, by the host's setting or a viewer's wish.
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 fn keep_resolution() -> bool {
     VIDEO_QOS.lock().unwrap().keeps_resolution()
 }
@@ -887,30 +898,18 @@ fn get_capturer_monitor(
             log::info!("In privacy mode, the peer side cannot watch the screen");
         }
     }
-    // LOCAL FORK (fast.6): downscaled capture. Only macOS can capture at a smaller size
-    // (ScreenCaptureKit scales on the GPU); elsewhere this stays None.
+    // LOCAL FORK (fast.6): downscaled capture. On macOS ScreenCaptureKit scales on the GPU, from
+    // the start; on Windows the capturer is asked later, see `choose_size`.
     #[cfg(target_os = "macos")]
-    let enc_override = {
+    let (enc_override, card_limited) = {
         let all_ack = all_users_ack();
-        let s = VIDEO_QOS
+        let wanted = VIDEO_QOS
             .lock()
             .unwrap()
             .capture_scale(width, height, all_ack);
-        let s = qrd_h264_size::limit(s, width, height, keep_resolution());
-        if s < 0.99 {
-            let even = |v: f32| ((v / 2.0).round() as usize) * 2;
-            // QRDesk 1.0 b12: round the longer side, derive the shorter one
-            // from it, so the picture keeps the display's shape as closely as
-            // even sizes allow. Rounding both sides on their own put
-            // 6144x3456 at 0.55 at 3380x1900, 2.2 px off, and viewers up to
-            // build 11 drop frames more than 2 px off (no picture at all).
-            let size = if width >= height {
-                let w = even(width as f32 * s);
-                (w, even(w as f32 * height as f32 / width as f32))
-            } else {
-                let h = even(height as f32 * s);
-                (even(h as f32 * width as f32 / height as f32), h)
-            };
+        let s = qrd_h264_size::limit(wanted, width, height, keep_resolution());
+        let size = qrd_encode_target::scaled((width, height), s);
+        if let Some(size) = size {
             log::info!(
                 "capture {}x{} at scale {} -> {}x{}",
                 width,
@@ -919,13 +918,11 @@ fn get_capturer_monitor(
                 size.0,
                 size.1
             );
-            Some(size)
-        } else {
-            None
         }
+        (size, size.is_some() && s < wanted - 0.01)
     };
     #[cfg(not(target_os = "macos"))]
-    let enc_override: Option<(usize, usize)> = None;
+    let (enc_override, card_limited): (Option<(usize, usize)>, bool) = (None, false);
     let capturer = create_capturer(
         capturer_privacy_mode_id,
         display,
@@ -943,7 +940,250 @@ fn get_capturer_monitor(
         _capturer_privacy_mode_id: capturer_privacy_mode_id,
         capturer,
         enc_override,
+        card_limited,
     })
+}
+
+#[cfg(windows)]
+fn use_gdi_if_needed(c: &mut CapturerInfo, remote_session: bool) {
+    if !scrap::codec::enable_directx_capture() && !c.is_gdi() {
+        log::info!("disable dxgi with option, fall back to gdi");
+        c.set_gdi();
+    }
+    if remote_session && !c.is_gdi() {
+        log::info!("remote desktop session, capture with gdi");
+        c.set_gdi();
+    }
+}
+
+/// How often a capturer that refused to make its pictures smaller is asked again. Longer than a graphics
+/// card is left alone after it failed at that (ten minutes, `scrap::qrd_output_size`), so that one time is
+/// enough.
+///
+/// 采集器拒绝缩小画面后，隔多久再问一次。比显卡缩小失败后的停用时间（十分钟，见 `scrap::qrd_output_size`）长，
+/// 所以问一次就够。
+#[cfg(windows)]
+const ASK_SIZE_AGAIN: Duration = Duration::from_secs(11 * 60);
+
+#[cfg(windows)]
+lazy_static::lazy_static! {
+    /// By the name of the video service, thus for each display: the smaller pictures that stopped coming.
+    /// It outlives a run of the service, as it is what keeps the runs from following each other without end.
+    ///
+    /// 以视频服务的名字（即每个显示器）区分，记下小画面中途丢失的情况。它要比一次运行活得久，正是靠它才不会没完没
+    /// 了地重启。
+    static ref LOST_SIZES: Mutex<HashMap<String, Lost>> = Default::default();
+}
+
+/// The hardware encoder that `get_encoder_config` is going to take for this monitor, None for
+/// software. Should it take another one after all, only the measured speed does not count.
+///
+/// `get_encoder_config` 将为这个显示器选用的硬件编码器；软件编码返回 None。万一最后选了别的，只是测得的速度不
+/// 起作用。
+#[cfg(windows)]
+fn likely_encoder(c: &CapturerInfo, _name: &str, _portable: bool) -> Option<String> {
+    #[cfg(feature = "vram")]
+    update_encoders(c, _name.to_owned(), _portable, VideoSource::Monitor);
+    let _codec = Encoder::negotiated_codec();
+    #[cfg(feature = "vram")]
+    if let Some(f) = VRamEncoder::try_get(&c.device(), _codec) {
+        // Has the card and the codec.
+        return Some(format!("{f:?}"));
+    }
+    #[cfg(feature = "hwcodec")]
+    if let Some(hw) = HwRamEncoder::try_get(_codec) {
+        return Some(hw.name);
+    }
+    None
+}
+
+/// The hardware encoder of `cfg`, None for software. Named as in `likely_encoder`: what is measured with
+/// this one has to be found under that name when the next size is chosen.
+///
+/// `cfg` 里的硬件编码器，软件编码返回 None。名字必须与 `likely_encoder` 给出的一致：用它测得的结果，下次定尺寸时
+/// 要按那个名字查到。
+#[cfg(windows)]
+fn hardware_encoder(cfg: &EncoderCfg) -> Option<String> {
+    match cfg {
+        #[cfg(feature = "vram")]
+        EncoderCfg::VRAM(v) => Some(format!("{:?}", v.feature)),
+        #[cfg(feature = "hwcodec")]
+        EncoderCfg::HWRAM(hw) => Some(hw.name.clone()),
+        _ => None,
+    }
+}
+
+/// The size that the pictures of this monitor should have now (doc 98). What the link carries does
+/// not count on Windows yet.
+///
+/// 这个显示器的画面现在应该多大（文档 98）。Windows 上暂时不看线路带得动多少。
+#[cfg(windows)]
+fn wanted_size(c: &CapturerInfo, name: &str, encoder: Option<&str>) -> Wanted {
+    let lost = LOST_SIZES.lock().unwrap();
+    if lost.get(name).map_or(false, |l| !l.may_ask(Instant::now())) {
+        return Wanted::FULL;
+    }
+    drop(lost);
+    let (window, keep) = {
+        let qos = VIDEO_QOS.lock().unwrap();
+        (qos.view_scale(c.width, c.height), qos.keeps_resolution())
+    };
+    let card = encoder.filter(|_| !keep).map_or(1.0, |encoder| {
+        qrd_encode_speed::scale(encoder, c.width, c.height)
+    });
+    Wanted::new((c.width, c.height), window, card)
+}
+
+/// Asks the capturer for the wanted size, and returns what was wanted. The loop compares with that and
+/// not with what came of it: with a capturer that cannot make its pictures smaller, it would restart
+/// without end.
+///
+/// 向采集器要求想要的尺寸，并返回想要的是什么。主循环拿它来比，而不是拿实际得到的来比：采集器不能缩小画面时，
+/// 后者会让视频没完没了地重启。
+#[cfg(windows)]
+fn choose_size(c: &mut CapturerInfo, name: &str, encoder: Option<&str>) -> Wanted {
+    let wanted = wanted_size(c, name, encoder);
+    let given = c.set_output_size(wanted.size);
+    // The encoder goes by what the capturer says and never by the wish: it would take smaller pictures
+    // than it was made for without a word, and put them into a corner.
+    // 编码器只按采集器给出的尺寸来建，绝不按想要的尺寸：画面比编码器小时不会报错，只会被放在一角。
+    if given {
+        c.enc_override = c.output_size();
+        c.card_limited = wanted.card_limited && c.enc_override.is_some();
+    }
+    if let Some((w, h)) = wanted.size {
+        log::info!(
+            "{name}: {}x{} as {w}x{h}, because of the {}{}",
+            c.width,
+            c.height,
+            if wanted.card_limited {
+                "graphics card"
+            } else {
+                "window"
+            },
+            if given {
+                ""
+            } else {
+                ": this capturer cannot do it"
+            }
+        );
+    }
+    wanted
+}
+
+/// `now`: the size of the pictures if it is not that of the display. An error if that is not what the
+/// encoder was made for: the video starts anew then, and `Lost` sees to it that this comes to an end.
+///
+/// `now`：画面与显示器尺寸不同时的尺寸。与建编码器时用的（`agreed`）不一致就返回错误，视频随之重新开始；`Lost`
+/// 保证不会这样一直重复下去。
+#[cfg(windows)]
+fn check_output_size(
+    now: Option<(usize, usize)>,
+    agreed: Option<(usize, usize)>,
+    name: &str,
+) -> ResultType<()> {
+    if now == agreed {
+        return Ok(());
+    }
+    log::warn!("switch: {name} gives pictures of {now:?} and not of {agreed:?}");
+    let mut lost = LOST_SIZES.lock().unwrap();
+    lost.entry(name.to_owned())
+        .or_default()
+        .lost(Instant::now());
+    bail!("SWITCH");
+}
+
+/// Answers a request for a screenshot, if there is one, with a picture as large as the display. The
+/// video has its own size and may keep the pictures on the graphics card, so this has a capturer of its
+/// own, before that of the video is made. If it gives nothing in time, the request stays and the video
+/// answers it with its next picture.
+///
+/// 有截图请求时，用与显示器一样大的画面来回答。视频的画面可能缩小过，也可能只在显卡里，所以在建视频的采集器之前
+/// 单独用一个采集器来取。没能及时取到时，请求留着，由视频用下一张画面回答。
+#[cfg(windows)]
+fn full_screenshot(
+    sp: &GenericService,
+    display_idx: usize,
+    portable_service: bool,
+    remote_session: bool,
+) -> ResultType<()> {
+    let key = (VideoSource::Monitor, display_idx);
+    if !SCREENSHOTS.lock().unwrap().contains_key(&key) {
+        return Ok(());
+    }
+    // An error comes again when the video starts, and is handled there.
+    // 这里的错误在视频启动时还会出现，在那里处理。
+    let Ok(mut c) = get_capturer_monitor(display_idx, portable_service) else {
+        return Ok(());
+    };
+    use_gdi_if_needed(&mut c, remote_session);
+    let begin = Instant::now();
+    while sp.ok() && begin.elapsed() < Duration::from_secs(2) {
+        let picture = match c.frame(Duration::from_millis(100)) {
+            Ok(frame) if frame.valid() => match &frame {
+                scrap::Frame::PixelBuffer(f) => {
+                    Some(scrap::to_rgba(f).map(|rgba| (f.width(), f.height(), rgba)))
+                }
+                scrap::Frame::Texture(_) => return Ok(()),
+            },
+            Ok(_) => None,
+            Err(e) => {
+                let slow = begin.elapsed() > Duration::from_millis(700);
+                let give_up = !c.is_gdi() && (slow || e.kind() != WouldBlock);
+                // Without GDI, as with the magnifier, the same error may come again at once.
+                // 不能改用 GDI 时（例如放大镜采集），同样的错误可能马上又来。
+                if !(give_up && c.set_gdi()) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                None
+            }
+        };
+        let Some(picture) = picture else {
+            continue;
+        };
+        // The picture may be from before privacy mode was switched on.
+        // 这张画面可能是打开隐私模式之前的。
+        check_privacy_mode_changed(sp, display_idx, &c)?;
+        let (msg, w, h, rgba) = match picture {
+            Ok((w, h, rgba)) => (String::new(), w, h, rgba),
+            Err(e) => {
+                log::error!("No screenshot of this picture: {e}");
+                (SCREENSHOT_FAILED.to_owned(), 0, 0, vec![])
+            }
+        };
+        if let Some(screenshot) = SCREENSHOTS.lock().unwrap().remove(&key) {
+            log::info!("screenshot of display {display_idx}: {w}x{h}");
+            // The video had already given up the encoder of the graphics card for it, see below in `run`.
+            // Nothing else would bring that back before the next restart.
+            // 视频已经为这次截图停用了显卡里的编码器（见 `run`），这里不恢复，就要等到下次重启。
+            #[cfg(feature = "vram")]
+            if screenshot.restore_vram {
+                VRamEncoder::set_not_use(sp.name(), false);
+            }
+            std::thread::spawn(move || handle_screenshot(screenshot, msg, w, h, rgba));
+        }
+        return Ok(());
+    }
+    log::warn!("no picture for a screenshot of display {display_idx} yet");
+    Ok(())
+}
+
+/// Tells a viewer that the pictures are `w` x `h` because the encoder does not manage more. Viewers
+/// before b88 do not know the reason and go on guessing.
+///
+/// 告诉控制端：画面是 `w` x `h`，因为编码器应付不了更大的。b88 以前的控制端不认识这个原因，照旧自己猜。
+fn card_limit_msg(w: usize, h: usize) -> Message {
+    let mut misc = Misc::new();
+    misc.set_qrd_quality_event(QrdQualityEvent {
+        kind: "scale".to_owned(),
+        width: w as _,
+        height: h as _,
+        reason: "gpu".to_owned(),
+        ..Default::default()
+    });
+    let mut msg = Message::new();
+    msg.set_misc(misc);
+    msg
 }
 
 fn get_capturer_camera(current: usize) -> ResultType<CapturerInfo> {
@@ -985,6 +1225,7 @@ fn get_capturer_camera(current: usize) -> ResultType<CapturerInfo> {
         _capturer_privacy_mode_id: privacy_mode_id,
         capturer,
         enc_override: None,
+        card_limited: false,
     });
 }
 fn get_capturer(
@@ -1052,6 +1293,15 @@ fn run(vs: VideoService) -> ResultType<()> {
             return Ok(());
         }
     }
+    #[cfg(windows)]
+    if vs.source.is_monitor() {
+        full_screenshot(
+            &sp,
+            display_idx,
+            last_portable_service_running,
+            qrd_remote_session,
+        )?;
+    }
     let mut c = match get_capturer(vs.source, display_idx, last_portable_service_running) {
         Ok(c) => c,
         Err(e) => {
@@ -1067,15 +1317,27 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
     };
     #[cfg(windows)]
-    if !scrap::codec::enable_directx_capture() && !c.is_gdi() {
-        log::info!("disable dxgi with option, fall back to gdi");
-        c.set_gdi();
-    }
+    use_gdi_if_needed(&mut c, qrd_remote_session);
+    // Before the encoder is made, which then has this size from the start.
+    // 在建编码器之前定尺寸，编码器一开始就按它来建。
     #[cfg(windows)]
-    if qrd_remote_session && !c.is_gdi() {
-        log::info!("remote desktop session, capture with gdi");
-        c.set_gdi();
-    }
+    let (speed_key, wanted) = if vs.source.is_monitor() {
+        let encoder = likely_encoder(&c, &sp.name(), last_portable_service_running);
+        let wanted = choose_size(&mut c, &sp.name(), encoder.as_deref());
+        (encoder, wanted)
+    } else {
+        (None, Wanted::FULL)
+    };
+    #[cfg(windows)]
+    let agreed = c.enc_override;
+    #[cfg(windows)]
+    let refused = agreed != wanted.size;
+    // The size wanted lately, and since when.
+    // 最近想要的尺寸，以及从何时起。
+    #[cfg(windows)]
+    let mut other_size: Option<(Option<(usize, usize)>, Instant)> = None;
+    #[cfg(windows)]
+    let mut asked_size = Instant::now();
     #[cfg(windows)]
     let mut qrd_healthy = false;
     let mut video_qos = VIDEO_QOS.lock().unwrap();
@@ -1204,6 +1466,38 @@ fn run(vs: VideoService) -> ResultType<()> {
     // 一有变化本次运行就结束，画面随之扔掉：不要把它存到比 `run` 活得更久的地方。
     #[cfg(target_os = "macos")]
     let mut held: Option<HeldSurface> = None;
+    // Of the pictures that go out, for a recording too: what the capturer gives, or less if the
+    // encoder makes it smaller (doc 97). The display keeps its own size in `c`.
+    // 发出去的画面的尺寸，录像也用它：等于采集给出的；编码器自己缩小时（文档 97）则更小。显示器本身的尺寸
+    // 仍在 `c` 里。
+    let (capture_width, capture_height) = encoder
+        .reduced_size()
+        .unwrap_or((c.enc_width(), c.enc_height()));
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
+    let mut card_msg = (vs.source.is_monitor()
+        && (c.card_limited || encoder.reduced_size().is_some()))
+    .then(|| card_limit_msg(capture_width, capture_height));
+    let mut card_told = HashSet::new();
+    // Before the first picture, so that no viewer puts it into a decoder of the old size (b106).
+    // 在第一张画面之前发，免得控制端用旧尺寸的解码器去解（b106）。
+    #[cfg(windows)]
+    if vs.source.is_monitor()
+        && qrd_encoded_size::begin(&sp.name(), codec_format, (capture_width, capture_height))
+    {
+        log::info!("the pictures are {capture_width}x{capture_height} now, telling the viewers");
+        if let Some(msg) = make_display_changed_msg(display_idx, None, VideoSource::Monitor) {
+            sp.send_shared(Arc::new(msg));
+        }
+    }
+    if let Some(msg) = &card_msg {
+        sp.send_once_per_conn(msg.clone(), &mut card_told);
+    }
+    // Only where the size can follow what is measured.
+    // 只在尺寸能跟着测量结果变的时候才测。
+    #[cfg(windows)]
+    let mut speed = hardware_encoder(&encoder_cfg)
+        .filter(|_| vs.source.is_monitor() && !refused)
+        .map(|key| (key, qrd_encode_speed::Meter::default()));
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let mut refine = {
         #[cfg(target_os = "macos")]
@@ -1216,14 +1510,12 @@ fn run(vs: VideoService) -> ResultType<()> {
             &Config::get_option("qrd-still"),
         );
         let name = format!("{} {codec_format:?}", sp.name());
-        StaticRefine::new(name, cost, (c.enc_width(), c.enc_height()))
+        StaticRefine::new(name, cost, (capture_width, capture_height))
     };
     #[cfg(feature = "vram")]
     c.keep_texture(encoder.input_texture() && refine.used());
     #[cfg(target_os = "macos")]
     let mut wake_watch = qrd_capture_health::WakeWatch::default();
-    let capture_width = c.enc_width();
-    let capture_height = c.enc_height();
     // LOCAL FORK (fast.6): the capture scale this capturer was built with; when
     // VIDEO_QOS wants another, restart (see the check in the loop).
     #[cfg(target_os = "macos")]
@@ -1266,6 +1558,55 @@ fn run(vs: VideoService) -> ResultType<()> {
             let mut msg = Message::new();
             msg.set_misc(misc);
             sp.send(msg);
+        }
+        // The encoder has become the reason for the size since then, which itself is the same.
+        // 尺寸没变，但原因变成了编码器。
+        #[cfg(any(windows, target_os = "macos"))]
+        let mut card_now = false;
+        // GDI cannot make the pictures smaller, so there another size would be asked for in vain.
+        // The viewers hear of the new size from the next run, before its first picture and only if
+        // it really is another one (`qrd_encoded_size`).
+        // GDI 不能缩小画面，换尺寸也是白要求。新尺寸由下一次运行在第一张画面之前告诉控制端，而且确实变了才说
+        // （`qrd_encoded_size`）。
+        #[cfg(windows)]
+        if vs.source.is_monitor() && !first_frame && !c.is_gdi() {
+            let want = wanted_size(&c, &sp.name(), speed_key.as_deref());
+            // A viewer who has just come tells its window's size a moment later.
+            // 刚连入的控制端，稍后才会报窗口大小。
+            let since = match other_size {
+                Some((size, since)) if size == want.size => since,
+                _ => Instant::now(),
+            };
+            other_size = Some((want.size, since));
+            card_now = !refused && want.size == wanted.size && want.card_limited;
+            if !refused && want.size != wanted.size && since.elapsed() >= Duration::from_millis(300)
+            {
+                log::info!(
+                    "switch due to encoded size {:?} -> {:?} of {}x{}, because of the {}",
+                    wanted.size,
+                    want.size,
+                    c.width,
+                    c.height,
+                    if want.card_limited || wanted.card_limited {
+                        "graphics card"
+                    } else {
+                        "window"
+                    }
+                );
+                bail!("SWITCH");
+            }
+            // A capturer that refused would refuse the next size too, so a changed window is no reason
+            // to start anew. It leaves a graphics card alone for ten minutes after repeated failures;
+            // then it is asked for what is wanted by now, and only if it agrees is the video restarted.
+            // 拒绝过的采集器换个尺寸也会拒绝，所以窗口变了不必重启。显卡屡次失败后，采集器会停用缩小十分钟；
+            // 过后按当时想要的尺寸再问一次，答应了才重启视频。
+            if refused && want.size.is_some() && asked_size.elapsed() >= ASK_SIZE_AGAIN {
+                asked_size = Instant::now();
+                if c.set_output_size(want.size) {
+                    log::info!("switch: the pictures can be made smaller again");
+                    bail!("SWITCH");
+                }
+            }
         }
         // QRDesk (doc 36 A.12 item 3, A.21): a resize of our Mutter virtual monitor or another
         // mode for a real one. One display's service ends the session and sets the mode; all of
@@ -1319,11 +1660,12 @@ fn run(vs: VideoService) -> ResultType<()> {
         #[cfg(target_os = "macos")]
         if vs.source.is_monitor() {
             let all_ack = all_users_ack();
-            let want = VIDEO_QOS
+            let wish = VIDEO_QOS
                 .lock()
                 .unwrap()
                 .capture_scale(c.width, c.height, all_ack);
-            let want = qrd_h264_size::limit(want, c.width, c.height, keep_resolution());
+            let want = qrd_h264_size::limit(wish, c.width, c.height, keep_resolution());
+            card_now = c.enc_override.is_some() && want < wish - 0.01;
             if (want - built_scale).abs() > 0.01 {
                 log::info!("switch due to capture scale {} -> {}", built_scale, want);
                 // 1.9 b106: tell the client first. The display info is the same,
@@ -1339,6 +1681,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                 }
                 bail!("SWITCH");
             }
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if card_now && card_msg.is_none() {
+            log::info!("{}: now the encoder is what limits the size", sp.name());
+            let msg = card_limit_msg(capture_width, capture_height);
+            sp.send_once_per_conn(msg.clone(), &mut card_told);
+            card_msg = Some(msg);
         }
         if codec_format != Encoder::negotiated_codec() {
             log::info!(
@@ -1363,6 +1712,8 @@ fn run(vs: VideoService) -> ResultType<()> {
             VRamEncoder::set_fallback_gdi(sp.name(), true);
             bail!("SWITCH");
         }
+        #[cfg(windows)]
+        check_output_size(c.output_size(), agreed, &sp.name())?;
         if vs.source.is_monitor() {
             check_privacy_mode_changed(&sp, display_idx, &c)?;
         }
@@ -1380,6 +1731,11 @@ fn run(vs: VideoService) -> ResultType<()> {
             // This check may be redundant, but it is better to be safe.
             // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
             try_broadcast_display_changed(&sp, display_idx, &c, false)?;
+            // Whoever came in the meantime.
+            // 期间新接入的控制端。
+            if let Some(msg) = &card_msg {
+                sp.send_once_per_conn(msg.clone(), &mut card_told);
+            }
         }
 
         frame_controller.reset();
@@ -1447,7 +1803,28 @@ fn run(vs: VideoService) -> ResultType<()> {
                     } else {
                         frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?
                     };
-                    #[cfg(not(target_os = "macos"))]
+                    // The capturer may only have noticed while it fetched this picture that it cannot
+                    // make it smaller any more. The encoder must not get it.
+                    // 采集器可能在取这张画面时才发现不能再缩小。这样的画面不能交给编码器。
+                    #[cfg(windows)]
+                    let texture = match &frame {
+                        scrap::Frame::Texture(t) => Some(*t),
+                        scrap::Frame::PixelBuffer(f) => {
+                            if agreed.is_some() {
+                                let size = Some((f.width(), f.height()));
+                                check_output_size(size, agreed, &sp.name())?;
+                            }
+                            None
+                        }
+                    };
+                    #[cfg(windows)]
+                    let frame = if let Some(texture) = texture {
+                        check_output_size(c.output_size(), agreed, &sp.name())?;
+                        EncodeInput::Texture(texture)
+                    } else {
+                        frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?
+                    };
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
                     let conv = conv_start.elapsed();
                     last_capture = Some(now);
@@ -1471,6 +1848,35 @@ fn run(vs: VideoService) -> ResultType<()> {
                     )?;
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     refine.changed(send_conn_ids.1, qrd_static_refine::last_input(), now);
+                    #[cfg(windows)]
+                    if let Some((key, meter)) = &mut speed {
+                        let (encoded, at) = (send_conn_ids.2, Instant::now());
+                        if !encoded.is_zero() && !c.is_gdi() {
+                            // What it takes from the capture to the coded picture. For an encoder that
+                            // takes the picture from memory, reading it back from the graphics card
+                            // and turning it into YUV grow with its size too. A texture has neither.
+                            // Not timed: sending, and waiting for the screen to change.
+                            // 从采集到编完的用时。编码器从内存取画面时，从显卡读回内存、转换成 YUV 的用时也随尺寸
+                            // 增长，一起算；用纹理时没有这两步。发送和等待屏幕变化不算。
+                            let read = c
+                                .last_frame_at()
+                                .filter(|_| texture.is_none())
+                                .map_or(Duration::ZERO, |came| {
+                                    conv_start.saturating_duration_since(came.max(now))
+                                });
+                            if let Some(measured) = meter.on_picture(read + conv + encoded, at) {
+                                if !keep_resolution() {
+                                    qrd_encode_speed::judge(
+                                        key,
+                                        measured,
+                                        capture_width * capture_height,
+                                        c.width * c.height,
+                                        at,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     frame_controller.set_send(now, send_conn_ids.0, send_conn_ids.1);
                     send_counter += 1;
                     qrd_encode_time::record_capture(
@@ -1500,6 +1906,8 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
+                #[cfg(windows)]
+                check_output_size(c.output_size(), agreed, &sp.name())?;
                 #[cfg(windows)]
                 if try_gdi > 0 && !c.is_gdi() {
                     if try_gdi > 3 {
@@ -1773,7 +2181,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                             },
                         );
                         match sent {
-                            Ok(Some(((ids, bytes), time))) => {
+                            Ok(Some(((ids, bytes, _), time))) => {
                                 refine.sent(bytes, key, time, now);
                                 frame_controller.set_send_extra(now, ids, bytes);
                             }
@@ -1919,6 +2327,18 @@ fn setup_encoder(
     Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
 }
 
+/// Leave out the encoders that this capture does not go with, and settle on a codec.
+/// 去掉与这种采集方式不配的编码器，并确定编码格式。
+#[cfg(feature = "vram")]
+fn update_encoders(c: &CapturerInfo, name: String, portable_service: bool, source: VideoSource) {
+    #[cfg(windows)]
+    if portable_service || c.is_gdi() || source == VideoSource::Camera {
+        log::info!("gdi:{}, portable:{}", c.is_gdi(), portable_service);
+        VRamEncoder::set_not_use(name, true);
+    }
+    Encoder::update(scrap::codec::EncodingUpdate::Check);
+}
+
 fn get_encoder_config(
     c: &CapturerInfo,
     _name: String,
@@ -1927,13 +2347,8 @@ fn get_encoder_config(
     _portable_service: bool,
     _source: VideoSource,
 ) -> EncoderCfg {
-    #[cfg(all(windows, feature = "vram"))]
-    if _portable_service || c.is_gdi() || _source == VideoSource::Camera {
-        log::info!("gdi:{}, portable:{}", c.is_gdi(), _portable_service);
-        VRamEncoder::set_not_use(_name, true);
-    }
     #[cfg(feature = "vram")]
-    Encoder::update(scrap::codec::EncodingUpdate::Check);
+    update_encoders(c, _name, _portable_service, _source);
     // https://www.wowza.com/community/t/the-correct-keyframe-interval-in-obs-studio/95162
     let keyframe_interval = if record { Some(240) } else { None };
     let negotiated_codec = Encoder::negotiated_codec();
@@ -2370,7 +2785,8 @@ fn handle_one_frame(
     // It is set to whether a key frame came out.
     // 静止画面补的（文档 89d）。编码失败时谁也没有少看到什么，所以不拿它判断编码器好坏。
     extra: Option<&mut bool>,
-) -> ResultType<(HashSet<i32>, usize)> {
+    // To whom it went, its bytes, and how long the encoder took; zero if nothing came out.
+) -> ResultType<(HashSet<i32>, usize, Duration)> {
     if *first_frame {
         // A new encoder starts with a key frame, which serves everybody.
         sp.snapshot(|_| Ok(()))?;
@@ -2398,6 +2814,7 @@ fn handle_one_frame(
 
     let mut send_conn_ids: HashSet<i32> = Default::default();
     let mut bytes = 0usize;
+    let mut took = Duration::ZERO;
     let first = *first_frame;
     let encode_start = time::Instant::now();
     let encoded = if extra.is_some() {
@@ -2408,6 +2825,7 @@ fn handle_one_frame(
     match encoded {
         Ok(mut vf) => {
             let encoded = encode_start.elapsed();
+            took = encoded;
             #[cfg(target_os = "macos")]
             if encoder.input_surface() && vf.has_h264s() {
                 qrd_h264_size::on_encoded(encoded, width, height, Instant::now());
@@ -2528,7 +2946,7 @@ fn handle_one_frame(
             }
         }
     }
-    Ok((send_conn_ids, bytes))
+    Ok((send_conn_ids, bytes, took))
 }
 
 fn has_keyframe(vf: &VideoFrame) -> bool {
@@ -2587,6 +3005,8 @@ fn try_broadcast_display_changed(
         {
             let msg_out = Arc::new(msg_out);
             sp.send_shared(msg_out.clone());
+            #[cfg(windows)]
+            qrd_encoded_size::told(&sp.name());
             // switch display may occur before the first video frame, add snapshot to send to new subscribers
             sp.snapshot(move |sps| {
                 sps.send_shared(msg_out.clone());
@@ -3096,11 +3516,14 @@ mod qrd_join_tests {
             }
         }
 
-        fn encode(&mut self, extra: bool) -> ResultType<(HashSet<i32>, usize)> {
+        fn encode(&mut self, extra: bool) -> ResultType<(HashSet<i32>, usize, Duration)> {
             self.encode_key(extra.then_some(&mut false))
         }
 
-        fn encode_key(&mut self, extra: Option<&mut bool>) -> ResultType<(HashSet<i32>, usize)> {
+        fn encode_key(
+            &mut self,
+            extra: Option<&mut bool>,
+        ) -> ResultType<(HashSet<i32>, usize, Duration)> {
             handle_one_frame(
                 0,
                 &self.sp,

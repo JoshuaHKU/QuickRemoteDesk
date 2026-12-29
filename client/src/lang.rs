@@ -421,6 +421,7 @@ mod fork_translation_tests {
         crate::qrd_paste::SKIPPED,
         crate::qrd_paste::FAILED,
         crate::server::audio_service::NO_SOUND,
+        crate::server::audio_service::NO_SOUND_OUTPUT,
         crate::server::NO_SCREEN_PERMISSION,
         crate::server::SCREEN_PAUSED,
         // From the server, see `qrd_server_sentences_are_the_servers`.
@@ -464,6 +465,15 @@ mod fork_translation_tests {
         // An older controller: the same call with a key it does not have.
         let shown = translate_locale("No such key, wait {11} min.".to_owned(), "zh-CN");
         assert_eq!(shown, "No such key, wait 11 min.");
+    }
+
+    /// Doc 99 §2: names the icon and the arrow it may be behind.
+    #[test]
+    fn qrd_icon_hint_in_every_language() {
+        for (lang, table) in all_languages() {
+            let text = table.get("qrd_cm_icon_hint").copied().unwrap_or_default();
+            assert!(text.contains("QRDesk") && text.contains('^'), "{lang}");
+        }
     }
 
     #[test]

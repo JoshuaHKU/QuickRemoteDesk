@@ -376,7 +376,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
     fn tray_message(&self, msg: &str) -> String {
         use crate::qrd_cm_tray::{self as tray, Cmd};
         let msg: tray::ToCm = serde_json::from_str(msg).unwrap_or_default();
-        tray::note_tray(msg.visible);
+        tray::note_tray(msg.visible, msg.on_taskbar);
         match msg.cmd {
             None => {}
             Some(Cmd::CloseAll) => {
@@ -620,6 +620,20 @@ pub fn qrd_connections() -> Vec<(i32, String, bool, bool)> {
     clients
         .values()
         .map(|c| (c.id, c.peer_id.clone(), !c.disconnected, c.authorized))
+        .collect()
+}
+
+/// The connections whose voice call nobody here has answered yet.
+#[cfg(all(
+    feature = "flutter",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+pub fn qrd_incoming_calls() -> Vec<i32> {
+    let clients = CLIENTS.read().unwrap();
+    clients
+        .values()
+        .filter(|c| !c.disconnected && c.incoming_voice_call)
+        .map(|c| c.id)
         .collect()
 }
 

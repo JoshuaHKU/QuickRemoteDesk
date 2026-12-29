@@ -19,12 +19,17 @@ pub const CHECK_ARG: &str = "--check-hwcodec-config";
 /// A run gets this long: it can be slow while Windows starts on a weak machine.
 /// 一次检测的时限：性能差的机器在 Windows 启动时会很慢。
 pub const CHECK_LIMIT: Duration = Duration::from_secs(30);
+/// What `watch` can add to a run: it looks for the end every 200 ms, then waits up to 1 s for the
+/// result. A process that cannot be ended may take longer; that has no limit.
+/// `watch` 在一次检测之外最多再用多久：每 200 毫秒看一次是否结束，之后最多等 1 秒结果。结束不掉的进程可能更久，
+/// 那没有上限。
+pub const CHECK_AFTER: Duration = Duration::from_secs(2);
 /// Between the end of a run and the next one.
 /// 上一次结束到下一次开始的间隔。
 pub const CHECK_GAP: Duration = Duration::from_secs(5);
 /// Runs per start of the program: a driver that fails must not be tried without end.
 /// 程序每次启动最多检测几次：驱动有问题时不能没完没了地试。
-pub const CHECK_RUNS: usize = 3;
+pub const CHECK_RUNS: usize = 4;
 /// The exit code of a check process that finished but could not hand its result over.
 /// 检测做完了、结果却交不出去时，检测进程的退出码。
 pub const CHECK_NOT_SENT: i32 = 75;
@@ -32,7 +37,8 @@ pub const CHECK_NOT_SENT: i32 = 75;
 /// How long all runs together can take.
 /// 所有检测加起来最多用多久。
 pub const fn longest_check_secs() -> u64 {
-    CHECK_RUNS as u64 * CHECK_LIMIT.as_secs() + (CHECK_RUNS as u64 - 1) * CHECK_GAP.as_secs()
+    CHECK_RUNS as u64 * (CHECK_LIMIT.as_secs() + CHECK_AFTER.as_secs())
+        + (CHECK_RUNS as u64 - 1) * CHECK_GAP.as_secs()
 }
 
 /// What a run covers. After a run that crashed or hung, the next one leaves out more of the driver, so
@@ -42,6 +48,18 @@ pub const fn longest_check_secs() -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckScope {
     Full,
+    /// No texture encoders. They are the only part that calls the encoders of the vendors' own
+    /// libraries directly, and a driver may crash there (doc 95 §4). What is left are the encoders of
+    /// FFmpeg that take a frame from memory, one for each format, the first that works: on Windows
+    /// `h264_qsv` / `hevc_qsv` (Intel), `h264_nvenc` / `hevc_nvenc` (NVIDIA), `h264_amf` / `hevc_amf`
+    /// (AMD). They cost more CPU than texture encoders. Without the `vram` feature (Linux, Mac) there
+    /// are no texture encoders, and this is the same as `Full`: a second try.
+    ///
+    /// 不测纹理编码器。只有它们会直接调用显卡厂商自己库里的编码器，驱动可能在那里崩溃（文档 95 §4）。剩下的是
+    /// FFmpeg 里从内存取画面的编码器，每种格式取第一个能用的：Windows 上是 `h264_qsv` / `hevc_qsv`（Intel）、
+    /// `h264_nvenc` / `hevc_nvenc`（NVIDIA）、`h264_amf` / `hevc_amf`（AMD），比纹理编码器多用 CPU。没有
+    /// `vram` 特性时（Linux、Mac）本来就没有纹理编码器，这一档与 `Full` 相同，等于再试一次。
+    RamEncoders,
     /// No encoders.
     /// 不测编码器。
     Decoders,
@@ -56,17 +74,30 @@ impl CheckScope {
     pub fn arg(self) -> Option<&'static str> {
         match self {
             Self::Full => None,
+            Self::RamEncoders => Some("ram-encoders"),
             Self::Decoders => Some("decoders"),
             Self::RamDecoders => Some("ram-decoders"),
         }
     }
 
     pub fn from_arg(arg: Option<&str>) -> Self {
-        [Self::Decoders, Self::RamDecoders]
+        [Self::RamEncoders, Self::Decoders, Self::RamDecoders]
             .iter()
             .copied()
             .find(|s| s.arg() == arg)
             .unwrap_or(Self::Full)
+    }
+
+    pub fn texture_encoders(self) -> bool {
+        self == Self::Full
+    }
+
+    pub fn texture_decoders(self) -> bool {
+        self != Self::RamDecoders
+    }
+
+    pub fn ram_encoders(self) -> bool {
+        matches!(self, Self::Full | Self::RamEncoders)
     }
 }
 
@@ -100,12 +131,17 @@ pub fn next_scope(history: &[(CheckScope, CheckEnd)]) -> Option<CheckScope> {
     };
     match (scope, end) {
         (Full, Delivered) => None,
-        // The decoders are there. If the full run was only too slow (Windows was starting), it can
-        // still bring the encoders; if it crashed, it would crash again.
-        // 解码器已经有了。完整检测若只是太慢（系统正在启动），再跑一次还能补上编码器；若是崩溃，再跑也一样。
+        // A part is there. If the full run was only too slow (Windows was starting), it can still
+        // bring the rest; if it crashed, it would crash again.
+        // 已经有了一部分。完整检测若只是太慢（系统正在启动），再跑一次还能补上其余的；若是崩溃，再跑也一样。
         (_, Delivered) => history.contains(&(Full, TimedOut)).then_some(Full),
         (_, Elsewhere | NotSent | NotStarted) => Some(scope),
-        (Full, Failed | TimedOut) => Some(Decoders),
+        // That second full run failed, too. What the smaller one brought stays; it would only bring
+        // the same again.
+        // 补跑的完整检测也失败了。小范围那次的结果还在，再跑一遍只会得到同样的东西。
+        (Full, Failed | TimedOut) if history.iter().any(|h| h.1 == Delivered) => None,
+        (Full, Failed | TimedOut) => Some(RamEncoders),
+        (RamEncoders, Failed | TimedOut) => Some(Decoders),
         (Decoders, Failed | TimedOut) => Some(RamDecoders),
         (RamDecoders, Failed | TimedOut) => None,
     }
@@ -294,20 +330,49 @@ mod tests {
 
     #[test]
     fn qrd_hwcodec_check_one_bad_item_does_not_take_the_decoders_along() {
-        // An encoder crashes.
-        assert_eq!(runs(&[Failed, Delivered, Failed]), [Full, Decoders]);
-        // The vendor's library crashes for the decoders, too.
+        // A texture encoder crashes.
+        assert_eq!(runs(&[Failed, Delivered, Failed]), [Full, RamEncoders]);
+        // The encoders of FFmpeg, too.
         assert_eq!(
             runs(&[Failed, Failed, Delivered, Failed]),
-            [Full, Decoders, RamDecoders]
+            [Full, RamEncoders, Decoders]
         );
-        // Only slow: the encoders get a second chance.
+        // The vendor's library crashes for the decoders, too.
         assert_eq!(
-            runs(&[TimedOut, Delivered, Delivered, Failed]),
-            [Full, Decoders, Full]
+            runs(&[Failed, TimedOut, Failed, Delivered, Failed]),
+            [Full, RamEncoders, Decoders, RamDecoders]
         );
         // Nothing wrong with the drivers.
         assert_eq!(runs(&[NotSent, NotStarted, Delivered]), [Full; 3]);
+    }
+
+    #[test]
+    fn qrd_hwcodec_check_only_slow_gets_a_second_full_run() {
+        assert_eq!(
+            runs(&[TimedOut, Delivered, Delivered, Failed]),
+            [Full, RamEncoders, Full]
+        );
+        assert_eq!(
+            runs(&[TimedOut, Failed, Delivered, Delivered]),
+            [Full, RamEncoders, Decoders, Full]
+        );
+        // It fails again: what the smaller run brought is kept, and it is not run twice.
+        for end in [Failed, TimedOut] {
+            assert_eq!(
+                runs(&[TimedOut, Delivered, end, Delivered]),
+                [Full, RamEncoders, Full],
+                "{end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn qrd_hwcodec_check_every_scope_leaves_out_more() {
+        let parts = |s: CheckScope| (s.texture_encoders(), s.ram_encoders(), s.texture_decoders());
+        assert_eq!(parts(Full), (true, true, true));
+        assert_eq!(parts(RamEncoders), (false, true, true));
+        assert_eq!(parts(Decoders), (false, false, true));
+        assert_eq!(parts(RamDecoders), (false, false, false));
     }
 
     #[test]
@@ -325,7 +390,7 @@ mod tests {
         assert_eq!(r.begin(t + CHECK_LIMIT * 4), None, "one is running");
         r.end(Full, Failed, t);
         assert_eq!(r.begin(t + CHECK_GAP / 2), None, "too soon");
-        assert_eq!(r.begin(t + CHECK_GAP), Some(Decoders));
+        assert_eq!(r.begin(t + CHECK_GAP), Some(RamEncoders));
         assert_eq!(r.begin(t + CHECK_GAP * 9), None, "one is running");
     }
 
@@ -342,10 +407,10 @@ mod tests {
             // Somebody asks meanwhile.
             check(&runs, |_| panic!("two at once"), |_| {}, || true, || 0);
             ran.push(s);
-            [TimedOut, Failed, Delivered][ran.len() - 1]
+            [TimedOut, Failed, Failed, Delivered][ran.len() - 1]
         };
         check(&runs, run, pause, || true, || 0);
-        assert_eq!(ran, [Full, Decoders, RamDecoders]);
+        assert_eq!(ran, [Full, RamEncoders, Decoders, RamDecoders]);
         pause(CHECK_GAP);
         check(&runs, |_| panic!("no more runs"), pause, || true, || 0);
     }
@@ -368,7 +433,7 @@ mod tests {
             runs.lock().unwrap().ended = None;
             n
         };
-        assert_eq!([ask(), ask(), ask(), ask()], [1, 2, 3, 3]);
+        assert_eq!([ask(), ask(), ask(), ask(), ask()], [1, 2, 3, 4, 4]);
     }
 
     /// The full result is there before the smaller run would start.
@@ -413,8 +478,14 @@ mod tests {
 
     #[test]
     fn qrd_hwcodec_check_arguments() {
-        for s in [Full, Decoders, RamDecoders] {
-            assert_eq!(CheckScope::from_arg(s.arg()), s);
+        for (s, arg) in [
+            (Full, None),
+            (RamEncoders, Some("ram-encoders")),
+            (Decoders, Some("decoders")),
+            (RamDecoders, Some("ram-decoders")),
+        ] {
+            assert_eq!(s.arg(), arg);
+            assert_eq!(CheckScope::from_arg(arg), s);
         }
         assert_eq!(CheckScope::from_arg(Some("later")), Full);
     }

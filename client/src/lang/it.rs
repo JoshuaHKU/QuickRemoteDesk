@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Banda insufficiente sul lato remoto; frame rate limitato a {v} fps"),
         ("qrd_hint_host_res", "Banda insufficiente sul lato remoto; risoluzione ridotta a {v}"),
         ("qrd_hint_host_bw", "Il lato remoto ha rilevato banda insufficiente; bitrate limitato a {v} kbps"),
+        ("qrd_card_limit", "La scheda grafica del computer remoto limita la risoluzione a {v}"),
         ("qrd_hint_path_relay", "Passato al relay"),
         ("qrd_hint_path_private", "Passato alla rete privata"),
         ("qrd_hint_path_direct", "Passato alla connessione diretta"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Incolla annullato: gli appunti non sono ancora arrivati. Incolla di nuovo."),
         ("qrd_ws_on_notice", "La modalità WebSocket è attiva. Tutto passa dal relay e le connessioni dirette non sono possibili. Disattivala se la rete non la richiede."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Impossibile trasmettere l'audio del Mac remoto. Verifica su quel Mac che QRDesk possa registrare lo schermo e l'audio."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Impossibile trasmettere l'audio del computer remoto. Verifica il dispositivo di uscita audio di quel computer."),
         ("qrd_cm_from_browser", "Da un browser"),
         ("qrd_opt_allow_browser", "Consenti il controllo di questo dispositivo da un browser"),
         ("qrd_opt_allow_browser_tip", "Chiunque possa accedere al tuo account nella pagina web del server potrà controllare questo dispositivo senza la sua password. Attiva questa opzione solo se ti fidi del server."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Aggiornamento non riuscito: spazio di archiviazione insufficiente su questo dispositivo."),
         ("qrd_update_fail_network", "Aggiornamento non riuscito: impossibile raggiungere il server. Riprova più tardi."),
         ("qrd_other_session_status", "Il programma in background sta servendo un'altra sessione di accesso di questo computer. Tornerà automaticamente quando sarà il turno di questa sessione."),
+        ("qrd_cm_icon_hint", "In seguito potrai vedere e terminare questa connessione dall’icona di QRDesk nella barra delle applicazioni. Potrebbe trovarsi dietro a ^."),
     ].iter().cloned().collect();
 }

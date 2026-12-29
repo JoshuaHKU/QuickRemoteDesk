@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "عرض النطاق لدى الطرف البعيد غير كافٍ؛ تم تحديد معدل الإطارات بـ {v} fps"),
         ("qrd_hint_host_res", "عرض النطاق لدى الطرف البعيد غير كافٍ؛ تم خفض الدقة إلى {v}"),
         ("qrd_hint_host_bw", "رصد الطرف البعيد نقصًا في عرض النطاق؛ تم تحديد معدل البت بـ {v} kbps"),
+        ("qrd_card_limit", "بطاقة الرسومات في الجهاز البعيد تحدّ الدقة إلى {v}"),
         ("qrd_hint_path_relay", "تم التحويل إلى الوسيط"),
         ("qrd_hint_path_private", "تم التحويل إلى الشبكة الخاصة"),
         ("qrd_hint_path_direct", "تم التحويل إلى الاتصال المباشر"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "أُلغي اللصق: لم تصل محتويات الحافظة بعد. الصق مرة أخرى."),
         ("qrd_ws_on_notice", "وضع WebSocket مفعّل. تمر كل الاتصالات عبر المرحّل ولا يمكن الاتصال المباشر. أوقفه إذا كانت شبكتك لا تحتاج إليه."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "يتعذر إرسال صوت جهاز Mac البعيد. تحقق على ذلك الجهاز من السماح لـ QRDesk بتسجيل الشاشة والصوت."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "يتعذر إرسال صوت الكمبيوتر البعيد. تحقق من جهاز إخراج الصوت على ذلك الكمبيوتر."),
         ("qrd_cm_from_browser", "من متصفح"),
         ("qrd_opt_allow_browser", "السماح بالتحكم في هذا الجهاز من متصفح"),
         ("qrd_opt_allow_browser_tip", "يمكن حينئذ لأي شخص يستطيع تسجيل الدخول إلى حسابك على صفحة الويب الخاصة بالخادم التحكم في هذا الجهاز دون كلمة مروره. فعّل هذا فقط إذا كنت تثق بالخادم."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "فشل التحديث: لا توجد مساحة تخزين كافية على هذا الجهاز."),
         ("qrd_update_fail_network", "فشل التحديث: تعذر الوصول إلى الخادم. حاول لاحقًا."),
         ("qrd_other_session_status", "تخدم الخلفية حاليًا جلسة دخول أخرى على هذا الكمبيوتر. ستعود تلقائيًا عندما يحين دور هذه الجلسة."),
+        ("qrd_cm_icon_hint", "يمكنك لاحقًا عرض هذا الاتصال وإنهاؤه من أيقونة QRDesk في شريط المهام. قد تكون خلف السهم ^."),
     ].iter().cloned().collect();
 }

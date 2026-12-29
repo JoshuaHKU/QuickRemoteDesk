@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Віддаленій стороні бракує пропускної здатності: частоту кадрів обмежено до {v} fps"),
         ("qrd_hint_host_res", "Віддаленій стороні бракує пропускної здатності: роздільність знижено до {v}"),
         ("qrd_hint_host_bw", "Віддалена сторона виявила нестачу пропускної здатності: бітрейт обмежено до {v} кбіт/с"),
+        ("qrd_card_limit", "Відеокарта віддаленого комп'ютера обмежує роздільність до {v}"),
         ("qrd_hint_path_relay", "Перемкнено на ретранслятор"),
         ("qrd_hint_path_private", "Перемкнено на приватну мережу"),
         ("qrd_hint_path_direct", "Перемкнено на пряме з'єднання"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Вставлення скасовано: буфер обміну ще не надійшов. Вставте ще раз."),
         ("qrd_ws_on_notice", "Увімкнено режим WebSocket. Усі з'єднання йдуть через ретранслятор, прямі підключення неможливі. Вимкніть його, якщо мережа цього не потребує."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Не вдається передати звук віддаленого Mac. Перевірте на тому Mac, чи дозволено QRDesk записувати екран і звук."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Не вдається передати звук віддаленого комп'ютера. Перевірте пристрій виведення звуку на тому комп'ютері."),
         ("qrd_cm_from_browser", "З браузера"),
         ("qrd_opt_allow_browser", "Дозволити керування цим пристроєм із браузера"),
         ("qrd_opt_allow_browser_tip", "Будь-хто, хто може увійти до вашого облікового запису на вебсторінці сервера, зможе керувати цим пристроєм без його пароля. Вмикайте, лише якщо довіряєте серверу."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Помилка оновлення: недостатньо місця на цьому пристрої."),
         ("qrd_update_fail_network", "Помилка оновлення: сервер недоступний. Спробуйте пізніше."),
         ("qrd_other_session_status", "Фонова програма зараз обслуговує інший сеанс входу на цьому комп'ютері. Коли надійде черга цього сеансу, зв'язок відновиться автоматично."),
+        ("qrd_cm_icon_hint", "Пізніше це підключення можна переглянути й завершити через значок QRDesk на панелі завдань. Він може бути прихований за ^."),
     ].iter().cloned().collect();
 }

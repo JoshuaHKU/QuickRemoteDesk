@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Phía từ xa thiếu băng thông; tốc độ khung hình bị giới hạn ở {v} fps"),
         ("qrd_hint_host_res", "Phía từ xa thiếu băng thông; độ phân giải đã giảm xuống {v}"),
         ("qrd_hint_host_bw", "Phía từ xa phát hiện thiếu băng thông; tốc độ bit bị giới hạn ở {v} kbps"),
+        ("qrd_card_limit", "Card đồ họa của máy tính từ xa giới hạn độ phân giải ở {v}"),
         ("qrd_hint_path_relay", "Đã chuyển sang chuyển tiếp"),
         ("qrd_hint_path_private", "Đã chuyển sang mạng riêng"),
         ("qrd_hint_path_direct", "Đã chuyển sang kết nối trực tiếp"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Đã hủy dán: nội dung bảng tạm chưa đến. Vui lòng dán lại."),
         ("qrd_ws_on_notice", "Chế độ WebSocket đang bật. Mọi kết nối đều qua máy chủ chuyển tiếp và không thể kết nối trực tiếp. Hãy tắt nếu mạng của bạn không cần."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Không thể gửi âm thanh của máy Mac từ xa. Hãy kiểm tra trên máy Mac đó xem QRDesk có được phép ghi màn hình và âm thanh không."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Không thể gửi âm thanh của máy tính từ xa. Hãy kiểm tra thiết bị đầu ra âm thanh của máy tính đó."),
         ("qrd_cm_from_browser", "Từ trình duyệt"),
         ("qrd_opt_allow_browser", "Cho phép điều khiển thiết bị này từ trình duyệt"),
         ("qrd_opt_allow_browser_tip", "Khi đó, bất kỳ ai đăng nhập được vào tài khoản của bạn trên trang web của máy chủ đều có thể điều khiển thiết bị này mà không cần mật khẩu của nó. Chỉ bật nếu bạn tin tưởng máy chủ."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Cập nhật thất bại: thiết bị không đủ dung lượng lưu trữ."),
         ("qrd_update_fail_network", "Cập nhật thất bại: không kết nối được máy chủ. Hãy thử lại sau."),
         ("qrd_other_session_status", "Chương trình nền đang phục vụ một phiên đăng nhập khác trên máy tính này. Kết nối sẽ tự khôi phục khi đến lượt phiên này."),
+        ("qrd_cm_icon_hint", "Sau này, bạn có thể xem và kết thúc kết nối này từ biểu tượng QRDesk trên thanh tác vụ. Biểu tượng có thể nằm sau ^."),
     ].iter().cloned().collect();
 }

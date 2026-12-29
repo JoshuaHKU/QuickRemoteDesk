@@ -6,13 +6,15 @@
 // when a new connection arrives).
 // Collapsed means a small bar at the screen edge (the window itself shrinks) with
 // the number of connections and the "in use" indicators; a click expands it.
-// When the tray icon is visible (doc 45), making way means hiding completely:
-// the connections and their actions are in the tray menu. The bar is used only
-// when the icon cannot be seen (on macOS, making way automatically still
-// minimises to the Dock).
+// While the tray icon stands in for it (doc 45), making way means hiding
+// completely: the connections and "disconnect" are in the tray menu. On Windows
+// an icon behind the arrow of the taskbar counts too, which the window then
+// says before it goes (doc 99 §2). The bar is
+// used only when there is no icon to go by (on macOS, making way automatically
+// still minimises to the Dock).
 // Started on demand (doc 58, qrdCmSplit), the connections live in the manager
-// process, so making way and closing both quit this process; while the icon
-// cannot be seen the window may not be closed and still becomes the bar.
+// process, so making way and closing both quit this process; while there is no
+// icon to go by the window may not be closed and still becomes the bar.
 // The bar's position is kept in this machine's LocalConfig (qrd-cm-bar-pos).
 // macOS has its own bar size; expanding returns to the full size, top right.
 //
@@ -22,10 +24,11 @@
 // 最小化照常（build 35 起恢复，最小化到 Dock / 任务栏，新连接到来时自动还原）；
 // 收起状态是贴在屏幕边上的一条小窗（窗口本身缩小），显示连接数和“正在使用”指示，
 // 点一下展开。
-// 托盘图标看得见时（文档 45），让开就是完全隐藏，连接信息和操作在托盘菜单里；
-// 图标看不见时才用小条（macOS 自动让开时仍最小化到 Dock）。
+// 有托盘图标代替时（文档 45），让开就是完全隐藏，连接信息和“断开”在托盘菜单里。
+// Windows 上图标收在任务栏的箭头里也算，窗口离开前会说明
+// （文档 99 §2）。没有可依靠的图标时才用小条（macOS 自动让开时仍最小化到 Dock）。
 // 按需启动（文档 58，qrdCmSplit）：连接在后台进程里，让开和关闭都是退出本进程；
-// 图标看不见时不能关，仍收成小条。
+// 没有可依靠的图标时不能关，仍收成小条。
 // 小条的位置记在本机 LocalConfig（qrd-cm-bar-pos）；
 // macOS 的小条尺寸与其他平台不同；展开时回到右上角的原尺寸。
 
@@ -217,6 +220,7 @@ Future<void> qrdMoveCmTo(Offset p) async {
 ///
 /// 用户从程序坞 / 任务栏把窗口点了回来。
 void qrdOnCmRestored() {
+  if (_refit) _fitCmHeight();
   if (!qrdCmSplit || qrdCmCollapsed.value) return;
   _away = false;
   _tellOpen(true);
@@ -227,10 +231,10 @@ void qrdOnCmRestored() {
 /// 窗口已隐藏，由托盘图标代替（文档 45）。
 bool _inTray = false;
 
-/// The window made way: when the tray icon becomes visible again the bar is
-/// hidden too. Cleared once the user expands the window.
+/// The window made way: when the tray icon is back the bar is hidden too.
+/// Cleared once the user expands the window.
 ///
-/// 窗口是主动让开的：托盘图标重新可见时小条也改为隐藏。用户展开后清除。
+/// 窗口是主动让开的：托盘图标恢复时小条也改为隐藏。用户展开后清除。
 bool _away = false;
 
 String _trayStatus() => bind.mainGetCommonSync(key: 'qrd-cm-tray');
@@ -242,11 +246,125 @@ String _trayStatus() => bind.mainGetCommonSync(key: 'qrd-cm-tray');
 bool _needsAnswer() => gFFI.serverModel.clients
     .any((c) => !c.disconnected && (!c.authorized || c.incomingVoiceCall));
 
+/// The extra line that says where the tray icon is; null: no room for it.
+/// False leaves the room empty, so that nothing moves under the pointer when a
+/// click takes the line away.
+///
+/// 说明托盘图标在哪里的那一行；null 表示不占位置。false 表示位置留空：点一下
+/// 窗口使这行消失时，下面的按钮不会在鼠标下移动。
+final Rxn<bool> qrdCmIconHint = Rxn<bool>();
+
+/// Height of the line. The window grows by it, so nothing below is cut off.
+///
+/// 那一行的高度。窗口加高这么多，下面的内容才不会被截掉。
+double _hintHeight = 0;
+
+/// The height was to change while the window was minimised.
+///
+/// 窗口最小化期间高度本应改变。
+bool _refit = false;
+
+/// Called when the 3-second timer starts or stops, and every half second.
+///
+/// 3 秒计时开始或停止时调用，另外每半秒调用一次。
+void qrdCheckIconHint() {
+  if (!_isCm()) return;
+  final show = !qrdPowerNoticeShown &&
+      qrdHasActiveConnections() &&
+      qrdCmTellsWhereIconIs(
+          timerRuns: gFFI.serverModel.cmHiddenTimer != null,
+          chatOpen: gFFI.chatModel.isShowCMSidePage,
+          tray: _trayStatus(),
+          tucked: bind.mainGetCommonSync(key: 'qrd-cm-icon-tucked') == 'Y',
+          needsAnswer: _needsAnswer());
+  if (show) {
+    qrdCmIconHint.value = true;
+    // Expanding from the bar may have set the plain size meanwhile.
+    //
+    // 期间从小条展开可能又设回了原尺寸。
+    _fitCmHeight();
+  } else if (qrdCmIconHint.value != null) {
+    qrdCmIconHint.value = false;
+    _dropIconHintIfMinimised();
+  }
+}
+
+/// Nobody sees the window: the empty room can go.
+Future<void> _dropIconHintIfMinimised() async {
+  if (await windowManager.isMinimized() && qrdCmIconHint.value == false) {
+    _dropIconHint();
+  }
+}
+
+void _dropIconHint({bool resize = true}) {
+  if (qrdCmIconHint.value == null) return;
+  qrdCmIconHint.value = null;
+  _hintHeight = 0;
+  if (resize) _fitCmHeight();
+}
+
+void qrdOnIconHintHeight(double height) {
+  if (qrdCmIconHint.value == null || _hintHeight == height) return;
+  _hintHeight = height;
+  _fitCmHeight();
+}
+
+Future<void> _fitCmHeight() async {
+  bool busy() => _quitting || _inTray || qrdCmCollapsed.value;
+  if (busy()) return;
+  if (await windowManager.isMinimized()) {
+    _refit = true;
+    return;
+  }
+  _refit = false;
+  final size = await windowManager.getSize();
+  final height = kConnectionManagerWindowSizeClosedChat.height + _hintHeight;
+  if (busy() || (size.height - height).abs() < 1) return;
+  await windowManager.setSize(Size(size.width, height));
+}
+
+/// "Later, from the icon on the taskbar". Tells [onHeight] how much room it
+/// takes, which depends on the language.
+///
+/// “之后从任务栏图标查看”。把占用的高度告诉 [onHeight]，高度随语言而不同。
+class QrdCmIconHint extends StatelessWidget {
+  final String text;
+
+  /// False: only the room for it.
+  final bool shown;
+  final ValueChanged<double> onHeight;
+
+  const QrdCmIconHint(
+      {Key? key, required this.text, this.shown = true, required this.onHeight})
+      : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (context.mounted) onHeight(context.size?.height ?? 0);
+    });
+    return Visibility(
+      visible: shown,
+      maintainState: true,
+      maintainAnimation: true,
+      maintainSize: true,
+      child: Container(
+        width: double.infinity,
+        color: MyTheme.tint(context),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Text(text,
+            style: TextStyle(fontSize: 12, color: MyTheme.tintText(context))),
+      ),
+    );
+  }
+}
+
 /// Hides the window; the tray icon and its menu stand in for it.
 Future<void> _hideInTray() async {
   if (qrdCmSplit) return qrdQuitCmWindow();
   if (_inTray) return;
   _inTray = true;
+  _dropIconHint(resize: false);
   if (gFFI.chatModel.isShowCMSidePage) {
     await gFFI.chatModel.toggleCMSidePage();
   }
@@ -261,12 +379,13 @@ Future<void> _hideInTray() async {
   if (_inTray) await windowManager.hide();
 }
 
-/// Called by ServerModel every half second: back to the bar when the icon can
-/// no longer be seen, and the bar hides when it can be seen again.
+/// Called by ServerModel every half second: back to the bar when there is no
+/// icon to go by any more, and the bar hides when there is one again.
 ///
-/// 每半秒由 ServerModel 调用：图标看不见了就换回小条，重新看见就隐藏小条。
+/// 每半秒由 ServerModel 调用：没有可依靠的图标了就换回小条，恢复了就隐藏小条。
 Future<void> qrdCheckCmTray() async {
   if (!_isCm()) return;
+  qrdCheckIconHint();
   if (qrdCmSplit) {
     final closable = _closeAction() == QrdCmCloseAction.quit;
     if (qrdCmClosable.value != closable) {
@@ -298,7 +417,10 @@ Future<void> qrdCheckCmTray() async {
       await _collapseToBar();
       await windowManager.setAlwaysOnTop(true);
     }
-  } else if (_away && qrdCmCollapsed.value && status == 'visible') {
+  } else if (_away &&
+      qrdCmCollapsed.value &&
+      qrdCmLeavesNoBar(
+          tray: status, needsAnswer: isWindows && _needsAnswer())) {
     await _hideInTray();
   }
 }
@@ -326,15 +448,17 @@ bool qrdTakeInTray() {
   return v;
 }
 
-/// Collapse: hidden completely when the tray icon is visible, else the bar.
+/// Collapse: hidden completely when the tray icon stands in for it, else the bar.
 ///
-/// 收起：托盘图标看得见就完全隐藏，否则收成小条。
+/// 收起：有托盘图标代替就完全隐藏，否则收成小条。
 Future<void> qrdCollapseCm() async {
   if (!_isCm() || qrdCmCollapsed.value || _inTray) return;
   if (gFFI.serverModel.clients.isEmpty) return;
   if (qrdPowerNoticeShown) return;
   _away = true;
-  if (!_needsAnswer() && _trayStatus() == 'visible') return _hideInTray();
+  if (qrdCmLeavesNoBar(tray: _trayStatus(), needsAnswer: _needsAnswer())) {
+    return _hideInTray();
+  }
   await _collapseToBar();
 }
 
@@ -350,6 +474,7 @@ Future<void> _collapseToBar() async {
   }
   _barDragged = false;
   qrdCmCollapsed.value = true;
+  _dropIconHint(resize: false);
   _tellOpen(false);
   await qrdSyncMacWindowButtons();
   final pos = await _savedBarPos();
@@ -362,12 +487,12 @@ Future<void> _collapseToBar() async {
 }
 
 /// Makes way by itself after authorisation (3-second timer, or after "Accept" /
-/// "Elevate"): hidden when the tray icon is visible; otherwise macOS minimises
+/// "Elevate"): hidden when the tray icon stands in; otherwise macOS minimises
 /// to the Dock (since build 37, at the user's suggestion: a bar left on screen
 /// is more in the way) and other platforms use the bar. The collapse button and
 /// close requests do not come through here and never minimise.
 ///
-/// 授权后自动让开（3 秒计时、点“接受”/“提权”之后）：托盘图标看得见就隐藏；
+/// 授权后自动让开（3 秒计时、点“接受”/“提权”之后）：有托盘图标代替就隐藏；
 /// 否则 macOS 最小化到 Dock（build 37 起，用户提议，小条停在屏幕上反而碍事），
 /// 其他平台收成小条。手动“收起”按钮和关闭事件不走这里，不最小化。
 Future<void> qrdAutoHideCm() async {
@@ -429,6 +554,7 @@ Future<void> qrdExpandCm() async {
 ///
 /// 聊天页等自己改窗口尺寸的地方调用：只改状态，不动窗口。
 void qrdMarkCmExpanded() {
+  _dropIconHint(resize: false);
   if (qrdCmCollapsed.value) {
     qrdCmCollapsed.value = false;
     _tellOpen(true);

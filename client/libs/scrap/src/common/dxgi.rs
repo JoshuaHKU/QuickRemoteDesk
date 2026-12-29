@@ -31,12 +31,28 @@ impl Capturer {
         self.inner.cancel_gdi()
     }
 
+    /// Of the pictures, see `TraitCapturer::set_output_size`.
+    /// 画面的宽度，见 `TraitCapturer::set_output_size`。
     pub fn width(&self) -> usize {
-        self.width
+        self.inner.output_size().map_or(self.width, |s| s.0)
     }
 
+    /// As `width`.
+    /// 同 `width`。
     pub fn height(&self) -> usize {
-        self.height
+        self.inner.output_size().map_or(self.height, |s| s.1)
+    }
+
+    /// How the graphics card makes pictures smaller, from the next `set_output_size` on; for comparing.
+    /// 显卡缩小画面时偏重什么，从下一次 `set_output_size` 起生效；供对比用。
+    pub fn set_scaling(&mut self, scaling: dxgi::qrd_scaler::Scaling) {
+        self.inner.set_scaling(scaling)
+    }
+
+    /// Whether the graphics card failed so often that it is not asked for smaller pictures for a while.
+    /// 这块显卡是否因为屡次失败，暂时不再用来缩小画面。
+    pub fn scaling_paused(&self) -> bool {
+        self.inner.scaling_paused()
     }
 }
 
@@ -79,6 +95,14 @@ impl TraitCapturer for Capturer {
 
     fn last_frame_at(&self) -> Option<std::time::Instant> {
         self.inner.last_frame_at()
+    }
+
+    fn set_output_size(&mut self, size: Option<(usize, usize)>) -> bool {
+        self.inner.set_output_size(size)
+    }
+
+    fn output_size(&self) -> Option<(usize, usize)> {
+        self.inner.output_size()
     }
 
     fn backend(&self) -> crate::CaptureBackend {

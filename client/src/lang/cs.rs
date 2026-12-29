@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Vzdálené straně chybí šířka pásma: snímková frekvence omezena na {v} fps"),
         ("qrd_hint_host_res", "Vzdálené straně chybí šířka pásma: rozlišení sníženo na {v}"),
         ("qrd_hint_host_bw", "Vzdálená strana zjistila nedostatek šířky pásma: datový tok omezen na {v} kbps"),
+        ("qrd_card_limit", "Grafická karta vzdáleného počítače omezuje rozlišení na {v}"),
         ("qrd_hint_path_relay", "Přepnuto na předávací server"),
         ("qrd_hint_path_private", "Přepnuto na privátní síť"),
         ("qrd_hint_path_direct", "Přepnuto na přímé spojení"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Vložení zrušeno: schránka ještě nedorazila. Vložte znovu."),
         ("qrd_ws_on_notice", "Režim WebSocket je zapnutý. Vše pak prochází přes relay a přímá spojení nejsou možná. Vypněte jej, pokud ho vaše síť nepotřebuje."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Zvuk vzdáleného Macu nelze přenést. Zkontrolujte na tomto Macu, zda smí QRDesk nahrávat obrazovku a zvuk."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Zvuk vzdáleného počítače nelze přenést. Zkontrolujte výstupní zvukové zařízení tohoto počítače."),
         ("qrd_cm_from_browser", "Z prohlížeče"),
         ("qrd_opt_allow_browser", "Povolit ovládání tohoto zařízení z prohlížeče"),
         ("qrd_opt_allow_browser_tip", "Kdokoli, kdo se může na webové stránce serveru přihlásit k vašemu účtu, pak může toto zařízení ovládat bez jeho hesla. Zapněte pouze, pokud serveru důvěřujete."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Aktualizace selhala: na zařízení není dost místa."),
         ("qrd_update_fail_network", "Aktualizace selhala: server není dostupný. Zkuste to později."),
         ("qrd_other_session_status", "Program na pozadí právě obsluhuje jinou přihlášenou relaci na tomto počítači. Až přijde na řadu tato relace, obnoví se automaticky."),
+        ("qrd_cm_icon_hint", "Později můžete toto připojení zobrazit a ukončit přes ikonu QRDesk na hlavním panelu. Může být skrytá pod ^."),
     ].iter().cloned().collect();
 }

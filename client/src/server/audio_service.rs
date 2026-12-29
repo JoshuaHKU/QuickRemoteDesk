@@ -16,7 +16,7 @@ use super::*;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 use hbb_common::anyhow::anyhow;
 use magnum_opus::{Application::*, Channels::*, Encoder};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 pub const NAME: &'static str = "audio";
 pub const AUDIO_DATA_SIZE_U8: usize = 960 * 4; // 10ms in 48000 stereo
@@ -26,6 +26,11 @@ static RESTARTING: AtomicBool = AtomicBool::new(false);
 /// that a controller without the translation shows a sentence.
 #[cfg(any(target_os = "macos", test))]
 pub const NO_SOUND: &str = "The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.";
+
+/// The same for the other hosts whose sound is watched, which is Windows.
+/// 其他被看护声音的被控端（即 Windows）上给控制端的同类提示。
+#[cfg(any(windows, test))]
+pub const NO_SOUND_OUTPUT: &str = "The sound of the remote computer cannot be sent. Check the sound output device of that computer.";
 
 lazy_static::lazy_static! {
     static ref VOICE_CALL_INPUT_DEVICE: Arc::<Mutex::<Option<String>>> = Default::default();
@@ -102,9 +107,7 @@ mod pa_impl {
         RESTARTING.store(false, Ordering::SeqCst);
         #[cfg(target_os = "linux")]
         let mut stream = crate::ipc::connect(1000, "_pa").await?;
-        unsafe {
-            AUDIO_ZERO_COUNT = 0;
-        }
+        new_sound();
         let mut encoder = Encoder::new(crate::platform::PA_SAMPLE_RATE, Stereo, LowDelay)?;
         #[cfg(target_os = "linux")]
         allow_err!(
@@ -180,14 +183,16 @@ pub fn is_screen_capture_kit_available() -> bool {
 mod cpal_impl {
     use self::service::{Reset, ServiceSwap};
     use super::*;
+    use crate::qrd_sound::{Blocks, Signals};
     use cpal::{
         traits::{DeviceTrait, HostTrait, StreamTrait},
         BufferSize, Device, Host, InputCallbackInfo, StreamConfig, SupportedStreamConfig,
     };
+    #[cfg(any(windows, target_os = "macos"))]
+    use std::collections::HashSet;
 
     lazy_static::lazy_static! {
         static ref HOST: Host = cpal::default_host();
-        static ref INPUT_BUFFER: Arc<Mutex<std::collections::VecDeque<f32>>> = Default::default();
     }
 
     #[cfg(feature = "screencapturekit")]
@@ -206,7 +211,9 @@ mod cpal_impl {
     pub struct State {
         stream: Option<(Source, Arc<Message>)>,
         #[cfg(target_os = "macos")]
-        system: mac_system::Retry,
+        system: crate::qrd_sound::Retry,
+        #[cfg(windows)]
+        system: win_system::Sound,
     }
 
     impl super::service::Reset for State {
@@ -216,31 +223,63 @@ mod cpal_impl {
             {
                 self.system = Default::default();
             }
+            #[cfg(windows)]
+            {
+                self.system = Default::default();
+            }
+        }
+    }
+
+    impl State {
+        /// The sound settings changed. The viewers are the same, and so is what they were told.
+        /// 声音设置变了。控制端还是那些，已告诉过它们的也不重复。
+        fn restarted(&mut self) {
+            #[cfg(windows)]
+            let told = std::mem::take(&mut self.system.told);
+            self.reset();
+            #[cfg(windows)]
+            {
+                self.system.told = told;
+            }
         }
     }
 
     fn run_restart(sp: EmptyExtraFieldService, state: &mut State) -> ResultType<()> {
+        // Before the settings are read: a change that comes in meanwhile starts the next round.
+        // 在读取设置之前清除：期间又来的变化会开始下一轮。
+        RESTARTING.store(false, Ordering::SeqCst);
+        let done = start_anew(sp, state);
+        if done.is_err() {
+            // Try again, as nobody else would.
+            // 再试一次，因为不会有别人来触发。
+            RESTARTING.store(true, Ordering::SeqCst);
+        }
+        done
+    }
+
+    fn start_anew(sp: EmptyExtraFieldService, state: &mut State) -> ResultType<()> {
         #[cfg(target_os = "macos")]
         if wants_system_sound() {
-            // Leaves the flag to `mac_system::run`, which may have to try more than once.
             let system = state.system.restarted();
             state.reset();
             state.system = system;
-            RESTARTING.store(false, Ordering::SeqCst);
             return mac_system::run(&sp, state);
         }
-        state.reset();
+        state.restarted();
+        #[cfg(windows)]
+        if keeps_system_sound() {
+            return win_system::run(&sp, state);
+        }
         sp.snapshot(|_sps: ServiceSwap<_>| Ok(()))?;
         match &state.stream {
             None => {
-                state.stream = Some(play(&sp)?);
+                state.stream = Some(play(&sp, None)?);
             }
             _ => {}
         }
         if let Some((_, format)) = &state.stream {
             sp.send_shared(format.clone());
         }
-        RESTARTING.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -248,7 +287,7 @@ mod cpal_impl {
         sp.snapshot(|sps| {
             match &state.stream {
                 None => {
-                    state.stream = Some(play(&sp)?);
+                    state.stream = Some(play(&sp, None)?);
                 }
                 _ => {}
             }
@@ -266,35 +305,14 @@ mod cpal_impl {
             if wants_system_sound() {
                 return mac_system::run(&sp, state);
             }
+            #[cfg(windows)]
+            if keeps_system_sound() {
+                return win_system::run(&sp, state);
+            }
             run_serv_snapshot(sp, state)
         } else {
             run_restart(sp, state)
         }
-    }
-
-    fn send(
-        data: Vec<f32>,
-        sample_rate0: u32,
-        sample_rate: u32,
-        device_channel: u16,
-        encode_channel: u16,
-        encoder: &mut Encoder,
-        sp: &GenericService,
-    ) {
-        let mut data = data;
-        if sample_rate0 != sample_rate {
-            data = crate::common::audio_resample(&data, sample_rate0, sample_rate, device_channel);
-        }
-        if device_channel != encode_channel {
-            data = crate::common::audio_rechannel(
-                data,
-                sample_rate,
-                sample_rate,
-                device_channel,
-                encode_channel,
-            )
-        }
-        send_f32(&data, encoder, sp);
     }
 
     #[cfg(feature = "screencapturekit")]
@@ -327,11 +345,9 @@ mod cpal_impl {
         let device = HOST
             .default_output_device()
             .with_context(|| "Failed to get default output device for loopback")?;
-        // Not its name, which often has the name of a person in it.
-        log::info!(
-            "Default output device found, named: {}",
-            device.name().is_ok()
-        );
+        // Do not ask for its name: cpal panics if the device has just gone.
+        // 不要取设备名：设备刚消失时 cpal 会 panic。
+        log::info!("Default output device found");
         let format = device
             .default_output_config()
             .map_err(|e| anyhow!(e))
@@ -407,109 +423,12 @@ mod cpal_impl {
     mod mac_system {
         use super::*;
         use scrap::sck::{audio::SystemAudio, StopReason};
-        use std::{
-            collections::HashSet,
-            time::{Duration, Instant},
-        };
+        use std::time::Instant;
 
         const RATE: u32 = 48000;
         const CHANNELS: u16 = 2;
         /// 10 ms, as from a device.
         const FRAME: usize = (RATE / 100) as usize * CHANNELS as usize;
-        /// The first tries come quickly, because around a display change the system refuses for a
-        /// moment; then it is something the user has to fix.
-        const QUICK: Duration = Duration::from_secs(2);
-        const SLOW: Duration = Duration::from_secs(30);
-        const QUICK_TRIES: u32 = 3;
-
-        /// Sound that lasted this long worked; before that its end counts as a failure, or a
-        /// system that lets it start and ends it at once would be asked 30 times a second.
-        const WORKS: Duration = Duration::from_secs(5);
-
-        /// When to try again, and which viewers know that there is no sound.
-        #[derive(Default)]
-        pub struct Retry {
-            fails: u32,
-            last: Option<Instant>,
-            since: Option<Instant>,
-            /// Who listened when somebody at the Mac stopped the sharing in a call from this Mac:
-            /// nothing is closed, and the sound just stays off. (A host ends all connections and
-            /// takes them off this service, see `qrd_drop_ended`.)
-            leaving: HashSet<i32>,
-            told: HashSet<i32>,
-        }
-
-        impl Retry {
-            /// After the sound settings changed: try at once, but what was stopped by hand stays
-            /// stopped, for a voice call changes them too.
-            pub(super) fn restarted(&mut self) -> Self {
-                if self.is_off() {
-                    std::mem::take(self)
-                } else {
-                    Default::default()
-                }
-            }
-
-            pub(super) fn started(&mut self, now: Instant) {
-                self.since = Some(now);
-            }
-
-            /// It is still running.
-            pub(super) fn runs(&mut self, now: Instant) {
-                if self
-                    .since
-                    .map_or(false, |t| now.saturating_duration_since(t) >= WORKS)
-                {
-                    *self = Default::default();
-                }
-            }
-
-            /// The system ended it. True once it is clear that it will not pass by itself.
-            pub(super) fn ended(&mut self, now: Instant) -> bool {
-                self.since = None;
-                self.failed(now)
-            }
-
-            /// Somebody at the Mac stopped the sharing while `listeners` were there.
-            pub(super) fn stopped_by_hand(&mut self, listeners: HashSet<i32>) {
-                *self = Self {
-                    leaving: listeners,
-                    ..Default::default()
-                };
-            }
-
-            /// Who listens now. Once all of those have gone, whoever is there came afterwards.
-            pub(super) fn listeners(&mut self, now: &HashSet<i32>) {
-                if self.leaving.is_disjoint(now) {
-                    self.leaving.clear();
-                }
-            }
-
-            pub(super) fn is_off(&self) -> bool {
-                !self.leaving.is_empty()
-            }
-
-            pub(super) fn due(&self, now: Instant) -> bool {
-                if self.is_off() {
-                    return false;
-                }
-                let wait = if self.fails < QUICK_TRIES {
-                    QUICK
-                } else {
-                    SLOW
-                };
-                self.last
-                    .map_or(true, |t| now.saturating_duration_since(t) >= wait)
-            }
-
-            /// Count a failure. True once it is clear that it will not pass by itself.
-            pub(super) fn failed(&mut self, now: Instant) -> bool {
-                self.fails = self.fails.saturating_add(1);
-                self.last = Some(now);
-                self.fails >= QUICK_TRIES
-            }
-        }
-
         pub fn run(sp: &EmptyExtraFieldService, state: &mut State) -> ResultType<()> {
             let now = Instant::now();
             let ended = match &state.stream {
@@ -529,7 +448,7 @@ mod cpal_impl {
                                 sp.subscriber_ids()
                             });
                         } else if state.system.ended(now) {
-                            tell(sp, state, NO_SOUND);
+                            tell(sp, &mut state.system.told, NO_SOUND);
                         }
                         true
                     }
@@ -553,7 +472,7 @@ mod cpal_impl {
                     Err(e) => {
                         if state.system.failed(Instant::now()) {
                             log::error!("the system sound cannot be recorded: {e}");
-                            tell(sp, state, NO_SOUND);
+                            tell(sp, &mut state.system.told, NO_SOUND);
                         } else {
                             log::warn!("the system sound did not start, trying again: {e}");
                         }
@@ -574,10 +493,7 @@ mod cpal_impl {
         }
 
         fn start(sp: &GenericService) -> ResultType<(Source, Arc<Message>)> {
-            // SAFETY: as in `build_input_stream`; no other stream is running now.
-            unsafe {
-                AUDIO_ZERO_COUNT = 0;
-            }
+            new_sound();
             let sp = sp.clone();
             let encoder = Mutex::new((
                 Encoder::new(RATE, Stereo, LowDelay)?,
@@ -600,99 +516,9 @@ mod cpal_impl {
             ))
         }
 
-        fn tell(sp: &GenericService, state: &mut State, text: &str) {
-            let n = sp.send_once_per_conn(no_sound_msg(text), &mut state.system.told);
-            if n > 0 {
-                log::info!("told {n} viewer(s): {text}");
-            }
-        }
-
-        fn no_sound_msg(text: &str) -> Message {
-            let mut mb = MessageBox::new();
-            mb.msgtype = "custom-nocancel-nook-hasclose".to_owned();
-            mb.title = "Audio Capture".to_owned();
-            mb.text = text.to_owned();
-            let mut msg = Message::new();
-            msg.set_message_box(mb);
-            msg
-        }
-
         #[cfg(test)]
         mod tests {
             use super::*;
-
-            #[test]
-            fn qrd_sound_is_retried_quickly_then_slowly() {
-                let t0 = Instant::now();
-                let mut r = Retry::default();
-                assert!(r.due(t0));
-                assert!(!r.failed(t0));
-                assert!(!r.due(t0 + Duration::from_secs(1)));
-                assert!(r.due(t0 + QUICK));
-                assert!(!r.failed(t0 + QUICK));
-                assert!(r.failed(t0 + 2 * QUICK));
-                assert!(!r.due(t0 + 3 * QUICK));
-                assert!(r.due(t0 + 2 * QUICK + SLOW));
-            }
-
-            /// Rounds of `run`, 33 ms apart, against a system that ends every sound after `lasts`.
-            fn starts_in_a_minute(lasts: Duration, by_hand: bool) -> u32 {
-                let t0 = Instant::now();
-                let mut r = Retry::default();
-                let (mut starts, mut running) = (0, None);
-                for ms in (0..60_000).step_by(33) {
-                    let now = t0 + Duration::from_millis(ms);
-                    if let Some(since) = running {
-                        if now - since >= lasts {
-                            if by_hand {
-                                r.stopped_by_hand([1].into());
-                            } else {
-                                r.ended(now);
-                            }
-                            running = None;
-                        } else {
-                            r.runs(now);
-                        }
-                    }
-                    if running.is_none() && r.due(now) {
-                        r.started(now);
-                        running = Some(now);
-                        starts += 1;
-                    }
-                }
-                starts
-            }
-
-            #[test]
-            fn qrd_sound_that_ends_at_once_is_not_started_all_the_time() {
-                let n = starts_in_a_minute(Duration::from_millis(10), false);
-                assert!((3..=5).contains(&n), "{n}");
-                // One end after a good while is made up for soon.
-                let n = starts_in_a_minute(Duration::from_secs(40), false);
-                assert_eq!(n, 2);
-            }
-
-            #[test]
-            fn qrd_sound_stopped_by_hand_stays_off() {
-                for lasts in [Duration::from_millis(10), Duration::from_secs(20)] {
-                    assert_eq!(starts_in_a_minute(lasts, true), 1);
-                }
-                let mut r = Retry::default();
-                r.stopped_by_hand([1].into());
-                assert!(r.restarted().is_off());
-                assert!(!Retry::default().restarted().is_off());
-            }
-
-            #[test]
-            fn qrd_who_connects_after_a_stop_hears_the_sound() {
-                let mut r = Retry::default();
-                r.stopped_by_hand([1, 2].into());
-                r.listeners(&[1, 2, 3].into());
-                r.listeners(&[2, 3].into());
-                assert!(r.is_off() && !r.due(Instant::now()));
-                r.listeners(&[3].into());
-                assert!(!r.is_off() && r.due(Instant::now()));
-            }
 
             #[test]
             fn qrd_system_sound_only_where_nobody_chose_a_device() {
@@ -701,10 +527,178 @@ mod cpal_impl {
                 // A call from a Mac without a microphone.
                 assert!(!system_sound_wanted("", false));
             }
+
+            #[test]
+            fn qrd_each_viewer_is_told_once() {
+                let sp = EmptyExtraFieldService::new("qrd_told".to_owned(), true).sp;
+                let join = |id| {
+                    let (tx, rx) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+                    sp.on_subscribe(ConnInner::new(id, Some(tx), None));
+                    rx
+                };
+                let got = |rx: &mut hbb_common::tokio::sync::mpsc::UnboundedReceiver<_>| {
+                    std::iter::from_fn(|| rx.try_recv().ok()).count()
+                };
+                let mut told = HashSet::new();
+                let mut one = join(1);
+                tell(&sp, &mut told, NO_SOUND_OUTPUT);
+                tell(&sp, &mut told, NO_SOUND_OUTPUT);
+                assert_eq!(got(&mut one), 1);
+                let mut two = join(2);
+                tell(&sp, &mut told, NO_SOUND_OUTPUT);
+                assert_eq!((got(&mut one), got(&mut two)), (0, 1));
+                // Who left and came back is told again.
+                sp.on_unsubscribe(1);
+                tell(&sp, &mut told, NO_SOUND_OUTPUT);
+                let mut one = join(1);
+                tell(&sp, &mut told, NO_SOUND_OUTPUT);
+                assert_eq!((got(&mut one), got(&mut two)), (1, 0));
+            }
         }
     }
 
-    fn play(sp: &GenericService) -> ResultType<(Source, Arc<Message>)> {
+    /// Whether this Windows host records what the computer plays, which is then kept going: no input
+    /// is chosen, and it is no voice call. Calls from this computer record as they always did.
+    ///
+    /// 这台 Windows 被控端是否在录制电脑播放的声音并负责让它保持工作：没有指定声音输入，也不是
+    /// 语音通话。从本机打出的语音通话仍按原来的方式录制。
+    #[cfg(windows)]
+    fn keeps_system_sound() -> bool {
+        super::get_audio_input().is_empty() && crate::common::is_server_running()
+    }
+
+    /// What a Windows host plays, recorded from its default output (doc 99 §1).
+    ///
+    /// Windows 被控端播放的声音，从默认播放设备录制（文档 99 §1）。
+    #[cfg(windows)]
+    mod win_system {
+        use super::*;
+        use crate::{
+            platform::windows::sound_output::Outputs,
+            qrd_sound::{Recorder, Sent, System},
+        };
+        use std::time::Instant;
+
+        struct Recording {
+            signals: Arc<Signals>,
+            since: Instant,
+            heard: bool,
+        }
+
+        #[derive(Default)]
+        pub struct Sound {
+            recorder: Recorder,
+            /// Belongs to `State::stream`.
+            /// 与 `State::stream` 是同一次录制。
+            recording: Option<Recording>,
+            /// The format all viewers have. It outlives a recording, for who connects meanwhile.
+            /// 所有控制端已有的声音格式。它比单次录制活得久，供期间接入的控制端使用。
+            format: Sent<Arc<Message>>,
+            /// Who knows that there is no sound.
+            /// 已知道没有声音的控制端。
+            pub told: HashSet<i32>,
+            outputs: Outputs,
+        }
+
+        pub fn run(sp: &EmptyExtraFieldService, state: &mut State) -> ResultType<()> {
+            let now = Instant::now();
+            let s = &mut state.system;
+            if state.stream.is_some() != s.recording.is_some() {
+                // From another source.
+                // 来自另一个来源。
+                state.stream = None;
+                s.recording = None;
+            }
+            let signals = s.recording.as_ref().map(|r| &*r.signals);
+            let check = s.recorder.check(now, signals, &mut s.outputs);
+            if check.stop.is_some() {
+                // Ends the stream's thread, so nothing of the old sound comes after this.
+                // 结束音频流的线程，此后不会再有旧录制的声音。
+                state.stream = None;
+                s.recording = None;
+            }
+            if let Some(r) = s.recording.as_mut().filter(|r| !r.heard) {
+                if r.signals.heard() > 0 {
+                    r.heard = true;
+                    let after = now.saturating_duration_since(r.since).as_secs_f32();
+                    log::info!("the first system sound was recorded after {after:.1} s");
+                }
+            }
+            let mut silent = check.tell;
+            if state.stream.is_none() && s.recorder.may_start(now) {
+                if let Err(e) = start(sp, state) {
+                    // Never a microphone instead: nobody asked for one.
+                    log::warn!("the system sound did not start, trying again: {e}");
+                    silent |= state.system.recorder.failed(Instant::now());
+                }
+            }
+            if silent {
+                tell(sp, &mut state.system.told, NO_SOUND_OUTPUT);
+            }
+            let format = state.system.format.get();
+            sp.snapshot(|sps| {
+                if let Some(format) = format {
+                    sps.send_shared(format.clone());
+                }
+                Ok(())
+            })
+        }
+
+        fn start(sp: &GenericService, state: &mut State) -> ResultType<()> {
+            // Asked for before the stream: if the default changes in between, the next look sees
+            // another device than this one and starts again.
+            // 先查设备再建流：若默认设备在两者之间变了，下一次查询会看到另一个设备并重新开始。
+            let Some(seen) = state.system.outputs.look()? else {
+                bail!("no sound output");
+            };
+            let signals = Arc::new(Signals::default());
+            let mask = seen.format.map_or(0, |f| f.mask);
+            let (stream, format) = play(sp, Some((signals.clone(), mask)))?;
+            log::info!("sending the system sound");
+            let now = Instant::now();
+            state.stream = Some((stream, format.clone()));
+            state.system.recorder.started(now, seen);
+            state.system.recording = Some(Recording {
+                signals,
+                since: now,
+                heard: false,
+            });
+            if state.system.format.is_new(format.clone()) {
+                sp.send_shared(format);
+            }
+            Ok(())
+        }
+    }
+
+    /// Tells every viewer once that there is no sound.
+    /// 告诉每个控制端一次：没有声音。
+    #[cfg(any(windows, target_os = "macos"))]
+    fn tell(sp: &GenericService, told: &mut HashSet<i32>, text: &str) {
+        let n = sp.send_once_per_conn(no_sound_msg(text), told);
+        if n > 0 {
+            log::info!("told {n} viewer(s): {text}");
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn no_sound_msg(text: &str) -> Message {
+        let mut mb = MessageBox::new();
+        mb.msgtype = "custom-nocancel-nook-hasclose".to_owned();
+        mb.title = "Audio Capture".to_owned();
+        mb.text = text.to_owned();
+        let mut msg = Message::new();
+        msg.set_message_box(mb);
+        msg
+    }
+
+    /// `watched` is given for the sound of the computer that `win_system` looks after, with the
+    /// `MixFormat::mask` of the output.
+    ///
+    /// `watched`：录制由 `win_system` 看护的电脑声音时传入，附带播放设备的 `MixFormat::mask`。
+    fn play(
+        sp: &GenericService,
+        watched: Option<(Arc<Signals>, u32)>,
+    ) -> ResultType<(Source, Arc<Message>)> {
         use cpal::SampleFormat::*;
         let (device, config) = get_device()?;
         let sp = sp.clone();
@@ -723,16 +717,16 @@ mod cpal_impl {
         };
         let ch = if config.channels() > 1 { Stereo } else { Mono };
         let stream = match config.sample_format() {
-            I8 => build_input_stream::<i8>(device, &config, sp, sample_rate, ch)?,
-            I16 => build_input_stream::<i16>(device, &config, sp, sample_rate, ch)?,
-            I32 => build_input_stream::<i32>(device, &config, sp, sample_rate, ch)?,
-            I64 => build_input_stream::<i64>(device, &config, sp, sample_rate, ch)?,
-            U8 => build_input_stream::<u8>(device, &config, sp, sample_rate, ch)?,
-            U16 => build_input_stream::<u16>(device, &config, sp, sample_rate, ch)?,
-            U32 => build_input_stream::<u32>(device, &config, sp, sample_rate, ch)?,
-            U64 => build_input_stream::<u64>(device, &config, sp, sample_rate, ch)?,
-            F32 => build_input_stream::<f32>(device, &config, sp, sample_rate, ch)?,
-            F64 => build_input_stream::<f64>(device, &config, sp, sample_rate, ch)?,
+            I8 => build_input_stream::<i8>(device, &config, sp, sample_rate, ch, watched)?,
+            I16 => build_input_stream::<i16>(device, &config, sp, sample_rate, ch, watched)?,
+            I32 => build_input_stream::<i32>(device, &config, sp, sample_rate, ch, watched)?,
+            I64 => build_input_stream::<i64>(device, &config, sp, sample_rate, ch, watched)?,
+            U8 => build_input_stream::<u8>(device, &config, sp, sample_rate, ch, watched)?,
+            U16 => build_input_stream::<u16>(device, &config, sp, sample_rate, ch, watched)?,
+            U32 => build_input_stream::<u32>(device, &config, sp, sample_rate, ch, watched)?,
+            U64 => build_input_stream::<u64>(device, &config, sp, sample_rate, ch, watched)?,
+            F32 => build_input_stream::<f32>(device, &config, sp, sample_rate, ch, watched)?,
+            F64 => build_input_stream::<f64>(device, &config, sp, sample_rate, ch, watched)?,
             f => bail!("unsupported audio format: {:?}", f),
         };
         stream.play()?;
@@ -748,19 +742,20 @@ mod cpal_impl {
         sp: GenericService,
         sample_rate: u32,
         encode_channel: magnum_opus::Channels,
+        watched: Option<(Arc<Signals>, u32)>,
     ) -> ResultType<cpal::Stream>
     where
         T: cpal::SizedSample + dasp::sample::ToSample<f32>,
     {
-        let err_fn = move |err| {
-            // too many UnknownErrno, will improve later
-            log::trace!("an error occurred on stream: {}", err);
-        };
+        let (signals, system) = watched.unzip();
+        let signals = signals.unwrap_or_default();
+        let report = signals.clone();
+        // On Windows a stream that reports an error has ended. Elsewhere nobody asks.
+        // 在 Windows 上，报告了错误的流就已经结束了。其他平台没人查看。
+        let err_fn = move |err: cpal::StreamError| report.failed(&err, true);
         let sample_rate_0 = config.sample_rate().0;
         log::debug!("Audio sample rate : {}", sample_rate);
-        unsafe {
-            AUDIO_ZERO_COUNT = 0;
-        }
+        new_sound();
         let device_channel = config.channels();
         let mut encoder = Encoder::new(sample_rate, encode_channel, LowDelay)?;
         // https://www.opus-codec.org/docs/html_api/group__opusencoder.html#gace941e4ef26ed844879fde342ffbe546
@@ -768,10 +763,15 @@ mod cpal_impl {
         // Do not set `frame_size = sample_rate as usize / 100;`
         // Because we find `sample_rate as usize / 100` will cause encoder error in `encoder.encode_vec_float()` sometimes.
         // https://github.com/xiph/opus/blob/2554a89e02c7fc30a980b4f7e635ceae1ecba5d6/src/opus_encoder.c#L725
-        let frame_size = sample_rate_0 as usize / 100; // 10 ms
-        let encode_len = frame_size * encode_channel as usize;
-        let rechannel_len = encode_len * device_channel as usize / encode_channel as usize;
-        INPUT_BUFFER.lock().unwrap().clear();
+        // Of this stream alone, so that it never plays what another one left.
+        // 只属于这个流，这样就不会把另一个流剩下的数据发出去。
+        let mut blocks = Blocks::new(
+            sample_rate_0,
+            sample_rate,
+            device_channel,
+            encode_channel as _,
+            system,
+        );
         let timeout = None;
         let stream_config = StreamConfig {
             channels: device_channel,
@@ -782,20 +782,8 @@ mod cpal_impl {
             &stream_config,
             move |data: &[T], _: &InputCallbackInfo| {
                 let buffer: Vec<f32> = data.iter().map(|s| T::to_sample(*s)).collect();
-                let mut lock = INPUT_BUFFER.lock().unwrap();
-                lock.extend(buffer);
-                while lock.len() >= rechannel_len {
-                    let frame: Vec<f32> = lock.drain(0..rechannel_len).collect();
-                    send(
-                        frame,
-                        sample_rate_0,
-                        sample_rate,
-                        device_channel,
-                        encode_channel as _,
-                        &mut encoder,
-                        &sp,
-                    );
-                }
+                signals.recorded(&buffer);
+                blocks.push(buffer, |frame| send_f32(frame, &mut encoder, &sp));
             },
             err_fn,
             timeout,
@@ -821,24 +809,35 @@ fn create_format_msg(sample_rate: u32, channels: u16) -> Message {
 // every audio data length is set to 480
 // MAX_AUDIO_ZERO_COUNT=800 is similar as Gate Attack Time 3~5s(Linux) || 6~8s(Windows)
 const MAX_AUDIO_ZERO_COUNT: u16 = 800;
-static mut AUDIO_ZERO_COUNT: u16 = 0;
+static AUDIO_ZERO_COUNT: AtomicU16 = AtomicU16::new(0);
+static ENCODE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Another stream begins.
+/// 开始了另一个音频流：清零静音计数与编码失败记录。
+fn new_sound() {
+    AUDIO_ZERO_COUNT.store(0, Ordering::Relaxed);
+    ENCODE_FAILED.store(false, Ordering::Relaxed);
+}
+
+fn encode_failed(e: magnum_opus::Error, samples: usize) {
+    if !ENCODE_FAILED.swap(true, Ordering::Relaxed) {
+        log::error!("sound of {samples} samples cannot be encoded: {e}");
+    }
+}
 
 fn send_f32(data: &[f32], encoder: &mut Encoder, sp: &GenericService) {
     if data.iter().filter(|x| **x != 0.).next().is_some() {
-        unsafe {
-            AUDIO_ZERO_COUNT = 0;
-        }
+        AUDIO_ZERO_COUNT.store(0, Ordering::Relaxed);
     } else {
-        unsafe {
-            if AUDIO_ZERO_COUNT > MAX_AUDIO_ZERO_COUNT {
-                if AUDIO_ZERO_COUNT == MAX_AUDIO_ZERO_COUNT + 1 {
-                    log::debug!("Audio Zero Gate Attack");
-                    AUDIO_ZERO_COUNT += 1;
-                }
-                return;
+        let zeros = AUDIO_ZERO_COUNT.load(Ordering::Relaxed);
+        if zeros > MAX_AUDIO_ZERO_COUNT {
+            if zeros == MAX_AUDIO_ZERO_COUNT + 1 {
+                log::debug!("Audio Zero Gate Attack");
+                AUDIO_ZERO_COUNT.store(zeros + 1, Ordering::Relaxed);
             }
-            AUDIO_ZERO_COUNT += 1;
+            return;
         }
+        AUDIO_ZERO_COUNT.store(zeros + 1, Ordering::Relaxed);
     }
     #[cfg(target_os = "android")]
     {
@@ -861,7 +860,7 @@ fn send_f32(data: &[f32], encoder: &mut Encoder, sp: &GenericService) {
                         });
                         sp.send(msg_out);
                     }
-                    Err(_) => {}
+                    Err(e) => encode_failed(e, BATCH_SIZE),
                 }
             }
         } else {
@@ -880,6 +879,6 @@ fn send_f32(data: &[f32], encoder: &mut Encoder, sp: &GenericService) {
             });
             sp.send(msg_out);
         }
-        Err(_) => {}
+        Err(e) => encode_failed(e, data.len()),
     }
 }

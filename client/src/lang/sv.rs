@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Fjärrsidan begränsade bildfrekvensen till {v} fps (bandbredd)"),
         ("qrd_hint_host_res", "Fjärrsidan sänkte upplösningen till {v} (bandbredd)"),
         ("qrd_hint_host_bw", "Fjärrsidan har för lite bandbredd; bithastigheten begränsad till {v} kbps"),
+        ("qrd_card_limit", "Fjärrdatorns grafikkort begränsar upplösningen till {v}"),
         ("qrd_hint_path_relay", "Bytte till relä"),
         ("qrd_hint_path_private", "Bytte till privat nätverk"),
         ("qrd_hint_path_direct", "Bytte till direktanslutning"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Inklistring avbruten: urklippet har inte kommit fram ännu. Klistra in igen."),
         ("qrd_ws_on_notice", "WebSocket-läget är på. Allt går via reläet och direkta anslutningar är inte möjliga. Stäng av det om nätverket inte behöver det."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Ljudet från fjärr-Macen kan inte skickas. Kontrollera på den Macen att QRDesk får spela in skärm och ljud."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Ljudet från fjärrdatorn kan inte skickas. Kontrollera ljudutgångsenheten på den datorn."),
         ("qrd_cm_from_browser", "Från en webbläsare"),
         ("qrd_opt_allow_browser", "Tillåt styrning av den här enheten från en webbläsare"),
         ("qrd_opt_allow_browser_tip", "Alla som kan logga in på ditt konto på serverns webbsida kan då styra den här enheten utan dess lösenord. Slå bara på detta om du litar på servern."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Uppdateringen misslyckades: inte tillräckligt med lagringsutrymme på enheten."),
         ("qrd_update_fail_network", "Uppdateringen misslyckades: servern kan inte nås. Försök igen senare."),
         ("qrd_other_session_status", "Bakgrundsprogrammet betjänar en annan inloggningssession på den här datorn. Det återkommer automatiskt när det är den här sessionens tur."),
+        ("qrd_cm_icon_hint", "Senare kan du se och avsluta den här anslutningen via QRDesk-ikonen i aktivitetsfältet. Den kan ligga bakom ^."),
     ].iter().cloned().collect();
 }

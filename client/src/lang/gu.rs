@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "રિમોટ બાજુની બેન્ડવિડ્થ ઓછી છે; ફ્રેમ દર {v} fps સુધી મર્યાદિત કર્યો"),
         ("qrd_hint_host_res", "રિમોટ બાજુની બેન્ડવિડ્થ ઓછી છે; રિઝોલ્યુશન ઘટાડીને {v} કર્યું"),
         ("qrd_hint_host_bw", "રિમોટ બાજુએ બેન્ડવિડ્થની અછત શોધી; બિટરેટ {v} kbps સુધી મર્યાદિત કર્યો"),
+        ("qrd_card_limit", "રિમોટ કમ્પ્યુટરના ગ્રાફિક્સ કાર્ડને કારણે રિઝોલ્યુશન {v} સુધી મર્યાદિત છે"),
         ("qrd_hint_path_relay", "રિલે પર સ્વિચ કર્યું"),
         ("qrd_hint_path_private", "ખાનગી નેટવર્ક પર સ્વિચ કર્યું"),
         ("qrd_hint_path_direct", "સીધા જોડાણ પર સ્વિચ કર્યું"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "પેસ્ટ રદ: ક્લિપબોર્ડની સામગ્રી હજી પહોંચી નથી. કૃપા કરીને ફરી પેસ્ટ કરો."),
         ("qrd_ws_on_notice", "WebSocket મોડ ચાલુ છે. બધું રિલે મારફતે જાય છે અને સીધા જોડાણ શક્ય નથી. નેટવર્કને તેની જરૂર ન હોય તો બંધ કરો."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "દૂરસ્થ Mac નો અવાજ મોકલી શકાતો નથી. તે Mac પર તપાસો કે QRDesk ને સ્ક્રીન અને ઑડિયો રેકોર્ડ કરવાની પરવાનગી છે."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "દૂરસ્થ કમ્પ્યુટરનો અવાજ મોકલી શકાતો નથી. તે કમ્પ્યુટરનું સાઉન્ડ આઉટપુટ ઉપકરણ તપાસો."),
         ("qrd_cm_from_browser", "બ્રાઉઝરથી"),
         ("qrd_opt_allow_browser", "બ્રાઉઝરથી આ ઉપકરણના નિયંત્રણની મંજૂરી આપો"),
         ("qrd_opt_allow_browser_tip", "ત્યાર પછી સર્વરના વેબ પેજ પર તમારા ખાતામાં સાઇન ઇન કરી શકે તે કોઈપણ આ ઉપકરણને તેના પાસવર્ડ વિના નિયંત્રિત કરી શકે છે. સર્વર પર વિશ્વાસ હોય તો જ ચાલુ કરો."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "અપડેટ નિષ્ફળ: આ ઉપકરણ પર પૂરતો સંગ્રહ નથી."),
         ("qrd_update_fail_network", "અપડેટ નિષ્ફળ: સર્વર સુધી પહોંચી શકાયું નહીં. પછીથી ફરી પ્રયાસ કરો."),
         ("qrd_other_session_status", "પૃષ્ઠભૂમિ પ્રોગ્રામ હાલમાં આ કમ્પ્યુટરના બીજા લૉગિન સત્રને સેવા આપી રહ્યો છે. આ સત્રનો વારો આવશે ત્યારે તે આપમેળે પાછો આવશે."),
+        ("qrd_cm_icon_hint", "પછીથી ટાસ્કબાર પરના QRDesk આઇકનથી આ કનેક્શન જોઈ અને સમાપ્ત કરી શકો છો. તે ^ ની પાછળ હોઈ શકે છે."),
     ].iter().cloned().collect();
 }

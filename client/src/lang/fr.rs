@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "L’appareil distant manque de bande passante ; fréquence d’images limitée à {v} ips"),
         ("qrd_hint_host_res", "L’appareil distant manque de bande passante ; résolution réduite à {v}"),
         ("qrd_hint_host_bw", "L’appareil distant a détecté une bande passante insuffisante ; débit limité à {v} kbps"),
+        ("qrd_card_limit", "La carte graphique de l’ordinateur distant limite la résolution à {v}"),
         ("qrd_hint_path_relay", "Passage au relais"),
         ("qrd_hint_path_private", "Passage au réseau privé"),
         ("qrd_hint_path_direct", "Passage en connexion directe"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Collage annulé : le presse-papiers n’est pas encore arrivé. Veuillez coller à nouveau."),
         ("qrd_ws_on_notice", "Le mode WebSocket est activé. Tout passe alors par le relais et les connexions directes sont impossibles. Désactivez-le si votre réseau n’en a pas besoin."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Le son du Mac distant ne peut pas être transmis. Vérifiez sur ce Mac que QRDesk est autorisé à enregistrer l'écran et l'audio."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Le son de l'ordinateur distant ne peut pas être transmis. Vérifiez le périphérique de sortie audio de cet ordinateur."),
         ("qrd_cm_from_browser", "Depuis un navigateur"),
         ("qrd_opt_allow_browser", "Autoriser le contrôle de cet appareil depuis un navigateur"),
         ("qrd_opt_allow_browser_tip", "Toute personne pouvant se connecter à votre compte sur la page web du serveur pourra alors contrôler cet appareil sans son mot de passe. N'activez ceci que si vous faites confiance au serveur."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Échec de la mise à jour : espace de stockage insuffisant sur cet appareil."),
         ("qrd_update_fail_network", "Échec de la mise à jour : le serveur est injoignable. Réessayez plus tard."),
         ("qrd_other_session_status", "Le programme en arrière-plan sert une autre session ouverte sur cet ordinateur. Il reviendra automatiquement lorsque ce sera le tour de cette session."),
+        ("qrd_cm_icon_hint", "Plus tard, vous pourrez voir et terminer cette connexion depuis l’icône QRDesk de la barre des tâches. Elle peut se trouver derrière le ^."),
     ].iter().cloned().collect();
 }

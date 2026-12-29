@@ -43,7 +43,11 @@ cfg_if! {
 
 pub mod codec;
 pub mod frame_time;
+#[cfg(any(feature = "vram", test))]
+pub(crate) mod qrd_fit_encoder;
 pub mod qrd_hwcodec_check;
+#[cfg(any(dxgi, test))]
+pub(crate) mod qrd_output_size;
 pub mod still;
 #[cfg(test)]
 mod still_page;
@@ -160,6 +164,31 @@ pub trait TraitCapturer {
 
     fn backend(&self) -> CaptureBackend {
         CaptureBackend::Unknown
+    }
+
+    /// Ask for pictures of `size` (None: the size of the display), doc 98. Returns whether the pictures
+    /// will have it; if not, they have the size of the display.
+    ///
+    /// It is for the next `frame`: a picture given out or kept (`keep_texture`) before is gone. A still
+    /// screen gives a picture at once only to a new capturer, so this is best called right after making
+    /// one. Never larger than the display, and both sides even.
+    ///
+    /// 要求给出 `size` 大小的画面（None：显示器原尺寸），文档 98。返回画面会不会是这个大小；不会时就是显示器的
+    /// 尺寸。
+    ///
+    /// 从下一次 `frame` 起生效：之前给出的、留住的（`keep_texture`）画面都作废。屏幕静止时，只有新建的采集器会
+    /// 立即给出一张画面，所以最好在刚建好时调用。不能比显示器大，两边都要是偶数。
+    fn set_output_size(&mut self, size: Option<(usize, usize)>) -> bool {
+        size.is_none()
+    }
+
+    /// The size the pictures have now if it is not that of the display. It becomes None when the way of
+    /// capturing changes to one that cannot do it (`set_gdi`), so look before encoding each picture.
+    ///
+    /// 画面现在的尺寸；与显示器相同时为 None。改用做不到的采集方式后（`set_gdi`）会变成 None，所以每张画面编码
+    /// 之前都要看一下。
+    fn output_size(&self) -> Option<(usize, usize)> {
+        None
     }
 
     /// Capture at most this many frames a second from now on, without a restart (design 63, item

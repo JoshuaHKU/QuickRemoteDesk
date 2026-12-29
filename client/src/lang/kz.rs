@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "Қашықтағы тарап кадр жиілігін {v} fps-ке дейін шектеді (өткізу қабілеті)"),
         ("qrd_hint_host_res", "Қашықтағы тарап ажыратымдылықты {v} дейін төмендетті (өткізу қабілеті)"),
         ("qrd_hint_host_bw", "Қашықтағы тарап өткізу қабілетінің жеткіліксіздігін анықтады; битрейт {v} kbps-ке дейін шектелді"),
+        ("qrd_card_limit", "Қашықтағы компьютердің бейнекартасы ажыратымдылықты {v} дейін шектейді"),
         ("qrd_hint_path_relay", "Релайға ауыстырылды"),
         ("qrd_hint_path_private", "Жеке желіге ауыстырылды"),
         ("qrd_hint_path_direct", "Тікелей қосылымға ауыстырылды"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "Қою болдырылмады: алмасу буфері әлі келген жоқ. Қайта қойыңыз."),
         ("qrd_ws_on_notice", "WebSocket режимі қосулы. Барлығы реле арқылы өтеді, тікелей қосылу мүмкін емес. Желіге қажет болмаса, өшіріңіз."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "Қашықтағы Mac дыбысын жіберу мүмкін емес. Сол Mac компьютерінде QRDesk экран мен дыбысты жаза алатынын тексеріңіз."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "Қашықтағы компьютердің дыбысын жіберу мүмкін емес. Сол компьютердің дыбыс шығару құрылғысын тексеріңіз."),
         ("qrd_cm_from_browser", "Браузерден"),
         ("qrd_opt_allow_browser", "Бұл құрылғыны браузерден басқаруға рұқсат беру"),
         ("qrd_opt_allow_browser_tip", "Сервердің веб-бетінде сіздің аккаунтыңызға кіре алатын кез келген адам бұл құрылғыны құпиясөзінсіз басқара алады. Серверге сенсеңіз ғана қосыңыз."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "Жаңарту сәтсіз: құрылғыда орын жеткіліксіз."),
         ("qrd_update_fail_network", "Жаңарту сәтсіз: серверге қосылу мүмкін емес. Кейінірек қайталап көріңіз."),
         ("qrd_other_session_status", "Фондық бағдарлама қазір осы компьютердегі басқа кіру сеансына қызмет көрсетуде. Осы сеанстың кезегі келгенде автоматты түрде қалпына келеді."),
+        ("qrd_cm_icon_hint", "Кейін бұл қосылымды тапсырмалар тақтасындағы QRDesk белгішесінен көріп, аяқтай аласыз. Ол ^ астында болуы мүмкін."),
     ].iter().cloned().collect();
 }

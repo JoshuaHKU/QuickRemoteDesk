@@ -1140,6 +1140,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_hint_host_fps", "원격 측 대역폭이 부족하여 프레임 속도를 {v} fps로 제한했습니다"),
         ("qrd_hint_host_res", "원격 측 대역폭이 부족하여 해상도를 {v}(으)로 낮췄습니다"),
         ("qrd_hint_host_bw", "원격 측에서 대역폭 부족을 감지하여 비트레이트를 {v} kbps로 제한했습니다"),
+        ("qrd_card_limit", "원격 컴퓨터의 그래픽 카드 성능 때문에 해상도가 {v}(으)로 제한됩니다"),
         ("qrd_hint_path_relay", "릴레이로 전환됨"),
         ("qrd_hint_path_private", "사설 네트워크로 전환됨"),
         ("qrd_hint_path_direct", "직접 연결로 전환됨"),
@@ -1354,6 +1355,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Paste skipped: the clipboard has not arrived yet. Please paste again.", "클립보드 내용이 아직 도착하지 않아 붙여넣기를 취소했습니다. 다시 붙여넣으세요."),
         ("qrd_ws_on_notice", "WebSocket 모드가 켜져 있습니다. 모든 연결이 중계를 거치며 직접 연결할 수 없습니다. 네트워크에 필요하지 않으면 끄세요."),
         ("The sound of the remote Mac cannot be sent. Check that QRDesk may record the screen and audio on that Mac.", "원격 Mac의 소리를 전송할 수 없습니다. 해당 Mac에서 QRDesk의 화면 및 오디오 녹음이 허용되어 있는지 확인하세요."),
+        ("The sound of the remote computer cannot be sent. Check the sound output device of that computer.", "원격 컴퓨터의 소리를 전송할 수 없습니다. 해당 컴퓨터의 소리 출력 장치를 확인하세요."),
         ("qrd_cm_from_browser", "브라우저에서"),
         ("qrd_opt_allow_browser", "브라우저에서 이 장치 제어 허용"),
         ("qrd_opt_allow_browser_tip", "켜면 서버의 웹 페이지에서 내 계정에 로그인할 수 있는 사람은 누구나 이 장치의 비밀번호 없이 제어할 수 있습니다. 서버를 신뢰하는 경우에만 켜세요."),
@@ -1578,5 +1580,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("qrd_update_fail_storage", "업데이트 실패: 이 장치의 저장 공간이 부족합니다."),
         ("qrd_update_fail_network", "업데이트 실패: 서버에 연결할 수 없습니다. 나중에 다시 시도하세요."),
         ("qrd_other_session_status", "백그라운드 프로그램이 이 컴퓨터의 다른 로그인 세션을 처리하고 있습니다. 이 세션의 차례가 되면 자동으로 복구됩니다."),
+        ("qrd_cm_icon_hint", "나중에 작업 표시줄의 QRDesk 아이콘에서 이 연결을 확인하고 끊을 수 있습니다. 아이콘이 ^ 안에 있을 수 있습니다."),
     ].iter().cloned().collect();
 }
